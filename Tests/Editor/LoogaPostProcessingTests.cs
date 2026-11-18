@@ -48,7 +48,8 @@ namespace LoogaSoft.Lighting.Tests
             Assert.That(Resolve().IsActive(), Is.False);
             Assert.That(_component.preExposure.value, Is.Zero);
             Assert.That(_component.whitePoint.value, Is.EqualTo(1));
-            Assert.That(_component.bloomThreshold.value, Is.Zero);
+            Assert.That(_component.bloomThreshold.value, Is.EqualTo(1f));
+            Assert.That(_component.agxLook.value, Is.EqualTo(LoogaAgXLook.Punchy));
             Assert.That(_component.bloomScatter.value, Is.EqualTo(0.7f));
         }
 
@@ -64,6 +65,7 @@ namespace LoogaSoft.Lighting.Tests
         [TestCase(LoogaTonemapMode.KhronosPBRNeutral, 1)]
         [TestCase(LoogaTonemapMode.Sigmoid, 2)]
         [TestCase(LoogaTonemapMode.ReinhardExtended, 3)]
+        [TestCase(LoogaTonemapMode.Filmic, 4)]
         public void ExistingCurveIdsArePreservedAndOptIn(LoogaTonemapMode mode, int serializedId)
         {
             Assert.That((int)mode, Is.EqualTo(serializedId));

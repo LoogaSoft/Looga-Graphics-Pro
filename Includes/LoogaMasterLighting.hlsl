@@ -191,41 +191,118 @@ float3 EvaluateLoogaAdditionalBacklights(float3 positionWS, float2 normalizedScr
         transmissionMask, forceReceiveShadowsOff);
 }
 
+// Returns the thin leaf transmission of one light (EvaluateLoogaLeafTransmission). visibleNormalWS is the normal of
+// the leaf face that the camera sees.
+float3 EvaluateLoogaLeafTransmissionLight(Light light, uint meshRenderingLayers, half3 transmittance,
+    half3 visibleNormalWS, half3 viewDirectionWS, bool forceReceiveShadowsOff)
+{
+    #if defined(_LIGHT_LAYERS)
+        if (!IsMatchingLightLayer(light.layerMask, meshRenderingLayers))
+            return 0.0;
+    #endif
+
+    if (forceReceiveShadowsOff)
+        light.shadowAttenuation = 1.0;
+    else
+        ApplyLoogaReceiveShadowOption(light);
+
+    half geometry = LoogaLeafTransmissionGeometry(visibleNormalWS, light.direction);
+    return EvaluateLoogaLeafTransmission(transmittance, geometry, viewDirectionWS, light.direction,
+        light.color * light.distanceAttenuation * light.shadowAttenuation);
+}
+
+// Returns the thin leaf transmission of the additional lights.
+float3 EvaluateLoogaAdditionalLeafTransmissions(InputData inputData, half4 shadowMask,
+    AmbientOcclusionFactor aoFactor, uint meshRenderingLayers, half3 transmittance, half3 visibleNormalWS,
+    half3 viewDirectionWS, bool forceReceiveShadowsOff)
+{
+    if (_LoogaBacklightingEnabled == 0 || all(transmittance <= 0.0h))
+        return 0.0;
+
+    float3 color = 0.0;
+    #if USE_CLUSTER_LIGHT_LOOP
+        [loop] for (uint lightIndex = 0; lightIndex < min(URP_FP_DIRECTIONAL_LIGHTS_COUNT, MAX_VISIBLE_LIGHTS); lightIndex++)
+        {
+            CLUSTER_LIGHT_LOOP_SUBTRACTIVE_LIGHT_CHECK
+            Light light = GetLoogaAdditionalLight(lightIndex, inputData, shadowMask, aoFactor);
+            color += EvaluateLoogaLeafTransmissionLight(light, meshRenderingLayers, transmittance, visibleNormalWS,
+                viewDirectionWS, forceReceiveShadowsOff);
+        }
+    #endif
+
+    uint pixelLightCount = GetAdditionalLightsCount();
+    LIGHT_LOOP_BEGIN(pixelLightCount)
+        Light light = GetLoogaAdditionalLight(lightIndex, inputData, shadowMask, aoFactor);
+        color += EvaluateLoogaLeafTransmissionLight(light, meshRenderingLayers, transmittance, visibleNormalWS,
+            viewDirectionWS, forceReceiveShadowsOff);
+    LIGHT_LOOP_END
+    return color;
+}
+
+float3 EvaluateLoogaAdditionalLeafTransmissions(float3 positionWS, float2 normalizedScreenSpaceUV,
+    half4 shadowMask, half3 transmittance, half3 visibleNormalWS, half3 viewDirectionWS,
+    bool forceReceiveShadowsOff)
+{
+    InputData inputData = (InputData)0;
+    inputData.positionWS = positionWS;
+    inputData.normalWS = visibleNormalWS;
+    inputData.viewDirectionWS = viewDirectionWS;
+    inputData.normalizedScreenSpaceUV = normalizedScreenSpaceUV;
+    AmbientOcclusionFactor aoFactor = GetScreenSpaceAmbientOcclusion(normalizedScreenSpaceUV);
+    return EvaluateLoogaAdditionalLeafTransmissions(inputData, shadowMask, aoFactor, GetMeshRenderingLayer(),
+        transmittance, visibleNormalWS, viewDirectionWS, forceReceiveShadowsOff);
+}
+
 // ==============================================================================
 // MASTER INDIRECT LIGHTING EVALUATION
 // ==============================================================================
-float3 EvaluateGlobalLoogaIndirect(float3 f0, float perceptualRoughness, float occlusion, float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float NoV, float3 posWS, float2 uv, half4 modelParameters)
+// The selected model's indirect specular. specularOcclusion is GetLoogaSpecularOcclusion's result.
+float3 EvaluateLoogaModelIndirect(float3 f0, float perceptualRoughness, float occlusion, float specularOcclusion, float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float NoV, float3 posWS, float2 uv, half4 modelParameters)
 {
-    perceptualRoughness = GetLoogaSafePerceptualRoughness(saturate(perceptualRoughness));
-
     #if defined(LOOGA_FIXED_LIGHTING_MODEL)
         #if LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_CUSTOM
-            return EvaluateIndirect_Configurable(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+            return EvaluateIndirect_Configurable(f0, perceptualRoughness, occlusion, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         #elif LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_SOURCE2
             return EvaluateIndirect_Source2(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         #elif LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_MINNAERT
-            return EvaluateIndirect_Minnaert(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
+            return EvaluateIndirect_Minnaert(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
         #elif LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_OVERWATCH
-            return EvaluateIndirect_Overwatch(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+            return EvaluateIndirect_Overwatch(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         #elif LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_OREN_NAYAR
-            return EvaluateIndirect_OrenNayar(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
+            return EvaluateIndirect_OrenNayar(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
         #elif LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_ARKANE
-            return EvaluateIndirect_Arkane(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+            return EvaluateIndirect_Arkane(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         #else
-            return EvaluateIndirect_DisneyBurley(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+            return EvaluateIndirect_DisneyBurley(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         #endif
     #else
         [branch] switch (_LoogaLightingModel)
         {
-        case LOOGA_MODEL_CUSTOM:       return EvaluateIndirect_Configurable(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+        case LOOGA_MODEL_CUSTOM:       return EvaluateIndirect_Configurable(f0, perceptualRoughness, occlusion, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         case LOOGA_MODEL_SOURCE2:      return EvaluateIndirect_Source2(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
-        case LOOGA_MODEL_MINNAERT:     return EvaluateIndirect_Minnaert(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
-        case LOOGA_MODEL_OVERWATCH:    return EvaluateIndirect_Overwatch(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
-        case LOOGA_MODEL_OREN_NAYAR:   return EvaluateIndirect_OrenNayar(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
-        case LOOGA_MODEL_ARKANE:       return EvaluateIndirect_Arkane(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
-        default:                       return EvaluateIndirect_DisneyBurley(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+        case LOOGA_MODEL_MINNAERT:     return EvaluateIndirect_Minnaert(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
+        case LOOGA_MODEL_OVERWATCH:    return EvaluateIndirect_Overwatch(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+        case LOOGA_MODEL_OREN_NAYAR:   return EvaluateIndirect_OrenNayar(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters);
+        case LOOGA_MODEL_ARKANE:       return EvaluateIndirect_Arkane(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
+        default:                       return EvaluateIndirect_DisneyBurley(f0, perceptualRoughness, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv);
         }
     #endif
+}
+
+// geometricNormalWS is the surface normal without normal maps, for horizon occlusion.
+float3 EvaluateGlobalLoogaIndirect(float3 f0, float perceptualRoughness, float occlusion, float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float3 geometricNormalWS, float NoV, float3 posWS, float2 uv, half4 modelParameters)
+{
+    perceptualRoughness = GetLoogaSafePerceptualRoughness(saturate(perceptualRoughness));
+    // The Source 2 model and the profile's Source 2 option keep their own specular occlusion from the raw AO.
+    float specularOcclusion = GetLoogaSpecularOcclusion(viewDirWS, normalWS, bentNormalWS, geometricNormalWS, occlusion, perceptualRoughness, f0);
+    return EvaluateLoogaModelIndirect(f0, perceptualRoughness, occlusion, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters) *
+        s_LoogaSpecularEnergyCompensation;
+}
+
+// Without the geometric normal there is no horizon occlusion.
+float3 EvaluateGlobalLoogaIndirect(float3 f0, float perceptualRoughness, float occlusion, float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float NoV, float3 posWS, float2 uv, half4 modelParameters)
+{
+    return EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, occlusion, viewDirWS, normalWS, bentNormalWS, normalWS, NoV, posWS, uv, modelParameters);
 }
 
 #endif

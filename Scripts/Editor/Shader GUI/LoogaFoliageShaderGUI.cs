@@ -16,17 +16,6 @@ namespace LoogaSoft.Lighting.Editor
             MaterialProperty normalScale = FindProperty("_BumpScale", properties);
             MaterialProperty smoothness = FindProperty("_Smoothness", properties);
 
-            // NEW SSSS Properties
-            MaterialProperty useSSSS = FindProperty("_UseSSSS", properties);
-            MaterialProperty ssssColor = FindProperty("_SubsurfaceColor", properties);
-            MaterialProperty ssssAmbientScatterStrength = FindProperty("_AmbientScatterStrength", properties);
-            MaterialProperty ssssWidth = FindProperty("_ScatterWidth", properties);
-            MaterialProperty thicknessMap = FindProperty("_ThicknessMap", properties);
-            MaterialProperty transmissionStrength = FindProperty("_TransmissionStrength", properties);
-            MaterialProperty transmissionShadowSoftness = FindProperty("_TransmissionShadowSoftness", properties);
-
-            MaterialProperty windInfluence = FindProperty("_WindInfluence", properties);
-
             MaterialProperty globalScale = FindProperty("_GlobalGridScale", properties);
             MaterialProperty globalHue = FindProperty("_GlobalHueVar", properties);
             MaterialProperty globalSat = FindProperty("_GlobalSatVar", properties);
@@ -57,20 +46,13 @@ namespace LoogaSoft.Lighting.Editor
 
             DrawLightingModelInputsSection(materialEditor, properties, "LoogaFoliage_LightingModelInputs");
 
-            Section("Subsurface Scattering", "LoogaFoliage_SubsurfaceScattering", true, () =>
-            {
-                materialEditor.ShaderProperty(useSSSS, "Enable Subsurface Scattering");
-                materialEditor.ShaderProperty(ssssColor, "Subsurface Color");
-                materialEditor.ShaderProperty(ssssAmbientScatterStrength, "Ambient Scatter Strength");
-                materialEditor.ShaderProperty(ssssWidth, "Scatter Width");
-            });
+            DrawBacklightingSection(materialEditor, properties, "LoogaFoliage_Backlighting", thinLeaf: true);
 
-            DrawBacklightingSection(materialEditor, properties, "LoogaFoliage_Backlighting");
+            DrawCanopyDepthSection(materialEditor, properties, "LoogaFoliage_CanopyDepth");
 
-            Section("Procedural Wind", "LoogaFoliage_ProceduralWind", true, () =>
-            {
-                materialEditor.ShaderProperty(windInfluence, "Wind Influence");
-            });
+            DrawVegetationWindSection(materialEditor, properties, "LoogaFoliage_ProceduralWind");
+
+            DrawCoveringSection(materialEditor, properties, "LoogaFoliage_Covering");
 
             Section("Global Color Variation", "LoogaFoliage_GlobalVar", true, () =>
             {

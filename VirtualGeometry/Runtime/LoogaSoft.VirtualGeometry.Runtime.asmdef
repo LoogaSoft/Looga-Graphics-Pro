@@ -1,0 +1,7 @@
+{
+  "name": "LoogaSoft.VirtualGeometry.Runtime",
+  "rootNamespace": "LoogaSoft.VirtualGeometry",
+  "references": [],
+  "allowUnsafeCode": false,
+  "autoReferenced": true
+}

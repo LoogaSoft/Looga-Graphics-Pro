@@ -12,6 +12,12 @@ namespace LoogaSoft.PostProcessing
     }
 
     [Serializable]
+    public sealed class LoogaAgXLookParameter : VolumeParameter<LoogaAgXLook>
+    {
+        public LoogaAgXLookParameter(LoogaAgXLook value, bool overrideState = false) : base(value, overrideState) { }
+    }
+
+    [Serializable]
     public sealed class LoogaBloomModeParameter : VolumeParameter<LoogaBloomMode>
     {
         public LoogaBloomModeParameter(LoogaBloomMode value, bool overrideState = false) : base(value, overrideState) { }
@@ -43,10 +49,12 @@ namespace LoogaSoft.PostProcessing
         High = 1024
     }
 
+    // The declaration order is the inspector order. The values are serialized curve IDs, so they never change.
     public enum LoogaTonemapMode
     {
-        // Preserve existing serialized curve IDs when adding the inactive mode.
         None = -1,
+        // The filmic curve that Unreal Engine uses by default.
+        Filmic = 4,
         AgX = 0,
         [InspectorName("Khronos PBR Neutral")]
         KhronosPBRNeutral = 1,
@@ -56,8 +64,16 @@ namespace LoogaSoft.PostProcessing
         ReinhardExtended = 3
     }
 
+    public enum LoogaAgXLook
+    {
+        // The reference AgX curve. Soft contrast and saturation.
+        Base = 0,
+        // Blender's Punchy look: more contrast and saturation around the same middle gray.
+        Punchy = 1
+    }
+
     /// <summary>
-    /// Looga post-processing settings for a Volume profile: bloom, lens dirt and tonemapping.
+    /// Looga post-processing settings for a Volume profile: bloom, lens dirt, tonemapping and local exposure.
     /// The Looga Post Processing renderer feature renders the effects that these settings enable.
     /// </summary>
     [Serializable, VolumeComponentMenu("LoogaSoft/Looga Post Processing")]
@@ -66,7 +82,7 @@ namespace LoogaSoft.PostProcessing
     {
         // The tonemapping parameters keep the names and defaults of the former Looga Tonemapper override.
         [Tooltip("None leaves the image unchanged. Override this parameter and select a curve to enable tonemapping. " +
-                 "All curves share the same 18% middle-gray calibration.")]
+                 "Filmic matches Unreal Engine's default look. All curves share the same 18% middle-gray calibration.")]
         public LoogaTonemapModeParameter tonemapMode = new LoogaTonemapModeParameter(LoogaTonemapMode.None);
 
         [Tooltip("Exposure in stops applied before tonemapping.")]
@@ -93,7 +109,32 @@ namespace LoogaSoft.PostProcessing
 
         [InspectorName("White Point")]
         [Tooltip("The scene-linear white point used by Reinhard Extended. Middle gray remains exposure-matched as this changes.")]
-        public MinFloatParameter reinhardLimit = new MinFloatParameter(1.5f, 0.1f);
+        public MinFloatParameter reinhardLimit = new MinFloatParameter(4f, 0.1f);
+
+        [InspectorName("Look")]
+        [Tooltip("Punchy adds contrast and saturation to AgX, as Blender's Punchy look does. Base is the reference " +
+                 "AgX curve, which is soft and can look washed out. Middle gray stays the same in both.")]
+        public LoogaAgXLookParameter agxLook = new LoogaAgXLookParameter(LoogaAgXLook.Punchy);
+
+        [InspectorName("Highlights")]
+        [Tooltip("Darkens areas brighter than the frame's average, such as a sunlit sky, toward the average, so their " +
+                 "detail is not lost to white. 0 = off, 1 = all the way to the average. 0.3 to 0.5 looks natural.")]
+        public ClampedFloatParameter localExposureHighlights = new ClampedFloatParameter(0f, 0f, 1f);
+
+        [InspectorName("Shadows")]
+        [Tooltip("Brightens areas darker than the frame's average, such as a shaded interior, toward the average, so " +
+                 "their detail is not lost to black. 0 = off, 1 = all the way to the average. 0.3 to 0.5 looks natural.")]
+        public ClampedFloatParameter localExposureShadows = new ClampedFloatParameter(0f, 0f, 1f);
+
+        [InspectorName("Detail")]
+        [Tooltip("Adds contrast to fine texture and edges within each area. 0 = unchanged, 1 = twice the local detail.")]
+        public ClampedFloatParameter localExposureDetail = new ClampedFloatParameter(0f, 0f, 1f);
+
+        [InspectorName("Smoothness")]
+        [Tooltip("How broadly Highlights and Shadows work. High values adjust whole regions together and leave small " +
+                 "bright areas, such as a window, as they are. Low values adjust each object on its own, which " +
+                 "evens out more but can flatten the image.")]
+        public ClampedFloatParameter localExposureSmoothness = new ClampedFloatParameter(0.6f, 0f, 1f);
 
         [InspectorName("Intensity")]
         [Tooltip("Part of the light that the lens scatters into the bloom. 0 = no bloom. " +
@@ -101,8 +142,9 @@ namespace LoogaSoft.PostProcessing
         public ClampedFloatParameter bloomIntensity = new ClampedFloatParameter(0f, 0f, 1f);
 
         [InspectorName("Threshold")]
-        [Tooltip("Brightness where the bloom starts, measured after pre-exposure. 0 = all light blooms, as in a physical lens.")]
-        public MinFloatParameter bloomThreshold = new MinFloatParameter(0f, 0f);
+        [Tooltip("Brightness where the bloom starts, measured after pre-exposure. 1 = only light brighter than white " +
+                 "blooms, such as the sun, emissives and bright highlights. 0 = all light blooms, as in a physical lens.")]
+        public MinFloatParameter bloomThreshold = new MinFloatParameter(1f, 0f);
 
         [InspectorName("Threshold Knee")]
         [Tooltip("Width of the soft transition below the threshold, as a part of the threshold. 0 = hard cut.")]
@@ -154,6 +196,10 @@ namespace LoogaSoft.PostProcessing
 
         /// <summary>Returns true when the blended settings select a tonemap curve.</summary>
         public bool IsTonemapActive() => active && tonemapMode.value != LoogaTonemapMode.None;
+
+        /// <summary>Returns true when tonemapping is on and the blended local exposure settings change the image.</summary>
+        public bool IsLocalExposureActive() => IsTonemapActive() &&
+            (localExposureHighlights.value > 0f || localExposureShadows.value > 0f || localExposureDetail.value > 0f);
 
         /// <summary>Returns true when the blended settings request bloom.</summary>
         public bool IsBloomActive() => active && bloomIntensity.value > 0f;

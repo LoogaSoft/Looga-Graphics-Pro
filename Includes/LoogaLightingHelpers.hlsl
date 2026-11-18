@@ -9,6 +9,7 @@
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/GlobalIllumination.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonLighting.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaIndirectLighting.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLeafTransmission.hlsl"
 #if defined(LOOGA_DEFERRED_GBUFFER_INPUT)
     #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/GBufferInput.hlsl"
 #else
@@ -28,8 +29,6 @@ int _LoogaGTBNDebugMode;
 int _LoogaAdvancedMaterialDataEnabled;
 int _LoogaHasSSSSProfileTexture;
 int _LoogaSubsurfaceScatteringEnabled;
-int _LoogaBacklightingEnabled;
-float _LoogaBacklightingIntensity;
 
 #ifndef LOOGA_SHADOW_GLOBALS_DECLARED
 #define LOOGA_SHADOW_GLOBALS_DECLARED
@@ -120,6 +119,22 @@ half3 PackLoogaGBufferSpecular(half metallic, half3 specularF0)
     #else
         return half3(GetLoogaMetallicReflectivity(metallic), 0.0h, 0.0h);
     #endif
+}
+
+// Returns the GBuffer1 G value that marks a thin leaf. Metallic workflow materials do not use GBuffer1 G and B.
+// A Looga material can write this value instead of drawing the SSSSProfile marker pass. The Looga lighting pass then
+// lights the pixel with the leaf transmission. GBuffer3 alpha must hold the strength times the leaf geometry term.
+half PackLoogaThinLeafStrength(half transmissionStrength)
+{
+    return saturate(transmissionStrength / LOOGA_THIN_LEAF_STRENGTH_RANGE);
+}
+
+// Returns the GBuffer1 B value that holds the main light occlusion of a canopy above the pixel, for example the grass
+// above a point low in a meadow. The Looga lighting pass multiplies the main light shadow by 1 - B for metallic workflow
+// Looga materials. Other materials write 0 there, which keeps the full main light.
+half PackLoogaCanopyShadow(half sunVisibility)
+{
+    return saturate(1.0h - sunVisibility);
 }
 
 #define LOOGA_DECL_SV_TARGET(idx) SV_Target##idx
@@ -276,12 +291,67 @@ float GSF(float NoL, float NoV, float roughness)
     return max(l * v, 1e-7);
 }
 
+// Single-scattering directional albedo of GGX with height-correlated Smith masking for f0 = 1, by NoV (u) and perceptual roughness
+// (v). Built by LoogaSpecularEnergyLut.
+TEXTURE2D(_LoogaSpecularEnergyLut);
+int _LoogaSpecularEnergyCompensation;
+#define LOOGA_SPECULAR_ENERGY_LUT_SIZE 32.0
+
+// A single-scattering microfacet BRDF loses the light that bounces between microfacets more than once, so rough
+// surfaces, rough metals most of all, come out too dark. Scaling specular by 1 + f0 (1 / E - 1), where E is the
+// single-scattering albedo, returns it (Kulla and Conty 2017; Fdez-Aguera 2019). One when compensation is off.
+float3 GetLoogaSpecularEnergyCompensation(float3 f0, float perceptualRoughness, float NoV)
+{
+    if (_LoogaSpecularEnergyCompensation == 0)
+        return 1.0;
+
+    float2 uv = (float2(saturate(NoV), saturate(perceptualRoughness)) * (LOOGA_SPECULAR_ENERGY_LUT_SIZE - 1.0) + 0.5) /
+        LOOGA_SPECULAR_ENERGY_LUT_SIZE;
+    float albedo = max(SAMPLE_TEXTURE2D_LOD(_LoogaSpecularEnergyLut, sampler_LinearClamp, uv, 0).r, 0.05);
+    return 1.0 + f0 * (1.0 / albedo - 1.0);
+}
+
+// The compensation for the pixel being shaded. LoogaSetSpecularEnergyCompensation computes it once and the specular
+// functions apply it to every light and to reflections. One until a pass sets it.
+static float3 s_LoogaSpecularEnergyCompensation = 1.0;
+
+void LoogaSetSpecularEnergyCompensation(float3 f0, float perceptualRoughness, float NoV)
+{
+    s_LoogaSpecularEnergyCompensation = GetLoogaSpecularEnergyCompensation(f0, perceptualRoughness, NoV);
+}
+
+// x: screen-space variance scale, y: largest roughness squared the filter may add, z: enabled.
+float4 _LoogaSpecularAAParams;
+
+// Geometric specular anti-aliasing (Kaplanyan et al. 2016; Tokuyoshi and Kaplanyan 2019). Where the surface curves
+// quickly across a pixel, the highlight widens to cover it instead of flickering.
+float LoogaFilterSpecularRoughness(float perceptualRoughness, float normalVariance)
+{
+    if (_LoogaSpecularAAParams.z < 0.5)
+        return perceptualRoughness;
+
+    float roughness = PerceptualRoughnessToRoughness(perceptualRoughness);
+    float kernel = min(2.0 * _LoogaSpecularAAParams.x * normalVariance, _LoogaSpecularAAParams.y);
+    return RoughnessToPerceptualRoughness(sqrt(saturate(roughness * roughness + kernel)));
+}
+
+// Measures the curvature on the interpolated vertex normal, which stays stable as the camera moves by fractions of
+// a pixel; the normal-mapped normal does not, and filtering by it adds flicker. Uses screen-space derivatives, so
+// call it outside dynamic branches.
+float LoogaSpecularAntiAliasRoughness(float perceptualRoughness, float3 vertexNormalWS)
+{
+    float3 normalWS = normalize(vertexNormalWS);
+    float3 alongX = ddx(normalWS);
+    float3 alongY = ddy(normalWS);
+    return LoogaFilterSpecularRoughness(perceptualRoughness, dot(alongX, alongX) + dot(alongY, alongY));
+}
+
 float3 EvaluateLoogaDirectGGXSpecular(float3 f0, float roughness, float NoL, float NoV, float NoH, float VoH)
 {
     float3 ndf = NDF(roughness, NoH);
     float3 fresnel = FresnelSchlick(f0, VoH);
     float gsf = GSF(NoL, NoV, roughness);
-    return (fresnel * ndf * gsf) / max((4.0 * NoL * NoV), 1e-7);
+    return (fresnel * ndf * gsf) / max((4.0 * NoL * NoV), 1e-7) * s_LoogaSpecularEnergyCompensation;
 }
 
 float LoogaBurleySmithGGX(float NoX, float alphaG)
@@ -303,7 +373,7 @@ float3 EvaluateLoogaBurleyMatchedGGXSpecular(float3 f0, float perceptualRoughnes
     float3 fresnel = FresnelSchlick(f0, VoH);
     float distribution = NDF(alpha, NoH);
     float geometry = LoogaBurleySmithGGX(NoL, alphaG) * LoogaBurleySmithGGX(NoV, alphaG);
-    return fresnel * distribution * geometry;
+    return fresnel * distribution * geometry * s_LoogaSpecularEnergyCompensation;
 }
 
 float3 EvaluateLoogaDirectBeckmannSpecular(float3 f0, float roughness, float NoL, float NoV, float NoH, float VoH)
@@ -316,7 +386,8 @@ float3 EvaluateLoogaDirectBeckmannSpecular(float3 f0, float roughness, float NoL
     float perceptualRoughness = sqrt(saturate(roughness));
     float alphaG = GetLoogaBurleyAlphaG(perceptualRoughness);
     float geometry = LoogaBurleySmithGGX(NoL, alphaG) * LoogaBurleySmithGGX(NoV, alphaG);
-    return fresnel * distribution * geometry;
+    // The GGX compensation approximates Beckmann's, whose lobe loses energy similarly.
+    return fresnel * distribution * geometry * s_LoogaSpecularEnergyCompensation;
 }
 
 float LoogaPerceptualRoughnessFromPhongExponent(float exponent)
@@ -494,6 +565,22 @@ float3 EvaluateLoogaBakedDiffuse(float3 diffuseColor, half3 bakedGI, float occlu
     return diffuseColor * bakedGI * occlusion;
 }
 
+// 1 while another renderer feature adds the indirect diffuse light after the opaques, for example ray-traced global
+// illumination (Looga Lighting, External Indirect Diffuse). Looga Lighting sets it for each camera before the G-buffer.
+half _LoogaExternalIndirectDiffuse;
+
+// The share of the ambient diffuse light that a G-buffer pass stores with the emission. Zero while another feature
+// adds the indirect diffuse light, so the light is not added twice. Forward passes keep their ambient light.
+half LoogaGBufferAmbientWeight()
+{
+    return 1.0h - _LoogaExternalIndirectDiffuse;
+}
+
+float3 EvaluateLoogaGBufferAmbient(float3 diffuseColor, half3 bakedGI, float occlusion)
+{
+    return EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion) * LoogaGBufferAmbientWeight();
+}
+
 float GetLoogaSafePerceptualRoughness(float perceptualRoughness)
 {
     return max(perceptualRoughness, 0.08);
@@ -502,6 +589,26 @@ float GetLoogaSafePerceptualRoughness(float perceptualRoughness)
 float GetLoogaMetalIndirectOcclusion(float occlusion, float metallic)
 {
     return saturate(occlusion);
+}
+
+// How strongly reflections that normal maps bend below the geometric surface fade out.
+#define LOOGA_HORIZON_OCCLUSION_FADE 1.0
+
+// Fraction of the indirect specular lobe that reaches the surface. Ambient occlusion becomes a visibility
+// cone around the bent normal that limits the reflection lobe by roughness (Jimenez et al. 2016), relative to
+// the unoccluded value so open surfaces keep their reflections. Reflections that normal maps send below the
+// geometric surface fade out (horizon occlusion), and light that inter-reflects in bright cavities returns
+// (multi-bounce). Pass the shading normal as the geometric normal when it is unknown.
+float GetLoogaSpecularOcclusion(float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float3 geometricNormalWS,
+    float occlusion, float perceptualRoughness, float3 f0)
+{
+    float roughness = max(perceptualRoughness, 0.01);
+    float occluded = GetSpecularOcclusionFromBentAO(viewDirWS, bentNormalWS, normalWS, saturate(occlusion), roughness);
+    float open = GetSpecularOcclusionFromBentAO(viewDirWS, normalWS, normalWS, 1.0, roughness);
+    float visibility = saturate(occluded / max(open, 0.0001));
+    visibility = Luminance(GTAOMultiBounce(visibility, f0));
+    visibility *= GetHorizonOcclusion(viewDirWS, normalWS, geometricNormalWS, LOOGA_HORIZON_OCCLUSION_FADE);
+    return saturate(visibility);
 }
 
 float3 EvaluateTransmission(float3 scatteringColor, float scatterWidth, float ambientScatterStrength,
@@ -525,7 +632,10 @@ float3 EvaluateTransmission(float3 scatteringColor, float scatterWidth, float am
     float directionalGlow = pow(forwardPhase, scatterPower);
     float edge = pow(saturate(1.0 - abs(dot(N, V))), max(rimPower, 1.0));
     float broadBacklight = pow(backFacing, lerp(2.0, 0.5, saturate(ambientScatterStrength / 5.0)));
-    float transmissionProfile = broadBacklight * directionalGlow * lerp(0.35, 1.0, edge);
+    float lobeProfile = broadBacklight * directionalGlow * lerp(0.35, 1.0, edge);
+    // A thin surface lets light through to its far side as a diffuse emitter.
+    // The diffuse profile uses only the angle between the light and the surface.
+    float transmissionProfile = lerp(lobeProfile, backFacing, saturate(_LoogaBacklightDiffuseTransmission));
     float transmissionIntensity = transmissionProfile * max(scatterWidth, 0.1) * 0.5;
     float falloffExponent = lerp(8.0, 1.0, saturate(transmissionShadowSoftness));
     float softShadow = pow(saturate(shadowAttenuation), falloffExponent);

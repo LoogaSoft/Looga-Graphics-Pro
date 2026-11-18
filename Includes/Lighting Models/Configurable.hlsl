@@ -178,7 +178,7 @@ float LoogaProfileSource2SpecularOcclusion(
 }
 
 float3 EvaluateIndirect_Configurable(
-    float3 f0, float perceptualRoughness, float occlusion,
+    float3 f0, float perceptualRoughness, float occlusion, float standardSpecularOcclusion,
     float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float NoV,
     float3 posWS, float2 uv)
 {
@@ -201,6 +201,10 @@ float3 EvaluateIndirect_Configurable(
             NoV, adjustedOcclusion, indirectRoughness,
             reflectVector, bentNormalWS);
         adjustedOcclusion = 1.0;
+    }
+    else
+    {
+        adjustedOcclusion = standardSpecularOcclusion * grazingVisibility;
     }
 
     float3 result;

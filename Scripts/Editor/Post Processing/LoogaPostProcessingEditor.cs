@@ -23,6 +23,12 @@ namespace LoogaSoft.PostProcessing.Editor
         private SerializedDataParameter _saturation;
         private SerializedDataParameter _sigmoidCurve;
         private SerializedDataParameter _reinhardLimit;
+        private SerializedDataParameter _agxLook;
+
+        private SerializedDataParameter _localExposureHighlights;
+        private SerializedDataParameter _localExposureShadows;
+        private SerializedDataParameter _localExposureDetail;
+        private SerializedDataParameter _localExposureSmoothness;
 
         private SerializedDataParameter _bloomIntensity;
         private SerializedDataParameter _bloomThreshold;
@@ -52,6 +58,12 @@ namespace LoogaSoft.PostProcessing.Editor
             _saturation = Unpack(fetcher.Find(settings => settings.saturation));
             _sigmoidCurve = Unpack(fetcher.Find(settings => settings.sigmoidCurve));
             _reinhardLimit = Unpack(fetcher.Find(settings => settings.reinhardLimit));
+            _agxLook = Unpack(fetcher.Find(settings => settings.agxLook));
+
+            _localExposureHighlights = Unpack(fetcher.Find(settings => settings.localExposureHighlights));
+            _localExposureShadows = Unpack(fetcher.Find(settings => settings.localExposureShadows));
+            _localExposureDetail = Unpack(fetcher.Find(settings => settings.localExposureDetail));
+            _localExposureSmoothness = Unpack(fetcher.Find(settings => settings.localExposureSmoothness));
 
             _bloomIntensity = Unpack(fetcher.Find(settings => settings.bloomIntensity));
             _bloomThreshold = Unpack(fetcher.Find(settings => settings.bloomThreshold));
@@ -75,6 +87,7 @@ namespace LoogaSoft.PostProcessing.Editor
             DrawWarnings();
             LoogaEditorBase.DrawSection("Bloom", SectionPrefix + "Bloom", true, DrawBloom);
             LoogaEditorBase.DrawSection("Tonemapping", SectionPrefix + "Tonemapping", true, DrawTonemapping);
+            LoogaEditorBase.DrawSection("Local Exposure", SectionPrefix + "LocalExposure", false, DrawLocalExposure);
         }
         #endregion
 
@@ -113,7 +126,7 @@ namespace LoogaSoft.PostProcessing.Editor
         {
             PropertyField(_tonemapMode);
             EditorGUILayout.HelpBox("Override the mode and choose a curve to enable tonemapping. None leaves the image " +
-                "unchanged.", MessageType.Info);
+                "unchanged. Filmic matches Unreal Engine's default look.", MessageType.Info);
 
             EditorGUILayout.Space();
             PropertyField(_preExposure);
@@ -126,7 +139,12 @@ namespace LoogaSoft.PostProcessing.Editor
             PropertyField(_saturation);
 
             var mode = (LoogaTonemapMode)_tonemapMode.value.intValue;
-            if (mode == LoogaTonemapMode.Sigmoid)
+            if (mode == LoogaTonemapMode.AgX)
+            {
+                EditorGUILayout.Space();
+                PropertyField(_agxLook);
+            }
+            else if (mode == LoogaTonemapMode.Sigmoid)
             {
                 EditorGUILayout.Space();
                 PropertyField(_sigmoidCurve);
@@ -136,6 +154,18 @@ namespace LoogaSoft.PostProcessing.Editor
                 EditorGUILayout.Space();
                 PropertyField(_reinhardLimit);
             }
+        }
+
+        private void DrawLocalExposure()
+        {
+            EditorGUILayout.HelpBox("Evens out bright and dark areas so both keep their detail, around the frame's " +
+                "average brightness, which stays the same. It needs a tonemap curve and is off while Highlights, " +
+                "Shadows and Detail are 0.", MessageType.Info);
+
+            PropertyField(_localExposureHighlights);
+            PropertyField(_localExposureShadows);
+            PropertyField(_localExposureDetail);
+            PropertyField(_localExposureSmoothness);
         }
         #endregion
 

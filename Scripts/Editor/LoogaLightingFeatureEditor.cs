@@ -43,6 +43,13 @@ namespace LoogaSoft.Lighting.Editor
             DrawSection("Material Features", "LoogaLightingFeature.MaterialFeatures", true, () =>
             {
                 DrawProperty(serializedObject, "enableAdvancedMaterialData", "Enable Advanced Material Data");
+                SerializedProperty advancedData = serializedObject.FindProperty("enableAdvancedMaterialData");
+                if (advancedData != null && advancedData.boolValue)
+                {
+                    EditorGUI.indentLevel++;
+                    DrawProperty(serializedObject, "dualLobeMaterials", "Dual Lobe Materials");
+                    EditorGUI.indentLevel--;
+                }
                 DrawProperty(serializedObject, "enableSubsurfaceScattering", "Enable Subsurface Scattering");
                 DrawProperty(serializedObject, "enableBacklighting", "Enable Backlighting");
 
@@ -51,8 +58,29 @@ namespace LoogaSoft.Lighting.Editor
                 {
                     EditorGUI.indentLevel++;
                     DrawProperty(serializedObject, "backlightingIntensity", "Intensity");
+                    DrawProperty(serializedObject, "backlightDiffuseTransmission", "Diffuse Transmission");
                     EditorGUI.indentLevel--;
                 }
+            });
+
+            DrawSection("Specular", "LoogaLightingFeature.Specular", true, () =>
+            {
+                DrawProperty(serializedObject, "enableSpecularEnergyCompensation", "Energy Compensation");
+                DrawProperty(serializedObject, "enableSpecularAntiAliasing", "Specular Anti-Aliasing");
+
+                SerializedProperty specularAntiAliasing = serializedObject.FindProperty("enableSpecularAntiAliasing");
+                if (specularAntiAliasing != null && specularAntiAliasing.boolValue)
+                {
+                    EditorGUI.indentLevel++;
+                    DrawProperty(serializedObject, "specularAntiAliasingVariance", "Screen Space Variance");
+                    DrawProperty(serializedObject, "specularAntiAliasingThreshold", "Threshold");
+                    EditorGUI.indentLevel--;
+                }
+            });
+
+            DrawSection("Indirect Light", "LoogaLightingFeature.IndirectLight", false, () =>
+            {
+                DrawProperty(serializedObject, "externalIndirectDiffuse", "External Indirect Diffuse");
             });
 
             serializedObject.ApplyModifiedProperties();

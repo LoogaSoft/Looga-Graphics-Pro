@@ -29,8 +29,6 @@ namespace LoogaSoft.Lighting.Editor
             MaterialProperty smoothnessSource = FindProperty("_SmoothnessTextureChannel", properties);
             MaterialProperty baseSmoothness = FindProperty("_BaseSmoothnessScale", properties);
 
-            MaterialProperty windInfluence = FindProperty("_WindInfluence", properties);
-
             MaterialProperty useSSSS = FindProperty("_UseSSSS", properties);
             MaterialProperty ssssColor = FindProperty("_SubsurfaceColor", properties);
             MaterialProperty ssssAmbientScatterStrength = FindProperty("_AmbientScatterStrength", properties);
@@ -99,10 +97,9 @@ namespace LoogaSoft.Lighting.Editor
 
             DrawBacklightingSection(materialEditor, properties, "LoogaBark_Backlighting");
 
-            Section("Procedural Wind", "LoogaBark_ProceduralWind", true, () =>
-            {
-                materialEditor.ShaderProperty(windInfluence, "Wind Influence");
-            });
+            DrawVegetationWindSection(materialEditor, properties, "LoogaBark_ProceduralWind");
+
+            DrawCoveringSection(materialEditor, properties, "LoogaBark_Covering");
 
             Section("Advanced Options", "LoogaBark_AdvancedOptions", false, () =>
             {

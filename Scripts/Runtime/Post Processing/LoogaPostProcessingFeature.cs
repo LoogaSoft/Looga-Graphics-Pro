@@ -9,8 +9,10 @@ namespace LoogaSoft.PostProcessing
 {
     /// <summary>
     /// Renders the effects of the Looga Post Processing volume override.
-    /// Bloom runs before URP post-processing in linear HDR. Tonemapping runs after URP post-processing.
+    /// Bloom runs before URP post-processing in linear HDR. Tonemapping, with local exposure, runs after URP
+    /// post-processing.
     /// Each pass runs only when the blended volume settings enable it and the camera has post-processing on.
+    /// In the editor, the feature also applies the per-user Scene view anti-aliasing settings.
     /// </summary>
     [DisallowMultipleRendererFeature(FeatureDisplayName)]
     public sealed class LoogaPostProcessingFeature : ScriptableRendererFeature
@@ -18,12 +20,14 @@ namespace LoogaSoft.PostProcessing
         private const string FeatureDisplayName = "Looga Post Processing";
         private const string BloomComputeName = "LoogaBloom";
         private const string BloomFFTComputeName = "LoogaBloomFFT";
+        private const string LocalExposureComputeName = "LoogaLocalExposure";
         private const string BloomCompositeShaderPath = "Hidden/LoogaSoft/BloomComposite";
         private const string TonemapShaderPath = "Hidden/LoogaSoft/Tonemapper";
 
         // The feature keeps references to its shaders so that player builds include them.
         [SerializeField, HideInInspector] private ComputeShader _bloomCompute;
         [SerializeField, HideInInspector] private ComputeShader _bloomFFTCompute;
+        [SerializeField, HideInInspector] private ComputeShader _localExposureCompute;
         [SerializeField, HideInInspector] private Shader _bloomCompositeShader;
         [SerializeField, HideInInspector] private Shader _tonemapShader;
 
@@ -57,6 +61,10 @@ namespace LoogaSoft.PostProcessing
         {
             CameraType cameraType = renderingData.cameraData.cameraType;
             if (cameraType != CameraType.Game && cameraType != CameraType.SceneView) return;
+#if UNITY_EDITOR
+            // URP reads the anti-aliasing mode and the MSAA samples after the features add their passes.
+            LoogaSceneViewAntialiasing.Apply(renderer, ref renderingData.cameraData);
+#endif
             if (!renderingData.cameraData.postProcessEnabled) return;
 
             LoogaPostProcessing settings = VolumeManager.instance.stack?.GetComponent<LoogaPostProcessing>();
@@ -73,7 +81,8 @@ namespace LoogaSoft.PostProcessing
             if (settings.IsTonemapActive() && EnsureMaterial(ref _tonemapMaterial, ref _tonemapShader, TonemapShaderPath))
             {
                 _tonemapPass ??= new LoogaTonemapPass();
-                _tonemapPass.Setup(_tonemapMaterial, settings);
+                _tonemapPass.Setup(_tonemapMaterial, settings,
+                    SystemInfo.supportsComputeShaders ? _localExposureCompute : null);
                 renderer.EnqueuePass(_tonemapPass);
             }
         }
@@ -136,6 +145,7 @@ namespace LoogaSoft.PostProcessing
             }
             changed |= AssignComputeShader(ref _bloomCompute, BloomComputeName);
             changed |= AssignComputeShader(ref _bloomFFTCompute, BloomFFTComputeName);
+            changed |= AssignComputeShader(ref _localExposureCompute, LocalExposureComputeName);
             changed |= AssignShader(ref _bloomCompositeShader, BloomCompositeShaderPath);
             changed |= AssignShader(ref _tonemapShader, TonemapShaderPath);
             if (changed) EditorUtility.SetDirty(this);

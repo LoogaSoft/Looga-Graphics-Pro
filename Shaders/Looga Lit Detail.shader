@@ -308,6 +308,7 @@ Shader "LoogaSoft/Lit Detail"
                 normalWS = NormalizeNormalPerPixel(normalWS);
                 normalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -normalWS : normalWS;
                 ApplyLoogaDBuffer(input.positionCS, albedo.rgb, normalWS, metallic, specularF0, occlusion, baseSmoothness);
+                baseSmoothness = 1.0 - LoogaSpecularAntiAliasRoughness(1.0 - baseSmoothness, input.normalWS);
 
                 half3 diffuseColor = GetLoogaDiffuseColor(albedo.rgb, metallic, specularF0);
                 half perceptualRoughness = 1.0 - baseSmoothness;
@@ -315,7 +316,7 @@ Shader "LoogaSoft/Lit Detail"
                 half3 bakedGI;
                 half4 shadowMask;
                 LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-                half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
+                half3 ambientDiffuse = EvaluateLoogaGBufferAmbient(diffuseColor, bakedGI, occlusion);
 
                 uint loogaFlags = GetLoogaCommonMaterialFlags();
 
@@ -541,6 +542,7 @@ Shader "LoogaSoft/Lit Detail"
                 ApplyLoogaDBuffer(input.positionCS, albedo, normalWS, metallic, specularF0, occlusion, baseSmoothness);
 
                 half perceptualRoughness = 1.0 - baseSmoothness;
+                perceptualRoughness = LoogaSpecularAntiAliasRoughness(perceptualRoughness, input.normalWS);
                 #if defined(_SPECULAR_SETUP)
                     half3 f0 = specularF0;
                 #else
@@ -551,6 +553,7 @@ Shader "LoogaSoft/Lit Detail"
 
                 float3 viewDirWS = SafeNormalize(GetCameraPositionWS() - input.positionWS);
                 float NoV = saturate(dot(normalWS, viewDirWS));
+                LoogaSetSpecularEnergyCompensation(f0, perceptualRoughness, NoV);
                 half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(mainUV);
                 half3 bakedGI;
                 half4 shadowMask;
@@ -584,7 +587,9 @@ Shader "LoogaSoft/Lit Detail"
                 if (LoogaEnvironmentReflectionsEnabled())
                 {
                     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(occlusion, metallic);
-                    color += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirWS, normalWS, normalWS, NoV, input.positionWS, input.uv, modelParameters);
+                    half3 geometricNormalWS = NormalizeNormalPerPixel(input.normalWS);
+                    geometricNormalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -geometricNormalWS : geometricNormalWS;
+                    color += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirWS, normalWS, normalWS, geometricNormalWS, NoV, input.positionWS, input.uv, modelParameters);
                 }
                 color += emission;
 

@@ -1,0 +1,164 @@
+// Looga local exposure. A bilateral grid of log luminance (Chen et al. 2007), as in Unreal Engine's local exposure.
+// LoogaTonemapPass dispatches the kernels in this order:
+// 1. BuildGrid: one group per 32 x 32 pixel tile splats each pixel's log luminance into 32 luminance bins of its
+//    tile, and writes the tile's mean log luminance.
+// 2. BlurGrid: blurs the grid across neighbouring tiles and bins.
+// 3. BlurLuminance: blurs the tile means with a wide Gaussian.
+// 4. FrameMean: averages the tile means into the frame's mean log luminance, the pivot of the compression.
+// The tonemapper then reads the edge-aware local luminance of each pixel from the grid at its own luminance.
+#pragma kernel BuildGrid
+#pragma kernel BlurGrid
+#pragma kernel BlurLuminance
+#pragma kernel FrameMean
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+
+#define TILE_SIZE 32
+#define BIN_COUNT 32
+// Groupshared sums are fixed point. A tile adds at most 1024 pixels of weight 1, so the sums stay far below 2^32.
+#define FIXED_SCALE 1024.0
+#define MAX_BLUR_RADIUS 64
+
+Texture2D<float4> _Source;
+Texture3D<float2> _Grid;
+RWTexture3D<float2> _GridOutput;
+Texture2D<float2> _TileMeans;
+RWTexture2D<float2> _TileMeansOutput;
+RWTexture2D<float> _BlurredOutput;
+RWTexture2D<float> _FrameMeanOutput;
+
+// Width, height of the source.
+float4 _SourceSize;
+// Tiles across, tiles down, bins.
+float4 _GridSize;
+// x: exposure scale, y: log2 luminance at the centre of the bins, z: half the log2 range of the bins.
+float4 _LuminanceParams;
+// x: Gaussian sigma of the luminance blur in tiles, y: its radius in tiles.
+float4 _BlurParams;
+
+groupshared uint gs_Sum[BIN_COUNT];
+groupshared uint gs_Weight[BIN_COUNT];
+groupshared float2 gs_Total[256];
+
+// Log luminance mapped to [0, 1] across the bins.
+float NormalizedLogLuminance(float3 color)
+{
+    float luminance = max(dot(color, float3(0.2126, 0.7152, 0.0722)) * _LuminanceParams.x, 1e-6);
+    return saturate((log2(luminance) - _LuminanceParams.y + _LuminanceParams.z) / (2.0 * _LuminanceParams.z));
+}
+
+[numthreads(16, 16, 1)]
+void BuildGrid(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    if (index < BIN_COUNT)
+    {
+        gs_Sum[index] = 0;
+        gs_Weight[index] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Each thread covers 2 x 2 pixels and splits each pixel between its two nearest bins.
+    for (uint y = 0; y < 2; y++)
+    {
+        for (uint x = 0; x < 2; x++)
+        {
+            uint2 pixel = group.xy * TILE_SIZE + thread * 2 + uint2(x, y);
+            if (any(pixel >= (uint2)_SourceSize.xy))
+                continue;
+
+            float value = NormalizedLogLuminance(_Source[pixel].rgb);
+            float binPosition = value * (BIN_COUNT - 1);
+            uint bin = min((uint)binPosition, BIN_COUNT - 2);
+            float upper = binPosition - bin;
+            InterlockedAdd(gs_Sum[bin], (uint)(value * (1.0 - upper) * FIXED_SCALE + 0.5));
+            InterlockedAdd(gs_Weight[bin], (uint)((1.0 - upper) * FIXED_SCALE + 0.5));
+            InterlockedAdd(gs_Sum[bin + 1], (uint)(value * upper * FIXED_SCALE + 0.5));
+            InterlockedAdd(gs_Weight[bin + 1], (uint)(upper * FIXED_SCALE + 0.5));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index < BIN_COUNT)
+        _GridOutput[uint3(group.xy, index)] = float2(gs_Sum[index], gs_Weight[index]) / FIXED_SCALE;
+
+    if (index == 0)
+    {
+        float2 total = 0.0;
+        for (uint bin = 0; bin < BIN_COUNT; bin++)
+            total += float2(gs_Sum[bin], gs_Weight[bin]);
+        _TileMeansOutput[group.xy] = total / FIXED_SCALE;
+    }
+}
+
+// Binomial 5 x 5 across tiles and 3 across bins. Sums and weights blur together, so their ratio stays a mean.
+[numthreads(4, 4, 4)]
+void BlurGrid(uint3 cell : SV_DispatchThreadID)
+{
+    if (any(cell >= (uint3)_GridSize.xyz))
+        return;
+
+    const float spatial[5] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
+    const float luminance[3] = { 1.0, 2.0, 1.0 };
+    int3 maxCell = (int3)_GridSize.xyz - 1;
+    float2 sum = 0.0;
+    for (int z = -1; z <= 1; z++)
+    {
+        for (int y = -2; y <= 2; y++)
+        {
+            for (int x = -2; x <= 2; x++)
+            {
+                int3 tap = clamp((int3)cell + int3(x, y, z), 0, maxCell);
+                sum += _Grid[tap] * (spatial[x + 2] * spatial[y + 2] * luminance[z + 1]);
+            }
+        }
+    }
+    _GridOutput[cell] = sum / (16.0 * 16.0 * 4.0);
+}
+
+// Mean normalized log luminance around each tile, weighted by a Gaussian over the tiles.
+[numthreads(8, 8, 1)]
+void BlurLuminance(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= (uint2)_GridSize.xy))
+        return;
+
+    int radius = min((int)_BlurParams.y, MAX_BLUR_RADIUS);
+    float falloff = -0.5 / max(_BlurParams.x * _BlurParams.x, 1e-4);
+    int2 maxTile = (int2)_GridSize.xy - 1;
+    float2 sum = 0.0;
+    for (int y = -radius; y <= radius; y++)
+    {
+        for (int x = -radius; x <= radius; x++)
+        {
+            int2 tap = (int2)tile + int2(x, y);
+            if (any(tap < 0) || any(tap > maxTile))
+                continue;
+            sum += _TileMeans[tap] * exp((x * x + y * y) * falloff);
+        }
+    }
+    _BlurredOutput[tile] = sum.y > 1e-6 ? sum.x / sum.y : 0.5;
+}
+
+// Mean normalized log luminance over every pixel of the frame, which is the log of its geometric mean luminance.
+// One group of 256 threads sums the tiles, then halves the partial sums.
+[numthreads(256, 1, 1)]
+void FrameMean(uint index : SV_GroupIndex)
+{
+    uint tilesAcross = (uint)_GridSize.x;
+    uint tileCount = tilesAcross * (uint)_GridSize.y;
+    float2 total = 0.0;
+    for (uint tile = index; tile < tileCount; tile += 256)
+        total += _TileMeans[uint2(tile % tilesAcross, tile / tilesAcross)];
+    gs_Total[index] = total;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint stride = 128; stride > 0; stride >>= 1)
+    {
+        if (index < stride)
+            gs_Total[index] += gs_Total[index + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (index == 0)
+        _FrameMeanOutput[uint2(0, 0)] = gs_Total[0].y > 1e-6 ? gs_Total[0].x / gs_Total[0].y : 0.5;
+}

@@ -1,4 +1,5 @@
 using UnityEditor;
+using UnityEngine;
 
 namespace LoogaSoft.Shadows.Editor
 {
@@ -14,6 +15,16 @@ namespace LoogaSoft.Shadows.Editor
                 serializedObject,
                 "_settings",
                 "LoogaShadowRendererFeature");
+
+            DrawSection("Performance", "LoogaShadowRendererFeature.Performance", true, () =>
+            {
+                EditorGUILayout.PropertyField(
+                    serializedObject.FindProperty("_deferredDepthPrepass"),
+                    new GUIContent("Deferred Depth Prepass"));
+                EditorGUILayout.PropertyField(
+                    serializedObject.FindProperty("_halfResolutionResolve"),
+                    new GUIContent("Half Resolution Resolve"));
+            });
 
             serializedObject.ApplyModifiedProperties();
         }

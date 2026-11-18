@@ -35,6 +35,8 @@ namespace LoogaSoft.Rendering.VirtualTexturing
         private readonly List<Material> _sharedMaterials = new();
         private readonly HashSet<Material> _preparedMaterials = new();
         private readonly List<Renderer> _renderers = new();
+        // The writer bounds of the last discovery, so a new discovery refreshes only added and removed writers.
+        private readonly Dictionary<Renderer, Bounds> _previousBounds = new();
         private int _sceneHandle = int.MinValue;
         private bool _discoveryDirty = true;
         public readonly List<Draw> Draws = new();
@@ -118,6 +120,11 @@ namespace LoogaSoft.Rendering.VirtualTexturing
 
         private void Discover(Scene scene)
         {
+            _previousBounds.Clear();
+            foreach (KeyValuePair<Renderer, Entry> pair in _entries)
+            {
+                _previousBounds[pair.Key] = pair.Value.Bounds;
+            }
             foreach (Material material in _materials.Values)
             {
                 CoreUtils.Destroy(material);
@@ -149,6 +156,18 @@ namespace LoogaSoft.Rendering.VirtualTexturing
             }
             _discoveryDirty = false;
             DiscoveryCount++;
+            foreach (KeyValuePair<Renderer, Entry> pair in _entries)
+            {
+                if (!_previousBounds.Remove(pair.Key))
+                {
+                    LoogaRuntimeVirtualTextureRendererFeature.RequestRefresh(pair.Value.Bounds);
+                }
+            }
+            foreach (Bounds bounds in _previousBounds.Values)
+            {
+                LoogaRuntimeVirtualTextureRendererFeature.RequestRefresh(bounds);
+            }
+            _previousBounds.Clear();
         }
         #endregion
 

@@ -1,6 +1,6 @@
 # Looga Graphics Pro
 
-Looga Graphics Pro unifies Looga Lighting, runtime virtual texturing, custom light attenuation, GTAO, bent normals, and virtual shadows for Unity 6 URP Deferred+.
+Looga Graphics Pro unifies Looga Lighting, runtime virtual texturing, custom light attenuation, GTAO, bent normals, virtual shadows, and BRG instanced mesh rendering (Instancing, see `Documentation~/instancing.md`) for Unity 6 URP Deferred+.
 
 ## Renderer Setup
 
@@ -17,6 +17,34 @@ Each system remains independently configurable. Looga GTAO can generate ambient 
 ## Runtime Virtual Texturing
 
 Looga Runtime Virtual Texturing renders four packed, camera-centered clipmaps. The cache stores albedo, world normal, height, smoothness, metallic, coverage, and a custom mask. Receiver shaders use the provided HLSL sampling contract. See [Runtime Virtual Texturing](Documentation~/runtime-virtual-texturing.md) for setup and current limits.
+
+## Foliage And Wind
+
+The **LoogaSoft/Foliage**, **LoogaSoft/Bark** and **LoogaSoft/Grass** shaders, and the **Looga/Terrain/Vegetation Lit**
+fallback shader, share one wind model in `Shaders/Foliage/VegetationDeformation.hlsl`.
+
+- Add one **Vegetation Wind Field** to the scene. It sets the world wind direction, strength, gusts, travelling gust
+  fronts, lean and local direction volumes. Without a field, materials bend along their local wind direction.
+- Each material sets the bend: trunk amplitude, speed, height and base, branch and leaf terms, and optional vertex
+  RGB stiffness masks.
+- Add **Vegetation Interactor** to characters or other objects that push vegetation. At most 16 interactors are active.
+  The material Interaction value sets the maximum push in meters.
+- Every shader computes the previous frame from the same inputs, so motion vectors stay correct.
+
+### Covering Layers
+
+A **Vegetation Covering Field** adds up to two world covering layers, such as moss, snow, dust or ash. The foliage
+shaders and the SeedMesh adapters read them through `Shaders/Foliage/VegetationCovering.hlsl`.
+
+- Each layer has a texture set (color, normal, mask with G occlusion and A smoothness, height), a tint and an amount.
+  It covers surfaces that face its direction within an angle range, inside a world height band. World noise and the
+  height map break it into patches. Covered parts let less light through the leaves.
+- A region mask texture (four channels over a world XZ rectangle) decides where each layer grows. Each layer weights
+  the four channels and adds a base weight. Negative weights remove the covering.
+- A material turns **Covering** on and sets a strength and a tint for each layer, an edge sharpness and a texture
+  scale. A tint with alpha 1 recolors the layer instead of multiplying it, for example to give moss the hue of a
+  biome. Materials without Covering compile without it.
+- One field can be active. Without a field, covered materials show their own surface.
 
 ## Impasto
 
@@ -51,7 +79,7 @@ layers, shadows, and screen-space ambient occlusion. See [Custom light
 attenuation](Documentation~/light-attenuation.md) for setup and baked-lighting
 limits.
 
-Bloom and tonemapping are controlled by the **Looga Post Processing** Volume override and renderer feature. Each effect is off by default, so adding the override leaves the image unchanged. The bloom is an energy-conserving compute bloom with lens dirt that runs on the linear HDR camera color. It uses a mip pyramid, or an FFT convolution with a custom lens kernel. See [Looga Post Processing](Documentation~/post-processing.md) for setup, parameters, limits, and the upgrade from Looga Tonemapper.
+Bloom, tonemapping and local exposure are controlled by the **Looga Post Processing** Volume override and renderer feature. Each effect is off by default, so adding the override leaves the image unchanged. The bloom is an energy-conserving compute bloom with lens dirt that runs on the linear HDR camera color. It uses a mip pyramid, or an FFT convolution with a custom lens kernel. See [Looga Post Processing](Documentation~/post-processing.md) for setup, parameters, limits, and the upgrade from Looga Tonemapper.
 
 ## Shader Variants
 
@@ -75,6 +103,13 @@ See [Custom Shader Integration](Documentation~/custom-shader-integration.md) for
 - **Overwatch Inspired** uses softly wrapped diffuse and broad, controlled PBR highlights. No exact public Overwatch BRDF is available.
 - **Oren-Nayar** implements the full rough-diffuse coefficient form with an explicit material `sigma`. Its indirect specular can use GGX, an approximate Beckmann probe mapping, or Phong.
 - **Arkane Inspired** uses feathered band lighting and shaped highlights. It is an art-direction target rather than a published Arkane BRDF.
+
+Every model except Source 2 occludes reflections the same way. Ambient occlusion becomes a cone of open directions around the GTAO bent normal, and rougher surfaces lose more of their reflection to it, so creases stop reflecting the sky while open surfaces keep their reflections. Reflections that normal maps bend below the surface fade out (horizon occlusion), and bright surfaces get back light that bounces around in their creases (multi-bounce), on both reflections and GTAO's darkening of indirect light. The deferred pass rebuilds the surface normal from depth for horizon occlusion; forward shaders use the vertex normal. Custom shaders that call `EvaluateGlobalLoogaIndirect` without the geometric-normal argument get everything except horizon occlusion.
+
+The Looga Lighting feature's **Specular** section has two more controls, both on by default:
+
+- **Energy Compensation** adds back the light that bounces between microfacets more than once, which single-scattering specular loses. Rough metals become brighter and more saturated, rough glossy surfaces slightly brighter, and smooth surfaces stay as they were. The feature builds a 32×32 table of GGX energy at startup; it applies to direct lights and reflections in every model and costs nothing measurable.
+- **Specular Anti-Aliasing** widens highlights where a surface curves quickly across a pixel, so small, thin and distant glossy geometry shimmers less in motion. Looga shaders measure the curvature on the vertex normal when they write the G-buffer or shade forward. It does not filter normal maps, whose sub-pixel detail needs filtered normal-map mips instead. **Screen Space Variance** and **Threshold** set its strength and the most roughness it may add.
 
 Looga opaque and cutout shaders expose model-specific inputs in the **Lighting Model Inputs** foldout. Other URP-compatible shaders receive calibrated defaults because their standard GBuffer data does not contain independent diffuse-model coefficients.
 

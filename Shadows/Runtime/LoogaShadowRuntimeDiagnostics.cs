@@ -1,3 +1,5 @@
+using UnityEngine;
+
 namespace LoogaSoft.Shadows
 {
     /// <summary>
@@ -11,19 +13,22 @@ namespace LoogaSoft.Shadows
         public static int AtlasResolution { get; private set; }
         public static int ClipmapCount { get; private set; }
         public static int LastRenderedFrame { get; private set; } = -1;
-        public static string LastCameraName { get; private set; } = string.Empty;
-        public static string MainLightName { get; private set; } = string.Empty;
+        // Object.name allocates, so the names are read only when a debugger asks for them.
+        public static string LastCameraName => _lastCamera ? _lastCamera.name : string.Empty;
+        public static string MainLightName => _mainLight ? _mainLight.name : string.Empty;
         public static string SettingsSource { get; private set; } = string.Empty;
         public static LoogaShadowDebugView DebugView { get; private set; }
+        private static Camera _lastCamera;
+        private static Light _mainLight;
 
         internal static void RecordCamera(
-            string cameraName,
+            Camera camera,
             int width,
             int height,
             int atlasResolution,
             int clipmapCount,
             LoogaShadowDebugView debugView,
-            string mainLightName,
+            Light mainLight,
             string settingsSource)
         {
             IsRendering = true;
@@ -32,8 +37,8 @@ namespace LoogaSoft.Shadows
             AtlasResolution = atlasResolution;
             ClipmapCount = clipmapCount;
             LastRenderedFrame = UnityEngine.Time.frameCount;
-            LastCameraName = cameraName ?? string.Empty;
-            MainLightName = mainLightName ?? string.Empty;
+            _lastCamera = camera;
+            _mainLight = mainLight;
             SettingsSource = settingsSource ?? string.Empty;
             DebugView = debugView;
         }
@@ -46,8 +51,8 @@ namespace LoogaSoft.Shadows
             AtlasResolution = 0;
             ClipmapCount = 0;
             LastRenderedFrame = -1;
-            LastCameraName = string.Empty;
-            MainLightName = string.Empty;
+            _lastCamera = null;
+            _mainLight = null;
             SettingsSource = string.Empty;
             DebugView = LoogaShadowDebugView.Off;
         }

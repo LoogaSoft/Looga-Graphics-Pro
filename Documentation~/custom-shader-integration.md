@@ -27,6 +27,11 @@ For full deferred integration, preserve these contracts:
 - The `UniversalGBuffer` pass writes standard URP material channels using Looga's packing helpers, calls `PackLoogaMaterialFlags`, and writes stencil reference/write mask `96`.
 - The `LoogaMaterialExtras` pass writes secondary-lobe roughness/mix and encoded lighting-model parameters.
 - The `SSSSProfile` pass writes subsurface color, scatter width, ambient scatter, and transmission softness when SSSS is enabled.
+  A leaf shader can write the thin leaf marker instead (`LOOGA_PROFILE_THIN_LEAF` in profile extra alpha, the
+  transmission strength in profile extra red, see `LoogaScatteringPacking.hlsl`). The deferred pass then lights the
+  pixel with `EvaluateLoogaLeafTransmission`, and GBuffer3 alpha must hold the strength times
+  `LoogaLeafTransmissionGeometry` of the leaf normal for the main light. The Looga foliage passes do this when the
+  shader defines `LOOGA_FOLIAGE_THIN_LEAF`.
 - The `UniversalForward` pass calls the Looga lighting helpers so forward and transparent materials use the selected model too.
 - ShadowCaster, DepthOnly, DepthNormals, Meta, and motion-vector behavior must remain compatible with the material's opacity and vertex deformation.
 
@@ -40,7 +45,7 @@ Use the Looga Lit target or HLSL template when the material needs those controls
 
 ## Shared instancing
 
-Looga Instancing accepts standard DOTS-compatible opaque and cutout mesh shaders. Basic submission needs no custom Looga profile.
+Graphics Pro Instancing accepts standard DOTS-compatible opaque and cutout mesh shaders. Basic submission needs no custom Looga profile.
 Preserve instance-ID setup and transfer in every surface, depth, normal, shadow, motion and custom material pass.
 Keep one compatible UnityPerMaterial layout across those passes. Retain BRG variants in player builds.
 The HLSL template includes these contracts, including object motion and depth normals.

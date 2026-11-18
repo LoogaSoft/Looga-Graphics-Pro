@@ -60,6 +60,80 @@ GBufferData UnpackLoogaGBuffers(uint2 pixelCoord)
     return gBufferData;
 }
 
+float3 LoogaDeferredPositionAt(int2 pixel)
+{
+    pixel = clamp(pixel, int2(0, 0), int2(_ScaledScreenParams.xy) - 1);
+    float rawDepth = LOAD_TEXTURE2D_X(_LoogaLightingDepthTexture, pixel).x;
+    #if !UNITY_REVERSED_Z
+        rawDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1, rawDepth);
+    #endif
+    return ComputeWorldSpacePosition(GetNormalizedScreenSpaceUV(float2(pixel) + 0.5), rawDepth, UNITY_MATRIX_I_VP);
+}
+
+// The surface normal without normal maps, rebuilt from depth for horizon occlusion. Each axis takes the
+// neighbour on the nearer side, so pixels at depth edges keep their own surface. Falls back to the shading
+// normal when the two disagree about which side faces the camera.
+half3 LoogaDeferredGeometricNormal(int2 pixel, half3 normalWS, half3 viewDirectionWS)
+{
+    float3 center = LoogaDeferredPositionAt(pixel);
+    float3 toRight = LoogaDeferredPositionAt(pixel + int2(1, 0)) - center;
+    float3 toLeft = center - LoogaDeferredPositionAt(pixel - int2(1, 0));
+    float3 toUp = LoogaDeferredPositionAt(pixel + int2(0, 1)) - center;
+    float3 toDown = center - LoogaDeferredPositionAt(pixel - int2(0, 1));
+    float3 alongX = dot(toRight, toRight) < dot(toLeft, toLeft) ? toRight : toLeft;
+    float3 alongY = dot(toUp, toUp) < dot(toDown, toDown) ? toUp : toDown;
+    float3 geometricNormalWS = SafeNormalize(cross(alongX, alongY));
+    geometricNormalWS = dot(geometricNormalWS, viewDirectionWS) < 0.0 ? -geometricNormalWS : geometricNormalWS;
+    return dot(geometricNormalWS, normalWS) > 0.0 ? half3(geometricNormalWS) : normalWS;
+}
+
+// Screen-space contact shadow of the thin leaves that mark themselves in GBuffer1 G, such as the Looga Terrain
+// procedural grass. Those leaves cast no shadow-map shadows, so a short march toward the main light through the depth
+// buffer gives the leaf-on-leaf shading. x length in meters, y step count, z hit thickness in meters, w strength.
+// The grass renderer sets it. A strength of 0 turns it off.
+float4 _LoogaLeafContactShadows;
+// 1 to 8 when the camera uses temporal antialiasing: the frame of an 8-frame noise cycle, so the march start changes
+// every frame. 0 for a camera without temporal antialiasing: the march starts at the middle of the first step in every
+// pixel. A fixed noise pattern showed as hatching on the blades, because no history averages it.
+float _LoogaLeafContactShadowJitter;
+
+half LoogaLeafContactShadow(float3 positionWS, float3 lightDirectionWS, float2 pixel)
+{
+    int steps = max((int)_LoogaLeafContactShadows.y, 1);
+    float3 stepWS = lightDirectionWS * (_LoogaLeafContactShadows.x / steps);
+    // Interleaved gradient noise offsets the first step, so the temporal antialiasing averages the step bands. The
+    // frame offset 5.588238 (Jimenez 2014) gives the cycle frames a low-discrepancy order. A random offset from the
+    // clock gave a new pattern each frame, which the history could not average.
+    float noise = 0.5;
+    if (_LoogaLeafContactShadowJitter > 0.5)
+    {
+        float2 offset = 5.588238 * (_LoogaLeafContactShadowJitter - 1.0);
+        noise = frac(52.9829189 * frac(dot(pixel + offset, float2(0.06711056, 0.00583715))));
+    }
+    float3 sampleWS = positionWS + stepWS * noise;
+    float2 originPixel = floor(pixel);
+    for (int index = 0; index < steps; index++)
+    {
+        sampleWS += stepWS;
+        float2 uv = ComputeNormalizedDeviceCoordinates(sampleWS, UNITY_MATRIX_VP);
+        if (any(uv <= 0.0) || any(uv >= 1.0)) break;
+        float2 samplePixel = uv * _ScaledScreenParams.xy;
+        // A step shorter than a pixel reads the depth of the start pixel. That depth belongs to the pixel center, not
+        // to the sample, so the sample shadowed its own pixel when the march went away from the camera. Far ground
+        // then went dark beyond one view depth, which showed as a hard line across the screen.
+        if (all(floor(samplePixel) == originPixel)) continue;
+        float rawDepth = LOAD_TEXTURE2D_X(_LoogaLightingDepthTexture, samplePixel).x;
+        float sceneDepth = LinearEyeDepth(rawDepth, _ZBufferParams);
+        float delta = LinearEyeDepth(sampleWS, UNITY_MATRIX_V) - sceneDepth;
+        if (delta > 0.01 && delta < _LoogaLeafContactShadows.z)
+        {
+            // Near hits shade fully. Hits at the end of the march shade less, so the shadow edge is soft.
+            return 1.0h - (half)(_LoogaLeafContactShadows.w * (1.0 - 0.5 * index / steps));
+        }
+    }
+    return 1.0h;
+}
+
 half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
 {
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
@@ -147,7 +221,17 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         ssssProfile = SAMPLE_TEXTURE2D_X_LOD(_SSSSProfileTexture, sampler_LinearClamp, uv, 0);
         ssssProfileExtra = SAMPLE_TEXTURE2D_X_LOD(_SSSSProfileExtraTexture, sampler_LinearClamp, uv, 0);
     }
-    bool hasBacklighting = _LoogaBacklightingEnabled != 0 && transmissionMask > 0.0001h && ssssProfile.a > 0.001h;
+    // Thin leaves (Looga foliage) use the leaf transmission. GBuffer3 alpha then holds the transmission strength times
+    // the leaf geometry term of the main light (LoogaFoliageGBufferPass.hlsl), and profile extra R the strength.
+    // Metallic workflow Looga materials can mark a thin leaf in GBuffer1 G (PackLoogaThinLeafStrength), without the
+    // SSSSProfile marker pass.
+    half gBufferLeafStrength = isLoogaMaterial && !isSpecularWorkflow
+        ? gBufferData.specularColor.g * LOOGA_THIN_LEAF_STRENGTH_RANGE
+        : 0.0h;
+    bool isThinLeaf = gBufferLeafStrength > 0.004h ||
+        (_LoogaHasSSSSProfileTexture != 0 && IsLoogaThinLeafProfile(ssssProfileExtra.a));
+    bool hasBacklighting = _LoogaBacklightingEnabled != 0 && transmissionMask > 0.0001h && ssssProfile.a > 0.001h &&
+        !isThinLeaf;
     half3 ssssColor = ssssProfile.rgb;
     float ssssWidth = ssssProfile.a * 5.0; // Unpack from 0-1
     half ambientScatterStrength = ssssProfileExtra.r * 5.0; // Unpack from 0-1
@@ -207,6 +291,7 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
 
     half3 viewDirectionWS = SafeNormalize(GetCameraPositionWS() - positionWS);
     float NoV = saturate(dot(normalWS, viewDirectionWS));
+    LoogaSetSpecularEnergyCompensation(f0, perceptualRoughness, NoV);
 
     float3 finalColor = 0;
     float4 shadowCoord = TransformWorldToShadowCoord(positionWS);
@@ -222,6 +307,11 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     Light mainLight = GetMainLight(lightInput, shadowMask, aoFactor);
     if (receiveShadowsOff)
         mainLight.shadowAttenuation = 1.0;
+    if (gBufferLeafStrength > 0.004h && _LoogaLeafContactShadows.w > 0.0 && mainLight.shadowAttenuation > 0.0)
+        mainLight.shadowAttenuation *= LoogaLeafContactShadow(positionWS, mainLight.direction, input.positionCS.xy);
+    // Canopy shadow of metallic workflow Looga materials in GBuffer1 B (PackLoogaCanopyShadow).
+    if (isLoogaMaterial && !isSpecularWorkflow)
+        mainLight.shadowAttenuation *= 1.0h - gBufferData.specularColor.b;
     float3 mainRadiance = mainLight.color * mainLight.shadowAttenuation * mainLight.distanceAttenuation;
     half3 directF0 = specularHighlightsOff ? half3(0.0, 0.0, 0.0) : f0;
 
@@ -258,13 +348,31 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
             normalWS, viewDirectionWS, transmissionMask, receiveShadowsOff);
     }
 
+    if (isThinLeaf)
+    {
+        // The leaf color is the transmittance color, so the light through a leaf keeps the hue of that leaf.
+        if (mainLightMatchesLayers)
+        {
+            finalColor += EvaluateLoogaLeafTransmission(albedo, transmissionMask, viewDirectionWS,
+                mainLight.direction, mainLight.color * mainLight.distanceAttenuation * mainLight.shadowAttenuation);
+        }
+
+        // The G-buffer keeps no leaf normal, so the additional lights use the shading normal in its place.
+        half leafStrength = gBufferLeafStrength > 0.004h
+            ? gBufferLeafStrength
+            : ssssProfileExtra.r * LOOGA_THIN_LEAF_STRENGTH_RANGE;
+        finalColor += EvaluateLoogaAdditionalLeafTransmissions(lightInput, shadowMask, aoFactor,
+            meshRenderingLayers, albedo * leafStrength, normalWS, viewDirectionWS, receiveShadowsOff);
+    }
+
     // NEW: Call the master indirect switch function
     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(combinedOcclusion, metallic);
     if (isLoogaMaterial && !environmentReflectionsOff)
     {
-        finalColor += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirectionWS, normalWS, bentNormalWS, NoV, positionWS, uv, modelParameters);
+        half3 geometricNormalWS = LoogaDeferredGeometricNormal(input.positionCS.xy, normalWS, viewDirectionWS);
+        finalColor += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirectionWS, normalWS, bentNormalWS, geometricNormalWS, NoV, positionWS, uv, modelParameters);
     }
-    half bakedLightingOcclusion = 1.0;
+    half3 bakedLightingOcclusion = 1.0;
     #if defined(_SCREEN_SPACE_OCCLUSION)
         // GBuffer3 already contains material AO. Match URP ClusterDeferred by
         // applying only the extra correction needed when SSAO is more occluded.
@@ -272,8 +380,10 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
             ? aoFactor.indirectAmbientOcclusion * rcp(max(materialOcclusion, HALF_MIN))
             : 1.0;
     #endif
+    // Multi-bounce: bright surfaces return light that inter-reflects in their creases, so GTAO darkens them
+    // less, and tints what remains with their albedo.
     if (_LoogaGTBNEnabled != 0)
-        bakedLightingOcclusion *= lerp(1.0, gtbnOcclusion, _GTBNIndirectLightStrength);
+        bakedLightingOcclusion *= lerp(1.0, GTAOMultiBounce(gtbnOcclusion, albedo), _GTBNIndirectLightStrength);
     finalColor += bakedGIAndEmission * bakedLightingOcclusion;
 
     return half4(finalColor, outputAlpha);

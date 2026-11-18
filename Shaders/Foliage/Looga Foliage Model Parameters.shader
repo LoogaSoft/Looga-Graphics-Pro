@@ -11,6 +11,7 @@ Shader "Hidden/LoogaSoft/Foliage Model Parameters"
         {
             float4 positionOS : POSITION;
             float2 uv : TEXCOORD0;
+            float4 color : COLOR;
         };
 
         struct ModelParameterVaryings
@@ -25,34 +26,11 @@ Shader "Hidden/LoogaSoft/Foliage Model Parameters"
             half4 modelParameters : SV_Target1;
         };
 
-        ModelParameterVaryings VertBarkParameters(ModelParameterAttributes input)
+        // Bark, foliage and grass share the Looga vegetation wind, so one vertex function serves all three passes.
+        ModelParameterVaryings VertModelParameters(ModelParameterAttributes input)
         {
             ModelParameterVaryings output = (ModelParameterVaryings)0;
-            float3 positionWS = TransformObjectToWorld(input.positionOS.xyz);
-            input.positionOS.xyz = ApplyProceduralWind(input.positionOS.xyz, positionWS, 0.0, _WindInfluence);
-            output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
-            output.uv = input.uv;
-            return output;
-        }
-
-        ModelParameterVaryings VertFoliageParameters(ModelParameterAttributes input)
-        {
-            ModelParameterVaryings output = (ModelParameterVaryings)0;
-            float3 positionWS = TransformObjectToWorld(input.positionOS.xyz);
-            input.positionOS.xyz = ApplyProceduralWind(input.positionOS.xyz, positionWS, 1.0, _WindInfluence);
-            output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
-            output.uv = input.uv;
-            return output;
-        }
-
-        ModelParameterVaryings VertGrassParameters(ModelParameterAttributes input)
-        {
-            ModelParameterVaryings output = (ModelParameterVaryings)0;
-            float3 positionWS = TransformObjectToWorld(input.positionOS.xyz);
-            float3 interactionPushWS = ApplyGrassInteraction(positionWS, input.positionOS.xyz, _InteractionBend);
-            input.positionOS.xyz += mul(GetWorldToObjectMatrix(), float4(interactionPushWS, 0.0)).xyz;
-            positionWS = TransformObjectToWorld(input.positionOS.xyz);
-            input.positionOS.xyz = ApplyProceduralWind(input.positionOS.xyz, positionWS, 1.0, _WindInfluence);
+            input.positionOS.xyz = VegetationDeform(input.positionOS.xyz, input.color, false);
             output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
             output.uv = input.uv;
             return output;
@@ -76,7 +54,7 @@ Shader "Hidden/LoogaSoft/Foliage Model Parameters"
             Cull [_Cull]
 
             HLSLPROGRAM
-            #pragma vertex VertBarkParameters
+            #pragma vertex VertModelParameters
             #pragma fragment FragModelParameters
             ENDHLSL
         }
@@ -90,7 +68,7 @@ Shader "Hidden/LoogaSoft/Foliage Model Parameters"
             Cull [_Cull]
 
             HLSLPROGRAM
-            #pragma vertex VertFoliageParameters
+            #pragma vertex VertModelParameters
             #pragma fragment FragModelParameters
             ENDHLSL
         }
@@ -104,7 +82,7 @@ Shader "Hidden/LoogaSoft/Foliage Model Parameters"
             Cull [_Cull]
 
             HLSLPROGRAM
-            #pragma vertex VertGrassParameters
+            #pragma vertex VertModelParameters
             #pragma fragment FragModelParameters
             ENDHLSL
         }

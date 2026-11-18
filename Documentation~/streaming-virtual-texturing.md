@@ -83,7 +83,7 @@ It does not create texture detail, stream geometry, or guarantee an FPS increase
 Compare it with native mipmap streaming on representative content before a broad conversion.
 
 
-## Looga Instancing
+## Instancing
 
 Create a `LoogaSvtInstanceProfile`, assign the baked SVT asset and page capacity, then assign the profile to an instance population.
 The profile creates an owned material binding and shares the existing LoogaSvtRegistry cache. It does not modify the source material.

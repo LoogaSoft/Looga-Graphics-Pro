@@ -7,6 +7,10 @@ namespace LoogaSoft.Shadows
     public struct LoogaShadowSettings
     {
         internal const int CurrentVersion = 3;
+        private static readonly LoogaShadowNormalsSource[] NormalsSources =
+            (LoogaShadowNormalsSource[])Enum.GetValues(typeof(LoogaShadowNormalsSource));
+        private static readonly LoogaShadowDebugView[] DebugViews =
+            (LoogaShadowDebugView[])Enum.GetValues(typeof(LoogaShadowDebugView));
 
         [SerializeField, HideInInspector]
         private int _version;
@@ -28,7 +32,7 @@ namespace LoogaSoft.Shadows
         private float _shadowDistance;
 
         [SerializeField, Min(10f)]
-        [Tooltip("World-space depth captured along the directional light.")]
+        [Tooltip("World-space depth captured along the directional light. Looga Shadows uses at least 2.1 times the shadow distance, so every receiver inside the shadow distance fits.")]
         private float _depthRange;
 
         [SerializeField, Range(0.05f, 3f)]
@@ -55,8 +59,8 @@ namespace LoogaSoft.Shadows
         [Tooltip("Width of the overlap used to blend adjacent clipmap levels.")]
         private float _clipmapBlend;
 
-        [SerializeField, Range(0, 2)]
-        [Tooltip("Number of coarsest clipmap levels that keep their static shadow casters between frames: renderers marked Static Shadow Caster and static Looga Instancing renderers. A cached level draws only the strip it scrolls onto, plus its other casters every frame. Each cached level keeps one tile-sized depth texture per camera.")]
+        [SerializeField, Range(0, 4)]
+        [Tooltip("Number of clipmap levels, from the coarsest, that keep their static shadow casters between frames: renderers marked Static Shadow Caster and static Looga Instancing renderers. A cached level draws only the strip it scrolls onto, plus its other casters every frame. Each cached level keeps one tile-sized depth texture per camera and copies it into the atlas each frame. The finer levels change size when the nearest receiver crosses a size step, and then refill.")]
         private int _cachedLevels;
 
         [SerializeField]
@@ -136,6 +140,11 @@ namespace LoogaSoft.Shadows
             return settings;
         }
 
+        internal void SetCachedLevels(int cachedLevels)
+        {
+            _cachedLevels = Mathf.Clamp(cachedLevels, 0, 4);
+        }
+
         internal void EnsureInitialized()
         {
             if (_version <= 0)
@@ -166,10 +175,11 @@ namespace LoogaSoft.Shadows
             _depthBias = Mathf.Clamp(_depthBias, 0f, 0.02f);
             _normalBias = Mathf.Clamp(_normalBias, 0f, 0.1f);
             _clipmapBlend = Mathf.Clamp(_clipmapBlend, 0f, 0.25f);
-            _cachedLevels = Mathf.Clamp(_cachedLevels, 0, 2);
-            if (!Enum.IsDefined(typeof(LoogaShadowNormalsSource), _normalsSource))
+            _cachedLevels = Mathf.Clamp(_cachedLevels, 0, 4);
+            // Enum.IsDefined boxes the value. Validate runs on each frame, so it searches the defined values.
+            if (Array.IndexOf(NormalsSources, _normalsSource) < 0)
                 _normalsSource = LoogaShadowNormalsSource.GBuffer;
-            if (!Enum.IsDefined(typeof(LoogaShadowDebugView), _debugView))
+            if (Array.IndexOf(DebugViews, _debugView) < 0)
                 _debugView = LoogaShadowDebugView.Off;
         }
     }

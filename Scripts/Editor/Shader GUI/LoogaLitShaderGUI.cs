@@ -116,6 +116,12 @@ namespace LoogaSoft.Lighting.Editor
             {
                 if (specHighlights != null) materialEditor.ShaderProperty(specHighlights, "Specular Highlights");
                 if (envReflections != null) materialEditor.ShaderProperty(envReflections, "Environment Reflections");
+                MaterialProperty regionGrade = FindProperty("_RegionGrade", properties, false);
+                if (regionGrade != null)
+                {
+                    materialEditor.ShaderProperty(regionGrade, new GUIContent("Region Grade",
+                        "A Vegetation Grade Field recolors the material by the grade group or region of each placement."));
+                }
 
                 EditorGUILayout.Space();
                 materialEditor.EnableInstancingField();
@@ -127,6 +133,17 @@ namespace LoogaSoft.Lighting.Editor
         {
             base.ValidateMaterial(material);
             ValidateImpasto(material);
+            ValidateRegionGrade(material);
+        }
+
+        /// <summary>
+        /// Gives a material with Region Grade the instance appearance tag Data, so Looga Instancing writes the
+        /// placement data that the grade reads. Other materials keep the shader tags.
+        /// </summary>
+        public static void ValidateRegionGrade(Material material)
+        {
+            bool grade = material.HasProperty("_RegionGrade") && material.GetFloat("_RegionGrade") > 0.5f;
+            material.SetOverrideTag("LoogaInstanceAppearance", grade ? "Data" : string.Empty);
         }
     }
 }

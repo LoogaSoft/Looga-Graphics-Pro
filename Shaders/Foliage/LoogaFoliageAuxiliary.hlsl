@@ -20,14 +20,14 @@ LoogaFoliageAuxOutput LoogaFoliageAuxVertex(FoliageAttributes input)
     UNITY_SETUP_INSTANCE_ID(input);
     LoogaFoliageAuxOutput output = (LoogaFoliageAuxOutput)0;
     UNITY_TRANSFER_INSTANCE_ID(input, output);
-    float3 current = LoogaFoliageDeform(input.positionOS.xyz, UNITY_MATRIX_M, UNITY_MATRIX_I_M, false);
-    float3 previous = LoogaFoliageDeform(input.positionOS.xyz, UNITY_PREV_MATRIX_M, UNITY_PREV_MATRIX_I_M, true);
+    float3 current = LOOGA_FOLIAGE_DEFORM(input, false);
+    float3 previous = LOOGA_FOLIAGE_DEFORM(input, true);
     float3 world = TransformObjectToWorld(current);
     output.positionWS = world;
     output.positionCS = TransformWorldToHClip(world);
     output.currentCS = mul(_NonJitteredViewProjMatrix, float4(world, 1));
     output.previousCS = mul(_PrevViewProjMatrix, mul(UNITY_PREV_MATRIX_M, float4(previous, 1)));
-    output.uv = input.uv;
+    output.uv = input.uv.xy;
     VertexNormalInputs normal = GetVertexNormalInputs(input.normalOS, input.tangentOS);
     output.normalWS = normal.normalWS;
     output.tangentWS = float4(normal.tangentWS, input.tangentOS.w * GetOddNegativeScale());
@@ -60,7 +60,7 @@ half4 LoogaFoliageAuxNormal(LoogaFoliageAuxOutput input, bool front : SV_IsFront
     float3 bitangent = cross(normal, tangent) * input.tangentWS.w;
     normal = normalize(mul(normalTS, float3x3(tangent, bitangent, normal)));
     if (!front && _BackfaceNormalMode > 0.5) normal = -normal;
-#if !defined(LOOGA_BARK_GEOMETRY)
+#if defined(LOOGA_FOLIAGE_RVT_GROUND)
     half3 albedo = 0;
     half smoothness = 0, metallic = 0;
     half3 groundNormal = normal;
@@ -86,7 +86,7 @@ LoogaFoliageAuxOutput LoogaFoliageAuxShadow(FoliageAttributes input)
 {
     UNITY_SETUP_INSTANCE_ID(input);
     LoogaFoliageAuxOutput output = LoogaFoliageAuxVertex(input);
-    float3 local = LoogaFoliageDeform(input.positionOS.xyz, UNITY_MATRIX_M, UNITY_MATRIX_I_M, false);
+    float3 local = LOOGA_FOLIAGE_DEFORM(input, false);
     float3 world = TransformObjectToWorld(local);
     float3 direction = _LightDirection;
 #if defined(_CASTING_PUNCTUAL_LIGHT_SHADOW)
@@ -119,8 +119,9 @@ LoogaFoliageAuxOutput LoogaFoliageMetaVertex(FoliageAttributes input)
     UNITY_SETUP_INSTANCE_ID(input);
     LoogaFoliageAuxOutput output = (LoogaFoliageAuxOutput)0;
     UNITY_TRANSFER_INSTANCE_ID(input, output);
-    output.positionCS = UnityMetaVertexPosition(input.positionOS.xyz, input.staticLightmapUV, input.dynamicLightmapUV);
-    output.uv = input.uv;
+    output.positionCS = UnityMetaVertexPosition(input.positionOS.xyz, LOOGA_FOLIAGE_STATIC_LIGHTMAP_UV(input),
+        LOOGA_FOLIAGE_DYNAMIC_LIGHTMAP_UV(input));
+    output.uv = input.uv.xy;
     return output;
 }
 half4 LoogaFoliageMetaFragment(LoogaFoliageAuxOutput input) : SV_Target

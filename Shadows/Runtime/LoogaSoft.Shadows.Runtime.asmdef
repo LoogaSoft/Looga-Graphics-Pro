@@ -4,7 +4,7 @@
   "references": [
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.RenderPipelines.Universal.Runtime",
-    "LoogaSoft.Instancing"
+    "LoogaSoft.Instancing.Runtime"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],

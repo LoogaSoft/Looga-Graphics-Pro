@@ -21,8 +21,10 @@ Profile**.
   wrapped, or banded diffuse response.
 - **Direct Specular** selects GGX, Beckmann, or Phong highlights.
 - **Indirect Specular** independently selects the reflection-probe lobe family.
-- **Specular Occlusion** selects standard visibility or Source 2-style bent-normal
-  occlusion.
+- **Specular Occlusion** selects standard or Source 2-style bent-normal occlusion.
+  Standard limits reflections by roughness with a cone of open directions around
+  the bent normal, adds horizon occlusion for normal maps, and lets bright metals
+  keep light that bounces in their creases.
 - **Response** controls diffuse, direct-specular, and indirect-specular energy.
 - **Roughness Scale/Bias** remap direct and indirect roughness independently.
 - **Secondary Lobe** adds a broader highlight without requiring a material-side

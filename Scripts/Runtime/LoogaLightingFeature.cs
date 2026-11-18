@@ -1,9 +1,9 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.Universal;
 using UnityEngine.Scripting.APIUpdating;
-using System.Reflection;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -22,6 +22,10 @@ namespace LoogaSoft.Lighting
             "Looga Master Deferred ";
         private const string LegacyProjectMasterDeferredResourcePrefix =
             "LoogaSoft/Lighting/Looga Master Deferred ";
+        private static LightingModel _namesModel;
+        private static string _projectShaderName;
+        private static string _projectResourceName;
+        private static string _legacyResourceName;
 
         public enum LightingModel
         {
@@ -92,12 +96,42 @@ namespace LoogaSoft.Lighting
 
         [InspectorName("Enable Advanced Material Data")]
         public bool enableAdvancedMaterialData = true;
+        [InspectorName("Dual Lobe Materials")]
+        [Tooltip("Keeps the material extras pass for dual-lobe materials (Looga Skin, Looga Shader Graphs with a " +
+                 "secondary lobe). Off skips the pass when the lighting model has no per-material parameters.")]
+        public bool dualLobeMaterials = true;
         [InspectorName("Enable Subsurface Scattering")]
         public bool enableSubsurfaceScattering = true;
         [InspectorName("Enable Backlighting")]
         public bool enableBacklighting = true;
         [InspectorName("Backlighting Intensity"), Range(0.0f, 2.0f)]
         public float backlightingIntensity = 1.0f;
+        [InspectorName("Backlight Diffuse Transmission"), Range(0.0f, 1.0f)]
+        [Tooltip("0 = glow in a forward lobe toward the light. " +
+                 "1 = diffuse glow on the far side of the surface, the same from every view angle.")]
+        public float backlightDiffuseTransmission;
+
+        [InspectorName("Energy Compensation")]
+        [Tooltip("Adds back the light that bounces between microfacets more than once, which single-scattering " +
+                 "specular loses. Rough metals and rough glossy surfaces otherwise come out too dark.")]
+        public bool enableSpecularEnergyCompensation = true;
+        [InspectorName("Specular Anti-Aliasing")]
+        [Tooltip("Widens highlights where a surface curves quickly across a pixel, so small, thin and distant " +
+                 "glossy geometry does not shimmer in motion. Applies to Looga shaders.")]
+        public bool enableSpecularAntiAliasing = true;
+        [InspectorName("Screen Space Variance"), Range(0.0f, 1.0f)]
+        [Tooltip("How strongly curvature across a pixel widens highlights.")]
+        public float specularAntiAliasingVariance = 0.1f;
+        [InspectorName("Threshold"), Range(0.0f, 1.0f)]
+        [Tooltip("The most roughness the filter may add.")]
+        public float specularAntiAliasingThreshold = 0.2f;
+        [InspectorName("External Indirect Diffuse")]
+        [Tooltip("Another renderer feature adds the indirect diffuse light after the opaques, for example ray-traced " +
+                 "global illumination. The G-buffer passes then store no ambient diffuse light, and the Looga pixels " +
+                 "get the URP Lit stencil mark after the deferred lights, so that feature finds them. Forward and " +
+                 "transparent surfaces keep their ambient light. It applies only while a source is active " +
+                 "(SetExternalIndirectDiffuseSource), so the Looga ambient returns when the source is off.")]
+        public bool externalIndirectDiffuse;
         [HideInInspector] public Shader masterDeferredShader;
 
         private Material _activeLightingMaterial;
@@ -105,8 +139,19 @@ namespace LoogaSoft.Lighting
         private Material _ssssMaterial;
 
         private CustomLightingPass _customLightingPass;
+        private ExternalIndirectGlobalPass _externalIndirectGlobalPass;
+        private ExternalIndirectStencilPass _externalIndirectStencilPass;
+
+        // Passes of the Master Deferred shader that clear or change the deferred stencil material bits.
+        private const int ClearDeferredStencilPass = 1;
+        private const int HoldDeferredStencilPass = 2;
+        private const int ExternalIndirectStencilPassIndex = 3;
+        private static readonly int ExternalIndirectDiffuseID = Shader.PropertyToID("_LoogaExternalIndirectDiffuse");
 
         private static readonly int GlobalLightingModelID = Shader.PropertyToID("_LoogaLightingModel");
+        private static readonly int SpecularEnergyLutID = Shader.PropertyToID("_LoogaSpecularEnergyLut");
+        private static readonly int SpecularEnergyCompensationID = Shader.PropertyToID("_LoogaSpecularEnergyCompensation");
+        private static readonly int SpecularAAParamsID = Shader.PropertyToID("_LoogaSpecularAAParams");
         private static readonly int AdditionalLightAttenuationCountID =
             Shader.PropertyToID("_LoogaAdditionalLightAttenuationCount");
         private static readonly int AdditionalLightAttenuationPositionRangeID =
@@ -122,6 +167,8 @@ namespace LoogaSoft.Lighting
         private static readonly int SubsurfaceScatteringEnabledID = Shader.PropertyToID("_LoogaSubsurfaceScatteringEnabled");
         private static readonly int BacklightingEnabledID = Shader.PropertyToID("_LoogaBacklightingEnabled");
         private static readonly int BacklightingIntensityID = Shader.PropertyToID("_LoogaBacklightingIntensity");
+        private static readonly int BacklightDiffuseTransmissionID =
+            Shader.PropertyToID("_LoogaBacklightDiffuseTransmission");
         private static readonly int ProfileDiffuseModelID = Shader.PropertyToID("_LoogaProfileDiffuseModel");
         private static readonly int ProfileDirectSpecularModelID = Shader.PropertyToID("_LoogaProfileDirectSpecularModel");
         private static readonly int ProfileIndirectSpecularModelID = Shader.PropertyToID("_LoogaProfileIndirectSpecularModel");
@@ -217,22 +264,35 @@ namespace LoogaSoft.Lighting
             };
         }
 
+        // True when the material extras pass writes data that the lighting pass reads. Model parameters are
+        // per-material only for these models. The other models encode zero, which equals their default. Material
+        // extras carry only the secondary lobe of dual-lobe materials.
+        private bool DrawsMaterialExtras => enableAdvancedMaterialData && (dualLobeMaterials ||
+            activeLightingModel == LightingModel.Minnaert || activeLightingModel == LightingModel.Overwatch ||
+            activeLightingModel == LightingModel.OrenNayar || activeLightingModel == LightingModel.Arkane);
+
         private void UpdateLightingState()
         {
             // 1. Core Lighting Initialization
             int lightingModel = (int)activeLightingModel;
             Shader.SetGlobalInteger(GlobalLightingModelID, lightingModel == 2 ? 0 : lightingModel);
-            Shader.SetGlobalInteger(AdvancedMaterialDataEnabledID, enableAdvancedMaterialData ? 1 : 0);
+            Shader.SetGlobalInteger(AdvancedMaterialDataEnabledID, DrawsMaterialExtras ? 1 : 0);
             Shader.SetGlobalInteger(SubsurfaceScatteringEnabledID, enableSubsurfaceScattering ? 1 : 0);
             Shader.SetGlobalInteger(BacklightingEnabledID, enableBacklighting ? 1 : 0);
             Shader.SetGlobalFloat(BacklightingIntensityID, backlightingIntensity);
+            Shader.SetGlobalFloat(BacklightDiffuseTransmissionID, backlightDiffuseTransmission);
+            Shader.SetGlobalTexture(SpecularEnergyLutID, LoogaSpecularEnergyLut.Texture);
+            Shader.SetGlobalInteger(SpecularEnergyCompensationID, enableSpecularEnergyCompensation ? 1 : 0);
+            Shader.SetGlobalVector(SpecularAAParamsID, new Vector4(
+                specularAntiAliasingVariance,
+                specularAntiAliasingThreshold * specularAntiAliasingThreshold,
+                enableSpecularAntiAliasing ? 1f : 0f,
+                0f));
             if (activeLightingModel == LightingModel.Custom)
                 UploadLightingModelProfile();
 
             Shader lightingShader = FindProjectMasterDeferredShader(activeLightingModel);
-            string expectedGeneratedName =
-                ProjectMasterDeferredShaderPrefix +
-                GetLightingModelToken(activeLightingModel);
+            string expectedGeneratedName = _projectShaderName;
             if (lightingShader == null && masterDeferredShader != null &&
                 (masterDeferredShader.name == MasterDeferredShaderPath ||
                  masterDeferredShader.name == expectedGeneratedName))
@@ -250,12 +310,14 @@ namespace LoogaSoft.Lighting
                 _activeLightingMaterialModel = int.MinValue;
             }
 
-            if (lightingShader != null && lightingShader.name == MasterDeferredShaderPath)
+            // Object.name allocates. Shader.Find returns the shader with this name, so a reference comparison
+            // gives the same result without garbage.
+            if (lightingShader != null && lightingShader == Shader.Find(MasterDeferredShaderPath))
                 UpdateLightingModelKeyword(lightingModel);
 
-            if (_ssssMaterial == null || _ssssMaterial.shader.name != "Hidden/LoogaSoft/SSSS")
+            Shader ssssShader = Shader.Find("Hidden/LoogaSoft/SSSS");
+            if (_ssssMaterial == null || _ssssMaterial.shader != ssssShader)
             {
-                Shader ssssShader = Shader.Find("Hidden/LoogaSoft/SSSS");
                 if (ssssShader != null) _ssssMaterial = CoreUtils.CreateEngineMaterial(ssssShader);
             }
 
@@ -306,13 +368,26 @@ namespace LoogaSoft.Lighting
 
         private static Shader FindProjectMasterDeferredShader(LightingModel model)
         {
-            string token = GetLightingModelToken(model);
-            Shader shader = Shader.Find(ProjectMasterDeferredShaderPrefix + token);
+            UpdateModelNames(model);
+            Shader shader = Shader.Find(_projectShaderName);
             if (shader == null)
-                shader = Resources.Load<Shader>(ProjectMasterDeferredResourcePrefix + token);
+                shader = Resources.Load<Shader>(_projectResourceName);
             if (shader == null)
-                shader = Resources.Load<Shader>(LegacyProjectMasterDeferredResourcePrefix + token);
+                shader = Resources.Load<Shader>(_legacyResourceName);
             return shader;
+        }
+
+        // String concatenation allocates. The names change only with the lighting model.
+        private static void UpdateModelNames(LightingModel model)
+        {
+            if (_namesModel == model && _projectShaderName != null)
+                return;
+
+            string token = GetLightingModelToken(model);
+            _namesModel = model;
+            _projectShaderName = ProjectMasterDeferredShaderPrefix + token;
+            _projectResourceName = ProjectMasterDeferredResourcePrefix + token;
+            _legacyResourceName = LegacyProjectMasterDeferredResourcePrefix + token;
         }
 
         private static string GetLightingModelToken(LightingModel model)
@@ -388,7 +463,42 @@ namespace LoogaSoft.Lighting
             {
                 _customLightingPass.SetRenderer(renderer);
                 renderer.EnqueuePass(_customLightingPass);
+
+                bool external = UsesExternalIndirectDiffuse;
+                _externalIndirectGlobalPass ??= new ExternalIndirectGlobalPass();
+                _externalIndirectGlobalPass.Setup(external);
+                renderer.EnqueuePass(_externalIndirectGlobalPass);
+                if (external)
+                {
+                    _externalIndirectStencilPass ??= new ExternalIndirectStencilPass(this);
+                    renderer.EnqueuePass(_externalIndirectStencilPass);
+                }
             }
+        }
+
+        // An older generated Master Deferred shader has no external indirect stencil passes.
+        private bool UsesExternalIndirectDiffuse => externalIndirectDiffuse && HasExternalIndirectDiffuseSource() &&
+            _activeLightingMaterial != null && _activeLightingMaterial.passCount > ExternalIndirectStencilPassIndex;
+
+        // Objects that supply the external indirect diffuse light now, for example an enabled ray-traced GI component.
+        private static readonly HashSet<Object> ExternalIndirectDiffuseSources = new();
+
+        /// <summary>
+        /// Mark a source of external indirect diffuse light as active or inactive. External Indirect Diffuse applies
+        /// only while at least one source is active, so the scene keeps its Looga ambient light without one.
+        /// </summary>
+        public static void SetExternalIndirectDiffuseSource(Object source, bool active)
+        {
+            if (source == null) return;
+            if (active) ExternalIndirectDiffuseSources.Add(source);
+            else ExternalIndirectDiffuseSources.Remove(source);
+        }
+
+        // A destroyed source does not count.
+        private static bool HasExternalIndirectDiffuseSource()
+        {
+            ExternalIndirectDiffuseSources.RemoveWhere(source => source == null);
+            return ExternalIndirectDiffuseSources.Count > 0;
         }
 
         protected override void Dispose(bool disposing)
@@ -396,6 +506,9 @@ namespace LoogaSoft.Lighting
             Shader.SetGlobalInteger(AdvancedMaterialDataEnabledID, 0);
             Shader.SetGlobalInteger(SubsurfaceScatteringEnabledID, 0);
             Shader.SetGlobalInteger(BacklightingEnabledID, 0);
+            Shader.SetGlobalFloat(BacklightDiffuseTransmissionID, 0.0f);
+            Shader.SetGlobalInteger(SpecularEnergyCompensationID, 0);
+            Shader.SetGlobalVector(SpecularAAParamsID, Vector4.zero);
             Shader.SetGlobalInteger(AdditionalLightAttenuationCountID, 0);
             if (_activeLightingMaterial != null) CoreUtils.Destroy(_activeLightingMaterial);
             if (_ssssMaterial != null) CoreUtils.Destroy(_ssssMaterial);
@@ -406,37 +519,17 @@ namespace LoogaSoft.Lighting
 
         private static bool UsesAccurateGBufferNormals(ScriptableRenderer renderer)
         {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            PropertyInfo property = renderer?.GetType().GetProperty("accurateGbufferNormals", flags);
-
-            if (property != null && property.PropertyType == typeof(bool))
-                return (bool)property.GetValue(renderer);
-
-            return false;
+            return UrpRendererProperties.UsesAccurateGBufferNormals(renderer);
         }
 
         private static bool IsDeferredPlusRenderer(ScriptableRenderer renderer)
         {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            PropertyInfo property = renderer?.GetType().GetProperty("renderingModeActual", flags);
-
-            if (property == null)
-                return false;
-
-            object value = property.GetValue(renderer);
-            return value != null && value.ToString() == "DeferredPlus";
+            return UrpRendererProperties.IsDeferredPlus(renderer);
         }
 
         private static int GetDeferredGBufferIndex(ScriptableRenderer renderer, string propertyName)
         {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            PropertyInfo deferredLightsProperty = renderer?.GetType().GetProperty("deferredLights", flags);
-            object deferredLights = deferredLightsProperty?.GetValue(renderer);
-            PropertyInfo indexProperty = deferredLights?.GetType().GetProperty(propertyName, flags);
-
-            return indexProperty?.PropertyType == typeof(int)
-                ? (int)indexProperty.GetValue(deferredLights)
-                : -1;
+            return UrpRendererProperties.GetDeferredGBufferIndex(renderer, propertyName);
         }
 
         // =======================================================================
@@ -525,6 +618,7 @@ namespace LoogaSoft.Lighting
             private class StencilClearPassData
             {
                 public Material material;
+                public int passIndex;
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -554,7 +648,7 @@ namespace LoogaSoft.Lighting
                 TextureHandle materialExtrasTarget = TextureHandle.nullHandle;
                 TextureHandle modelParametersTarget = TextureHandle.nullHandle;
 
-                if (_feature.enableAdvancedMaterialData && hardwareDepth.IsValid())
+                if (_feature.DrawsMaterialExtras && hardwareDepth.IsValid())
                 {
                     materialExtrasTarget = renderGraph.CreateTexture(new TextureDesc(desc)
                     {
@@ -788,6 +882,10 @@ namespace LoogaSoft.Lighting
                     using (var builder = renderGraph.AddRasterRenderPass<StencilClearPassData>("Looga Clear Deferred Stencil", out var passData))
                     {
                         passData.material = _feature._activeLightingMaterial;
+                        // External indirect diffuse: the material bits move to bit 128 until the URP lights are done.
+                        passData.passIndex = _feature.UsesExternalIndirectDiffuse
+                            ? HoldDeferredStencilPass
+                            : ClearDeferredStencilPass;
 
                         // The fullscreen pass only clears deferred stencil bits. Preserve the
                         // existing hardware depth so later forward/transparent draws still test
@@ -805,7 +903,7 @@ namespace LoogaSoft.Lighting
                             RasterCommandBuffer cmd = context.cmd;
 
                             if (data.material != null)
-                                Blitter.BlitTexture(cmd, new Vector4(1,1,0,0), data.material, 1);
+                                Blitter.BlitTexture(cmd, new Vector4(1,1,0,0), data.material, data.passIndex);
                         });
                     }
                 }
@@ -961,6 +1059,82 @@ namespace LoogaSoft.Lighting
                 }
 
                 lightColor = visibleLight.finalColor;
+            }
+        }
+
+        // =======================================================================
+        // EXTERNAL INDIRECT DIFFUSE
+        // =======================================================================
+
+        // Sets the G-buffer ambient switch (_LoogaExternalIndirectDiffuse) for each camera before the G-buffer passes.
+        private class ExternalIndirectGlobalPass : ScriptableRenderPass
+        {
+            private float _value;
+
+            private class PassData
+            {
+                public float value;
+            }
+
+            public ExternalIndirectGlobalPass()
+            {
+                renderPassEvent = RenderPassEvent.BeforeRenderingGbuffer;
+            }
+
+            public void Setup(bool external) => _value = external ? 1f : 0f;
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                using var builder = renderGraph.AddUnsafePass<PassData>("Looga External Indirect Diffuse",
+                    out PassData passData);
+                passData.value = _value;
+                builder.AllowPassCulling(false);
+                builder.AllowGlobalStateModification(true);
+                builder.SetRenderFunc((PassData data, UnsafeGraphContext context) =>
+                    context.cmd.SetGlobalFloat(ExternalIndirectDiffuseID, data.value));
+            }
+        }
+
+        // After the URP deferred lights: gives the Looga pixels the URP Lit stencil mark, so a feature that composes
+        // indirect light onto Lit pixels after the opaques finds them. Then clears the G-buffer ambient switch, so
+        // the G-buffer passes of other renderers keep their ambient light.
+        private class ExternalIndirectStencilPass : ScriptableRenderPass
+        {
+            private readonly LoogaLightingFeature _feature;
+
+            private class PassData
+            {
+                public Material material;
+            }
+
+            public ExternalIndirectStencilPass(LoogaLightingFeature feature)
+            {
+                _feature = feature;
+                renderPassEvent = RenderPassEvent.AfterRenderingDeferredLights;
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                UniversalResourceData resourceData = frameData.Get<UniversalResourceData>();
+                TextureHandle color = resourceData.activeColorTexture;
+                TextureHandle depth = resourceData.activeDepthTexture;
+                if (_feature._activeLightingMaterial == null || !color.IsValid() || !depth.IsValid())
+                    return;
+
+                using var builder = renderGraph.AddRasterRenderPass<PassData>("Looga External Indirect Stencil",
+                    out PassData passData);
+                passData.material = _feature._activeLightingMaterial;
+                // The shader writes no color (ColorMask 0). The read-only color attachment continues the native
+                // render pass, as in the deferred stencil clear.
+                builder.SetRenderAttachment(color, 0, AccessFlags.Read);
+                builder.SetRenderAttachmentDepth(depth, AccessFlags.ReadWrite);
+                builder.AllowGlobalStateModification(true);
+                builder.SetRenderFunc((PassData data, RasterGraphContext context) =>
+                {
+                    Blitter.BlitTexture(context.cmd, new Vector4(1, 1, 0, 0), data.material,
+                        ExternalIndirectStencilPassIndex);
+                    context.cmd.SetGlobalFloat(ExternalIndirectDiffuseID, 0f);
+                });
             }
         }
     }

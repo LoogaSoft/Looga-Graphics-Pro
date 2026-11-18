@@ -155,11 +155,18 @@ namespace LoogaSoft.Lighting.Editor
             });
         }
 
-        protected void DrawBacklightingSection(MaterialEditor materialEditor, MaterialProperty[] properties, string prefKey)
+        protected void DrawBacklightingSection(MaterialEditor materialEditor, MaterialProperty[] properties, string prefKey,
+            bool thinLeaf = false)
         {
             MaterialProperty enabled = FindProperty("_UseBacklighting", properties, false);
             if (enabled == null)
                 return;
+
+            if (thinLeaf)
+            {
+                DrawThinLeafBacklightingSection(materialEditor, properties, prefKey, enabled);
+                return;
+            }
 
             MaterialProperty color = FindProperty("_SubsurfaceColor", properties, false);
             MaterialProperty width = FindProperty("_ScatterWidth", properties, false);
@@ -185,6 +192,27 @@ namespace LoogaSoft.Lighting.Editor
                 if (rimPower != null) materialEditor.ShaderProperty(rimPower, "Rim Tightness");
                 if (distortion != null) materialEditor.ShaderProperty(distortion, "Light Distortion");
                 if (shadowSoftness != null) materialEditor.ShaderProperty(shadowSoftness, "Shadow Softness");
+                EditorGUI.indentLevel--;
+            });
+        }
+
+        // The thin leaf transmission (LOOGA_FOLIAGE_THIN_LEAF) takes the leaf color and has one value: the strength.
+        private void DrawThinLeafBacklightingSection(MaterialEditor materialEditor, MaterialProperty[] properties,
+            string prefKey, MaterialProperty enabled)
+        {
+            MaterialProperty thickness = FindProperty("_ThicknessMap", properties, false);
+            MaterialProperty strength = FindProperty("_TransmissionStrength", properties, false);
+            Section("Leaf Transmission", prefKey, true, () =>
+            {
+                EditorGUILayout.LabelField("Light passes through the leaf with the leaf color. " +
+                    "1 transmits about as much light as the leaf reflects.", EditorStyles.miniLabel);
+                materialEditor.ShaderProperty(enabled, "Enable Transmission");
+                if (!enabled.hasMixedValue && enabled.floatValue < 0.5f)
+                    return;
+
+                EditorGUI.indentLevel++;
+                if (thickness != null) materialEditor.TexturePropertySingleLine(new GUIContent("Thickness Map (Black=Thin)"), thickness);
+                if (strength != null) materialEditor.ShaderProperty(strength, "Strength");
                 EditorGUI.indentLevel--;
             });
         }
@@ -262,6 +290,152 @@ namespace LoogaSoft.Lighting.Editor
                 if (guids.Length > 0)
                     material.SetTexture("_ImpastoStrokeMap", AssetDatabase.LoadAssetAtPath<Texture2D>(AssetDatabase.GUIDToAssetPath(guids[0])));
             }
+        }
+
+        /// <summary>
+        /// Draws the Looga vegetation wind inputs. The scene Vegetation Wind Field sets the world direction and gusts.
+        /// </summary>
+        /// <param name="extraContent">Optional shader-specific controls drawn at the end of the section.</param>
+        protected void DrawVegetationWindSection(MaterialEditor materialEditor, MaterialProperty[] properties, string prefKey,
+            System.Action extraContent = null)
+        {
+            MaterialProperty trunk = FindProperty("_WindParams", properties, false);
+            if (trunk == null)
+                return;
+
+            MaterialProperty direction = FindProperty("_WindDirection", properties, false);
+            MaterialProperty branch = FindProperty("_BranchWind", properties, false);
+            MaterialProperty leaf = FindProperty("_LeafWind", properties, false);
+            MaterialProperty vertexMask = FindProperty("_VertexWindMask", properties, false);
+            MaterialProperty interaction = FindProperty("_InteractionParams", properties, false);
+            MaterialProperty ground = FindProperty("_GroundParams", properties, false);
+
+            Section("Wind", prefKey, true, () =>
+            {
+                EditorGUILayout.LabelField("A Vegetation Wind Field sets the world direction and the gusts.", EditorStyles.miniLabel);
+                DrawVectorComponents(trunk, "Trunk", new[] { "Amplitude (m)", "Speed", "Height (m)", "Base (m)" });
+                if (branch != null) DrawVectorComponents(branch, "Branch", new[] { "Amplitude (m)", "Frequency", "Height Phase" });
+                if (leaf != null) DrawVectorComponents(leaf, "Leaf", new[] { "Amplitude (m)", "Frequency" });
+                if (direction != null) DrawVectorComponents(direction, "Local Direction (No Field)", new[] { "X", "Z" });
+                if (vertexMask != null) materialEditor.ShaderProperty(vertexMask, "Vertex RGB Stiffness Masks");
+                if (interaction != null) DrawVectorComponents(interaction, "Interaction", new[] { "Max Displacement (m)" }, 0, true);
+                if (ground != null) DrawVectorComponents(ground, "Ground", new[] { "Conform Limit (m)" }, 2, true);
+                extraContent?.Invoke();
+            });
+        }
+
+        protected void DrawCoveringSection(MaterialEditor materialEditor, MaterialProperty[] properties, string prefKey)
+        {
+            MaterialProperty covering = FindProperty("_Covering", properties, false);
+            if (covering == null)
+                return;
+
+            MaterialProperty strength = FindProperty("_CoveringStrength", properties);
+            MaterialProperty tint0 = FindProperty("_CoveringTint0", properties);
+            MaterialProperty tint1 = FindProperty("_CoveringTint1", properties);
+
+            Section("Covering", prefKey, false, () =>
+            {
+                EditorGUILayout.LabelField("A Vegetation Covering Field sets the layers, their textures and regions.",
+                    EditorStyles.miniLabel);
+                materialEditor.ShaderProperty(covering, "Enable Covering");
+                if (covering.floatValue < 0.5f && !covering.hasMixedValue)
+                    return;
+                DrawVectorComponents(strength, "Response", new[] { "Layer 1 Strength", "Layer 2 Strength",
+                    "Edge Sharpness", "Texture Scale" }, 0, true);
+                EditorGUILayout.LabelField("Tint alpha 0 multiplies the layer color. Alpha 1 recolors it.",
+                    EditorStyles.miniLabel);
+                materialEditor.ShaderProperty(tint0, "Layer 1 Tint");
+                materialEditor.ShaderProperty(tint1, "Layer 2 Tint");
+            });
+        }
+
+        /// <summary>
+        /// Draws the canopy depth section of the Looga foliage shaders. The section is hidden without _CanopyDepth.
+        /// </summary>
+        protected void DrawCanopyDepthSection(MaterialEditor materialEditor, MaterialProperty[] properties, string prefKey)
+        {
+            MaterialProperty depth = FindProperty("_CanopyDepth", properties, false);
+            if (depth == null)
+                return;
+
+            MaterialProperty shape = FindProperty("_CanopyShape", properties);
+            MaterialProperty crown = FindProperty("_CanopyCrown", properties);
+            MaterialProperty crownSize = FindProperty("_CanopyCrownSize", properties);
+            Section("Canopy Depth", prefKey, false, () =>
+            {
+                EditorGUILayout.LabelField("Leaves deep in the crown get less indirect and transmitted light. " +
+                    "The crown shadows darken the direct light.", EditorStyles.miniLabel);
+                DrawVectorComponents(depth, "Shading", new[] { "Amount" }, 0, true);
+                DrawVectorComponents(depth, "Transmission", new[] { "Core Transmission" }, 2, true);
+
+                Vector4 value = depth.vectorValue;
+                EditorGUI.showMixedValue = depth.hasMixedValue;
+                EditorGUI.BeginChangeCheck();
+                int source = EditorGUILayout.Popup("Depth Source", value.w > 0.5f ? 1 : 0, CanopySourceLabels);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    value.w = source;
+                    depth.vectorValue = value;
+                }
+                EditorGUI.showMixedValue = false;
+
+                if (source == 0)
+                {
+                    DrawVectorComponents(shape, "Crown Shape", new[] { "Core Size", "Underside Shade" }, 0, true);
+                    EditorGUILayout.LabelField("Looga Instancing fits the crown to each mesh. Other renderers use these values.",
+                        EditorStyles.miniLabel);
+                    DrawVectorComponents(crown, "Crown (object space)", new[] { "Center X", "Center Y", "Center Z", "Radius" });
+                    DrawVectorComponents(crownSize, "Crown Height", new[] { "Half Height" }, 0, true);
+                }
+                else
+                {
+                    DrawVectorComponents(shape, "Vertex Color", new[] { "Channel (0 R, 1 G, 2 B, 3 A)" }, 3, true);
+                }
+
+                MaterialProperty crownNormals = FindProperty("_CrownNormals", properties, false);
+                if (crownNormals != null)
+                {
+                    materialEditor.ShaderProperty(crownNormals, new GUIContent("Crown Normals",
+                        "Blends the leaf normals toward the outward direction of the crown. " +
+                        "0 = leaf normals, 1 = round crown."));
+                }
+
+                MaterialProperty crownNormalsBaked = FindProperty("_CrownNormalsBaked", properties, false);
+                if (crownNormals != null && crownNormalsBaked != null)
+                {
+                    materialEditor.ShaderProperty(crownNormalsBaked, new GUIContent("Baked Crown Normals",
+                        "Reads the crown direction from mesh UV channel 3 (LoogaCrownNormalBaker). " +
+                        "Off uses the procedural crown ellipsoid."));
+                }
+            });
+        }
+
+        private static readonly string[] CanopySourceLabels = { "Procedural Crown", "Vertex Color" };
+
+        // Draws named components of a vector property, starting at the first index, without touching the others.
+        // Looga Instancing rejects negative interaction and ground limits, so those fields clamp to zero.
+        private static void DrawVectorComponents(MaterialProperty property, string title, string[] labels, int firstIndex = 0,
+            bool nonNegative = false)
+        {
+            EditorGUILayout.LabelField(title, EditorStyles.boldLabel);
+            EditorGUI.indentLevel++;
+            Vector4 value = property.vectorValue;
+            EditorGUI.showMixedValue = property.hasMixedValue;
+            EditorGUI.BeginChangeCheck();
+            for (int i = 0; i < labels.Length; i++)
+            {
+                float component = EditorGUILayout.FloatField(labels[i], value[firstIndex + i]);
+                value[firstIndex + i] = nonNegative ? Mathf.Max(0, component) : component;
+            }
+
+            if (EditorGUI.EndChangeCheck())
+            {
+                property.vectorValue = value;
+            }
+
+            EditorGUI.showMixedValue = false;
+            EditorGUI.indentLevel--;
         }
 
         private static void DrawRenderFaceProperty(MaterialProperty cull)

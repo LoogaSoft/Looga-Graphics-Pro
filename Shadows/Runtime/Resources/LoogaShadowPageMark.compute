@@ -1,0 +1,263 @@
+// Marks the virtual shadow pages that the screen-space resolve reads (virtual shadow pages, phase 1a).
+// Each pixel finds its clipmap level as the resolve does, follows the level handoffs that the resolve can take with
+// any penumbra up to the maximum penumbra, and marks the pages under the sample reach of each level.
+// The marks are conservative: they cover every resolve tap that has a weight in the result.
+#pragma kernel LoogaClearPageMarks
+#pragma kernel LoogaMarkPages
+#pragma kernel LoogaComparePageCheck
+#pragma kernel LoogaCopyPages
+#pragma kernel LoogaMergeDynamicPages
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowClipmapLevels.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPages.hlsl"
+
+// Words 0 to 127: marks of the resolve reach. Words 128 to 255: marks of the finest level at each pixel only
+// (the smallest possible set, for comparison).
+#define LOOGA_MINIMUM_MARKS_OFFSET (LOOGA_PAGE_LEVEL_COUNT * LOOGA_PAGE_LEVEL_WORDS)
+#define LOOGA_MARK_WORDS (2 * LOOGA_MINIMUM_MARKS_OFFSET)
+// Coverage check results after the marks: changed pixels, pixels changed by more than 1/255, largest visibility
+// change and largest penumbra change (float bits).
+#define LOOGA_CHECK_OFFSET LOOGA_MARK_WORDS
+#define LOOGA_BUFFER_WORDS (LOOGA_CHECK_OFFSET + 4)
+#define LOOGA_MARK_GROUP_SIZE 8
+#define LOOGA_MARK_GROUP_THREADS (LOOGA_MARK_GROUP_SIZE * LOOGA_MARK_GROUP_SIZE)
+// Texels around each tap: bilinear footprint and the 3 x 3 texel tent of the resolve.
+#define LOOGA_TAP_MARGIN_TEXELS 2.0
+
+Texture2D<float> _LoogaPageMarkDepth;
+// The resolve result without and with the coverage check (x: visibility, y: penumbra).
+Texture2D<float2> _LoogaPageCheckReference;
+Texture2D<float2> _LoogaPageCheckResult;
+RWStructuredBuffer<uint> _LoogaPageMarksOutput;
+
+float4x4 _LoogaPageMarkInverseViewProjection;
+// xy: camera target size, zw: one over the size.
+float4 _LoogaPageMarkScreen;
+// x: sample reach of each level in texels, margin included.
+float4 _LoogaPageMarkReach[LOOGA_PAGE_LEVEL_COUNT];
+
+groupshared uint gs_Marks[LOOGA_MARK_WORDS];
+
+// Page copy: a level's static casters from its cache (toroidal: level texel p at cache texel (p + offset) mod
+// resolution), the physical pages, and per page to copy: x, y = level texel of the page's first texel (can be outside
+// the window), z = level, w = physical page.
+Texture2D<float> _LoogaPageCopySource;
+RWTexture2D<float> _LoogaPagePoolOutput;
+StructuredBuffer<uint4> _LoogaPageCopies;
+// x: physical pages per pool row, y: first copy of this dispatch.
+float4 _LoogaPageCopyPool;
+// xy: wrap offset of the level cache in texels.
+float4 _LoogaPageCopySourceData;
+
+// One 8 x 8 texel block of a page per group; dispatch (16, 16, pages to copy of one level). Texels outside the level
+// window keep their old value: the resolve never reads them.
+[numthreads(LOOGA_MARK_GROUP_SIZE, LOOGA_MARK_GROUP_SIZE, 1)]
+void LoogaCopyPages(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint4 copy = _LoogaPageCopies[(uint)_LoogaPageCopyPool.y + dispatchId.z];
+    int tileResolution = (int)_LoogaVirtualShadowAtlasSize.z;
+    int2 levelTexel = int2(copy.xy) + int2(dispatchId.xy);
+    if (any(levelTexel < 0) || any(levelTexel >= tileResolution))
+        return;
+
+    uint2 cacheTexel = (uint2(levelTexel) + (uint2)_LoogaPageCopySourceData.xy) % (uint)tileResolution;
+    float storedDepth = _LoogaPageCopySource.Load(int3(cacheTexel, 0));
+    uint poolPages = (uint)_LoogaPageCopyPool.x;
+    uint2 physicalTexel = uint2(copy.w % poolPages, copy.w / poolPages) * LOOGA_PAGE_TEXELS + dispatchId.xy;
+    _LoogaPagePoolOutput[physicalTexel] = storedDepth;
+}
+
+[numthreads(64, 1, 1)]
+void LoogaClearPageMarks(uint3 dispatchId : SV_DispatchThreadID)
+{
+    if (dispatchId.x < LOOGA_BUFFER_WORDS)
+        _LoogaPageMarksOutput[dispatchId.x] = 0u;
+}
+
+[numthreads(LOOGA_MARK_GROUP_SIZE, LOOGA_MARK_GROUP_SIZE, 1)]
+void LoogaComparePageCheck(uint3 dispatchId : SV_DispatchThreadID)
+{
+    if (any(dispatchId.xy >= (uint2)_LoogaPageMarkScreen.xy))
+        return;
+
+    float2 reference = _LoogaPageCheckReference.Load(int3(dispatchId.xy, 0));
+    float2 result = _LoogaPageCheckResult.Load(int3(dispatchId.xy, 0));
+    float visibilityChange = abs(result.x - reference.x);
+    float penumbraChange = abs(result.y - reference.y);
+    if (visibilityChange <= 0.0 && penumbraChange <= 0.0)
+        return;
+
+    InterlockedAdd(_LoogaPageMarksOutput[LOOGA_CHECK_OFFSET], 1u);
+    if (visibilityChange > 1.0 / 255.0)
+        InterlockedAdd(_LoogaPageMarksOutput[LOOGA_CHECK_OFFSET + 1], 1u);
+    // Positive floats order like their bit patterns.
+    InterlockedMax(_LoogaPageMarksOutput[LOOGA_CHECK_OFFSET + 2], asuint(visibilityChange));
+    InterlockedMax(_LoogaPageMarksOutput[LOOGA_CHECK_OFFSET + 3], asuint(penumbraChange));
+}
+
+// Marks the pages under a square of the reach around a position, clamped to the level window.
+void LoogaMarkReach(uint wordOffset, int level, float4 shadowCoord, float reachTexels)
+{
+    int tileResolution = (int)_LoogaVirtualShadowAtlasSize.z;
+    float2 centerTexel = LoogaAtlasToLocalUv(shadowCoord.xy, level) * _LoogaVirtualShadowAtlasSize.z;
+    int2 firstTexel = clamp((int2)floor(centerTexel - reachTexels), 0, tileResolution - 1);
+    int2 lastTexel = clamp((int2)floor(centerTexel + reachTexels), 0, tileResolution - 1);
+    int2 firstPage = LoogaGlobalPage(LoogaGlobalTexel(level, firstTexel));
+    int2 lastPage = LoogaGlobalPage(LoogaGlobalTexel(level, lastTexel));
+    uint rowMask = LoogaPageRowMask(firstPage.x, lastPage.x - firstPage.x + 1);
+    for (int row = firstPage.y; row <= lastPage.y; row++)
+        InterlockedOr(gs_Marks[wordOffset + LoogaPageWord(level, int2(0, row))], rowMask);
+}
+
+[numthreads(LOOGA_MARK_GROUP_SIZE, LOOGA_MARK_GROUP_SIZE, 1)]
+void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    for (uint word = groupIndex; word < LOOGA_MARK_WORDS; word += LOOGA_MARK_GROUP_THREADS)
+        gs_Marks[word] = 0u;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (all(dispatchId.xy < (uint2)_LoogaPageMarkScreen.xy))
+    {
+        float deviceDepth = _LoogaPageMarkDepth.Load(int3(dispatchId.xy, 0));
+    #if UNITY_REVERSED_Z
+        bool isSky = deviceDepth <= 0.000001;
+    #else
+        bool isSky = deviceDepth >= 0.999999;
+    #endif
+        // The resolve's full-screen UV of this pixel. Its depth sample reads the same texel.
+        float2 uv = (dispatchId.xy + 0.5) * _LoogaPageMarkScreen.zw;
+        float3 positionWS = ComputeWorldSpacePosition(uv, deviceDepth, _LoogaPageMarkInverseViewProjection);
+        // Pixels beyond the shadow distance count too: the resolve fades their visibility, but its denoise spreads
+        // their penumbra estimates to the pixels in front of the distance.
+        int level = isSky ? -1 : LoogaFindClipmap(positionWS);
+        if (level >= 0)
+        {
+            float4 shadowCoord = LoogaGetShadowCoordinate(positionWS, level);
+            LoogaMarkReach(LOOGA_MINIMUM_MARKS_OFFSET, level, shadowCoord, LOOGA_TAP_MARGIN_TEXELS);
+            LoogaMarkReach(0u, level, shadowCoord, _LoogaPageMarkReach[level].x);
+
+            // The handoffs of LoogaEvaluateShadow and LoogaFilterShadow. Both blends grow with the penumbra, so the
+            // maximum penumbra gives every level that any penumbra can reach.
+            float maximumPenumbra = _LoogaSoftShadowData.z;
+            [unroll]
+            for (int transition = 0; transition < 3; transition++)
+            {
+                if (level + 1 >= _LoogaClipmapCount)
+                    break;
+
+                float edgeBlend = max(
+                    LoogaClipmapEdgeBlend(shadowCoord, level, maximumPenumbra),
+                    LoogaClipmapFootprintBlend(level, maximumPenumbra));
+                if (edgeBlend <= 0.0)
+                    break;
+
+                level++;
+                shadowCoord = LoogaGetShadowCoordinate(positionWS, level);
+                LoogaMarkReach(0u, level, shadowCoord, _LoogaPageMarkReach[level].x);
+                if (edgeBlend < 0.999)
+                    break;
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint flushWord = groupIndex; flushWord < LOOGA_MARK_WORDS; flushWord += LOOGA_MARK_GROUP_THREADS)
+    {
+        uint marks = gs_Marks[flushWord];
+        if (marks != 0u)
+            InterlockedOr(_LoogaPageMarksOutput[flushWord], marks);
+    }
+}
+
+// Dynamic page merge: the atlas tile of a paged level holds the level's other casters (dynamic casters). Per window
+// page: x, y = level texel of the page's first texel, z = table index (level * 1024 + toroidal row * 32 + column),
+// w = static physical page.
+Texture2D<float> _LoogaPageMergeTile;
+StructuredBuffer<uint4> _LoogaPageMergePages;
+RWStructuredBuffer<uint> _LoogaPageMergeCounter;
+RWStructuredBuffer<uint> _LoogaPageTableOutput;
+// x: physical pages per pool row, y: first dynamic physical page, z: dynamic page capacity.
+float4 _LoogaPageMergeData;
+
+#define LOOGA_MERGE_GROUP_SIZE 16
+#define LOOGA_MERGE_STEPS (LOOGA_PAGE_TEXELS / LOOGA_MERGE_GROUP_SIZE)
+
+groupshared uint gs_HasCasters;
+groupshared uint gs_DynamicPage;
+
+// One group per window page. A page whose tile texels are all empty keeps its static page. Otherwise it gets a
+// dynamic page with the nearer depth of static page and tile, and its table entry points at that page.
+[numthreads(LOOGA_MERGE_GROUP_SIZE, LOOGA_MERGE_GROUP_SIZE, 1)]
+void LoogaMergeDynamicPages(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
+{
+    uint4 page = _LoogaPageMergePages[groupId.z];
+    int tileResolution = (int)_LoogaVirtualShadowAtlasSize.z;
+    uint level = page.z / (LOOGA_PAGE_TABLE_SIZE * LOOGA_PAGE_TABLE_SIZE);
+    int2 tileOrigin = int2(level & 1u, level >> 1) * tileResolution;
+    if (groupIndex == 0)
+        gs_HasCasters = 0u;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    uint hasCasters = 0u;
+    for (uint stepY = 0; stepY < LOOGA_MERGE_STEPS; stepY++)
+    {
+        for (uint stepX = 0; stepX < LOOGA_MERGE_STEPS; stepX++)
+        {
+            int2 levelTexel = int2(page.xy) + int2(threadId.xy + uint2(stepX, stepY) * LOOGA_MERGE_GROUP_SIZE);
+            if (all(levelTexel >= 0) && all(levelTexel < tileResolution))
+            {
+                float tileDepth = _LoogaPageMergeTile.Load(int3(tileOrigin + levelTexel, 0));
+                hasCasters |= tileDepth != UNITY_RAW_FAR_CLIP_VALUE ? 1u : 0u;
+            }
+        }
+    }
+
+    if (hasCasters != 0u)
+        InterlockedOr(gs_HasCasters, 1u);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gs_HasCasters == 0u)
+        return;
+
+    if (groupIndex == 0)
+    {
+        uint index;
+        InterlockedAdd(_LoogaPageMergeCounter[0], 1u, index);
+        // Without a free dynamic page the page keeps its static page and loses its dynamic casters.
+        gs_DynamicPage = index < (uint)_LoogaPageMergeData.z ? (uint)_LoogaPageMergeData.y + index : 0xFFFFFFFFu;
+        if (gs_DynamicPage != 0xFFFFFFFFu)
+            _LoogaPageTableOutput[page.z] = gs_DynamicPage + 1u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gs_DynamicPage == 0xFFFFFFFFu)
+        return;
+
+    uint poolPages = (uint)_LoogaPageMergeData.x;
+    uint2 staticOrigin = uint2(page.w % poolPages, page.w / poolPages) * LOOGA_PAGE_TEXELS;
+    uint2 dynamicOrigin = uint2(gs_DynamicPage % poolPages, gs_DynamicPage / poolPages) * LOOGA_PAGE_TEXELS;
+    for (uint mergeY = 0; mergeY < LOOGA_MERGE_STEPS; mergeY++)
+    {
+        for (uint mergeX = 0; mergeX < LOOGA_MERGE_STEPS; mergeX++)
+        {
+            uint2 pageTexel = threadId.xy + uint2(mergeX, mergeY) * LOOGA_MERGE_GROUP_SIZE;
+            int2 levelTexel = int2(page.xy) + int2(pageTexel);
+            if (any(levelTexel < 0) || any(levelTexel >= tileResolution))
+                continue;
+
+            float staticDepth = _LoogaPagePoolOutput[staticOrigin + pageTexel];
+            float tileDepth = _LoogaPageMergeTile.Load(int3(tileOrigin + levelTexel, 0));
+        #if UNITY_REVERSED_Z
+            _LoogaPagePoolOutput[dynamicOrigin + pageTexel] = max(staticDepth, tileDepth);
+        #else
+            _LoogaPagePoolOutput[dynamicOrigin + pageTexel] = min(staticDepth, tileDepth);
+        #endif
+        }
+    }
+}

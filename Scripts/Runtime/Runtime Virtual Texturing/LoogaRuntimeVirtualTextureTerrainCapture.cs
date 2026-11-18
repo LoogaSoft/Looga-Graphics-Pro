@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using LoogaSoft.Instancing;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -30,7 +31,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
                 Material writer = null;
                 foreach (Material candidate in writers)
                 {
-                    if (candidate && candidate.GetTag("LoogaRvtSourceShader", false) == source.shader.name)
+                    if (InstanceShaderInspection.GetTag(candidate, "LoogaRvtSourceShader") == source.shader.name)
                     {
                         writer = candidate;
                         break;

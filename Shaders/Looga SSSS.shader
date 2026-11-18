@@ -40,12 +40,16 @@ Shader "Hidden/LoogaSoft/SSSS"
             half4 sssData = SAMPLE_TEXTURE2D_X_LOD(_SSSSProfileTexture, sampler_LinearClamp, uv, 0);
             half4 sssExtra = SAMPLE_TEXTURE2D_X_LOD(_SSSSProfileExtraTexture, sampler_PointClamp, uv, 0);
 
-            // EARLY OUT: If the profile is blank, skip the expensive blur entirely.
+            // EARLY OUT: If the profile is blank, skip the expensive blur entirely. The branch keeps the skip; the
+            // single return avoids an uninitialized-variable warning.
+            half4 result;
+            UNITY_BRANCH
             if (_LoogaSubsurfaceScatteringEnabled == 0 || sssData.a <= 0.001 || sssExtra.a < 0.5h)
             {
-                return SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, uv, 0);
+                result = SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, uv, 0);
             }
-
+            else
+            {
             half4 centerColor = SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, uv, 0);
             float centerDepth = SampleSceneDepthLod(uv);
             float linearCenterDepth = LinearEyeDepth(centerDepth, _ZBufferParams);
@@ -87,7 +91,9 @@ Shader "Hidden/LoogaSoft/SSSS"
 
             half3 finalColor = lerp(centerColor.rgb, blurredColor, localSubsurfaceColor);
 
-            return half4(finalColor, centerColor.a);
+            result = half4(finalColor, centerColor.a);
+            }
+            return result;
         }
         ENDHLSL
 

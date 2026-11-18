@@ -95,7 +95,6 @@ Shader "LoogaSoft/Skin"
             float4 _BaseMap_TexelSize;
             float4 _BumpMap_TexelSize;
         CBUFFER_END
-        #define LOOGA_STATIC_RAW_UV 1
         ENDHLSL
 
         Pass
@@ -185,7 +184,7 @@ Shader "LoogaSoft/Skin"
                 VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
                 output.positionCS = vertexInput.positionCS;
                 output.positionWS = vertexInput.positionWS;
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 output.normalWS = normalInput.normalWS;
                 output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
                 OUTPUT_LIGHTMAP_UV(input.staticLightmapUV, unity_LightmapST, output.staticLightmapUV);
@@ -231,6 +230,7 @@ Shader "LoogaSoft/Skin"
                 normalWS = NormalizeNormalPerPixel(normalWS);
                 normalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -normalWS : normalWS;
                 ApplyLoogaDBuffer(input.positionCS, albedo.rgb, normalWS, metallic, specularF0, occlusion, baseSmoothness);
+                baseSmoothness = 1.0 - LoogaSpecularAntiAliasRoughness(1.0 - baseSmoothness, input.normalWS);
 
                 half3 emission = 0.0;
                 #if defined(_EMISSION)
@@ -242,7 +242,7 @@ Shader "LoogaSoft/Skin"
                 half3 bakedGI;
                 half4 shadowMask;
                 LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-                half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
+                half3 ambientDiffuse = EvaluateLoogaGBufferAmbient(diffuseColor, bakedGI, occlusion);
 
                 uint loogaFlags = GetLoogaCommonMaterialFlags();
                 loogaFlags |= LOOGA_MATERIAL_FLAG_DUAL_LOBE;
@@ -349,7 +349,7 @@ Shader "LoogaSoft/Skin"
                 VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
                 output.positionCS = vertexInput.positionCS;
                 output.positionWS = vertexInput.positionWS;
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 output.normalWS = normalInput.normalWS;
                 output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
                 OUTPUT_LIGHTMAP_UV(input.staticLightmapUV, unity_LightmapST, output.staticLightmapUV);
@@ -403,6 +403,7 @@ Shader "LoogaSoft/Skin"
                 ApplyLoogaDBuffer(input.positionCS, albedo, normalWS, metallic, specularF0, occlusion, baseSmoothness);
 
                 half perceptualRoughness = 1.0 - baseSmoothness;
+                perceptualRoughness = LoogaSpecularAntiAliasRoughness(perceptualRoughness, input.normalWS);
                 #if defined(_SPECULAR_SETUP)
                     half3 f0 = specularF0;
                 #else
@@ -417,6 +418,7 @@ Shader "LoogaSoft/Skin"
 
                 float3 viewDirWS = SafeNormalize(GetCameraPositionWS() - input.positionWS);
                 float NoV = saturate(dot(normalWS, viewDirWS));
+                LoogaSetSpecularEnergyCompensation(f0, perceptualRoughness, NoV);
                 half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(input.uv);
                 half3 bakedGI;
                 half4 shadowMask;
@@ -453,7 +455,9 @@ Shader "LoogaSoft/Skin"
                 if (LoogaEnvironmentReflectionsEnabled())
                 {
                     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(occlusion, metallic);
-                    color += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirWS, normalWS, normalWS, NoV, input.positionWS, input.uv, modelParameters);
+                    half3 geometricNormalWS = NormalizeNormalPerPixel(input.normalWS);
+                    geometricNormalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -geometricNormalWS : geometricNormalWS;
+                    color += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirWS, normalWS, normalWS, geometricNormalWS, NoV, input.positionWS, input.uv, modelParameters);
                 }
                 #if defined(_EMISSION)
                     color += SAMPLE_TEXTURE2D(_EmissionMap, sampler_BaseMap, input.uv).rgb * _EmissionColor.rgb;
@@ -578,7 +582,7 @@ Shader "LoogaSoft/Skin"
                 VaryingsMaterialExtras output = (VaryingsMaterialExtras)0;
                 UNITY_TRANSFER_INSTANCE_ID(input, output);
                 output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 return output;
             }
 
@@ -680,9 +684,6 @@ Shader "LoogaSoft/Skin"
             #pragma shader_feature_local _ALPHATEST_ON
             #pragma multi_compile _ LOD_FADE_CROSSFADE
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/SurfaceInput.hlsl"
-            #if defined(LOOGA_STATIC_RAW_UV)
-                #define _BaseMap_ST float4(1, 1, 0, 0)
-            #endif
             #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ObjectMotionVectors.hlsl"
             ENDHLSL
         }

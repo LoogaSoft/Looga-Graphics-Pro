@@ -17,6 +17,7 @@ Shader "Hidden/LoogaSoft/Tonemapper"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local_fragment _ _LOOGA_LOCAL_EXPOSURE
             
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
@@ -33,16 +34,64 @@ Shader "Hidden/LoogaSoft/Tonemapper"
             
             float _SigmoidCurve;
             float _ReinhardLimit;
+            // 0: AgX Base, 1: AgX Punchy.
+            float _AgXLook;
 
             static const float LOOGA_MIDDLE_GRAY = 0.18;
 
+            #if defined(_LOOGA_LOCAL_EXPOSURE)
+            // Bilateral grid of normalized log luminance (sum, weight) per tile and bin, from LoogaLocalExposure.compute.
+            TEXTURE3D(_LoogaLocalExposureGrid);
+            // Plain blur of the tiles' mean normalized log luminance.
+            TEXTURE2D(_LoogaLocalExposureBlurred);
+            // 1 x 1: the frame's mean normalized log luminance.
+            TEXTURE2D(_LoogaLocalExposureFrameMean);
+            // x: log2 luminance at the centre of the bins, z: half the log2 range of the bins, w: bin count.
+            float4 _LoogaLocalExposureLuminance;
+            // x: contrast above the pivot, y: contrast below it, z: detail contrast, w: blend toward the plain blur.
+            float4 _LoogaLocalExposureParams;
+            // xy: screen UV to grid UV.
+            float4 _LoogaLocalExposureGridScale;
+
+            // Local exposure (as in Unreal Engine). The grid gives each pixel the mean log luminance of nearby pixels
+            // with a similar luminance, so the local base follows edges. The base's distance from the pivot is
+            // scaled by the contrast above or below the pivot, and the pixel's detail around the base by the detail
+            // contrast. The pivot is the frame's geometric mean luminance, so the compression keeps the frame's
+            // overall brightness; the exposure itself does not change.
+            float3 ApplyLocalExposure(float3 color, float2 uv)
+            {
+                float center = _LoogaLocalExposureLuminance.x;
+                float halfRange = _LoogaLocalExposureLuminance.z;
+                float bins = _LoogaLocalExposureLuminance.w;
+                float frameMean = LOAD_TEXTURE2D(_LoogaLocalExposureFrameMean, int2(0, 0)).r;
+                float pivot = center + (frameMean * 2.0 - 1.0) * halfRange;
+                float logLuminance = log2(max(Luminance(color), 1e-6));
+                float value = saturate((logLuminance - center + halfRange) / (2.0 * halfRange));
+
+                float2 gridUv = uv * _LoogaLocalExposureGridScale.xy;
+                float binUv = (value * (bins - 1.0) + 0.5) / bins;
+                float2 cell = SAMPLE_TEXTURE3D_LOD(_LoogaLocalExposureGrid, sampler_LinearClamp, float3(gridUv, binUv), 0).rg;
+                float blurredValue = SAMPLE_TEXTURE2D_LOD(_LoogaLocalExposureBlurred, sampler_LinearClamp, gridUv, 0).r;
+                float bilateralValue = cell.y > 1e-4 ? cell.x / cell.y : blurredValue;
+                float baseValue = lerp(bilateralValue, blurredValue, _LoogaLocalExposureParams.w);
+                float baseLog = center + (baseValue * 2.0 - 1.0) * halfRange;
+
+                float baseOffset = baseLog - pivot;
+                float contrast = baseOffset > 0.0 ? _LoogaLocalExposureParams.x : _LoogaLocalExposureParams.y;
+                float adjustedLog = pivot + baseOffset * contrast + (logLuminance - baseLog) * _LoogaLocalExposureParams.z;
+                return color * exp2(adjustedLog - logLuminance);
+            }
+            #endif
+
             // AgX's fitted curve maps 18% gray to 18% after this input
             // compensation. It keeps mode changes exposure-neutral without
-            // altering AgX's highlight and color behavior.
+            // altering AgX's highlight and color behavior. The Punchy look
+            // darkens the midtones, so it has its own compensation.
             static const float AGX_MIDDLE_GRAY_EXPOSURE = 0.8084177705;
+            static const float AGX_PUNCHY_MIDDLE_GRAY_EXPOSURE = 1.4312709226;
             static const float PBR_NEUTRAL_MIDDLE_GRAY_EXPOSURE = 1.2222222222;
 
-            // --- 0: AgX (Base Contrast) ---
+            // --- 0: AgX (Base Contrast, or Blender's Punchy look) ---
             float3 AgX(float3 color)
             {
                 // These matrices are transposed from the GLSL reference so
@@ -67,6 +116,14 @@ Shader "Hidden/LoogaSoft/Tonemapper"
                 float3 x2 = x * x;
                 float3 x4 = x2 * x2;
                 float3 y = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+
+                // Blender's Punchy look: power 1.35 and saturation 1.4 on the display-encoded curve.
+                if (_AgXLook > 0.5)
+                {
+                    y = pow(max(y, 0.0), 1.35);
+                    float yLuma = dot(y, float3(0.2126, 0.7152, 0.0722));
+                    y = yLuma + 1.4 * (y - yLuma);
+                }
 
                 // The fitted curve is display encoded. Convert it back to
                 // linear light before Unity writes to an sRGB target.
@@ -118,10 +175,49 @@ Shader "Hidden/LoogaSoft/Tonemapper"
                 return color * (newLum / lum);
             }
 
+            // --- 4: Filmic ---
+            // The filmic curve that Unreal Engine uses by default (FilmToneMap in TonemapCommon.usf) with its
+            // default settings, in ACEScg primaries. The ACES glow and red modifier are left out. It maps 18% gray
+            // to 18%, so it needs no exposure compensation.
+            float3 Filmic(float3 color)
+            {
+                const float slope = 0.88;
+                const float toe = 0.55;
+                const float shoulder = 0.26;
+                const float blackClip = 0.0;
+                const float whiteClip = 0.04;
+
+                const float toeScale = 1.0 + blackClip - toe;
+                const float shoulderScale = 1.0 + whiteClip - shoulder;
+                // With a toe below 0.8, 18% gray lies on the toe segment.
+                const float bt = (LOOGA_MIDDLE_GRAY + blackClip) / toeScale - 1.0;
+                const float toeMatch = log10(LOOGA_MIDDLE_GRAY) - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / slope);
+                const float straightMatch = (1.0 - toe) / slope - toeMatch;
+                const float shoulderMatch = shoulder / slope - straightMatch;
+
+                float3 working = max(mul(sRGB_2_AP1, color), 0.0);
+                working = lerp(dot(working, AP1_RGB2Y).xxx, working, 0.96);
+
+                float3 logColor = log10(max(working, 1e-10));
+                float3 straightColor = slope * (logColor + straightMatch);
+                float3 toeColor = -blackClip + (2.0 * toeScale) / (1.0 + exp((-2.0 * slope / toeScale) * (logColor - toeMatch)));
+                float3 shoulderColor = (1.0 + whiteClip) - (2.0 * shoulderScale) / (1.0 + exp((2.0 * slope / shoulderScale) * (logColor - shoulderMatch)));
+                toeColor = logColor < toeMatch ? toeColor : straightColor;
+                shoulderColor = logColor > shoulderMatch ? shoulderColor : straightColor;
+
+                float3 t = saturate((logColor - toeMatch) / (shoulderMatch - toeMatch));
+                t = shoulderMatch < toeMatch ? 1.0 - t : t;
+                t = (3.0 - 2.0 * t) * t * t;
+                float3 toneColor = lerp(toeColor, shoulderColor, t);
+                toneColor = lerp(dot(toneColor, AP1_RGB2Y).xxx, toneColor, 0.93);
+
+                return max(mul(AP1_2_sRGB, max(toneColor, 0.0)), 0.0);
+            }
+
             float GetTonemapExposureCompensation()
             {
                 if (_TonemapMode == 0)
-                    return AGX_MIDDLE_GRAY_EXPOSURE;
+                    return _AgXLook > 0.5 ? AGX_PUNCHY_MIDDLE_GRAY_EXPOSURE : AGX_MIDDLE_GRAY_EXPOSURE;
 
                 if (_TonemapMode == 1)
                     return PBR_NEUTRAL_MIDDLE_GRAY_EXPOSURE;
@@ -139,7 +235,7 @@ Shader "Hidden/LoogaSoft/Tonemapper"
                     return inputAtMiddleGray / LOOGA_MIDDLE_GRAY;
                 }
 
-                // The sigmoid curve is analytically anchored at middle gray.
+                // The sigmoid and filmic curves are anchored at middle gray.
                 return 1.0;
             }
 
@@ -150,14 +246,19 @@ Shader "Hidden/LoogaSoft/Tonemapper"
                 float4 source = SAMPLE_TEXTURE2D_X(_BlitTexture, sampler_LinearClamp, input.texcoord);
                 float3 color = source.rgb;
                 
-                // 1. User exposure and mode-neutral middle-gray calibration.
-                color *= _PreExposure * GetTonemapExposureCompensation();
+                // 1. User exposure, local exposure, and mode-neutral middle-gray calibration.
+                color *= _PreExposure;
+                #if defined(_LOOGA_LOCAL_EXPOSURE)
+                    color = ApplyLocalExposure(color, input.texcoord);
+                #endif
+                color *= GetTonemapExposureCompensation();
 
                 // 2. Tonemap curve.
                 if (_TonemapMode == 0)      color = AgX(color);
                 else if (_TonemapMode == 1) color = KhronosPBRNeutral(color);
                 else if (_TonemapMode == 2) color = Sigmoid(color);
                 else if (_TonemapMode == 3) color = ReinhardExtended(color);
+                else if (_TonemapMode == 4) color = Filmic(color);
 
                 // --- GLOBAL COLOR GRADING BLOCK ---
                 

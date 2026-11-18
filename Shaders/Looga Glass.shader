@@ -129,6 +129,7 @@ Shader "LoogaSoft/Glass"
             TEXTURE2D(_OcclusionMap);
 
             CBUFFER_START(UnityPerMaterial)
+                float4 _BaseMap_ST;
                 float4 _BaseColor;
                 float _BumpScale;
                 float _BackfaceNormalMode;
@@ -148,7 +149,7 @@ Shader "LoogaSoft/Glass"
 
                 output.positionCS = vertexInput.positionCS;
                 output.positionWS = vertexInput.positionWS;
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 output.normalWS = normalInput.normalWS;
                 output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
                 output.viewDirWS = GetWorldSpaceNormalizeViewDir(vertexInput.positionWS);
@@ -217,9 +218,11 @@ Shader "LoogaSoft/Glass"
                 half3 normalWS = TransformTangentToWorld(normalTS, half3x3(input.tangentWS.xyz, bitangentWS, input.normalWS));
                 normalWS = NormalizeNormalPerPixel(normalWS);
                 normalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -normalWS : normalWS;
+                perceptualRoughness = LoogaSpecularAntiAliasRoughness(perceptualRoughness, input.normalWS);
 
                 // 3. Physical Fresnel
                 float NoV = saturate(dot(normalWS, input.viewDirWS));
+                LoogaSetSpecularEnergyCompensation(f0, perceptualRoughness, NoV);
                 float3 F = FresnelSchlick(f0, NoV);
 
                 // 4. Refraction
@@ -259,7 +262,9 @@ Shader "LoogaSoft/Glass"
                 // 7. Environment Reflection
                 half3 indirectLighting = EvaluateLoogaBakedDiffuse(dirtDiffuse, bakedGI, occlusion);
                 #if !defined(_ENVIRONMENTREFLECTIONS_OFF)
-                    indirectLighting += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, occlusion, input.viewDirWS, normalWS, normalWS, NoV, input.positionWS, input.uv, modelParameters);
+                    half3 geometricNormalWS = NormalizeNormalPerPixel(input.normalWS);
+                    geometricNormalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -geometricNormalWS : geometricNormalWS;
+                    indirectLighting += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, occlusion, input.viewDirWS, normalWS, normalWS, geometricNormalWS, NoV, input.positionWS, input.uv, modelParameters);
                 #endif
 
                 // 8. Final Composite

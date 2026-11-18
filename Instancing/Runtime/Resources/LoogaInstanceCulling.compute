@@ -1,0 +1,1218 @@
+﻿#pragma kernel ApplyOcclusion
+#pragma kernel SelectVisibility
+#pragma kernel SelectVisibilityOcclusion
+#pragma kernel ResetOcclusionStats
+#pragma kernel Reset
+#pragma kernel ResetAll
+#pragma kernel Cull
+#pragma kernel CullParts
+#pragma kernel CullGrouped
+#pragma kernel CullPartsGrouped
+#pragma kernel UpdateLod
+#pragma kernel UpdateMeshLod
+#pragma kernel PatchRawBuffer
+#pragma kernel ClearHistory
+#pragma kernel ClampVisible
+// Renderer-wide passes. The renderer caches kernel indices, so new kernels go at the end of the list.
+#pragma kernel BatchReset
+#pragma kernel BatchSelect
+#pragma kernel BatchUpdateLod
+#pragma kernel BatchCull
+#pragma kernel BatchClamp
+#pragma kernel BatchClearHistory
+// Visible cluster lists.
+#pragma kernel ResetClusterArguments
+#pragma kernel SelectVisibilityList
+#pragma kernel SelectVisibilityOcclusionList
+#pragma kernel CullList
+#pragma kernel CullGroupedList
+#pragma target 5.0
+
+ByteAddressBuffer _PatchSource;
+RWByteAddressBuffer _PatchDestination;
+int _PatchSourceOffset;
+int _PatchDestinationOffset;
+int _PatchWordCount;
+
+[numthreads(64, 1, 1)]
+void PatchRawBuffer(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_PatchWordCount) return;
+    uint value = _PatchSource.Load((uint)(_PatchSourceOffset + id.x) * 4);
+    _PatchDestination.Store((uint)(_PatchDestinationOffset + id.x) * 4, value);
+}
+
+struct InstanceBounds
+{
+    float4 sphere;
+    float4 lod;
+    float4 state;
+};
+StructuredBuffer<InstanceBounds> _Bounds;
+RWByteAddressBuffer _Visible;
+RWByteAddressBuffer _Arguments;
+RWStructuredBuffer<float4> _Selection;
+RWStructuredBuffer<float4> _Clusters;
+StructuredBuffer<uint> _SpatialOrder;
+RWByteAddressBuffer _OcclusionStatistics;
+int _SelectionMode;
+int _UseSpatialOrder;
+int _MeasureOcclusion;
+float4 _Quality; // Density, minimum projected pixels, shadow fade distance, viewport height.
+float4 _ViewFade; // Camera range, fade width, density falloff start, far density.
+int _PartMaterialFade;
+int _Count;
+int _Capacity;
+int _BucketStride;
+int _Part;
+int _PartData; // Shared instance data block of the current draw part.
+int _PartCount;
+int _PlaneCount;
+int _SplitCount;
+float4 _Planes[64];
+float4 _Splits[16];
+// Shadow views with several splits keep one visible list per split, so each split draws only its own casters.
+// Zero keeps a single list for the whole view.
+int _OutputSplits;
+int _SplitBucketStride; // Buckets of one split: part count times bucket stride.
+// Visible list layout. 0: each bucket list holds _Capacity entries from bucket x _Capacity. 1: _BucketRegions holds the
+// first entry and the size of each bucket list, which the renderer sizes from the measured demand. A list drops the
+// entries past its size, and ClampVisible clamps its draw count.
+int _UseBucketRegions;
+StructuredBuffer<uint2> _BucketRegions;
+// Largest raw count + 1 of each bucket of the first DemandSplits splits since the renderer last read it. 0 marks a
+// bucket that no view used, so the renderer keeps its list size.
+#define DEMAND_SPLITS 8
+RWStructuredBuffer<uint> _BucketDemand;
+// First entry of the population in _BucketDemand. The renderer keeps the demand of all populations in one buffer.
+int _BucketDemandBase;
+int _BucketCount;
+// First argument and bucket list of the population in renderer-wide view buffers. Zero for population buffers.
+int _ArgumentBase;
+
+uint2 BucketRegion(uint bucket)
+{
+    if (_UseBucketRegions == 0) return uint2(bucket * (uint)_Capacity, (uint)_Capacity);
+    return _BucketRegions[bucket];
+}
+// Per split: x minimum bound diameter, y LOD ratio per unit of LOD size, z mesh LOD metric, w skip the split.
+// Zero disables a rule.
+float4 _SplitRules[16];
+float4 _Camera;
+float4 _Lod; // Scale, orthographic, max distance, minimum shadow LOD.
+float4 _Thresholds[2];
+float4 _FadeWidths[2];
+int _CrossFade;
+int _PercentageLods;
+int _LodCount;
+int _PartLod;
+int _PartFlip;
+int _AnimatedFade;
+int _MeshFade;
+RWStructuredBuffer<uint2> _MeshHistory;
+ByteAddressBuffer _InstanceData;
+int _MeshLevel;
+int _MeshLevels;
+float _MeshMetric;
+float4 _MeshSelection;
+float4 _MeshCenter;
+float4 _MeshExtents;
+
+// Split rules of the renderer-wide passes, from the first split rule of each population.
+StructuredBuffer<float4> _BatchSplitRules;
+
+// The population values of one cull. The population kernels read them from the uniforms. The renderer-wide kernels
+// read them from a population table, and the bases select the population ranges in the renderer-wide buffers.
+struct CullContext
+{
+    float4 lod;
+    float4 quality;
+    float4 viewFade;
+    float4 thresholds0;
+    float4 thresholds1;
+    float4 fadeWidths0;
+    float4 fadeWidths1;
+    int lodCount;
+    int crossFade;
+    int percentageLods;
+    int animatedFade;
+    int bucketStride;
+    int splitBucketStride;
+    int outputSplits;
+    int splitCount;
+    int selectionMode;
+    // First entry in _BatchSplitRules, or -1 for _SplitRules.
+    int splitRuleBase;
+    uint boundsBase;
+    uint selectionBase;
+    uint historyBase;
+    uint argumentBase;
+};
+
+CullContext GlobalContext()
+{
+    CullContext c;
+    c.lod = _Lod;
+    c.quality = _Quality;
+    c.viewFade = _ViewFade;
+    c.thresholds0 = _Thresholds[0];
+    c.thresholds1 = _Thresholds[1];
+    c.fadeWidths0 = _FadeWidths[0];
+    c.fadeWidths1 = _FadeWidths[1];
+    c.lodCount = _LodCount;
+    c.crossFade = _CrossFade;
+    c.percentageLods = _PercentageLods;
+    c.animatedFade = _AnimatedFade;
+    c.bucketStride = _BucketStride;
+    c.splitBucketStride = _SplitBucketStride;
+    c.outputSplits = _OutputSplits;
+    c.splitCount = _SplitCount;
+    c.selectionMode = _SelectionMode;
+    c.splitRuleBase = -1;
+    c.boundsBase = 0;
+    c.selectionBase = 0;
+    c.historyBase = 0;
+    c.argumentBase = (uint)_ArgumentBase;
+    return c;
+}
+
+// Value `index` of eight values packed in two vectors (LOD thresholds or fade widths).
+float PackedValue(float4 low, float4 high, uint index)
+{
+    float4 value = index < 4 ? low : high;
+    uint component = index & 3;
+    return component == 0 ? value.x : component == 1 ? value.y : component == 2 ? value.z : value.w;
+}
+
+float Threshold(CullContext c, int level)
+{
+    return PackedValue(c.thresholds0, c.thresholds1, (uint)level);
+}
+
+float FadeWidth(CullContext c, int level)
+{
+    return PackedValue(c.fadeWidths0, c.fadeWidths1, (uint)level);
+}
+
+struct PartCullData
+{
+    float4 header; // LOD, winding flip, mesh level, mesh level count.
+    float4 selection;
+    float4 center; // xyz: mesh bounds center. w: shared instance data block.
+    float4 extents;
+};
+StructuredBuffer<PartCullData> _PartParameters;
+
+// Mesh LOD level for a world size per pixel or texel, relative to the instance's mesh bounds.
+int MeshLevelForMetric(float metric, float diameter, int meshLevels, float4 meshSelection)
+{
+    float level = max(0, log2(max(metric / diameter, 0.000001)) * meshSelection.x + meshSelection.y);
+    return (int)clamp(floor(level + meshSelection.z), 0, meshLevels - 1);
+}
+
+// splitMetric is a split's mesh LOD metric, or zero to select for the camera only.
+// The world transform of one slot in instance data block dataPart: the x, y and z axes and the position.
+struct PartTransform
+{
+    float3 x;
+    float3 y;
+    float3 z;
+    float3 t;
+};
+
+PartTransform LoadPartTransform(uint index, uint dataPart)
+{
+    uint address = 64 + (dataPart * _Capacity + index) * 48;
+    PartTransform transform;
+    transform.x = asfloat(_InstanceData.Load3(address));
+    transform.y = asfloat(_InstanceData.Load3(address + 12));
+    transform.z = asfloat(_InstanceData.Load3(address + 24));
+    transform.t = asfloat(_InstanceData.Load3(address + 36));
+    return transform;
+}
+
+// splitMetric is a split's mesh LOD metric, or zero to select for the camera only.
+int SelectMeshLevelFrom(PartTransform transform, int meshLevels, float4 meshSelection, float3 meshCenter,
+    float3 meshExtents, float splitMetric = 0)
+{
+    if (meshSelection.w >= 0) return clamp((int)meshSelection.w, 0, meshLevels - 1);
+    float3 x = transform.x;
+    float3 y = transform.y;
+    float3 z = transform.z;
+    float3 t = transform.t;
+    float3 center = t + x * meshCenter.x + y * meshCenter.y + z * meshCenter.z;
+    float3 extents = abs(x) * meshExtents.x + abs(y) * meshExtents.y + abs(z) * meshExtents.z;
+    float diameter = 2 * sqrt(max(dot(extents, extents), 0.00001));
+    if (splitMetric > 0) return MeshLevelForMetric(splitMetric, diameter, meshLevels, meshSelection);
+    float metric = _MeshMetric * (_Lod.y > 0 ? 1 : distance(center, _Camera.xyz));
+    return MeshLevelForMetric(metric, diameter, meshLevels, meshSelection);
+}
+
+int SelectMeshLevel(uint index, uint dataPart, int meshLevels, float4 meshSelection,
+    float3 meshCenter, float3 meshExtents, float splitMetric = 0)
+{
+    if (meshSelection.w >= 0) return clamp((int)meshSelection.w, 0, meshLevels - 1);
+    return SelectMeshLevelFrom(LoadPartTransform(index, dataPart), meshLevels, meshSelection, meshCenter,
+        meshExtents, splitMetric);
+}
+// x: time in seconds modulo 4194.304, y: transition duration in seconds.
+float4 _TransitionTime;
+// LOD and mesh LOD transition history, two uints for each slot. x: bits 0-4 the level that fades out, 5-9 the level
+// that fades in, 10-31 the start time in milliseconds modulo 2^22 (about 70 minutes). y: the slot generation + 1 (0
+// after a clear). The full generation is necessary: with a 6-bit generation, a streamed range that reused the slots of
+// a range 63 allocations older kept its levels and faded in from the culled level (patches of missing grass).
+// A float4 history took 16 bytes for each slot, view and part. The list culls (_UpdateMeshHistory 2) keep 24 bits of
+// the generation + 1 in y and the frame of the update in bits 24-31.
+RWStructuredBuffer<uint2> _LodHistory;
+
+struct Transition
+{
+    int from;
+    int to;
+    uint generation;
+    // Seconds since the start of the transition, from 0 to 4194.303.
+    float elapsed;
+};
+
+uint TransitionMilliseconds()
+{
+    return (uint)(_TransitionTime.x * 1000.0) & 0x3FFFFF;
+}
+
+uint TransitionGeneration(float generation)
+{
+    return (uint)generation + 1;
+}
+
+Transition UnpackTransition(uint2 packed)
+{
+    Transition transition;
+    transition.from = (int)(packed.x & 31);
+    transition.to = (int)((packed.x >> 5) & 31);
+    transition.generation = packed.y;
+    transition.elapsed = ((TransitionMilliseconds() - (packed.x >> 10)) & 0x3FFFFF) * 0.001;
+    return transition;
+}
+
+uint2 PackTransition(int from, int to, uint generation, float elapsed)
+{
+    uint start = (TransitionMilliseconds() - (uint)(max(elapsed, 0) * 1000.0 + 0.5)) & 0x3FFFFF;
+    return uint2((uint)min(from, 31) | ((uint)min(to, 31) << 5) | (start << 10), generation);
+}
+
+// The fade of a transition from 1 (only the old level) to 0 (only the new level).
+float TransitionFade(Transition transition)
+{
+    return transition.from == transition.to ? 1 : 1 - saturate(transition.elapsed / _TransitionTime.y);
+}
+
+int SelectLevel(float ratio, CullContext c)
+{
+    for (int level = 0; level < c.lodCount; level++)
+    {
+        if (ratio >= Threshold(c, level)) return level;
+    }
+    return c.lodCount;
+}
+
+// The transition after `packed` when the slot selects level `selected` in this cull.
+uint2 NextTransition(uint2 packed, int selected, float generation)
+{
+    uint slotGeneration = TransitionGeneration(generation);
+    Transition previous = UnpackTransition(packed);
+    int from = previous.from;
+    int to = previous.to;
+    float elapsed = previous.elapsed;
+    if (previous.generation != slotGeneration)
+    {
+        from = selected;
+        to = selected;
+        elapsed = 0;
+    }
+    else if (from == to || elapsed >= _TransitionTime.y)
+    {
+        from = to;
+        if (to != selected)
+        {
+            to = selected;
+            elapsed = 0;
+        }
+    }
+    else if (selected == from)
+    {
+        // The level turns back during a fade: swap the levels and keep the fade position.
+        from = to;
+        to = selected;
+        elapsed = _TransitionTime.y - elapsed;
+    }
+    return PackTransition(from, to, slotGeneration, elapsed);
+}
+
+void StoreTransition(uint index, int selected, float generation)
+{
+    _LodHistory[index] = NextTransition(_LodHistory[index], selected, generation);
+}
+
+// Stores the LOD transition of one slot. index is the slot of the population.
+void UpdateSlotLod(uint index, CullContext c)
+{
+    InstanceBounds item = _Bounds[c.boundsBase + index];
+    if (item.state.x == 0) return;
+    float range = distance(item.lod.xyz, _Camera.xyz);
+    float ratio = item.lod.w * c.lod.x / (c.lod.y > 0 ? 1 : max(range, 0.0001));
+    int selected = SelectLevel(ratio, c);
+    StoreTransition(c.historyBase + index, selected, item.state.z);
+}
+
+[numthreads(64, 1, 1)]
+void UpdateLod(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+    if (index >= (uint)_Count) return;
+    UpdateSlotLod(index, GlobalContext());
+}
+
+[numthreads(64, 1, 1)]
+void UpdateMeshLod(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+    if (index >= (uint)_Count || _Bounds[index].state.x == 0) return;
+    StoreTransition(index, SelectMeshLevel(index, _PartData, _MeshLevels, _MeshSelection,
+        _MeshCenter.xyz, _MeshExtents.xyz), _Bounds[index].state.z);
+}
+
+// 1: Cull and CullGrouped update the mesh LOD history of their part first, as UpdateMeshLod does, so the history
+// needs no pass of its own. Each thread then reads only the history entry that it wrote.
+// 2: the list culls update the histories of the slots in the listed clusters only. A slot that the previous frame did
+// not update starts again at its current level without a fade: its transitions outside the view are unknown.
+int _UpdateMeshHistory;
+// The frame of the cull modulo 256, for _UpdateMeshHistory 2.
+int _HistoryFrame;
+
+void UpdateSlotMeshHistory(uint index)
+{
+    if (_UpdateMeshHistory == 0 || _MeshFade == 0 || index >= (uint)_Count) return;
+    float4 state = _Bounds[index].state;
+    if (state.x == 0) return;
+    int selected = SelectMeshLevel(index, _PartData, _MeshLevels, _MeshSelection, _MeshCenter.xyz, _MeshExtents.xyz);
+    uint2 history = _MeshHistory[index];
+    if (_UpdateMeshHistory == 2)
+    {
+        uint generation = TransitionGeneration(state.z) & 0xFFFFFF;
+        uint frame = (uint)_HistoryFrame & 255;
+        uint stored = history.y >> 24;
+        bool continuous = (history.y & 0xFFFFFF) == generation &&
+            (stored == frame || stored == ((frame + 255) & 255));
+        history = NextTransition(uint2(history.x, continuous ? TransitionGeneration(state.z) : 0), selected, state.z);
+        history.y = generation | (frame << 24);
+    }
+    else
+    {
+        history = NextTransition(history, selected, state.z);
+    }
+    _MeshHistory[index] = history;
+}
+
+// Visible cluster lists. The list select appends each visible 64-slot cluster of a population to _ClusterList from
+// _ClusterListBase and counts it in the group count of the dispatch arguments at uint _ClusterArgumentOffset. The list
+// culls then run one group for each listed cluster instead of one thread for each slot.
+RWStructuredBuffer<uint> _ClusterList;
+RWByteAddressBuffer _ClusterArguments;
+int _ClusterListBase;
+int _ClusterArgumentOffset;
+
+uint OutputSplitCount()
+{
+    return (uint)max(1, _OutputSplits);
+}
+
+[numthreads(1, 1, 1)]
+void Reset(uint3 id : SV_DispatchThreadID)
+{
+    uint stride = max(2, _BucketStride);
+    for (uint split = 0; split < OutputSplitCount(); split++)
+    {
+        for (uint entry = 0; entry < stride; entry++)
+        {
+            _Arguments.Store((split * _SplitBucketStride + _Part * stride + entry) * 20 + 4, 0);
+        }
+    }
+}
+
+bool InSplit(float4 sphere, int start, int count)
+{
+    for (int p = start; p < start + count; p++)
+    {
+        float4 plane = _Planes[p];
+        if (dot(plane.xyz, sphere.xyz) + plane.w < -sphere.w) return false;
+    }
+    return true;
+}
+
+// splitCount is the number of culling splits that the population uses. Zero tests all planes.
+bool InView(float4 sphere, int splitCount)
+{
+    bool visible = splitCount == 0 ? InSplit(sphere, 0, _PlaneCount) : false;
+    for (int split = 0; split < splitCount; split++)
+    {
+        visible = visible || InSplit(sphere, (int)_Splits[split].x, (int)_Splits[split].y);
+    }
+    return visible;
+}
+
+int _BakedOccluderCount;
+float4x4 _BakedOccluders[16];
+
+bool BoxBlocks(float3 origin, float3 end)
+{
+    const float extent = 0.499;
+    if (all(abs(origin) <= extent)) return false;
+    float3 direction = end - origin;
+    float entry = 0;
+    float exit = 1;
+    for (uint axis = 0; axis < 3; axis++)
+    {
+        if (abs(direction[axis]) < 0.000001)
+        {
+            if (abs(origin[axis]) >= extent) return false;
+        }
+        else
+        {
+            float first = (-extent - origin[axis]) / direction[axis];
+            float second = (extent - origin[axis]) / direction[axis];
+            entry = max(entry, min(first, second));
+            exit = min(exit, max(first, second));
+        }
+    }
+    return exit > entry + 0.00001 && entry > 0.00001 && entry < 0.99999;
+}
+
+bool BakedOccluded(float4 sphere)
+{
+    for (int box = 0; box < _BakedOccluderCount; box++)
+    {
+        float3 origin = mul(_BakedOccluders[box], float4(_Camera.xyz, 1)).xyz;
+        bool blocked = true;
+        for (uint corner = 0; corner < 8; corner++)
+        {
+            float3 sign = float3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1) * 2 - 1;
+            float3 end = mul(_BakedOccluders[box], float4(sphere.xyz + sign * sphere.w, 1)).xyz;
+            blocked = blocked && BoxBlocks(origin, end);
+        }
+        if (blocked) return true;
+    }
+    return false;
+}
+
+float4 SelectInstance(InstanceBounds item, CullContext c)
+{
+    if (item.state.x == 0 || item.state.w >= c.quality.x) return 0;
+    float range = distance(item.lod.xyz, _Camera.xyz);
+    if (range - item.sphere.w > c.lod.z || !InView(item.sphere, c.splitCount) || BakedOccluded(item.sphere)) return 0;
+    // Stable distance thinning. Full density before the falloff start, then linear to the far density at the view limit.
+    if (c.viewFade.z > 0)
+    {
+        float falloff = saturate((range - c.viewFade.z) / max(c.viewFade.x - c.viewFade.z, 0.001));
+        if (item.state.w >= c.quality.x * lerp(1, c.viewFade.w, falloff)) return 0;
+    }
+    float denominator = c.lod.y > 0 ? 1 : max(range, 0.0001);
+    float diameterPixels = 2 * item.sphere.w * c.lod.x * c.quality.w / denominator;
+    if (diameterPixels < c.quality.y) return 0;
+    if (c.quality.z > 0 && item.state.w >= saturate((c.lod.z - max(0, range - item.sphere.w)) / c.quality.z)) return 0;
+    return float4(1, range, item.lod.w * c.lod.x / denominator, 0);
+}
+
+[numthreads(64, 1, 1)]
+void ResetAll(uint3 id : SV_DispatchThreadID)
+{
+    uint entry = id.x;
+    uint count = (uint)(_PartCount * max(2, _BucketStride)) * OutputSplitCount();
+    if (entry < count) _Arguments.Store(entry * 20 + 4, 0);
+}
+
+[numthreads(1, 1, 1)]
+void ResetOcclusionStats(uint3 id : SV_DispatchThreadID)
+{
+    _OcclusionStatistics.Store2(0, uint2(0, 0));
+}
+
+Texture2D<float> _OcclusionDepth;
+float4x4 _OcclusionViewProjection;
+float4 _OcclusionSize;
+float _OcclusionBias;
+int _OcclusionFlipY;
+
+bool IsOccluded(float4 sphere)
+{
+    float2 uvMin = 1;
+    float2 uvMax = 0;
+    bool reversed = _OcclusionSize.w > 0;
+    float closest = reversed ? 0 : 1;
+    for (uint corner = 0; corner < 8; corner++)
+    {
+        float3 sign = float3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1) * 2 - 1;
+        float4 clip = mul(_OcclusionViewProjection, float4(sphere.xyz + sign * sphere.w, 1));
+        if (clip.w <= 0.00001) return false;
+        float3 ndc = clip.xyz / clip.w;
+        if (ndc.z < 0 || ndc.z > 1) return false;
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        if (_OcclusionFlipY != 0) uv.y = 1 - uv.y;
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        closest = reversed ? max(closest, ndc.z) : min(closest, ndc.z);
+    }
+    if (any(uvMin < 0) || any(uvMax > 1)) return false;
+    float2 footprint = (uvMax - uvMin) * _OcclusionSize.xy;
+    uint mip = (uint)clamp(ceil(log2(max(1, max(footprint.x, footprint.y)))), 0, _OcclusionSize.z - 1);
+    uint2 size = max(uint2(1, 1), (uint2)_OcclusionSize.xy >> mip);
+    uint2 first = min((uint2)(uvMin * size), size - 1);
+    uint2 last = min((uint2)(uvMax * size), size - 1);
+    float a = _OcclusionDepth.Load(int3(first, mip));
+    float b = _OcclusionDepth.Load(int3(last.x, first.y, mip));
+    float c = _OcclusionDepth.Load(int3(first.x, last.y, mip));
+    float d = _OcclusionDepth.Load(int3(last, mip));
+    float farthest = reversed ? min(min(a, b), min(c, d)) : max(max(a, b), max(c, d));
+    return reversed ? closest + _OcclusionBias < farthest : closest - _OcclusionBias > farthest;
+}
+
+groupshared float3 _ClusterMin[64];
+groupshared float3 _ClusterMax[64];
+groupshared uint _ClusterVisible;
+
+void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeList)
+{
+    CullContext c = GlobalContext();
+    uint dispatchIndex = id.x;
+    bool valid = dispatchIndex < (uint)_Count;
+    uint index = valid && _UseSpatialOrder != 0 ? _SpatialOrder[dispatchIndex] : dispatchIndex;
+    InstanceBounds item = (InstanceBounds)0;
+    // Cached clusters reject most groups before a lane needs its bounds.
+    if (valid && _SelectionMode != 3) item = _Bounds[index];
+    if (_SelectionMode > 1)
+    {
+        if (_SelectionMode == 3)
+        {
+            if (lane == 0)
+            {
+                float4 cluster = _Clusters[dispatchIndex / 64];
+                _ClusterVisible = cluster.w >= 0 && InView(cluster, c.splitCount) &&
+                    distance(cluster.xyz, _Camera.xyz) - cluster.w <= c.lod.z;
+            }
+        }
+        else
+        {
+            bool active = valid && item.state.x != 0;
+            _ClusterMin[lane] = active ? min(item.sphere.xyz, item.lod.xyz) - item.sphere.w : 1e30;
+            _ClusterMax[lane] = active ? max(item.sphere.xyz, item.lod.xyz) + item.sphere.w : -1e30;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint stride = 32; stride > 0; stride >>= 1)
+            {
+                if (lane < stride)
+                {
+                    _ClusterMin[lane] = min(_ClusterMin[lane], _ClusterMin[lane + stride]);
+                    _ClusterMax[lane] = max(_ClusterMax[lane], _ClusterMax[lane + stride]);
+                }
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (lane == 0)
+            {
+                float3 center = (_ClusterMin[0] + _ClusterMax[0]) * 0.5;
+                float radius = length((_ClusterMax[0] - _ClusterMin[0]) * 0.5);
+                bool activeCluster = all(_ClusterMin[0] <= _ClusterMax[0]);
+                _Clusters[dispatchIndex / 64] = float4(center, activeCluster ? radius : -1);
+                _ClusterVisible = activeCluster && InView(float4(center, radius), c.splitCount) &&
+                    distance(center, _Camera.xyz) - radius <= c.lod.z;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // Lane 0 of each dispatched group is below the high water mark.
+        if (writeList && lane == 0 && _ClusterVisible != 0)
+        {
+            uint listed;
+            _ClusterArguments.InterlockedAdd((uint)_ClusterArgumentOffset * 4, 1, listed);
+            _ClusterList[(uint)_ClusterListBase + listed] = dispatchIndex / 64;
+        }
+        if (valid && _ClusterVisible == 0)
+        {
+            _Selection[index] = 0;
+            return;
+        }
+        if (valid && _SelectionMode == 3) item = _Bounds[index];
+    }
+    if (valid)
+    {
+        float4 selection = SelectInstance(item, c);
+        if (useOcclusion && selection.x != 0)
+        {
+            uint ignored;
+            if (_MeasureOcclusion != 0) _OcclusionStatistics.InterlockedAdd(0, 1, ignored);
+            if (IsOccluded(item.sphere))
+            {
+                selection = 0;
+            }
+            else if (_MeasureOcclusion != 0)
+            {
+                _OcclusionStatistics.InterlockedAdd(4, 1, ignored);
+            }
+        }
+        _Selection[index] = selection;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void SelectVisibility(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    SelectVisibilityCommon(id, lane, false, false);
+}
+
+[numthreads(64, 1, 1)]
+void SelectVisibilityOcclusion(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    SelectVisibilityCommon(id, lane, true, false);
+}
+
+// The rule of culling split `split`: x minimum bound diameter, y LOD ratio per unit of LOD size, z mesh LOD metric,
+// w skip the split.
+float4 SplitRule(CullContext c, int split)
+{
+    // One return: an early return gives an uninitialized variable warning.
+    float4 rule;
+    if (c.splitRuleBase < 0)
+    {
+        rule = _SplitRules[split];
+    }
+    else
+    {
+        rule = _BatchSplitRules[(uint)(c.splitRuleBase + split)];
+    }
+    return rule;
+}
+
+// The slot values of one cull. A kernel with several output splits loads them once for all splits.
+struct CullInput
+{
+    float4 selection;
+    InstanceBounds item;
+    uint2 meshHistory;
+    PartTransform transform;
+};
+
+// Returns false for a slot that the selection rejects. Most slots are rejected, so the selection (16 bytes) comes
+// before the bounds (48 bytes), the transform and the mesh LOD history. index is the slot of the population.
+// c.boundsBase and c.selectionBase move it into renderer-wide buffers.
+bool LoadCullInput(CullContext c, uint index, uint dataPart, int meshLevels, float4 meshSelection,
+    bool meshFadeEnabled, out CullInput input)
+{
+    input = (CullInput)0;
+    if (c.selectionMode > 0)
+    {
+        input.selection = _Selection[c.selectionBase + index];
+        if (input.selection.x == 0) return false;
+        input.item = _Bounds[c.boundsBase + index];
+    }
+    else
+    {
+        input.item = _Bounds[c.boundsBase + index];
+        input.selection = SelectInstance(input.item, c);
+        if (input.selection.x == 0) return false;
+    }
+    if (meshLevels > 1 && meshSelection.w < 0) input.transform = LoadPartTransform(index, dataPart);
+    if (meshLevels > 1 && meshFadeEnabled) input.meshHistory = _MeshHistory[index];
+    return true;
+}
+
+// split is the visible list of a split shadow view, or -1 for a view with one list.
+bool CullSplitPart(CullContext c, CullInput input, uint index, uint part, int partLod, int partFlip, int meshLevel,
+    int meshLevels, float4 meshSelection, float3 meshCenter, float3 meshExtents, bool meshFadeEnabled,
+    bool materialViewFade, int split, out uint bucket, out uint packed)
+{
+    bucket = 0;
+    packed = 0;
+    // One exit: early returns gave an uninitialized return value warning.
+    bool visible = false;
+    [unroll] do
+    {
+        InstanceBounds item = input.item;
+        float4 selection = input.selection;
+        float4 splitRule = 0;
+        if (split >= 0)
+        {
+            splitRule = SplitRule(c, split);
+            if (splitRule.w > 0 || 2 * item.sphere.w < splitRule.x) break;
+            if (!InSplit(item.sphere, (int)_Splits[split].x, (int)_Splits[split].y)) break;
+        }
+        if (c.viewFade.y > 0 && !materialViewFade &&
+            item.state.w / max(c.quality.x, 0.000001) >=
+            saturate((c.viewFade.x - max(0, selection.y - item.sphere.w)) / c.viewFade.y)) break;
+        float ratio = selection.z;
+        int selected = SelectLevel(ratio, c);
+        if (selected == c.lodCount && c.animatedFade == 0) break;
+        int minimumLod = min((int)c.lod.w, c.lodCount - 1);
+        // In a split, the camera's LOD choice for the same coverage in pixels as the caster has in texels.
+        if (splitRule.y > 0)
+        {
+            minimumLod = max(minimumLod, min(SelectLevel(item.lod.w * splitRule.y, c), c.lodCount - 1));
+        }
+        float fade = 1;
+        int target = selected + 1;
+        float width = selected < c.lodCount ? FadeWidth(c, selected) : 0;
+        if (c.crossFade != 0 && width > 0)
+        {
+            float threshold = Threshold(c, selected);
+            fade = threshold <= 0 ? 1 :
+                saturate((ratio - threshold) * (threshold + width) / max(ratio * width, 0.000001));
+        }
+        if (c.animatedFade != 0)
+        {
+            Transition transition = UnpackTransition(_LodHistory[c.historyBase + index]);
+            selected = transition.from;
+            target = transition.to;
+            fade = TransitionFade(transition);
+        }
+        selected = max(selected, minimumLod);
+        target = max(target, minimumLod);
+        if (selected == target) fade = 1;
+        float signedFade = 1;
+        bool percentage = selected < c.percentageLods;
+        if (percentage)
+        {
+            if (partLod != selected) break;
+            float upper = Threshold(c, selected);
+            float lower = selected == 0 ? 1 : Threshold(c, selected - 1);
+            float start = 1 / max(lower, 0.000001);
+            float end = 1 / max(upper, 0.000001);
+            signedFade = saturate((1 / max(ratio, 0.000001) - start) / max(end - start, 0.000001));
+        }
+        else if (partLod == selected)
+        {
+            if (fade <= 0) break;
+            signedFade = fade;
+        }
+        else if (c.crossFade != 0 && partLod == target && fade < 1)
+        {
+            signedFade = -max(fade, 1.0 / 127);
+        }
+        else break;
+        if (meshLevels > 1)
+        {
+            int selectedMesh = SelectMeshLevelFrom(input.transform, meshLevels, meshSelection, meshCenter, meshExtents);
+            int splitMesh = splitRule.z > 0 ? SelectMeshLevelFrom(input.transform, meshLevels, meshSelection, meshCenter,
+                meshExtents, splitRule.z) : 0;
+            Transition transition = UnpackTransition(meshFadeEnabled ? input.meshHistory : uint2(0, 0));
+            // The camera's mesh transition applies while both of its levels are at least the split's level.
+            if (meshFadeEnabled && signedFade == 1 && !percentage && splitMesh <= min(transition.from, transition.to))
+            {
+                float meshFade = TransitionFade(transition);
+                if (meshLevel == transition.from && meshFade > 0) signedFade = meshFade;
+                else if (meshLevel == transition.to && meshFade < 1) signedFade = -max(meshFade, 1.0 / 127);
+                else break;
+            }
+            else if (max(selectedMesh, splitMesh) != meshLevel) break;
+        }
+        bool packedFade = percentage || signedFade < 1;
+        uint stride = max(2, c.bucketStride);
+        bucket = part * stride + ((uint)item.state.y ^ (uint)partFlip);
+        if (stride > 2 && packedFade) bucket += 2;
+        packed = index;
+        if ((c.crossFade != 0 || meshFadeEnabled) && (stride == 2 || packedFade))
+        {
+            int fadeByte = (int)floor(signedFade * 127 + 0.5);
+            fadeByte = signedFade < 0 ? min(-1, fadeByte) : max(1, fadeByte);
+            packed |= ((uint)fadeByte & 255) << 24;
+        }
+        visible = true;
+    }
+    while (false);
+    return visible;
+}
+
+// bucket is the bucket of the population. argumentBase moves it into renderer-wide view buffers.
+void AppendVisible(uint bucket, uint packed, uint argumentBase)
+{
+    uint argument = argumentBase + bucket;
+    uint offset;
+    _Arguments.InterlockedAdd(argument * 20 + 4, 1, offset);
+    uint2 region = BucketRegion(argument);
+    if (offset < region.y) _Visible.Store((region.x + offset) * 4, packed);
+}
+
+// The split argument of CullPart for output list `split`.
+int CullSplit(CullContext c, uint split)
+{
+    return c.outputSplits > 0 ? (int)split : -1;
+}
+
+uint OutputSplitCount(CullContext c)
+{
+    return (uint)max(1, c.outputSplits);
+}
+
+// Culls slot `index` of the current part. index is below the high water mark.
+void CullSlot(uint index)
+{
+    UpdateSlotMeshHistory(index);
+    CullContext c = GlobalContext();
+    CullInput input;
+    if (!LoadCullInput(c, index, _PartData, _MeshLevels, _MeshSelection, _MeshFade != 0, input)) return;
+    for (uint split = 0; split < OutputSplitCount(c); split++)
+    {
+        uint bucket, packed;
+        if (CullSplitPart(c, input, index, _Part, _PartLod, _PartFlip, _MeshLevel, _MeshLevels,
+            _MeshSelection, _MeshCenter.xyz, _MeshExtents.xyz, _MeshFade != 0,
+            _PartMaterialFade != 0, CullSplit(c, split), bucket, packed))
+            AppendVisible(bucket + split * _SplitBucketStride, packed, c.argumentBase);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void Cull(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < (uint)_Count) CullSlot(id.x);
+}
+
+[numthreads(64, 1, 1)]
+void CullParts(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+    uint part = id.y;
+    if (index >= (uint)_Count || part >= (uint)_PartCount) return;
+    CullContext c = GlobalContext();
+    PartCullData data = _PartParameters[part];
+    CullInput input;
+    if (!LoadCullInput(c, index, (uint)data.center.w, (int)data.header.w, data.selection, false, input)) return;
+    for (uint split = 0; split < OutputSplitCount(c); split++)
+    {
+        uint bucket, packed;
+        if (CullSplitPart(c, input, index, part, (int)data.header.x, (int)data.header.y, (int)data.header.z,
+            (int)data.header.w, data.selection, data.center.xyz, data.extents.xyz, false, false,
+            CullSplit(c, split), bucket, packed))
+            AppendVisible(bucket + split * _SplitBucketStride, packed, c.argumentBase);
+    }
+}
+
+groupshared uint _GroupCounts[4];
+groupshared uint _GroupBases[4];
+
+// splitBase is the first bucket of the split's visible list. Every lane must call this together.
+void AppendVisibleGroup(bool visible, uint part, uint bucket, uint packed, uint lane, uint splitBase)
+{
+    uint stride = max(2, _BucketStride);
+    if (lane < stride) _GroupCounts[lane] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint localBucket = visible ? bucket - part * stride : 0;
+    uint localOffset = 0;
+    if (visible) InterlockedAdd(_GroupCounts[localBucket], 1, localOffset);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint argumentBase = (uint)_ArgumentBase;
+    if (lane < stride)
+    {
+        uint baseOffset = 0;
+        uint count = _GroupCounts[lane];
+        if (count > 0)
+        {
+            _Arguments.InterlockedAdd((argumentBase + splitBase + part * stride + lane) * 20 + 4, count, baseOffset);
+        }
+        _GroupBases[lane] = baseOffset;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (visible)
+    {
+        uint2 region = BucketRegion(argumentBase + splitBase + bucket);
+        uint offset = _GroupBases[localBucket] + localOffset;
+        if (offset < region.y) _Visible.Store((region.x + offset) * 4, packed);
+    }
+}
+
+// Culls slot `index` of the current part. Every lane of the group must call this. valid is false past the high water
+// mark.
+void CullGroupedSlot(uint index, bool valid, uint lane)
+{
+    if (valid) UpdateSlotMeshHistory(index);
+    CullContext c = GlobalContext();
+    CullInput input = (CullInput)0;
+    bool selected = false;
+    if (valid)
+    {
+        selected = LoadCullInput(c, index, _PartData, _MeshLevels, _MeshSelection, _MeshFade != 0, input);
+    }
+    for (uint split = 0; split < OutputSplitCount(c); split++)
+    {
+        uint bucket = 0, packed = 0;
+        bool visible = false;
+        if (selected)
+        {
+            visible = CullSplitPart(c, input, index, _Part, _PartLod, _PartFlip, _MeshLevel, _MeshLevels,
+                _MeshSelection, _MeshCenter.xyz, _MeshExtents.xyz, _MeshFade != 0,
+                _PartMaterialFade != 0, CullSplit(c, split), bucket, packed);
+        }
+        AppendVisibleGroup(visible, (uint)_Part, bucket, packed, lane, split * _SplitBucketStride);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CullGrouped(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    CullGroupedSlot(id.x, id.x < (uint)_Count, lane);
+}
+
+[numthreads(64, 1, 1)]
+void CullPartsGrouped(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    CullContext c = GlobalContext();
+    uint part = id.y;
+    PartCullData data = (PartCullData)0;
+    CullInput input = (CullInput)0;
+    bool selected = false;
+    if (id.x < (uint)_Count && part < (uint)_PartCount)
+    {
+        data = _PartParameters[part];
+        selected = LoadCullInput(c, id.x, (uint)data.center.w, (int)data.header.w, data.selection, false, input);
+    }
+    for (uint split = 0; split < OutputSplitCount(c); split++)
+    {
+        uint bucket = 0, packed = 0;
+        bool visible = false;
+        if (selected)
+        {
+            visible = CullSplitPart(c, input, id.x, part, (int)data.header.x, (int)data.header.y,
+                (int)data.header.z, (int)data.header.w, data.selection, data.center.xyz, data.extents.xyz, false, false,
+                CullSplit(c, split), bucket, packed);
+        }
+        AppendVisibleGroup(visible, part, bucket, packed, lane, split * _SplitBucketStride);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void ApplyOcclusion(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_Count || _Selection[id.x].x == 0) return;
+    if (IsOccluded(_Bounds[id.x].sphere)) _Selection[id.x] = 0;
+}
+
+int _ClearCount;
+
+// Records the raw count + 1 of each bucket as demand, then clamps the draw count to the bucket list size. Runs after
+// the culls of one view and population.
+[numthreads(64, 1, 1)]
+void ClampVisible(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_BucketCount) return;
+    uint count = _Arguments.Load(id.x * 20 + 4);
+    uint stride = (uint)max(1, _SplitBucketStride);
+    uint demand = min(id.x / stride, DEMAND_SPLITS - 1) * stride + id.x % stride;
+    InterlockedMax(_BucketDemand[(uint)_BucketDemandBase + demand], count + 1);
+    _Arguments.Store(id.x * 20 + 4, min(count, BucketRegion(id.x).y));
+}
+
+// Clears a LOD transition history on the GPU, so a history cut does not upload a population-sized buffer.
+[numthreads(64, 1, 1)]
+void ClearHistory(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < (uint)_ClearCount) _LodHistory[id.x] = uint2(0, 0);
+}
+
+// Renderer-wide passes. One dispatch of each pass culls all populations of a renderer that keep their bounds in the
+// renderer's bounds arena. The arena holds the slots of each population from its first arena slot. Selection and LOD
+// histories use the same slot layout, and the arguments and lists of a view hold the buckets of each population from
+// its first argument.
+struct BatchPopulation
+{
+    float4 lod;
+    float4 quality;
+    float4 viewFade;
+    float4 thresholds0;
+    float4 thresholds1;
+    float4 fadeWidths0;
+    float4 fadeWidths1;
+    // x: first arena slot, y: high-water mark, z: first argument, w: flags (1 cross fade, 2 animated cross fade).
+    uint4 layout;
+    // x: LOD count, y: percentage LODs, z: buckets per part, w: buckets per split.
+    uint4 levels;
+    // x: output splits, y: culling splits of the population, z: first split rule.
+    uint4 splits;
+};
+StructuredBuffer<BatchPopulation> _BatchPopulations;
+// Select and LOD groups: x population, y first slot. Cull groups: x population, y part, z first slot, w part LOD in
+// bits 0-15 and the part winding flip in bit 16.
+StructuredBuffer<uint2> _BatchSelectGroups;
+StructuredBuffer<uint4> _BatchCullGroups;
+int _BatchGroupCount;
+// One entry for each population of the view: x first bucket of the pass, y first argument, z first demand entry,
+// w buckets per split. The entries are sorted by x.
+StructuredBuffer<uint4> _BatchSegments;
+int _BatchSegmentCount;
+int _ClearBase;
+
+CullContext BatchContext(BatchPopulation population)
+{
+    CullContext c;
+    c.lod = population.lod;
+    c.quality = population.quality;
+    c.viewFade = population.viewFade;
+    c.thresholds0 = population.thresholds0;
+    c.thresholds1 = population.thresholds1;
+    c.fadeWidths0 = population.fadeWidths0;
+    c.fadeWidths1 = population.fadeWidths1;
+    c.lodCount = (int)population.levels.x;
+    c.crossFade = (int)(population.layout.w & 1);
+    c.percentageLods = (int)population.levels.y;
+    c.animatedFade = (int)((population.layout.w >> 1) & 1);
+    c.bucketStride = (int)population.levels.z;
+    c.splitBucketStride = (int)population.levels.w;
+    c.outputSplits = (int)population.splits.x;
+    c.splitCount = (int)population.splits.y;
+    c.selectionMode = 1;
+    c.splitRuleBase = (int)population.splits.z;
+    c.boundsBase = population.layout.x;
+    c.selectionBase = population.layout.x;
+    c.historyBase = population.layout.x;
+    c.argumentBase = population.layout.z;
+    return c;
+}
+
+// Large group counts use a second dispatch dimension.
+uint BatchGroup(uint3 group)
+{
+    return group.y * 65535 + group.x;
+}
+
+// The segment that holds bucket `bucket` of a reset or clamp pass.
+uint4 BatchSegment(uint bucket)
+{
+    uint first = 0;
+    uint last = (uint)_BatchSegmentCount - 1;
+    while (first < last)
+    {
+        uint middle = (first + last + 1) >> 1;
+        if (_BatchSegments[middle].x <= bucket) first = middle;
+        else last = middle - 1;
+    }
+    return _BatchSegments[first];
+}
+
+// Clears the draw counts of all buckets that the view culls.
+[numthreads(64, 1, 1)]
+void BatchReset(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_BucketCount) return;
+    uint4 segment = BatchSegment(id.x);
+    _Arguments.Store((segment.y + id.x - segment.x) * 20 + 4, 0);
+}
+
+[numthreads(64, 1, 1)]
+void BatchSelect(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint groupIndex = BatchGroup(group);
+    if (groupIndex >= (uint)_BatchGroupCount) return;
+    uint2 entry = _BatchSelectGroups[groupIndex];
+    BatchPopulation population = _BatchPopulations[entry.x];
+    uint slot = entry.y + lane;
+    if (slot >= population.layout.y) return;
+    CullContext c = BatchContext(population);
+    _Selection[c.selectionBase + slot] = SelectInstance(_Bounds[c.boundsBase + slot], c);
+}
+
+// Uses the select groups. Populations without animated cross fade have no history.
+[numthreads(64, 1, 1)]
+void BatchUpdateLod(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint groupIndex = BatchGroup(group);
+    if (groupIndex >= (uint)_BatchGroupCount) return;
+    uint2 entry = _BatchSelectGroups[groupIndex];
+    BatchPopulation population = _BatchPopulations[entry.x];
+    uint slot = entry.y + lane;
+    if (slot >= population.layout.y || (population.layout.w & 2) == 0) return;
+    UpdateSlotLod(slot, BatchContext(population));
+}
+
+// One thread for each slot and part, like CullParts.
+[numthreads(64, 1, 1)]
+void BatchCull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint groupIndex = BatchGroup(group);
+    if (groupIndex >= (uint)_BatchGroupCount) return;
+    uint4 entry = _BatchCullGroups[groupIndex];
+    BatchPopulation population = _BatchPopulations[entry.x];
+    uint slot = entry.z + lane;
+    if (slot >= population.layout.y) return;
+    CullContext c = BatchContext(population);
+    int partLod = (int)(entry.w & 0xFFFF);
+    int partFlip = (int)(entry.w >> 16);
+    CullInput input;
+    if (!LoadCullInput(c, slot, 0, 1, 0, false, input)) return;
+    for (uint split = 0; split < OutputSplitCount(c); split++)
+    {
+        uint bucket, packed;
+        if (CullSplitPart(c, input, slot, entry.y, partLod, partFlip, 0, 1, 0, 0, 0, false, false,
+            CullSplit(c, split), bucket, packed))
+            AppendVisible(bucket + split * (uint)c.splitBucketStride, packed, c.argumentBase);
+    }
+}
+
+// ClampVisible for all populations of the view.
+[numthreads(64, 1, 1)]
+void BatchClamp(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_BucketCount) return;
+    uint4 segment = BatchSegment(id.x);
+    uint local = id.x - segment.x;
+    uint argument = segment.y + local;
+    uint count = _Arguments.Load(argument * 20 + 4);
+    uint stride = max(1, segment.w);
+    uint demand = min(local / stride, DEMAND_SPLITS - 1) * stride + local % stride;
+    InterlockedMax(_BucketDemand[segment.z + demand], count + 1);
+    _Arguments.Store(argument * 20 + 4, min(count, BucketRegion(argument).y));
+}
+
+// Clears the LOD history range of one population.
+[numthreads(64, 1, 1)]
+void BatchClearHistory(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < (uint)_ClearCount) _LodHistory[(uint)_ClearBase + id.x] = uint2(0, 0);
+}
+
+// Sets the dispatch arguments of _ClearCount cluster lists to no groups.
+[numthreads(64, 1, 1)]
+void ResetClusterArguments(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < (uint)_ClearCount) _ClusterArguments.Store3(id.x * 12, uint3(0, 1, 1));
+}
+
+[numthreads(64, 1, 1)]
+void SelectVisibilityList(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    SelectVisibilityCommon(id, lane, false, true);
+}
+
+[numthreads(64, 1, 1)]
+void SelectVisibilityOcclusionList(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    SelectVisibilityCommon(id, lane, true, true);
+}
+
+// The slot of lane `lane` in listed cluster `group`. False past the high water mark.
+bool ListedSlot(uint group, uint lane, out uint index)
+{
+    uint position = _ClusterList[(uint)_ClusterListBase + group] * 64 + lane;
+    bool valid = position < (uint)_Count;
+    index = valid && _UseSpatialOrder != 0 ? _SpatialOrder[position] : position;
+    return valid;
+}
+
+[numthreads(64, 1, 1)]
+void CullList(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint index;
+    if (ListedSlot(group.x, lane, index)) CullSlot(index);
+}
+
+[numthreads(64, 1, 1)]
+void CullGroupedList(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint index;
+    bool valid = ListedSlot(group.x, lane, index);
+    CullGroupedSlot(index, valid, lane);
+}

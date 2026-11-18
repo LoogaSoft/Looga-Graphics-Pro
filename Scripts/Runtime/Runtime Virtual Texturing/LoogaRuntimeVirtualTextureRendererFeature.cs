@@ -191,7 +191,8 @@ namespace LoogaSoft.Rendering.VirtualTexturing
         private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode) => RequestRefresh();
         private void OnSceneUnloaded(UnityEngine.SceneManagement.Scene scene) => RequestRefresh();
 #if UNITY_EDITOR
-        private void OnHierarchyChanged() => RequestRefresh();
+        // The next capture finds the writers again and updates the cache only where writers appeared or disappeared.
+        private void OnHierarchyChanged() => _pass?.InvalidateDiscovery();
 #endif
 
         private void OnTerrainHeightChanged(UnityEngine.Terrain terrain, RectInt region, bool synchronized)

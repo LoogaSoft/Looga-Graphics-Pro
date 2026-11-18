@@ -16,20 +16,8 @@ namespace LoogaSoft.Lighting.Editor
             MaterialProperty normalScale = FindProperty("_BumpScale", properties);
             MaterialProperty smoothness = FindProperty("_Smoothness", properties);
 
-            // NEW SSSS Properties
-            MaterialProperty useSSSS = FindProperty("_UseSSSS", properties);
-            MaterialProperty ssssColor = FindProperty("_SubsurfaceColor", properties);
-            MaterialProperty ssssAmbientScatterStrength =  FindProperty("_AmbientScatterStrength", properties);
-            MaterialProperty ssssWidth = FindProperty("_ScatterWidth", properties);
-            MaterialProperty thicknessMap = FindProperty("_ThicknessMap", properties);
-            MaterialProperty transmissionStrength = FindProperty("_TransmissionStrength", properties);
-            MaterialProperty transmissionShadowSoftness = FindProperty("_TransmissionShadowSoftness", properties);
-
-            MaterialProperty windInfluence = FindProperty("_WindInfluence", properties);
             MaterialProperty windTint = FindProperty("_WindTint", properties);
             MaterialProperty windTintStrength = FindProperty("_WindTintStrength", properties);
-
-            MaterialProperty interactionBend = FindProperty("_InteractionBend", properties);
 
             MaterialProperty globalScale = FindProperty("_GlobalGridScale", properties);
             MaterialProperty globalHue = FindProperty("_GlobalHueVar", properties);
@@ -61,25 +49,17 @@ namespace LoogaSoft.Lighting.Editor
 
             DrawLightingModelInputsSection(materialEditor, properties, "LoogaGrass_LightingModelInputs");
 
-            Section("Subsurface Scattering", "LoogaGrass_SubsurfaceScattering", true, () =>
-            {
-                materialEditor.ShaderProperty(useSSSS, "Enable Subsurface Scattering");
-                materialEditor.ShaderProperty(ssssColor, "Subsurface Color");
-                materialEditor.ShaderProperty(ssssAmbientScatterStrength, "Ambient Scatter Strength");
-                materialEditor.ShaderProperty(ssssWidth, "Scatter Width");
-            });
+            DrawBacklightingSection(materialEditor, properties, "LoogaGrass_Backlighting", thinLeaf: true);
 
-            DrawBacklightingSection(materialEditor, properties, "LoogaGrass_Backlighting");
-
-            Section("Procedural Wind & Bending", "LoogaGrass_ProceduralWind", true, () =>
+            DrawVegetationWindSection(materialEditor, properties, "LoogaGrass_ProceduralWind", () =>
             {
-                materialEditor.ShaderProperty(windInfluence, "Wind Sway Influence");
-                materialEditor.ShaderProperty(interactionBend, "Trample Bend Strength");
                 EditorGUILayout.Space(4);
                 GUILayout.Label("Wind Gust Tinting", EditorStyles.boldLabel);
                 materialEditor.ShaderProperty(windTint, "Gust Tint Color");
                 materialEditor.ShaderProperty(windTintStrength, "Gust Tint Strength");
             });
+
+            DrawCoveringSection(materialEditor, properties, "LoogaGrass_Covering");
 
             Section("Global Color Variation", "LoogaGrass_GlobalVar", true, () =>
             {

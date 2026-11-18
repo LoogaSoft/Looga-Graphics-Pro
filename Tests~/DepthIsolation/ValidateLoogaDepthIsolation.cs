@@ -1,7 +1,6 @@
 var renderer=UnityEditor.AssetDatabase.LoadAssetAtPath<UnityEngine.Rendering.Universal.UniversalRendererData>("Assets/Settings/URP_Renderer_Renderer.asset");
-var adapter=renderer.rendererFeatures.FirstOrDefault(f=>f.GetType().Name=="KuberaWaterDepthCompatibilityFeature");
 var lighting=renderer.rendererFeatures.OfType<LoogaSoft.Lighting.LoogaLightingFeature>().First();
-bool adapterEnabled=adapter!=null&&adapter.isActive,sss=lighting.enableSubsurfaceScattering;
+bool sss=lighting.enableSubsurfaceScattering;
 var probe=UnityEngine.ScriptableObject.CreateInstance<LoogaDepthIsolationProbe>();
 var gtao=UnityEngine.ScriptableObject.CreateInstance<LoogaSoft.Lighting.LoogaGtaoRendererFeature>();
 var shadows=UnityEngine.ScriptableObject.CreateInstance<LoogaSoft.Shadows.LoogaShadowRendererFeature>();
@@ -17,7 +16,7 @@ var cameraData=go.AddComponent<UnityEngine.Rendering.Universal.UniversalAddition
 var previous=UnityEngine.RenderTexture.active;
 var reports=new System.Collections.Generic.List<string>();
 try {
- adapter?.SetActive(false);lighting.enableSubsurfaceScattering=true;
+ lighting.enableSubsurfaceScattering=true;
  renderer.rendererFeatures.Add(gtao);renderer.rendererFeatures.Add(shadows);renderer.rendererFeatures.Add(probe);
  System.Action<string,bool,bool> run=(label,ao,shadow)=>{
   gtao.SetActive(ao);shadows.SetActive(shadow);renderer.SetDirty();
@@ -28,15 +27,15 @@ try {
   if(mismatches!=0||scenePixels==0)throw new System.Exception(label+": "+mismatches+" depth mismatches; "+scenePixels+" geometry pixels");
   reports.Add("PASS "+label+": all 163840 pixels match URP scene depth ("+scenePixels+" geometry pixels)");
  };
- run("Lighting and scattering, adapter disabled",false,false);
- run("Lighting/scattering + GTAO, adapter disabled",true,false);
- run("Lighting/scattering + GTAO + shadows, adapter disabled",true,true);
+ run("Lighting and scattering",false,false);
+ run("Lighting/scattering + GTAO",true,false);
+ run("Lighting/scattering + GTAO + shadows",true,true);
  System.IO.File.WriteAllLines("Temp/LoogaDepthValidation/results.txt",reports);
  return reports;
 }
 finally {
  renderer.rendererFeatures.Remove(probe);renderer.rendererFeatures.Remove(gtao);renderer.rendererFeatures.Remove(shadows);
- adapter?.SetActive(adapterEnabled);lighting.enableSubsurfaceScattering=sss;renderer.SetDirty();
+ lighting.enableSubsurfaceScattering=sss;renderer.SetDirty();
  UnityEngine.RenderTexture.active=previous;camera.targetTexture=null;
  UnityEngine.Object.DestroyImmediate(go);UnityEngine.Object.DestroyImmediate(cpu);
  UnityEngine.Object.DestroyImmediate(probe);UnityEngine.Object.DestroyImmediate(gtao);UnityEngine.Object.DestroyImmediate(shadows);

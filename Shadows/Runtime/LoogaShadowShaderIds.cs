@@ -41,11 +41,13 @@ namespace LoogaSoft.Shadows
         public static readonly int BiasData = Shader.PropertyToID("_LoogaShadowBiasData");
         public static readonly int DistanceData = Shader.PropertyToID("_LoogaShadowDistanceData");
         public static readonly int DenoiseDirection = Shader.PropertyToID("_LoogaDenoiseDirection");
-        public static readonly int ResolveTargetSize = Shader.PropertyToID("_LoogaResolveTargetSize");
         public static readonly int BlueNoiseTexture = Shader.PropertyToID("_LoogaBlueNoiseTexture");
         public static readonly int BlueNoiseAvailable = Shader.PropertyToID("_LoogaBlueNoiseAvailable");
         public static readonly int NormalsSource = Shader.PropertyToID("_LoogaNormalsSource");
         public static readonly int NormalsOctEncoded = Shader.PropertyToID("_LoogaNormalsOctEncoded");
+        public static readonly int PageMarks = Shader.PropertyToID("_LoogaPageMarks");
+        public static readonly int PageOrigins = Shader.PropertyToID("_LoogaPageOrigins");
+        public static readonly int PageCheckMode = Shader.PropertyToID("_LoogaPageCheckMode");
         public static readonly int UrpMainLightWorldToShadow = Shader.PropertyToID("_MainLightWorldToShadow");
         public static readonly int UrpCascadeShadowSplitSpheres0 = Shader.PropertyToID("_CascadeShadowSplitSpheres0");
         public static readonly int UrpCascadeShadowSplitSpheres1 = Shader.PropertyToID("_CascadeShadowSplitSpheres1");

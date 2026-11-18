@@ -4,6 +4,9 @@ namespace LoogaSoft.Shadows
 {
     internal readonly struct LoogaShadowResolvedSettings
     {
+        // Depth box size relative to the shadow distance, with a small margin for the blocker search.
+        private const float ReceiverDepthRangeScale = 2.1f;
+
         public readonly LoogaShadowQuality Quality;
         public readonly bool RenderSceneView;
         public readonly float NearClipmapRadius;
@@ -33,7 +36,10 @@ namespace LoogaSoft.Shadows
             RenderSceneView = settings.RenderSceneView;
             NearClipmapRadius = settings.NearClipmapRadius;
             ShadowDistance = settings.ShadowDistance;
-            DepthRange = settings.DepthRange;
+            // Every receiver inside the shadow distance lies within one shadow distance of the camera along the
+            // light. A level whose depth box is centred on the camera and twice as deep therefore holds all of
+            // them, whatever the view direction and sun elevation. A smaller box drops receivers out of a level.
+            DepthRange = Mathf.Max(settings.DepthRange, settings.ShadowDistance * ReceiverDepthRangeScale);
             SourceAngularDiameter = settings.SourceAngularDiameter;
             Softness = settings.Softness;
             MaximumPenumbra = settings.MaximumPenumbra;
@@ -53,7 +59,7 @@ namespace LoogaSoft.Shadows
             };
 
             // The finest level is never cached, and each cached level needs up to two extra culling splits.
-            CachedLevels = Mathf.Clamp(settings.CachedLevels, 0, Mathf.Min(2, ClipmapCount - 1));
+            CachedLevels = Mathf.Clamp(settings.CachedLevels, 0, ClipmapCount);
 
             if (shadowLight != null && shadowLight.OverrideSourceAngularDiameter)
                 SourceAngularDiameter = shadowLight.SourceAngularDiameter;

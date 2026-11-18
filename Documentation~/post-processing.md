@@ -10,6 +10,20 @@
 
 The override inspector shows a warning when no renderer of the active URP asset has the feature, and when Unity Bloom or Unity Tonemapping is also active. Disable the Unity effects to prevent a double application.
 
+## Scene view anti-aliasing
+
+URP renders the Scene view without anti-aliasing. In the editor, the Looga Post Processing feature applies per-user anti-aliasing settings to Scene view cameras. Game cameras and player builds do not change.
+
+To change the settings, open the **Scene Camera** menu (camera icon in the Scene view toolbar). The settings are in the **Rendering (Looga)** section. EditorPrefs keep the values for the current user. All Scene views use the same values.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| Anti-aliasing | SMAA | Off, FXAA or SMAA. SMAA keeps more detail. FXAA is softer. The Scene view keeps no camera history, so TAA is not available. |
+| Quality | High | SMAA quality: Low, Medium or High. |
+| MSAA (Experimental) | Off | 2x, 4x or 8x multisampling. Only Forward and Forward+ renderers support MSAA. The menu disables the setting for Deferred and Deferred+ renderers. |
+
+SMAA and FXAA run in URP post-processing, so Post Processing must be on in the Scene view effects menu. The feature must be on the default renderer of the active URP asset, because Scene view cameras always use that renderer. The menu shows a note when one of these conditions is not met.
+
 ## Bloom
 
 Set **Intensity** above 0 to enable bloom. Bloom runs before URP post-processing, while the camera color is still linear HDR.
@@ -17,7 +31,7 @@ Set **Intensity** above 0 to enable bloom. Bloom runs before URP post-processing
 | Parameter | Default | Description |
 | --- | --- | --- |
 | Intensity | 0 | Part of the light that the lens scatters into the bloom. |
-| Threshold | 0 | Brightness where the bloom starts, measured after pre-exposure. 0 lets all light bloom, as in a physical lens. |
+| Threshold | 1 | Brightness where the bloom starts, measured after pre-exposure. 1 blooms only light brighter than white, such as the sun, emissives and bright highlights. 0 lets all light bloom, as in a physical lens, which softens the whole image. |
 | Knee | 0.5 | Width of the soft transition below the threshold, as a part of the threshold. 0 gives a hard cut. |
 | Tint | White | Color multiplier for the bloom. |
 | Mode | Pyramid | Pyramid, or FFT Convolution. See the modes below. |
@@ -66,11 +80,29 @@ The default kernel is the glare point spread function of Spencer et al., "Physic
 
 ## Tonemapping
 
-Check the **Mode** override and select AgX, Khronos PBR Neutral, Sigmoid, or Reinhard Extended. **None** leaves the image unchanged. Override Mode to None in a higher-priority volume to suppress tonemapping from lower-priority volumes. Disable the component with its header checkbox to remove its contribution from blending.
+Check the **Mode** override and select Filmic, AgX, Khronos PBR Neutral, Sigmoid, or Reinhard Extended. **None** leaves the image unchanged. Override Mode to None in a higher-priority volume to suppress tonemapping from lower-priority volumes. Disable the component with its header checkbox to remove its contribution from blending.
 
 Tonemapping runs after URP post-processing. Set the Unity Tonemapping Mode to None when you use Looga tonemapping.
 
-Defaults are pre-exposure and post-exposure 0 stops, black point 0, white point 1, contrast 1, and saturation 1. Sigmoid Contrast is 1.5 and Reinhard White Point is 1.5. These values have no effect while Mode is None. Pre-exposure also applies to the bloom threshold.
+All curves map 18% gray to 18%, so switching curves keeps the exposure.
+
+- **Filmic** is the filmic curve that Unreal Engine uses by default, with its default settings, in ACEScg primaries. It has firm blacks and a gentle highlight roll-off. Start with it for an Unreal-like look.
+- **AgX** keeps hue and desaturates toward white in very bright light, over about 16 stops. Its **Look** is Punchy by default, as Blender's Punchy look, which adds contrast and saturation. Base is the reference curve, which is soft and can look washed out in scenes with little dynamic range.
+- **Khronos PBR Neutral** keeps base colors close to their authored values and compresses only the brightest part.
+- **Sigmoid** and **Reinhard Extended** are simple curves with one control each.
+
+Defaults are pre-exposure and post-exposure 0 stops, black point 0, white point 1, contrast 1, and saturation 1. AgX Look is Punchy, Sigmoid Contrast is 1.5 and Reinhard White Point is 4, about 4.5 stops above middle gray. These values have no effect while Mode is None. Pre-exposure also applies to the bloom threshold.
+
+## Local exposure
+
+Local exposure compresses the contrast between bright and dark regions before the tonemap curve and keeps local detail, so a sunlit exterior and a dim interior can both keep their detail in one frame. It follows Unreal Engine's local exposure. It compresses around the frame's own average brightness (its geometric mean luminance), measured every frame, so bright regions darken and dark regions brighten while the frame keeps its overall brightness. The exposure itself never changes and nothing adapts over time. It needs a tonemap curve and stays off while Highlights, Shadows and Detail are 0, which are the defaults.
+
+- **Highlights** darkens areas brighter than the frame's average toward it. 0 is off and 1 brings them all the way to the average. 0.3 to 0.5 looks natural; higher values flatten the image.
+- **Shadows** brightens areas darker than the average toward it, on the same scale.
+- **Detail** adds contrast to fine texture and edges within each area. 1 doubles the local detail.
+- **Smoothness** sets how broadly Highlights and Shadows work (default 0.6). High values adjust whole regions together, hide edge artifacts, and leave small bright areas such as a window as they are. Low values adjust each object on its own.
+
+A compute pass builds a bilateral grid of log luminance: one cell per 32 × 32 pixels with 32 luminance bins across 24 stops. It blurs the grid and averages it into the frame's mean log luminance, and the tonemapper reads each pixel's local luminance from the grid at the pixel's own luminance, so the result follows edges. The pass costs about 0.09 ms at 1080p on an RTX 5080. Because the pivot follows each frame, strong settings can shift brightness slightly when the view turns from a bright to a dark area. It needs compute shaders and does not run with MSAA.
 
 ## Upgrade from Looga Tonemapper
 
@@ -81,4 +113,4 @@ Select **Tools > LoogaSoft > Migrate Tonemapper To Post Processing**. The comman
 - It replaces each Looga Tonemapper override in the volume profiles under Assets with a Looga Post Processing override. Values and override checkboxes stay the same.
 - It adds the Looga Post Processing feature to each Universal Renderer that has the Looga Lighting feature.
 
-Review and save the changed assets. Existing curve IDs stay the same: None -1, AgX 0, Khronos PBR Neutral 1, Sigmoid 2, Reinhard Extended 3. Profiles that are not migrated keep their data, but their tonemapping has no effect until you migrate them.
+Review and save the changed assets. Existing curve IDs stay the same: None -1, AgX 0, Khronos PBR Neutral 1, Sigmoid 2, Reinhard Extended 3. Filmic is 4. Profiles that are not migrated keep their data, but their tonemapping has no effect until you migrate them.

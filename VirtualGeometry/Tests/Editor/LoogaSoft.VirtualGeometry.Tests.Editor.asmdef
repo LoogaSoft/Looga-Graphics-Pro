@@ -1,0 +1,16 @@
+{
+  "name": "LoogaSoft.VirtualGeometry.Tests.Editor",
+  "references": [
+    "LoogaSoft.VirtualGeometry.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ],
+  "autoReferenced": false
+}

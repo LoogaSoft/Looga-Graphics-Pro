@@ -1,0 +1,460 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Rendering.Universal;
+
+namespace LoogaSoft.Shadows
+{
+    /// <summary>
+    /// Experimental coverage check of the virtual shadow page marking. A resolve tap that reads an unmarked page
+    /// returns a wrong value on purpose, so an image that does not change proves that the marks cover every tap.
+    /// </summary>
+    public enum LoogaShadowPageCheck
+    {
+        Off = 0,
+        UnmarkedLit = 1,
+        UnmarkedShadowed = 2,
+
+        /// <summary>
+        /// Control of the check itself: unmarked taps return shadowed, with the minimum marks (no sample reach) in
+        /// place of the resolve marks. Pixels must change.
+        /// </summary>
+        MinimumMarksShadowed = 3,
+
+        /// <summary>
+        /// Resolves the frame from the clipmaps, then through the shadow pages (PagedResolve), and counts the pixels
+        /// that differ.
+        /// </summary>
+        PagesVersusClipmaps = 4
+    }
+
+    /// <summary>
+    /// Experimental: the virtual shadow pages that one camera frame marked. Pages are 128 x 128 texels on a fixed
+    /// light-space grid of each clipmap level. The statistics arrive one or more frames after the frame.
+    /// </summary>
+    public sealed class LoogaShadowPageStatistics
+    {
+        public const int PageTexels = 128;
+        public const int TableSize = 32;
+        public const int LevelCount = 4;
+
+        internal const int LevelWords = TableSize;
+        internal const int MinimumMarksOffset = LevelCount * LevelWords;
+        internal const int MarkWords = 2 * MinimumMarksOffset;
+        // After the marks: changed pixels, pixels changed by more than 1/255, largest visibility change and largest
+        // penumbra change (float bits) of the coverage check.
+        internal const int CheckOffset = MarkWords;
+        internal const int BufferWords = CheckOffset + 4;
+
+        /// <summary>Name of the camera that marked the pages.</summary>
+        public string CameraName { get; internal set; }
+
+        /// <summary>Time.frameCount of the marked frame.</summary>
+        public int Frame { get; internal set; }
+
+        /// <summary>The clipmap levels of the frame.</summary>
+        public int ClipmapCount { get; internal set; }
+
+        /// <summary>Pages that the resolve can read, per level: the reach of every sample and level handoff.</summary>
+        public int[] MarkedPages { get; } = new int[LevelCount];
+
+        /// <summary>Pages under the receivers of each level without the sample reach: the smallest possible set.</summary>
+        public int[] MinimumPages { get; } = new int[LevelCount];
+
+        /// <summary>Pages that touch the level window (up to 17 x 17 for a 2,048 texel level).</summary>
+        public int[] WindowPages { get; } = new int[LevelCount];
+
+        /// <summary>Global page coordinates of the first page of each level window.</summary>
+        public Vector2Int[] WindowFirstPage { get; } = new Vector2Int[LevelCount];
+
+        /// <summary>Global page coordinates of the last page of each level window.</summary>
+        public Vector2Int[] WindowLastPage { get; } = new Vector2Int[LevelCount];
+
+        /// <summary>The coverage check of the frame. Off: the check values below are 0.</summary>
+        public LoogaShadowPageCheck Check { get; internal set; }
+
+        /// <summary>Screen pixels whose shadow changed with the coverage check. 0 when the marks cover every tap.</summary>
+        public int ChangedPixels { get; internal set; }
+
+        /// <summary>Screen pixels whose shadow visibility changed by more than 1/255 with the coverage check.</summary>
+        public int VisiblyChangedPixels { get; internal set; }
+
+        /// <summary>The largest change of shadow visibility (0 to 1) with the coverage check.</summary>
+        public float MaximumVisibilityChange { get; internal set; }
+
+        /// <summary>The largest change of the filter penumbra (world units) with the coverage check.</summary>
+        public float MaximumPenumbraChange { get; internal set; }
+
+        internal uint[] Marks { get; } = new uint[BufferWords];
+
+        public int TotalMarkedPages => Sum(MarkedPages);
+        public int TotalMinimumPages => Sum(MinimumPages);
+
+        /// <summary>True when the frame marked the page at global page coordinates on the level.</summary>
+        public bool IsMarked(int level, Vector2Int globalPage, bool minimum = false)
+        {
+            if (level < 0 || level >= ClipmapCount)
+                return false;
+
+            int word = (minimum ? MinimumMarksOffset : 0) + level * LevelWords + (globalPage.y & (TableSize - 1));
+            return (Marks[word] & (1u << (globalPage.x & (TableSize - 1)))) != 0u;
+        }
+
+        private static int Sum(int[] values)
+        {
+            int sum = 0;
+            foreach (int value in values)
+                sum += value;
+
+            return sum;
+        }
+    }
+
+    /// <summary>
+    /// Marks the virtual shadow pages that the screen-space resolve of each camera reads (virtual shadow pages,
+    /// phase 1a), and reads the marks back asynchronously for statistics. Rendering does not change, except for the
+    /// optional coverage check of the resolve.
+    /// </summary>
+    internal sealed class LoogaShadowPageMarking : IDisposable
+    {
+        private const int MarkGroupSize = 8;
+        private const int ClearGroupSize = 64;
+        private const string PassName = "Looga Shadows Mark Pages";
+
+        // Texels around each tap: bilinear footprint and the 3 x 3 texel tent of the resolve.
+        private const float TapMarginTexels = 2f;
+
+        // The resolve's sample reach as a part of the level radius (LoogaFindAverageBlockerDistance).
+        private const float BlockerSearchRadiusScale = 0.45f;
+
+        private static readonly int DepthTextureId = Shader.PropertyToID("_LoogaPageMarkDepth");
+        private static readonly int MarksOutputId = Shader.PropertyToID("_LoogaPageMarksOutput");
+        private static readonly int InverseViewProjectionId = Shader.PropertyToID("_LoogaPageMarkInverseViewProjection");
+        private static readonly int ScreenId = Shader.PropertyToID("_LoogaPageMarkScreen");
+        private static readonly int ReachId = Shader.PropertyToID("_LoogaPageMarkReach");
+        private static readonly int PageOriginsId = Shader.PropertyToID("_LoogaPageOrigins");
+        private static readonly int CheckReferenceId = Shader.PropertyToID("_LoogaPageCheckReference");
+        private static readonly int CheckResultId = Shader.PropertyToID("_LoogaPageCheckResult");
+
+        /// <summary>The marking state of one camera. The resolve reads its buffer and finishes its frame.</summary>
+        internal sealed class CameraState
+        {
+            public GraphicsBuffer Buffer;
+            public Action<AsyncGPUReadbackRequest> OnReadback;
+            public bool ReadbackPending;
+            public bool RequestsReadback;
+            public LoogaShadowPageCheck PendingCheck;
+            public string CameraName;
+            public int PendingFrame;
+            public int PendingClipmapCount;
+            public int PendingTileResolution;
+            public readonly Vector4[] PendingOrigins = new Vector4[LoogaShadowPageStatistics.LevelCount];
+            public LoogaShadowPageStatistics Statistics;
+        }
+
+        private sealed class PassData
+        {
+            public ComputeShader Shader;
+            public int ClearKernel;
+            public int MarkKernel;
+            public TextureHandle Depth;
+            public GraphicsBuffer Buffer;
+            public Matrix4x4 InverseViewProjection;
+            public Vector4 Screen;
+            public Matrix4x4[] WorldToShadow;
+            public Vector4[] ClipmapRadii;
+            public readonly Vector4[] Reach = new Vector4[LoogaShadowPageStatistics.LevelCount];
+            public Vector4[] PageOrigins;
+            public Vector4 AtlasSize;
+            public Vector4 SoftShadowData;
+            public int ClipmapCount;
+        }
+
+        private readonly Dictionary<Camera, CameraState> _states = new();
+        private readonly List<Camera> _destroyedCameras = new();
+        private readonly ProfilingSampler _profilingSampler = new(PassName);
+        private ComputeShader _shader;
+        private int _clearKernel;
+        private int _markKernel;
+        private int _compareKernel;
+
+        /// <summary>The statistics of the last readback of any camera.</summary>
+        public LoogaShadowPageStatistics LastStatistics { get; private set; }
+
+        public bool IsSupported =>
+            _shader != null &&
+            SystemInfo.supportsComputeShaders &&
+            SystemInfo.supportsAsyncGPUReadback;
+
+        public void SetShader(ComputeShader shader)
+        {
+            if (_shader == shader)
+                return;
+
+            _shader = shader;
+            if (_shader == null)
+                return;
+
+            _clearKernel = _shader.FindKernel("LoogaClearPageMarks");
+            _markKernel = _shader.FindKernel("LoogaMarkPages");
+            _compareKernel = _shader.FindKernel("LoogaComparePageCheck");
+        }
+
+        public bool TryGetStatistics(Camera camera, out LoogaShadowPageStatistics statistics)
+        {
+            statistics = null;
+            if (camera == null || !_states.TryGetValue(camera, out CameraState state) || state.Statistics == null)
+                return false;
+
+            statistics = state.Statistics;
+            return true;
+        }
+
+        /// <summary>
+        /// Records the marking pass before the resolve. Returns the camera's marking state, whose buffer the coverage
+        /// check of the resolve reads, or null when the camera cannot mark. The resolve then calls FinishFrame.
+        /// </summary>
+        public CameraState RecordPass(
+            RenderGraph renderGraph,
+            UniversalCameraData cameraData,
+            TextureHandle cameraDepth,
+            LoogaShadowResolvedSettings settings,
+            Matrix4x4[] worldToShadow,
+            Vector4[] clipmapRadii,
+            Vector4[] pageOrigins,
+            LoogaShadowPageCheck check)
+        {
+            Camera camera = cameraData.camera;
+            // Single-pass XR depth is a texture array, which the marking does not read.
+            if (!IsSupported || camera == null || cameraData.xr.enabled)
+                return null;
+
+            RemoveDestroyedCameras();
+            CameraState state = GetOrCreateState(camera);
+            RenderTextureDescriptor descriptor = cameraData.cameraTargetDescriptor;
+            // The resolve reconstructs positions with URP's inverse view projection of a flipped render target.
+            Matrix4x4 gpuProjection = GL.GetGPUProjectionMatrix(cameraData.GetProjectionMatrix(), true);
+            Matrix4x4 inverseViewProjection = (gpuProjection * cameraData.GetViewMatrix()).inverse;
+
+            using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
+                PassName,
+                out PassData passData,
+                _profilingSampler);
+            passData.Shader = _shader;
+            passData.ClearKernel = _clearKernel;
+            passData.MarkKernel = _markKernel;
+            passData.Depth = cameraDepth;
+            passData.Buffer = state.Buffer;
+            passData.InverseViewProjection = inverseViewProjection;
+            passData.Screen = new Vector4(
+                descriptor.width,
+                descriptor.height,
+                1f / descriptor.width,
+                1f / descriptor.height);
+            passData.WorldToShadow = worldToShadow;
+            passData.ClipmapRadii = clipmapRadii;
+            passData.PageOrigins = pageOrigins;
+            passData.AtlasSize = new Vector4(
+                settings.AtlasResolution,
+                1f / settings.AtlasResolution,
+                settings.TileResolution,
+                1f / settings.TileResolution);
+            passData.SoftShadowData = new Vector4(
+                settings.SourceAngularDiameter,
+                settings.Softness,
+                settings.MaximumPenumbra,
+                settings.ClipmapBlend);
+            passData.ClipmapCount = settings.ClipmapCount;
+            for (int level = 0; level < LoogaShadowPageStatistics.LevelCount; level++)
+            {
+                float texelSize = Mathf.Max(clipmapRadii[level].y, 0.00001f);
+                // A level before the last hands any penumbra above 20 % of its radius to the next level, and its
+                // blocker search stops at 45 % of its radius. The last level filters the full maximum penumbra.
+                float reachWorld = level + 1 < settings.ClipmapCount
+                    ? Mathf.Min(settings.MaximumPenumbra, clipmapRadii[level].x * BlockerSearchRadiusScale)
+                    : settings.MaximumPenumbra;
+                passData.Reach[level] = new Vector4(reachWorld / texelSize + TapMarginTexels, 0f, 0f, 0f);
+            }
+
+            state.RequestsReadback = !state.ReadbackPending;
+            if (state.RequestsReadback)
+            {
+                state.ReadbackPending = true;
+                state.PendingCheck = check;
+                state.CameraName = camera.name;
+                state.PendingFrame = Time.frameCount;
+                state.PendingClipmapCount = settings.ClipmapCount;
+                state.PendingTileResolution = settings.TileResolution;
+                Array.Copy(pageOrigins, state.PendingOrigins, LoogaShadowPageStatistics.LevelCount);
+            }
+
+            builder.UseTexture(cameraDepth, AccessFlags.Read);
+            builder.AllowPassCulling(false);
+            builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
+            {
+                CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                cmd.SetComputeBufferParam(data.Shader, data.ClearKernel, MarksOutputId, data.Buffer);
+                cmd.DispatchCompute(
+                    data.Shader,
+                    data.ClearKernel,
+                    (LoogaShadowPageStatistics.BufferWords + ClearGroupSize - 1) / ClearGroupSize,
+                    1,
+                    1);
+                cmd.SetComputeTextureParam(data.Shader, data.MarkKernel, DepthTextureId, data.Depth);
+                cmd.SetComputeBufferParam(data.Shader, data.MarkKernel, MarksOutputId, data.Buffer);
+                cmd.SetComputeMatrixParam(data.Shader, InverseViewProjectionId, data.InverseViewProjection);
+                cmd.SetComputeVectorParam(data.Shader, ScreenId, data.Screen);
+                cmd.SetComputeVectorArrayParam(data.Shader, ReachId, data.Reach);
+                cmd.SetComputeVectorArrayParam(data.Shader, PageOriginsId, data.PageOrigins);
+                cmd.SetComputeMatrixArrayParam(data.Shader, LoogaShadowShaderIds.WorldToShadow, data.WorldToShadow);
+                cmd.SetComputeVectorArrayParam(data.Shader, LoogaShadowShaderIds.ClipmapRadii, data.ClipmapRadii);
+                cmd.SetComputeVectorParam(data.Shader, LoogaShadowShaderIds.AtlasSize, data.AtlasSize);
+                cmd.SetComputeVectorParam(data.Shader, LoogaShadowShaderIds.SoftShadowData, data.SoftShadowData);
+                cmd.SetComputeIntParam(data.Shader, LoogaShadowShaderIds.ClipmapCount, data.ClipmapCount);
+                cmd.DispatchCompute(
+                    data.Shader,
+                    data.MarkKernel,
+                    Mathf.CeilToInt(data.Screen.x / MarkGroupSize),
+                    Mathf.CeilToInt(data.Screen.y / MarkGroupSize),
+                    1);
+            });
+
+            return state;
+        }
+
+        /// <summary>
+        /// Counts the pixels that the coverage check changed (when a reference resolve exists) and reads the frame's
+        /// marks back. The resolve calls this after its last draw.
+        /// </summary>
+        public void FinishFrame(CommandBuffer cmd, CameraState state, RTHandle checkReference, RTHandle checkResult)
+        {
+            if (checkReference != null)
+            {
+                int width = checkResult.rt.width;
+                int height = checkResult.rt.height;
+                cmd.SetComputeTextureParam(_shader, _compareKernel, CheckReferenceId, checkReference);
+                cmd.SetComputeTextureParam(_shader, _compareKernel, CheckResultId, checkResult);
+                cmd.SetComputeBufferParam(_shader, _compareKernel, MarksOutputId, state.Buffer);
+                cmd.SetComputeVectorParam(
+                    _shader,
+                    ScreenId,
+                    new Vector4(width, height, 1f / width, 1f / height));
+                cmd.DispatchCompute(
+                    _shader,
+                    _compareKernel,
+                    Mathf.CeilToInt(width / (float)MarkGroupSize),
+                    Mathf.CeilToInt(height / (float)MarkGroupSize),
+                    1);
+            }
+
+            if (state.RequestsReadback)
+                cmd.RequestAsyncReadback(state.Buffer, state.OnReadback);
+        }
+
+        public void Dispose()
+        {
+            foreach (CameraState state in _states.Values)
+                state.Buffer?.Release();
+
+            _states.Clear();
+        }
+
+        private CameraState GetOrCreateState(Camera camera)
+        {
+            if (_states.TryGetValue(camera, out CameraState state))
+                return state;
+
+            state = new CameraState
+            {
+                Buffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    LoogaShadowPageStatistics.BufferWords,
+                    sizeof(uint))
+                {
+                    name = PassName
+                }
+            };
+            CameraState capturedState = state;
+            state.OnReadback = request => OnReadback(capturedState, request);
+            _states.Add(camera, state);
+            return state;
+        }
+
+        private void OnReadback(CameraState state, AsyncGPUReadbackRequest request)
+        {
+            state.ReadbackPending = false;
+            if (request.hasError)
+                return;
+
+            var statistics = new LoogaShadowPageStatistics
+            {
+                CameraName = state.CameraName,
+                Frame = state.PendingFrame,
+                ClipmapCount = state.PendingClipmapCount,
+                Check = state.PendingCheck
+            };
+            request.GetData<uint>().CopyTo(statistics.Marks);
+            if (statistics.Check != LoogaShadowPageCheck.Off)
+            {
+                uint[] marks = statistics.Marks;
+                int checkWord = LoogaShadowPageStatistics.CheckOffset;
+                statistics.ChangedPixels = (int)marks[checkWord];
+                statistics.VisiblyChangedPixels = (int)marks[checkWord + 1];
+                statistics.MaximumVisibilityChange = BitConverter.Int32BitsToSingle(unchecked((int)marks[checkWord + 2]));
+                statistics.MaximumPenumbraChange = BitConverter.Int32BitsToSingle(unchecked((int)marks[checkWord + 3]));
+            }
+            for (int level = 0; level < statistics.ClipmapCount; level++)
+            {
+                int levelWord = level * LoogaShadowPageStatistics.LevelWords;
+                statistics.MarkedPages[level] = CountBits(statistics.Marks, levelWord);
+                statistics.MinimumPages[level] = CountBits(
+                    statistics.Marks,
+                    LoogaShadowPageStatistics.MinimumMarksOffset + levelWord);
+                var firstTexel = new Vector2Int(
+                    (int)state.PendingOrigins[level].x,
+                    (int)state.PendingOrigins[level].y);
+                Vector2Int lastTexel = firstTexel + Vector2Int.one * (state.PendingTileResolution - 1);
+                // Arithmetic shifts, so negative texels go to the page below them.
+                var firstPage = new Vector2Int(firstTexel.x >> 7, firstTexel.y >> 7);
+                var lastPage = new Vector2Int(lastTexel.x >> 7, lastTexel.y >> 7);
+                statistics.WindowFirstPage[level] = firstPage;
+                statistics.WindowLastPage[level] = lastPage;
+                statistics.WindowPages[level] = (lastPage.x - firstPage.x + 1) * (lastPage.y - firstPage.y + 1);
+            }
+
+            state.Statistics = statistics;
+            LastStatistics = statistics;
+        }
+
+        private static int CountBits(uint[] words, int firstWord)
+        {
+            int count = 0;
+            for (int word = firstWord; word < firstWord + LoogaShadowPageStatistics.LevelWords; word++)
+            {
+                for (uint bits = words[word]; bits != 0u; bits &= bits - 1u)
+                    count++;
+            }
+
+            return count;
+        }
+
+        private void RemoveDestroyedCameras()
+        {
+            foreach (KeyValuePair<Camera, CameraState> entry in _states)
+            {
+                if (entry.Key == null && !entry.Value.ReadbackPending)
+                    _destroyedCameras.Add(entry.Key);
+            }
+
+            foreach (Camera camera in _destroyedCameras)
+            {
+                _states[camera].Buffer?.Release();
+                _states.Remove(camera);
+            }
+
+            _destroyedCameras.Clear();
+        }
+    }
+}

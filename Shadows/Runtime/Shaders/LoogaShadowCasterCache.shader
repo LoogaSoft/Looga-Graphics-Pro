@@ -71,5 +71,21 @@ Shader "Hidden/LoogaSoft/Shadows/CasterCache"
             #pragma fragment FragUnwrap
             ENDHLSL
         }
+
+        // Unwraps the cached casters under casters that the tile already holds: the nearer depth stays, as when the
+        // casters are drawn over the unwrapped cache.
+        Pass
+        {
+            Name "Unwrap Max"
+            ZTest LEqual
+            ZWrite On
+            ColorMask 0
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment FragUnwrap
+            ENDHLSL
+        }
     }
 }

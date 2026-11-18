@@ -12,6 +12,8 @@ float4 _GTBNParams2; //x-intensity, y-unused, z-projScale, w-internal min radius
 float4 _CameraViewBottomLeftCorner;
 float4 _CameraViewXExtent;
 float4 _CameraViewYExtent;
+float4 _GTBNFullSize; //xy-full resolution size, zw-full resolution texel size
+int _GTBNResolutionScale; //1 = full resolution, 2 = half resolution
 int _LoogaGBufferNormalsAreOct;
 int _LoogaBentNormalsEnabled;
 
@@ -183,8 +185,11 @@ void CSMain (uint3 id : SV_DispatchThreadID)
     _RW_GTBNTarget.GetDimensions(width, height);
     if (id.x >= width || id.y >= height) return;
 
-    float2 texelSize = 1.0 / float2(width, height);
-    float2 uv = (float2(id.xy) + 0.5) * texelSize;
+    // At half resolution each texel evaluates the top-left full resolution pixel of its 2x2 block.
+    // Offsets and neighbors use full resolution texels, so the sample pattern does not change.
+    uint2 fullPixel = min(id.xy * (uint)_GTBNResolutionScale, (uint2)_GTBNFullSize.xy - 1);
+    float2 texelSize = _GTBNFullSize.zw;
+    float2 uv = (float2(fullPixel) + 0.5) * texelSize;
 
     //sample depth/normal
     float rawDepth = _LoogaGtaoDepthTexture.SampleLevel(sampler_PointClamp, uv, 0).r;

@@ -41,6 +41,7 @@ namespace LoogaSoft.Lighting.Editor
                 DrawProperty(serializedObject, "sliceCount", "Slice Count");
                 DrawProperty(serializedObject, "stepCount", "Step Count");
                 DrawProperty(serializedObject, "blurRadius", "Blur Radius");
+                DrawProperty(serializedObject, "halfResolution", "Half Resolution");
             });
 
             DrawSection("Lighting Influence", "LoogaGtaoRendererFeature.LightingInfluence", true, () =>

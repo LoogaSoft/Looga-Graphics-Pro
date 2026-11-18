@@ -2,8 +2,12 @@
 
 1. Add **Looga Graphics Pro** to the project through Package Manager.
 2. Open the active Universal Renderer Data asset.
-3. Disable or remove URP's built-in **Screen Space Shadows** renderer feature.
-4. Add **Looga Shadows** as a renderer feature and configure its settings.
+3. Add **Looga Shadows** as a renderer feature and configure its settings.
+4. Keep URP's built-in **Screen Space Shadows** renderer feature active and move it below **Looga Shadows**.
+   Looga Shadows turns URP's main-light shadows off before that feature runs, so it draws nothing. URP's build
+   stripping keeps the screen-space shadow shader variants (`_MAIN_LIGHT_SHADOWS_SCREEN`) only while an active Screen
+   Space Shadows feature is on the renderer; without it, players render no Looga shadows (the editor still does). A
+   build check stops builds that miss it.
 5. Enable a depth texture and opaque texture on the active URP asset.
 6. Keep shadows enabled on the scene's main directional Light so ShadowCaster geometry participates.
 

@@ -70,6 +70,26 @@ Shader "LoogaSoft/Lit"
         _ImpastoRidgeGloss ("Ridge Gloss", Range(-1.0, 1.0)) = 0.2
         [Toggle(_LOOGA_IMPASTO_PARALLAX)] _ImpastoParallax ("Deep Impasto", Float) = 0.0
         _ImpastoParallaxDepth ("Paint Depth", Range(0.0, 0.1)) = 0.01
+
+        [Toggle(_LOOGA_VERTEX_CAVITY)] _VertexCavity ("Vertex Cavity", Float) = 0.0
+        _VertexCavityStrength ("Vertex Cavity Strength", Range(0.0, 1.0)) = 0.7
+
+        [Toggle(_LOOGA_MOSS)] _Moss ("Moss", Float) = 0.0
+        [NoScaleOffset] _MossMap ("Moss Albedo (A Smoothness)", 2D) = "white" {}
+        [NoScaleOffset] _MossNormalMap ("Moss Normal", 2D) = "bump" {}
+        [NoScaleOffset] _MossMaskMap ("Moss Mask (G AO, B Height, A Smoothness)", 2D) = "white" {}
+        _MossAmount ("Moss Amount", Range(0.0, 2.0)) = 1.0
+        _MossStart ("Moss Start (Normal Y)", Range(-1.0, 1.0)) = 0.3
+        _MossScale ("Moss Patch Size", Float) = 2.5
+        _MossTiling ("Moss Tiling (m)", Float) = 1.2
+        _MossTint ("Moss Tint", Color) = (0.42, 0.48, 0.36, 1.0)
+        _MossHeightBlend ("Moss Height Blend", Range(0.0, 2.0)) = 0.6
+        _MossEdge ("Moss Edge Sharpness", Range(1.0, 16.0)) = 8.0
+        _MossNormalStrength ("Moss Normal Strength", Range(0.0, 2.0)) = 1.0
+        _MossSunAvoid ("Moss Sun Avoid", Range(0.0, 1.0)) = 0.0
+
+        [Toggle(_LOOGA_REGION_GRADE)] _RegionGrade ("Region Grade", Float) = 0.0
+        [HideInInspector] _LoogaInstanceData ("Instance custom data", Vector) = (0, 0, 0, 0)
     }
 
     SubShader
@@ -104,11 +124,29 @@ Shader "LoogaSoft/Lit"
             float _BacklightDistortion;
             LOOGA_MODEL_PARAMETER_CBUFFER_FIELDS;
             LOOGA_IMPASTO_CBUFFER_FIELDS;
+            float _VertexCavityStrength;
+            float4 _MossTint;
+            float _MossAmount;
+            float _MossStart;
+            float _MossScale;
+            float _MossTiling;
+            float _MossHeightBlend;
+            float _MossEdge;
+            float _MossNormalStrength;
+            float _MossSunAvoid;
             float4 _BaseMap_ST;
             float4 _BaseMap_TexelSize;
             float4 _BumpMap_TexelSize;
+            float _RegionGrade;
+            float4 _LoogaInstanceData;
         CBUFFER_END
-        #define LOOGA_STATIC_RAW_UV 1
+        // Looga Instancing writes the placement data of each instance (region grade).
+        #if defined(UNITY_DOTS_INSTANCING_ENABLED)
+        UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
+            UNITY_DOTS_INSTANCED_PROP(float4, _LoogaInstanceData)
+        UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
+        #define _LoogaInstanceData UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _LoogaInstanceData)
+        #endif
         ENDHLSL
 
         Pass
@@ -138,6 +176,9 @@ Shader "LoogaSoft/Lit"
             #pragma shader_feature_local_fragment _EMISSION
             #pragma shader_feature_local_fragment _LOOGA_IMPASTO
             #pragma shader_feature_local_fragment _LOOGA_IMPASTO_PARALLAX
+            #pragma shader_feature_local _LOOGA_VERTEX_CAVITY
+            #pragma shader_feature_local_fragment _LOOGA_MOSS
+            #pragma shader_feature_local_fragment _LOOGA_REGION_GRADE
             #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
             #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
@@ -161,6 +202,10 @@ Shader "LoogaSoft/Lit"
             #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaImpastoMaterial.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMoss.hlsl"
+            #if defined(_LOOGA_REGION_GRADE)
+                #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitRegionGrade.hlsl"
+            #endif
 
             struct Attributes
             {
@@ -171,6 +216,9 @@ Shader "LoogaSoft/Lit"
                 float2 uv : TEXCOORD0;
                 float2 staticLightmapUV : TEXCOORD1;
                 float2 dynamicLightmapUV : TEXCOORD2;
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    half4 color : COLOR;
+                #endif
             };
 
             struct Varyings
@@ -184,6 +232,9 @@ Shader "LoogaSoft/Lit"
                 DECLARE_LIGHTMAP_OR_SH(staticLightmapUV, vertexSH, 4);
                 float2 dynamicLightmapUV : TEXCOORD5;
                 float4 probeOcclusion : TEXCOORD6;
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    half cavity : TEXCOORD7;
+                #endif
             };
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
@@ -210,9 +261,12 @@ Shader "LoogaSoft/Lit"
                 VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
                 output.positionCS = vertexInput.positionCS;
                 output.positionWS = vertexInput.positionWS;
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 output.normalWS = normalInput.normalWS;
                 output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    output.cavity = input.color.g;
+                #endif
                 OUTPUT_LIGHTMAP_UV(input.staticLightmapUV, unity_LightmapST, output.staticLightmapUV);
                 #if defined(DYNAMICLIGHTMAP_ON)
                     output.dynamicLightmapUV = input.dynamicLightmapUV.xy * unity_DynamicLightmapST.xy + unity_DynamicLightmapST.zw;
@@ -241,6 +295,10 @@ Shader "LoogaSoft/Lit"
                     #endif
                 #endif
                 half4 albedo = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv) * _BaseColor;
+                #if defined(_LOOGA_REGION_GRADE)
+                    float gradeShade = LoogaLitGradeShade();
+                    albedo.rgb = VegetationGradeColor(albedo.rgb, gradeShade);
+                #endif
                 if (_AlphaClip > 0.5) clip(albedo.a - _Cutoff);
                 half4 normalSample = SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, input.uv);
 
@@ -280,7 +338,20 @@ Shader "LoogaSoft/Lit"
                 #if defined(_LOOGA_IMPASTO)
                     LoogaApplyImpasto(impastoPosition, impastoNormal, impastoLod, normalWS, occlusion, baseSmoothness);
                 #endif
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    half cavityShade = 1.0h - (half)input.cavity * (half)_VertexCavityStrength;
+                    occlusion *= cavityShade;
+                    albedo.rgb *= lerp(1.0h, cavityShade, 0.6h);
+                #endif
+                #if defined(_LOOGA_MOSS)
+                    // The normal-mapped normal: meshes baked with hard edges at their UV seams have vertex normals that
+                    // jump there, and the moss edge followed the UV islands.
+                    half3 mossAlbedo = albedo.rgb;
+                    LoogaApplyMoss(input.positionWS, normalWS, mossAlbedo, normalWS, baseSmoothness, occlusion);
+                    albedo.rgb = mossAlbedo;
+                #endif
                 ApplyLoogaDBuffer(input.positionCS, albedo.rgb, normalWS, metallic, specularF0, occlusion, baseSmoothness);
+                baseSmoothness = 1.0 - LoogaSpecularAntiAliasRoughness(1.0 - baseSmoothness, input.normalWS);
 
                 half3 emission = 0.0;
                 #if defined(_EMISSION)
@@ -292,7 +363,7 @@ Shader "LoogaSoft/Lit"
                 half3 bakedGI;
                 half4 shadowMask;
                 LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-                half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
+                half3 ambientDiffuse = EvaluateLoogaGBufferAmbient(diffuseColor, bakedGI, occlusion);
 
                 uint loogaFlags = GetLoogaCommonMaterialFlags();
 
@@ -341,6 +412,9 @@ Shader "LoogaSoft/Lit"
             #pragma shader_feature_local_fragment _EMISSION
             #pragma shader_feature_local_fragment _LOOGA_IMPASTO
             #pragma shader_feature_local_fragment _LOOGA_IMPASTO_PARALLAX
+            #pragma shader_feature_local _LOOGA_VERTEX_CAVITY
+            #pragma shader_feature_local_fragment _LOOGA_MOSS
+            #pragma shader_feature_local_fragment _LOOGA_REGION_GRADE
             #pragma multi_compile _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
             #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _ADDITIONAL_LIGHTS
@@ -368,6 +442,10 @@ Shader "LoogaSoft/Lit"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMasterLighting.hlsl"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaImpastoMaterial.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMoss.hlsl"
+            #if defined(_LOOGA_REGION_GRADE)
+                #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitRegionGrade.hlsl"
+            #endif
 
             struct AttributesForward
             {
@@ -378,6 +456,9 @@ Shader "LoogaSoft/Lit"
                 float2 uv : TEXCOORD0;
                 float2 staticLightmapUV : TEXCOORD1;
                 float2 dynamicLightmapUV : TEXCOORD2;
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    half4 color : COLOR;
+                #endif
             };
 
             struct VaryingsForward
@@ -391,6 +472,9 @@ Shader "LoogaSoft/Lit"
                 DECLARE_LIGHTMAP_OR_SH(staticLightmapUV, vertexSH, 5);
                 float2 dynamicLightmapUV : TEXCOORD6;
                 float4 probeOcclusion : TEXCOORD7;
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    half cavity : TEXCOORD2;
+                #endif
             };
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
@@ -415,9 +499,12 @@ Shader "LoogaSoft/Lit"
                 VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
                 output.positionCS = vertexInput.positionCS;
                 output.positionWS = vertexInput.positionWS;
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 output.normalWS = normalInput.normalWS;
                 output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    output.cavity = input.color.g;
+                #endif
                 OUTPUT_LIGHTMAP_UV(input.staticLightmapUV, unity_LightmapST, output.staticLightmapUV);
                 #if defined(DYNAMICLIGHTMAP_ON)
                     output.dynamicLightmapUV = input.dynamicLightmapUV.xy * unity_DynamicLightmapST.xy + unity_DynamicLightmapST.zw;
@@ -444,6 +531,10 @@ Shader "LoogaSoft/Lit"
                     #endif
                 #endif
                 half4 albedoSample = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv) * _BaseColor;
+                #if defined(_LOOGA_REGION_GRADE)
+                    float gradeShade = LoogaLitGradeShade();
+                    albedoSample.rgb = VegetationGradeColor(albedoSample.rgb, gradeShade);
+                #endif
                 if (_AlphaClip > 0.5) clip(albedoSample.a - _Cutoff);
                 half3 albedo = albedoSample.rgb;
                 half alpha = albedoSample.a;
@@ -486,9 +577,18 @@ Shader "LoogaSoft/Lit"
                 #if defined(_LOOGA_IMPASTO)
                     LoogaApplyImpasto(impastoPosition, impastoNormal, impastoLod, normalWS, occlusion, baseSmoothness);
                 #endif
+                #if defined(_LOOGA_VERTEX_CAVITY)
+                    half cavityShade = 1.0h - (half)input.cavity * (half)_VertexCavityStrength;
+                    occlusion *= cavityShade;
+                    albedo *= lerp(1.0h, cavityShade, 0.6h);
+                #endif
+                #if defined(_LOOGA_MOSS)
+                    LoogaApplyMoss(input.positionWS, normalWS, albedo, normalWS, baseSmoothness, occlusion);
+                #endif
                 ApplyLoogaDBuffer(input.positionCS, albedo, normalWS, metallic, specularF0, occlusion, baseSmoothness);
 
                 half perceptualRoughness = 1.0 - baseSmoothness;
+                perceptualRoughness = LoogaSpecularAntiAliasRoughness(perceptualRoughness, input.normalWS);
                 #if defined(_SPECULAR_SETUP)
                     half3 f0 = specularF0;
                 #else
@@ -499,6 +599,7 @@ Shader "LoogaSoft/Lit"
 
                 float3 viewDirWS = SafeNormalize(GetCameraPositionWS() - input.positionWS);
                 float NoV = saturate(dot(normalWS, viewDirWS));
+                LoogaSetSpecularEnergyCompensation(f0, perceptualRoughness, NoV);
                 half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(input.uv);
                 half3 bakedGI;
                 half4 shadowMask;
@@ -532,7 +633,9 @@ Shader "LoogaSoft/Lit"
                 if (LoogaEnvironmentReflectionsEnabled())
                 {
                     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(occlusion, metallic);
-                    color += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirWS, normalWS, normalWS, NoV, input.positionWS, input.uv, modelParameters);
+                    half3 geometricNormalWS = NormalizeNormalPerPixel(input.normalWS);
+                    geometricNormalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -geometricNormalWS : geometricNormalWS;
+                    color += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirWS, normalWS, normalWS, geometricNormalWS, NoV, input.positionWS, input.uv, modelParameters);
                 }
                 #if defined(_EMISSION)
                     color += SAMPLE_TEXTURE2D(_EmissionMap, sampler_BaseMap, input.uv).rgb * _EmissionColor.rgb;
@@ -671,7 +774,7 @@ Shader "LoogaSoft/Lit"
                 #else
                     output.positionCS = float4(0.0, 0.0, 0.0, 0.0);
                 #endif
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 return output;
             }
 
@@ -766,9 +869,6 @@ Shader "LoogaSoft/Lit"
             #pragma shader_feature_local _ALPHATEST_ON
             #pragma multi_compile _ LOD_FADE_CROSSFADE
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/SurfaceInput.hlsl"
-            #if defined(LOOGA_STATIC_RAW_UV)
-                #define _BaseMap_ST float4(1, 1, 0, 0)
-            #endif
             #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ObjectMotionVectors.hlsl"
             ENDHLSL
         }
@@ -814,7 +914,7 @@ Shader "LoogaSoft/Lit"
                 VaryingsModelParameters output = (VaryingsModelParameters)0;
                 UNITY_TRANSFER_INSTANCE_ID(input, output);
                 output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
-                output.uv = input.uv;
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
                 return output;
             }
 

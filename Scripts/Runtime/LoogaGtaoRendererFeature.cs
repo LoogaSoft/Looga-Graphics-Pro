@@ -1,4 +1,3 @@
-using System.Reflection;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -56,6 +55,11 @@ namespace LoogaSoft.Lighting
 
         [InspectorName("Blur Radius"), Range(0, 4)]
         public int blurRadius = 2;
+
+        [InspectorName("Half Resolution")]
+        [Tooltip("Computes and blurs GTAO at half width and height. A depth and normal aware upsample writes the " +
+                 "full resolution result.")]
+        public bool halfResolution;
 
         [HideInInspector]
         public ComputeShader gtaoCompute;
@@ -164,20 +168,12 @@ namespace LoogaSoft.Lighting
 
         private static bool UsesAccurateGBufferNormals(ScriptableRenderer renderer)
         {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            PropertyInfo property = renderer?.GetType().GetProperty("accurateGbufferNormals", flags);
-
-            return property != null && property.PropertyType == typeof(bool) &&
-                   (bool)property.GetValue(renderer);
+            return UrpRendererProperties.UsesAccurateGBufferNormals(renderer);
         }
 
         private static bool IsDeferredPlusRenderer(ScriptableRenderer renderer)
         {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            PropertyInfo property = renderer?.GetType().GetProperty("renderingModeActual", flags);
-            object value = property?.GetValue(renderer);
-
-            return value != null && value.ToString() == "DeferredPlus";
+            return UrpRendererProperties.IsDeferredPlus(renderer);
         }
 
         private sealed class LoogaGtaoPass : ScriptableRenderPass
@@ -186,11 +182,15 @@ namespace LoogaSoft.Lighting
             private ComputeShader _blurCompute;
             private LoogaGtaoRendererFeature _feature;
             private bool _useAccurateGBufferNormals;
+            private BaseRenderFunc<PassData, ComputeGraphContext> _renderFunc;
             private int _gtaoKernel;
             private int _blurHorizontalKernel;
             private int _blurVerticalKernel;
+            private int _upsampleKernel;
 
             private static readonly int GtaoTextureId = Shader.PropertyToID("_GTBNTexture");
+            private static readonly int FullSizeId = Shader.PropertyToID("_GTBNFullSize");
+            private static readonly int ResolutionScaleId = Shader.PropertyToID("_GTBNResolutionScale");
             private static readonly int GBufferNormalsAreOctId = Shader.PropertyToID("_LoogaGBufferNormalsAreOct");
             private static readonly int BentNormalsEnabledId = Shader.PropertyToID("_LoogaBentNormalsEnabled");
 
@@ -213,6 +213,7 @@ namespace LoogaSoft.Lighting
                 _gtaoKernel = _gtaoCompute.FindKernel("CSMain");
                 _blurHorizontalKernel = _blurCompute.FindKernel("BlurHorizontal");
                 _blurVerticalKernel = _blurCompute.FindKernel("BlurVertical");
+                _upsampleKernel = _blurCompute.FindKernel("Upsample");
             }
 
             public override void RecordRenderGraph(
@@ -229,6 +230,14 @@ namespace LoogaSoft.Lighting
                 descriptor.colorFormat = RenderTextureFormat.ARGBHalf;
                 descriptor.depthBufferBits = 0;
                 descriptor.enableRandomWrite = true;
+                int fullWidth = descriptor.width;
+                int fullHeight = descriptor.height;
+
+                // Half resolution computes and blurs on a grid of 2x2 blocks, then upsamples into the shared target.
+                int resolutionScale = _feature.halfResolution ? 2 : 1;
+                RenderTextureDescriptor workDescriptor = descriptor;
+                workDescriptor.width = (fullWidth + resolutionScale - 1) / resolutionScale;
+                workDescriptor.height = (fullHeight + resolutionScale - 1) / resolutionScale;
 
                 TextureHandle gtaoTarget = renderGraph.CreateTexture(
                     new TextureDesc(descriptor)
@@ -236,8 +245,14 @@ namespace LoogaSoft.Lighting
                         name = "Looga GTAO Target",
                         enableRandomWrite = true
                     });
+                TextureHandle workTarget = resolutionScale == 1 ? gtaoTarget : renderGraph.CreateTexture(
+                    new TextureDesc(workDescriptor)
+                    {
+                        name = "Looga GTAO Half Target",
+                        enableRandomWrite = true
+                    });
                 TextureHandle blurPingPong = renderGraph.CreateTexture(
-                    new TextureDesc(descriptor)
+                    new TextureDesc(workDescriptor)
                     {
                         name = "Looga GTAO Blur Ping Pong",
                         enableRandomWrite = true
@@ -250,14 +265,18 @@ namespace LoogaSoft.Lighting
                 passData.depthTexture = resourceData.activeDepthTexture;
                 passData.normalsTexture = resourceData.gBuffer[2];
                 passData.gtaoTarget = gtaoTarget;
+                passData.workTarget = workTarget;
                 passData.blurPingPong = blurPingPong;
 
                 Matrix4x4 view = cameraData.camera.worldToCameraMatrix;
                 Matrix4x4 projection = cameraData.camera.projectionMatrix;
                 passData.projectionScale =
                     0.5f * cameraData.cameraTargetDescriptor.height * projection.m11;
-                passData.targetWidth = cameraData.cameraTargetDescriptor.width;
-                passData.targetHeight = cameraData.cameraTargetDescriptor.height;
+                passData.targetWidth = fullWidth;
+                passData.targetHeight = fullHeight;
+                passData.workWidth = workDescriptor.width;
+                passData.workHeight = workDescriptor.height;
+                passData.resolutionScale = resolutionScale;
 
                 if (passData.depthTexture.IsValid())
                     builder.UseTexture(passData.depthTexture, AccessFlags.Read);
@@ -265,6 +284,8 @@ namespace LoogaSoft.Lighting
                     builder.UseTexture(passData.normalsTexture, AccessFlags.Read);
 
                 builder.UseTexture(passData.gtaoTarget, AccessFlags.ReadWrite);
+                if (resolutionScale != 1)
+                    builder.UseTexture(passData.workTarget, AccessFlags.ReadWrite);
                 builder.UseTexture(passData.blurPingPong, AccessFlags.ReadWrite);
                 builder.SetGlobalTextureAfterPass(gtaoTarget, GtaoTextureId);
                 builder.AllowGlobalStateModification(true);
@@ -290,11 +311,21 @@ namespace LoogaSoft.Lighting
                 passData.useAccurateGBufferNormals = _useAccurateGBufferNormals;
                 passData.generateBentNormals = _feature.generateBentNormals;
 
-                builder.SetRenderFunc((PassData data, ComputeGraphContext context) =>
+                // The render function is cached. A new lambda for each frame allocates a delegate.
+                builder.SetRenderFunc(_renderFunc ??= (PassData data, ComputeGraphContext context) =>
                 {
                     ComputeCommandBuffer commandBuffer = context.cmd;
-                    int threadGroupsX = Mathf.CeilToInt(data.targetWidth / 8.0f);
-                    int threadGroupsY = Mathf.CeilToInt(data.targetHeight / 8.0f);
+                    int threadGroupsX = Mathf.CeilToInt(data.workWidth / 8.0f);
+                    int threadGroupsY = Mathf.CeilToInt(data.workHeight / 8.0f);
+                    var fullSize = new Vector4(
+                        data.targetWidth,
+                        data.targetHeight,
+                        1.0f / data.targetWidth,
+                        1.0f / data.targetHeight);
+                    commandBuffer.SetComputeVectorParam(_gtaoCompute, FullSizeId, fullSize);
+                    commandBuffer.SetComputeIntParam(_gtaoCompute, ResolutionScaleId, data.resolutionScale);
+                    commandBuffer.SetComputeVectorParam(_blurCompute, FullSizeId, fullSize);
+                    commandBuffer.SetComputeIntParam(_blurCompute, ResolutionScaleId, data.resolutionScale);
 
                     commandBuffer.SetComputeMatrixParam(
                         _gtaoCompute,
@@ -336,6 +367,7 @@ namespace LoogaSoft.Lighting
                         commandBuffer.SetComputeTextureParam(_gtaoCompute, _gtaoKernel, "_LoogaGtaoDepthTexture", data.depthTexture);
                         commandBuffer.SetComputeTextureParam(_blurCompute, _blurHorizontalKernel, "_LoogaGtaoDepthTexture", data.depthTexture);
                         commandBuffer.SetComputeTextureParam(_blurCompute, _blurVerticalKernel, "_LoogaGtaoDepthTexture", data.depthTexture);
+                        commandBuffer.SetComputeTextureParam(_blurCompute, _upsampleKernel, "_LoogaGtaoDepthTexture", data.depthTexture);
                     }
                     if (data.normalsTexture.IsValid())
                         commandBuffer.SetGlobalTexture("_GBuffer2", data.normalsTexture);
@@ -356,7 +388,7 @@ namespace LoogaSoft.Lighting
                         _gtaoCompute,
                         _gtaoKernel,
                         "_RW_GTBNTarget",
-                        data.gtaoTarget);
+                        data.workTarget);
                     commandBuffer.DispatchCompute(
                         _gtaoCompute,
                         _gtaoKernel,
@@ -380,7 +412,7 @@ namespace LoogaSoft.Lighting
                         _blurCompute,
                         _blurHorizontalKernel,
                         "_SourceTex",
-                        data.gtaoTarget);
+                        data.workTarget);
                     commandBuffer.SetComputeTextureParam(
                         _blurCompute,
                         _blurHorizontalKernel,
@@ -406,12 +438,32 @@ namespace LoogaSoft.Lighting
                         _blurCompute,
                         _blurVerticalKernel,
                         "_RW_BlurTarget",
-                        data.gtaoTarget);
+                        data.workTarget);
                     commandBuffer.DispatchCompute(
                         _blurCompute,
                         _blurVerticalKernel,
                         threadGroupsX,
                         threadGroupsY,
+                        1);
+
+                    if (data.resolutionScale == 1)
+                        return;
+
+                    commandBuffer.SetComputeTextureParam(
+                        _blurCompute,
+                        _upsampleKernel,
+                        "_SourceTex",
+                        data.workTarget);
+                    commandBuffer.SetComputeTextureParam(
+                        _blurCompute,
+                        _upsampleKernel,
+                        "_RW_UpsampleTarget",
+                        data.gtaoTarget);
+                    commandBuffer.DispatchCompute(
+                        _blurCompute,
+                        _upsampleKernel,
+                        Mathf.CeilToInt(data.targetWidth / 8.0f),
+                        Mathf.CeilToInt(data.targetHeight / 8.0f),
                         1);
                 });
             }
@@ -421,6 +473,8 @@ namespace LoogaSoft.Lighting
                 public TextureHandle depthTexture;
                 public TextureHandle normalsTexture;
                 public TextureHandle gtaoTarget;
+                // The GTAO and blur target. It is gtaoTarget at full resolution.
+                public TextureHandle workTarget;
                 public TextureHandle blurPingPong;
                 public Vector4 bottomLeftCorner;
                 public Vector4 xExtent;
@@ -430,6 +484,9 @@ namespace LoogaSoft.Lighting
                 public float projectionScale;
                 public int targetWidth;
                 public int targetHeight;
+                public int workWidth;
+                public int workHeight;
+                public int resolutionScale;
                 public bool useAccurateGBufferNormals;
                 public bool generateBentNormals;
             }

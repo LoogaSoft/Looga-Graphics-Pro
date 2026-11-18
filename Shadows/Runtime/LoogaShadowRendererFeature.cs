@@ -9,6 +9,24 @@ using UnityEngine.Serialization;
 
 namespace LoogaSoft.Shadows
 {
+    /// <summary>Selects the depth that deferred rendering draws before the G-buffer pass.</summary>
+    public enum LoogaShadowDepthPrepass
+    {
+        /// <summary>URP draws every opaque object. The resolve requests it with a depth input.</summary>
+        [InspectorName("Full (URP)")]
+        Full = 0,
+
+        /// <summary>
+        /// Looga draws only the opaque objects outside the alpha test queue, for example terrain and rocks.
+        /// Alpha tested foliage draws its depth in the G-buffer pass only.
+        /// </summary>
+        [InspectorName("Opaque Occluders")]
+        OpaqueOccluders = 1,
+
+        /// <summary>No depth prepass.</summary>
+        None = 2
+    }
+
     /// <summary>
     /// Renders package-owned, camera-centered directional clipmaps and publishes the resolved result
     /// through URP's screen-space main-light shadow contract. The renderer never samples URP's atlas.
@@ -32,9 +50,15 @@ namespace LoogaSoft.Shadows
         private const string CopyDepthShaderName = "Hidden/Universal Render Pipeline/CopyDepth";
         private const int MaximumClipmapCount = 4;
 
-        // Each cached level redraws at most two exposed strips per frame, each culled by its own split.
-        private const int MaximumCachedLevels = 2;
+        // Each cached level redraws at most two exposed strips per frame, each culled by its own split. All levels can
+        // be cached.
+        private const int MaximumCachedLevels = MaximumClipmapCount;
         private const int MaximumStaticSplits = MaximumCachedLevels * LoogaShadowCasterCache.MaximumExposedRects;
+
+        // Unity culls at most 6 shadow splits for one light (a point light uses all 6). CullShadowCasters rejected 8
+        // ("perLightInfos[0] is referring to an invalid memory location"). The clipmap levels and the cache strips
+        // share this budget, so the strips of one frame are at most 6 - clipmap count.
+        private const int MaximumLightSplits = 6;
 
         // Re-culling additional lights repeats URP's splits: one per spot light, one per cube face.
         // URP widens point-light faces by a guard angle chosen from its internal atlas slice size;
@@ -56,6 +80,9 @@ namespace LoogaSoft.Shadows
 
         private const string ReceiverBoundsShaderPath =
             "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaReceiverDepthBounds.compute";
+        // Experimental virtual shadow pages load their compute shader from the package's Resources folder, so players
+        // have it without a serialized reference in renderer assets.
+        private const string PageShaderResource = "LoogaShadowPageMark";
         private const int RendererSettingsVersion = 1;
 
         // URP soft-shadow parity. Smaller values let surfaces near the
@@ -65,6 +92,11 @@ namespace LoogaSoft.Shadows
         // Hardware slope-scaled bias for shadow casters. Lower values leave faint
         // self-shadow stripes on surfaces that the light reaches at a grazing angle.
         private const float CasterSlopeBias = 6f;
+
+        // Casters toward the light are culled at this multiple of the shadow distance. Shadow caster passes
+        // clamp their depth onto the clipmap near plane, so the depth range does not limit them. A low sun
+        // needs a long reach: at 25 degrees, a caster 400 metres high shadows ground about 950 metres away.
+        private const float CasterReachShadowDistanceScale = 2f;
 
         [SerializeField]
         private LoogaShadowSettings _settings = LoogaShadowSettings.Default;
@@ -89,6 +121,16 @@ namespace LoogaSoft.Shadows
         [SerializeField, HideInInspector]
         private Shader _casterCacheShader;
 
+        [SerializeField]
+        [Tooltip("Depth that deferred rendering draws before the G-buffer pass. Full: URP draws every opaque object. " +
+                 "Opaque Occluders: only opaque objects outside the alpha test queue. None: no prepass.")]
+        private LoogaShadowDepthPrepass _deferredDepthPrepass = LoogaShadowDepthPrepass.Full;
+
+        [SerializeField]
+        [Tooltip("Filters and denoises the screen shadow at half width and height, then upsamples it with depth " +
+                 "weights. The blocker search is always half resolution.")]
+        private bool _halfResolutionResolve;
+
         private readonly Matrix4x4[] _worldToShadow = new Matrix4x4[MaximumClipmapCount];
         private readonly Matrix4x4[] _viewMatrices = new Matrix4x4[MaximumClipmapCount];
         private readonly Matrix4x4[] _projectionMatrices = new Matrix4x4[MaximumClipmapCount];
@@ -105,6 +147,21 @@ namespace LoogaSoft.Shadows
         private Texture2D _blueNoiseTexture;
         private LoogaShadowReceiverBounds _receiverBounds;
 
+        // Experimental virtual shadow pages (phase 1a): page marking, its coverage check, and the global texel of
+        // each level's local texel (0, 0).
+        private LoogaShadowPageMarking _pageMarking;
+        private bool _pageMarkingEnabled;
+        private LoogaShadowPageCheck _pageCheck;
+        private readonly Vector4[] _pageOrigins = new Vector4[MaximumClipmapCount];
+
+        // Experimental virtual shadow pages (phase 1b): page table, physical pages and the resolve through them.
+        private LoogaShadowPageTable _pageTable;
+        private bool _pagedResolve;
+        private bool _pagedTransparentFallback = true;
+        private readonly LoogaShadowPageTable.LevelKey[] _pageKeys =
+            new LoogaShadowPageTable.LevelKey[MaximumClipmapCount];
+        private readonly LoogaShadowPageTable.LevelSource[] _pageSources = CreatePageSources();
+
         // Cached coarse levels: this frame's mode and cache entry per level, and the culling splits that
         // redraw static casters into the caches, after the level splits. Each split covers one exposed rect.
         private Material _casterCacheMaterial;
@@ -113,9 +170,40 @@ namespace LoogaSoft.Shadows
         private readonly LoogaShadowCasterCache.Level[] _cachedLevels =
             new LoogaShadowCasterCache.Level[MaximumClipmapCount];
         private readonly ShadowSplitData[] _staticSplits = new ShadowSplitData[MaximumStaticSplits];
+
+        // The plan inputs of each cached level. The levels are planned after the level loop, from the coarsest, so
+        // the coarse levels (the most casters) get the strip budget first.
+        private struct PendingCachePlan
+        {
+            public bool Pending;
+            public float LightDepth;
+            public Vector2Int Origin;
+            public Vector3 Center;
+            public float Radius;
+            public float WorldTexelSize;
+            public float CasterReach;
+            public Matrix4x4 CasterCulling;
+        }
+
+        private readonly PendingCachePlan[] _pendingCachePlans = new PendingCachePlan[MaximumClipmapCount];
         private readonly int[] _staticSplitLevels = new int[MaximumStaticSplits];
         private readonly RectInt[] _staticSplitRects = new RectInt[MaximumStaticSplits];
         private int _staticSplitCount;
+
+        // The exposed rect (index in the level's exposed rects) that a static split draws. -1: the split draws a rect
+        // that the cache owes its engine casters, without a clear.
+        private readonly int[] _staticSplitExposed = new int[MaximumStaticSplits];
+
+        // The culling volume of each exposed rect, at level * MaximumExposedRects + rect.
+        private readonly ShadowSplitData[] _exposedSplits = new ShadowSplitData[MaximumStaticSplits];
+
+        // True when a cached level's cache has all its engine casters, so the level draws only dynamic engine casters.
+        private readonly bool[] _engineCached = new bool[MaximumClipmapCount];
+
+        // GPU-driven casters (LoogaShadowCasters): the views of this frame and the view of each exposed rect and level.
+        private readonly LoogaShadowCasterViews _casterViews = new();
+        private readonly int[] _exposedViews = new int[MaximumStaticSplits];
+        private readonly int[] _levelViews = new int[MaximumClipmapCount];
 
         // The camera whose culling shadow distance OnCameraPreCull raised, and URP's own value.
         private Camera _raisedShadowDistanceCamera;
@@ -131,6 +219,7 @@ namespace LoogaSoft.Shadows
         private ResolvePass _resolvePass;
         private TransparentShadowReceiverPass _transparentShadowReceiverPass;
         private DebugOverlayPass _debugOverlayPass;
+        private OccluderPrepass _occluderPrepass;
         private ScriptableRenderer _cachedRenderer;
         private bool _cachedRendererUsesDeferredLighting;
 
@@ -140,6 +229,15 @@ namespace LoogaSoft.Shadows
             public readonly TextureHandle[] DepthClipmaps = new TextureHandle[MaximumClipmapCount];
             public TextureHandle RawVisibility = TextureHandle.nullHandle;
             public TextureHandle ResolvedVisibility = TextureHandle.nullHandle;
+            // PageCheck PagesVersusClipmaps: the atlas as the clipmap path draws it (cached levels unwrapped).
+            public TextureHandle PageReferenceAtlas = TextureHandle.nullHandle;
+            // The caches of the paged levels, whose static casters the atlas does not hold.
+            public readonly TextureHandle[] PagedCaches = new TextureHandle[MaximumClipmapCount];
+            public readonly RTHandle[] PagedCacheTextures = new RTHandle[MaximumClipmapCount];
+            public readonly Vector4[] PagedCacheOffsets = new Vector4[MaximumClipmapCount];
+            public Material CacheMaterial;
+            public int TileResolution;
+            public bool HasPagedLevels;
             public bool HasShadowCasters;
 
             public override void Reset()
@@ -151,6 +249,14 @@ namespace LoogaSoft.Shadows
                 }
                 RawVisibility = TextureHandle.nullHandle;
                 ResolvedVisibility = TextureHandle.nullHandle;
+                PageReferenceAtlas = TextureHandle.nullHandle;
+                for (int level = 0; level < MaximumClipmapCount; level++)
+                {
+                    PagedCaches[level] = TextureHandle.nullHandle;
+                    PagedCacheTextures[level] = null;
+                }
+                CacheMaterial = null;
+                HasPagedLevels = false;
                 HasShadowCasters = false;
             }
         }
@@ -167,6 +273,97 @@ namespace LoogaSoft.Shadows
             LoogaShadowCasterCache.Invalidate();
         }
 
+        /// <summary>Depth that deferred rendering draws before the G-buffer pass.</summary>
+        public LoogaShadowDepthPrepass DeferredDepthPrepass
+        {
+            get => _deferredDepthPrepass;
+            set => _deferredDepthPrepass = value;
+        }
+
+        /// <summary>True filters and denoises the screen shadow at half resolution.</summary>
+        public bool HalfResolutionResolve
+        {
+            get => _halfResolutionResolve;
+            set => _halfResolutionResolve = value;
+        }
+
+        /// <summary>
+        /// The clipmap levels, from the coarsest, that keep their static shadow casters in a cache (0 to 4). A change
+        /// redraws the caches. A Looga Shadow Light profile override replaces this value for its light.
+        /// </summary>
+        public int CachedLevels
+        {
+            get => _settings.CachedLevels;
+            set
+            {
+                _settings.SetCachedLevels(value);
+                LoogaShadowCasterCache.Invalidate();
+            }
+        }
+
+        /// <summary>
+        /// Experimental (virtual shadow pages, phase 1a): marks the 128 x 128 texel shadow pages that the resolve
+        /// reads and reads their counts back (TryGetPageStatistics). Rendering does not change. The coverage checks
+        /// (PageCheck) work only in the editor.
+        /// </summary>
+        public bool PageMarking
+        {
+            get => _pageMarkingEnabled;
+            set => _pageMarkingEnabled = value;
+        }
+
+        /// <summary>
+        /// Experimental coverage check of the page marking. A resolve tap on an unmarked page returns a wrong value,
+        /// so the image does not change when the marks cover every tap. Needs PageMarking.
+        /// </summary>
+        public LoogaShadowPageCheck PageCheck
+        {
+            get => _pageCheck;
+            set => _pageCheck = value;
+        }
+
+        /// <summary>
+        /// Experimental (virtual shadow pages, phase 1): the cached levels (Cached Levels) keep their static
+        /// casters in 128 x 128 texel pages of a physical pool, copied from the level caches only where a cache changed.
+        /// Their atlas tiles take only the other casters (no per-frame unwrap of the caches), and the resolve reads the
+        /// nearer of page and tile. The result must equal the clipmap resolve (PageCheck PagesVersusClipmaps).
+        /// </summary>
+        public bool PagedResolve
+        {
+            get => _pagedResolve;
+            set => _pagedResolve = value;
+        }
+
+        /// <summary>
+        /// Experimental: with PagedResolve, the caches of the paged levels are unwrapped into the atlas after the opaque
+        /// resolve, so transparent receivers (URP's cascade path) see the static casters. Off: transparent receivers
+        /// miss the paged static casters, which saves the unwrap (for measurements).
+        /// </summary>
+        public bool PagedTransparentFallback
+        {
+            get => _pagedTransparentFallback;
+            set => _pagedTransparentFallback = value;
+        }
+
+        /// <summary>Pages copied into the pool in the last prepared frame (PagedResolve).</summary>
+        public int LastCopiedPages => _pageTable?.LastCopiedPages ?? 0;
+
+        /// <summary>Window pages with a physical page in the last prepared frame (PagedResolve).</summary>
+        public int LastResidentPages => _pageTable?.LastResidentPages ?? 0;
+
+        /// <summary>Window pages that merged dynamic casters, read back one or more frames late (PagedResolve).</summary>
+        public int LastDynamicPages => _pageTable?.LastDynamicPages ?? 0;
+
+        /// <summary>The marked pages of the camera's last read-back frame (PageMarking).</summary>
+        public bool TryGetPageStatistics(Camera camera, out LoogaShadowPageStatistics statistics)
+        {
+            statistics = null;
+            return _pageMarking != null && _pageMarking.TryGetStatistics(camera, out statistics);
+        }
+
+        /// <summary>The marked pages of the last read-back frame of any camera (PageMarking).</summary>
+        public LoogaShadowPageStatistics LastPageStatistics => _pageMarking?.LastStatistics;
+
         public override void Create()
         {
             MigrateLegacySettings();
@@ -177,7 +374,10 @@ namespace LoogaSoft.Shadows
             _resolvePass ??= new ResolvePass();
             _transparentShadowReceiverPass ??= new TransparentShadowReceiverPass();
             _debugOverlayPass ??= new DebugOverlayPass();
+            _occluderPrepass ??= new OccluderPrepass();
             _receiverBounds ??= new LoogaShadowReceiverBounds();
+            _pageMarking ??= new LoogaShadowPageMarking();
+            _pageTable ??= new LoogaShadowPageTable();
             _casterCache ??= new LoogaShadowCasterCache(MaximumClipmapCount);
             EnsureReceiverBoundsShader();
             _receiverBounds.SetShader(_receiverBoundsShader);
@@ -254,6 +454,8 @@ namespace LoogaSoft.Shadows
                 return;
 
             BuildClipmaps(camera, mainLight, settings);
+            LoogaShadowPageTable pageTable = GetPageTable();
+            FillPageSources(pageTable != null, settings.ClipmapCount);
             bool usesDeferredLighting = GetUsesDeferredLighting(renderer);
             bool usesAccurateGBufferNormals =
                 usesDeferredLighting && GetUsesAccurateGBufferNormals(renderer);
@@ -273,10 +475,17 @@ namespace LoogaSoft.Shadows
                 _casterCacheMaterial,
                 _levelModes,
                 _cachedLevels,
+                _engineCached,
                 _staticSplits,
                 _staticSplitLevels,
                 _staticSplitRects,
+                _staticSplitExposed,
                 _staticSplitCount);
+            _atlasPass.SetupCasters(_casterViews, _exposedViews, _levelViews);
+            _atlasPass.SetupPages(
+                _pageSources,
+                pageTable != null && _pageMarkingEnabled && _pageCheck == LoogaShadowPageCheck.PagesVersusClipmaps);
+            LoogaShadowCasters.SetDrawnLight(mainLight);
 
             float softShadowQuality = GetSoftShadowQuality(
                 mainLight,
@@ -289,9 +498,16 @@ namespace LoogaSoft.Shadows
             _resolvePass.renderPassEvent = usesDeferredLighting
                 ? (RenderPassEvent)((int)RenderPassEvent.AfterRenderingGbuffer + 1)
                 : (RenderPassEvent)((int)RenderPassEvent.AfterRenderingPrePasses + 1);
+            LoogaShadowPageMarking pageMarking = GetPageMarking();
             _resolvePass.Setup(
                 _resolveMaterial,
                 _receiverBounds,
+                pageMarking,
+                _pageOrigins,
+                pageMarking != null ? _pageCheck : LoogaShadowPageCheck.Off,
+                pageTable,
+                _pageKeys,
+                _pageSources,
                 settings,
                 _worldToShadow,
                 _clipmapCenters,
@@ -300,17 +516,22 @@ namespace LoogaSoft.Shadows
                 -mainLight.transform.forward,
                 mainLightShadowParams,
                 usesDeferredLighting,
-                usesAccurateGBufferNormals);
+                usesAccurateGBufferNormals,
+                usesDeferredLighting && _deferredDepthPrepass != LoogaShadowDepthPrepass.Full,
+                _halfResolutionResolve);
             _transparentShadowReceiverPass.Setup(
                 settings,
                 _worldToShadow,
                 _clipmapCenters,
                 _clipmapRadii,
-                mainLightShadowParams);
+                mainLightShadowParams,
+                _pagedTransparentFallback);
 
             renderer.EnqueuePass(_atlasPass);
             renderer.EnqueuePass(_resolvePass);
             renderer.EnqueuePass(_transparentShadowReceiverPass);
+            if (usesDeferredLighting && _deferredDepthPrepass == LoogaShadowDepthPrepass.OpaqueOccluders)
+                renderer.EnqueuePass(_occluderPrepass);
 
             // Looga renders the main light's shadows, so URP's own cascaded shadow map would be drawn
             // for nothing. Without main-light shadow support URP's pass binds an empty shadow map and
@@ -335,13 +556,13 @@ namespace LoogaSoft.Shadows
 
             RenderTextureDescriptor descriptor = renderingData.cameraData.cameraTargetDescriptor;
             LoogaShadowRuntimeDiagnostics.RecordCamera(
-                camera.name,
+                camera,
                 descriptor.width,
                 descriptor.height,
                 settings.AtlasResolution,
                 settings.ClipmapCount,
                 settings.DebugView,
-                mainLight.name,
+                mainLight,
                 settings.SettingsSource);
         }
 
@@ -352,6 +573,10 @@ namespace LoogaSoft.Shadows
             _atlasPass?.Dispose();
             _receiverBounds?.Dispose();
             _receiverBounds = null;
+            _pageMarking?.Dispose();
+            _pageMarking = null;
+            _pageTable?.Dispose();
+            _pageTable = null;
             _casterCache?.Dispose();
             _casterCache = null;
             CoreUtils.Destroy(_resolveMaterial);
@@ -482,6 +707,138 @@ namespace LoogaSoft.Shadows
 #endif
         }
 
+        private LoogaShadowPageMarking GetPageMarking()
+        {
+            if (!_pageMarkingEnabled || _pageMarking == null)
+                return null;
+
+            if (!_pageMarking.IsSupported)
+                _pageMarking.SetShader(Resources.Load<ComputeShader>(PageShaderResource));
+            return _pageMarking.IsSupported ? _pageMarking : null;
+        }
+
+        private const int CacheUnwrapMaxShaderPass = 2;
+        private static readonly int PagedCasterCacheId = Shader.PropertyToID("_LoogaShadowCasterCache");
+        private static readonly int PagedCasterCacheOffsetId = Shader.PropertyToID("_LoogaShadowCasterCacheOffset");
+
+        private sealed class UnwrapPagedCachesData
+        {
+            public readonly RTHandle[] CacheTextures = new RTHandle[MaximumClipmapCount];
+            public readonly Vector4[] CacheOffsets = new Vector4[MaximumClipmapCount];
+            public Material CacheMaterial;
+            public MaterialPropertyBlock PropertyBlock;
+            public int TileResolution;
+            public int ClipmapCount;
+        }
+
+        // Unwraps the caches of the paged levels into their tiles of an atlas, under the casters that the tiles hold:
+        // the result equals the clipmap path's tiles (cache unwrapped, then the other casters drawn over it).
+        private static void RecordUnwrapPagedCaches(
+            RenderGraph renderGraph,
+            string passName,
+            ProfilingSampler sampler,
+            TextureHandle atlas,
+            LoogaShadowFrameData shadowFrameData,
+            int clipmapCount)
+        {
+            using IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass(
+                passName,
+                out UnwrapPagedCachesData passData,
+                sampler);
+            passData.CacheMaterial = shadowFrameData.CacheMaterial;
+            passData.PropertyBlock ??= new MaterialPropertyBlock();
+            passData.TileResolution = shadowFrameData.TileResolution;
+            passData.ClipmapCount = clipmapCount;
+            for (int level = 0; level < MaximumClipmapCount; level++)
+            {
+                TextureHandle cache = shadowFrameData.PagedCaches[level];
+                passData.CacheTextures[level] = cache.IsValid() ? shadowFrameData.PagedCacheTextures[level] : null;
+                passData.CacheOffsets[level] = shadowFrameData.PagedCacheOffsets[level];
+                if (cache.IsValid())
+                    builder.UseTexture(cache, AccessFlags.Read);
+            }
+
+            builder.SetRenderAttachmentDepth(atlas, AccessFlags.ReadWrite);
+            builder.AllowPassCulling(false);
+            builder.SetRenderFunc(static (UnwrapPagedCachesData data, RasterGraphContext context) =>
+            {
+                for (int level = 0; level < data.ClipmapCount; level++)
+                {
+                    if (data.CacheTextures[level] == null)
+                        continue;
+
+                    context.cmd.SetViewport(new Rect(
+                        (level & 1) * data.TileResolution,
+                        (level >> 1) * data.TileResolution,
+                        data.TileResolution,
+                        data.TileResolution));
+                    data.PropertyBlock.SetTexture(PagedCasterCacheId, data.CacheTextures[level]);
+                    data.PropertyBlock.SetVector(PagedCasterCacheOffsetId, data.CacheOffsets[level]);
+                    context.cmd.DrawProcedural(
+                        Matrix4x4.identity,
+                        data.CacheMaterial,
+                        CacheUnwrapMaxShaderPass,
+                        MeshTopology.Triangles,
+                        3,
+                        1,
+                        data.PropertyBlock);
+                }
+            });
+        }
+
+        private static LoogaShadowPageTable.LevelSource[] CreatePageSources()
+        {
+            var sources = new LoogaShadowPageTable.LevelSource[MaximumClipmapCount];
+            for (int level = 0; level < MaximumClipmapCount; level++)
+                sources[level] = new LoogaShadowPageTable.LevelSource();
+
+            return sources;
+        }
+
+        // A cached level that uses its cache this frame is paged. Its changed rects are the rects that the cache pass
+        // draws: the exposed rects and the owed engine-caster rects with a split this frame.
+        private void FillPageSources(bool paged, int clipmapCount)
+        {
+            for (int level = 0; level < MaximumClipmapCount; level++)
+            {
+                LoogaShadowPageTable.LevelSource source = _pageSources[level];
+                source.Reset();
+                LoogaShadowCasterCache.Level entry = _cachedLevels[level];
+                if (!paged || level >= clipmapCount || entry == null ||
+                    _levelModes[level] == LoogaCachedLevelMode.Uncached)
+                    continue;
+
+                source.Paged = true;
+                source.Cache = entry.Texture;
+                source.WrapOffset = entry.WrapOffset;
+                for (int rect = 0; rect < entry.ExposedCount; rect++)
+                    source.AddChanged(entry.Exposed[rect]);
+
+                for (int split = 0; split < _staticSplitCount; split++)
+                {
+                    if (_staticSplitLevels[split] == level && _staticSplitExposed[split] < 0)
+                        source.AddChanged(_staticSplitRects[split]);
+                }
+            }
+        }
+
+        private LoogaShadowPageTable GetPageTable()
+        {
+            if (_pageTable == null)
+                return null;
+
+            // The pools are large (about 100 MB per camera for 4 levels), so they live only while pages are used.
+            if (!_pagedResolve)
+            {
+                _pageTable.Dispose();
+                return null;
+            }
+
+            if (!_pageTable.IsSupported)
+                _pageTable.SetShader(Resources.Load<ComputeShader>(PageShaderResource));
+            return _pageTable.IsSupported ? _pageTable : null;
+        }
+
         private void EnsureBlueNoiseTexture()
         {
             if (_blueNoiseTexture == null)
@@ -520,19 +877,42 @@ namespace LoogaSoft.Shadows
             return _cachedRendererUsesDeferredLighting;
         }
 
+        // A typed getter for each renderer type. PropertyInfo.GetValue boxes the value on each frame.
+        private static readonly System.Collections.Generic.Dictionary<System.Type, System.Func<object, bool>>
+            AccurateNormalsGetters = new();
+
         private static bool GetUsesAccurateGBufferNormals(ScriptableRenderer renderer)
         {
             if (renderer == null)
                 return false;
 
-            const System.Reflection.BindingFlags flags =
-                System.Reflection.BindingFlags.Instance |
-                System.Reflection.BindingFlags.Public |
-                System.Reflection.BindingFlags.NonPublic;
-            System.Reflection.PropertyInfo property =
-                renderer.GetType().GetProperty("accurateGbufferNormals", flags);
-            return property?.PropertyType == typeof(bool) &&
-                (bool)property.GetValue(renderer);
+            System.Type type = renderer.GetType();
+            if (!AccurateNormalsGetters.TryGetValue(type, out System.Func<object, bool> read))
+            {
+                const System.Reflection.BindingFlags flags =
+                    System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic;
+                System.Reflection.PropertyInfo property = type.GetProperty("accurateGbufferNormals", flags);
+                read = property?.PropertyType == typeof(bool)
+                    ? (System.Func<object, bool>)typeof(LoogaShadowRendererFeature)
+                        .GetMethod(nameof(BindBoolGetter), System.Reflection.BindingFlags.NonPublic |
+                            System.Reflection.BindingFlags.Static)
+                        .MakeGenericMethod(property.DeclaringType)
+                        .Invoke(null, new object[] { property.GetGetMethod(true) })
+                    : null;
+                AccurateNormalsGetters[type] = read;
+            }
+            return read != null && read(renderer);
+        }
+
+        // An open instance delegate calls the getter without boxing.
+        private static System.Func<object, bool> BindBoolGetter<TTarget>(System.Reflection.MethodInfo getter)
+            where TTarget : class
+        {
+            var read = (System.Func<TTarget, bool>)System.Delegate.CreateDelegate(
+                typeof(System.Func<TTarget, bool>), getter);
+            return target => read((TTarget)target);
         }
 
         private static LoogaShadowNormalsSource GetEffectiveNormalsSource(
@@ -587,6 +967,7 @@ namespace LoogaSoft.Shadows
                 Mathf.Min(settings.ShadowDistance, camera.farClipPlane),
                 nearDistance);
             GetLightSpaceFrustumCorners(camera, nearDistance, lightWorldToLocal, _nearSliceCorners);
+            float cameraLightDepth = lightWorldToLocal.MultiplyPoint3x4(camera.transform.position).z;
 
             // Visible receivers lie inside the view frustum up to the shadow distance.
             GeometryUtility.CalculateFrustumPlanes(camera, _cameraFrustumPlanes);
@@ -605,6 +986,8 @@ namespace LoogaSoft.Shadows
                 bool cached = canCache && level < settings.ClipmapCount && settings.IsCachedLevel(level);
                 _levelModes[level] = LoogaCachedLevelMode.Uncached;
                 _cachedLevels[level] = null;
+                _engineCached[level] = false;
+                _pendingCachePlans[level].Pending = false;
                 if (!cached)
                     _casterCache?.ReleaseLevel(camera, level);
 
@@ -617,6 +1000,8 @@ namespace LoogaSoft.Shadows
                     _clipmapRadii[level] = Vector4.zero;
                     _clipmapRects[level] = Vector4.zero;
                     _clipmapSplits[level] = default;
+                    _pageOrigins[level] = Vector4.zero;
+                    _pageKeys[level] = default;
                     continue;
                 }
 
@@ -647,6 +1032,9 @@ namespace LoogaSoft.Shadows
                     out Vector3 sliceMin,
                     out Vector3 sliceMax);
                 Vector3 lightSpaceCenter = (sliceMin + sliceMax) * 0.5f;
+                // The depth box is centred on the camera, not on the view slice, so turning the camera
+                // does not move receivers in or out of the box.
+                lightSpaceCenter.z = cameraLightDepth;
 
                 // Keep the previous level inside this level's usable square, so its handoff band
                 // always blends into valid texels here.
@@ -666,6 +1054,13 @@ namespace LoogaSoft.Shadows
                 lightSpaceCenter.y = centerTexelY * worldTexelSize;
                 previousCenter = new Vector2(lightSpaceCenter.x, lightSpaceCenter.y);
                 previousRadius = radius;
+                // The atlas transform keeps the light-space axes (no flip), so local texel (0, 0) is half a level
+                // left of and below the centre texel.
+                _pageOrigins[level] = new Vector4(
+                    centerTexelX - clipmapResolution / 2,
+                    centerTexelY - clipmapResolution / 2,
+                    0f,
+                    0f);
 
                 // A cached level's depth values depend on the depth of its centre along the light.
                 if (cached)
@@ -695,9 +1090,24 @@ namespace LoogaSoft.Shadows
                     0.01f,
                     settings.DepthRange);
 
+                float casterReach = settings.ShadowDistance * CasterReachShadowDistanceScale;
+                Matrix4x4 casterCulling = GetCasterCullingMatrix(
+                    center,
+                    radius,
+                    lightRotation,
+                    lightDirection,
+                    settings.DepthRange,
+                    casterReach);
+
                 _viewMatrices[level] = view;
                 _projectionMatrices[level] = projection;
                 _worldToShadow[level] = GetAtlasShadowTransform(view, projection, level);
+                _pageKeys[level] = new LoogaShadowPageTable.LevelKey
+                {
+                    TexelSize = worldTexelSize,
+                    LightRotation = lightRotation,
+                    DepthRow = _worldToShadow[level].GetRow(2)
+                };
                 _clipmapCenters[level] = new Vector4(center.x, center.y, center.z, radius);
                 _clipmapRadii[level] = new Vector4(
                     radius,
@@ -712,33 +1122,118 @@ namespace LoogaSoft.Shadows
                     lightRotation,
                     lightDirection,
                     settings.DepthRange,
+                    casterReach,
                     Mathf.Min(settings.MaximumPenumbra, radius * 0.45f),
-                    projection * view,
+                    casterCulling,
                     true);
 
                 if (cached)
                 {
-                    PlanCachedLevel(
-                        camera,
-                        light,
-                        level,
-                        settings,
-                        lightRotation,
-                        lightDirection,
-                        lightSpaceCenter.z,
-                        new Vector2Int(
+                    _pendingCachePlans[level] = new PendingCachePlan
+                    {
+                        Pending = true,
+                        LightDepth = lightSpaceCenter.z,
+                        Origin = new Vector2Int(
                             (int)centerTexelX - clipmapResolution / 2,
                             (int)centerTexelY - clipmapResolution / 2),
-                        center,
-                        radius,
-                        worldTexelSize,
-                        projection * view);
+                        Center = center,
+                        Radius = radius,
+                        WorldTexelSize = worldTexelSize,
+                        CasterReach = casterReach,
+                        CasterCulling = casterCulling
+                    };
                 }
+            }
+
+            int stripBudget = Mathf.Min(MaximumStaticSplits, MaximumLightSplits - settings.ClipmapCount);
+            for (int level = settings.ClipmapCount - 1; level >= 0; level--)
+            {
+                PendingCachePlan plan = _pendingCachePlans[level];
+                if (!plan.Pending)
+                    continue;
+
+                PlanCachedLevel(
+                    camera,
+                    light,
+                    level,
+                    settings,
+                    lightRotation,
+                    lightDirection,
+                    plan.LightDepth,
+                    plan.Origin,
+                    plan.WorldTexelSize,
+                    stripBudget);
+            }
+
+            // Splits left over after the exposed rects draw the engine casters that the caches owe, coarsest first.
+            for (int level = settings.ClipmapCount - 1; level >= 0; level--)
+            {
+                LoogaShadowCasterCache.Level entry = _cachedLevels[level];
+                if (entry == null)
+                    continue;
+
+                while (_staticSplitCount < stripBudget && LoogaShadowCasterCache.TryTakeDebt(entry, out RectInt rect))
+                    AddStaticSplit(level, rect, -1, CreateCacheRectSplit(level, rect, settings, lightRotation, lightDirection));
+                _engineCached[level] = entry.PlannedDebtCount == 0;
+            }
+
+            BuildCasterViews(camera, light, settings);
+        }
+
+        // The views of the registered GPU-driven casters: each exposed rect of a cached level, and each level.
+        private void BuildCasterViews(Camera camera, Light light, LoogaShadowResolvedSettings settings)
+        {
+            _casterViews.Reset(camera, light, settings.AtlasResolution, new Vector2(1f, CasterSlopeBias));
+            System.Array.Fill(_exposedViews, -1);
+            System.Array.Fill(_levelViews, -1);
+            if (LoogaShadowCasters.Casters.Count == 0)
+                return;
+
+            for (int level = 0; level < settings.ClipmapCount; level++)
+            {
+                LoogaShadowCasterCache.Level entry = _cachedLevels[level];
+                float texelSize = _clipmapRadii[level].y;
+                Vector4 casterBias = ClipmapAtlasPass.GetCasterShadowBias(texelSize, settings);
+                // The packed atlas has the levels in a 2 x 2 grid (GetAtlasShadowTransform).
+                Vector4 atlasRect = new((level & 1) * 0.5f, (level >> 1) * 0.5f, 0f, 0f);
+                atlasRect.z = atlasRect.x + 0.5f;
+                atlasRect.w = atlasRect.y + 0.5f;
+                for (int rect = 0; entry != null && rect < entry.ExposedCount; rect++)
+                {
+                    int slot = level * LoogaShadowCasterCache.MaximumExposedRects + rect;
+                    _exposedViews[slot] = _casterViews.Add(level, true, true, false, texelSize, _exposedSplits[slot],
+                        _worldToShadow[level], atlasRect, casterBias);
+                }
+
+                // A level that uses its cache takes its static casters from the cache.
+                _levelViews[level] = _casterViews.Add(level, false, entry == null, true, texelSize,
+                    _clipmapSplits[level], _worldToShadow[level], atlasRect, casterBias);
             }
         }
 
-        // Decides how a cached level is drawn this frame, and adds a static-caster split for each rect of the
-        // level that its cache must redraw.
+        // The culling volume of a level: its shadow box, extended toward the light by the caster reach.
+        // The atlas projection keeps the configured depth range; only the culling reaches further.
+        private static Matrix4x4 GetCasterCullingMatrix(
+            Vector3 center,
+            float radius,
+            Quaternion lightRotation,
+            Vector3 lightDirection,
+            float depthRange,
+            float casterReach)
+        {
+            float behind = depthRange * 0.5f;
+            float front = Mathf.Max(casterReach, behind);
+            Vector3 eye = center - lightDirection * front;
+            Matrix4x4 view =
+                Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) *
+                Matrix4x4.TRS(eye, lightRotation, Vector3.one).inverse;
+            Matrix4x4 projection = Matrix4x4.Ortho(-radius, radius, -radius, radius, 0.01f, front + behind);
+            return projection * view;
+        }
+
+        // Decides how a cached level is drawn this frame. Each rect of the level that its cache must redraw gets a
+        // static-caster split while the light's split budget has room. The cache owes the engine casters of the
+        // other rects. GPU-driven casters draw every rect.
         private void PlanCachedLevel(
             Camera camera,
             Light light,
@@ -748,20 +1243,20 @@ namespace LoogaSoft.Shadows
             Vector3 lightDirection,
             float lightDepth,
             Vector2Int origin,
-            Vector3 center,
-            float radius,
             float worldTexelSize,
-            Matrix4x4 viewProjection)
+            int stripBudget)
         {
             int resolution = settings.TileResolution;
+            Vector4 casterBias = ClipmapAtlasPass.GetCasterShadowBias(worldTexelSize, settings);
             LoogaShadowCasterCache.Key key = new(
                 light.GetInstanceID(),
                 lightRotation,
-                radius,
+                _pendingCachePlans[level].Radius,
                 resolution,
                 settings.DepthRange,
                 lightDepth,
-                ClipmapAtlasPass.GetCasterShadowBias(worldTexelSize, settings));
+                casterBias);
+            // The normal offset moves drawn casters out of their bounds.
             _levelModes[level] = _casterCache.Plan(
                 camera,
                 level,
@@ -769,33 +1264,61 @@ namespace LoogaSoft.Shadows
                 lightRotation,
                 lightDepth,
                 origin,
-                resolution);
+                resolution,
+                worldTexelSize,
+                Mathf.Abs(casterBias.y) + worldTexelSize);
+            if (_levelModes[level] == LoogaCachedLevelMode.Uncached)
+                return;
+
             LoogaShadowCasterCache.Level entry = _casterCache.GetLevel(camera, level);
             _cachedLevels[level] = entry;
+            for (int index = 0; index < entry.ExposedCount; index++)
+            {
+                RectInt rect = entry.Exposed[index];
+                ShadowSplitData split = CreateCacheRectSplit(level, rect, settings, lightRotation, lightDirection);
+                _exposedSplits[level * LoogaShadowCasterCache.MaximumExposedRects + index] = split;
+                if (_staticSplitCount < stripBudget)
+                    AddStaticSplit(level, rect, index, split);
+                else
+                    LoogaShadowCasterCache.AddDebt(entry, rect);
+            }
+        }
 
+        private void AddStaticSplit(int level, RectInt rect, int exposed, ShadowSplitData split)
+        {
+            _staticSplits[_staticSplitCount] = split;
+            _staticSplitLevels[_staticSplitCount] = level;
+            _staticSplitRects[_staticSplitCount] = rect;
+            _staticSplitExposed[_staticSplitCount] = exposed;
+            _staticSplitCount++;
+        }
+
+        // The culling volume of a rect of a cached level, in level texels. Cached casters must not depend on the view,
+        // which changes while they stay cached.
+        private ShadowSplitData CreateCacheRectSplit(
+            int level,
+            RectInt rect,
+            LoogaShadowResolvedSettings settings,
+            Quaternion lightRotation,
+            Vector3 lightDirection)
+        {
+            PendingCachePlan plan = _pendingCachePlans[level];
             Vector3 right = lightRotation * Vector3.right;
             Vector3 up = lightRotation * Vector3.up;
-            for (int index = 0; index < entry.ExposedCount && _staticSplitCount < MaximumStaticSplits; index++)
-            {
-                // Cached casters must not depend on the view, which changes while they stay cached.
-                RectInt rect = entry.Exposed[index];
-                Vector3 rectCenter = center +
-                    right * ((rect.xMin + rect.xMax) * 0.5f * worldTexelSize - radius) +
-                    up * ((rect.yMin + rect.yMax) * 0.5f * worldTexelSize - radius);
-                _staticSplits[_staticSplitCount] = CreateBoxSplit(
-                    rectCenter,
-                    rect.width * 0.5f * worldTexelSize,
-                    rect.height * 0.5f * worldTexelSize,
-                    lightRotation,
-                    lightDirection,
-                    settings.DepthRange,
-                    0f,
-                    viewProjection,
-                    false);
-                _staticSplitLevels[_staticSplitCount] = level;
-                _staticSplitRects[_staticSplitCount] = rect;
-                _staticSplitCount++;
-            }
+            Vector3 rectCenter = plan.Center +
+                right * ((rect.xMin + rect.xMax) * 0.5f * plan.WorldTexelSize - plan.Radius) +
+                up * ((rect.yMin + rect.yMax) * 0.5f * plan.WorldTexelSize - plan.Radius);
+            return CreateBoxSplit(
+                rectCenter,
+                rect.width * 0.5f * plan.WorldTexelSize,
+                rect.height * 0.5f * plan.WorldTexelSize,
+                lightRotation,
+                lightDirection,
+                settings.DepthRange,
+                plan.CasterReach,
+                0f,
+                plan.CasterCulling,
+                false);
         }
 
         // One shadow-caster culling split per clipmap level, so the engine and every
@@ -808,6 +1331,7 @@ namespace LoogaSoft.Shadows
             Quaternion lightRotation,
             Vector3 lightDirection,
             float depthRange,
+            float casterReach,
             float blockerSearchWorld,
             Matrix4x4 viewProjection,
             bool cullByView)
@@ -847,11 +1371,15 @@ namespace LoogaSoft.Shadows
             for (int index = 0; index < planeCount; index++)
                 split.SetCullingPlane(index, _splitPlanes[index]);
 
-            // Encloses the whole box, depth included. Cascade blend culling stays off: a caster
-            // inside a finer level can still shadow receivers that only this level covers.
-            float sphereRadius = Mathf.Sqrt(
-                halfWidth * halfWidth + halfHeight * halfHeight + 0.25f * depthRange * depthRange);
-            split.cullingSphere = new Vector4(center.x, center.y, center.z, sphereRadius);
+            // Encloses the whole box, depth included, and the caster reach toward the light. Cascade blend
+            // culling stays off: a caster inside a finer level can still shadow receivers that only this
+            // level covers.
+            float behind = depthRange * 0.5f;
+            float front = Mathf.Max(casterReach, behind);
+            float halfDepth = (front + behind) * 0.5f;
+            Vector3 sphereCenter = center - lightDirection * (front - behind) * 0.5f;
+            float sphereRadius = Mathf.Sqrt(halfWidth * halfWidth + halfHeight * halfHeight + halfDepth * halfDepth);
+            split.cullingSphere = new Vector4(sphereCenter.x, sphereCenter.y, sphereCenter.z, sphereRadius);
             split.shadowCascadeBlendCullingFactor = 0f;
             split.cullingMatrix = viewProjection;
             return split;
@@ -1088,16 +1616,24 @@ namespace LoogaSoft.Shadows
             private Material _casterCacheMaterial;
             private LoogaCachedLevelMode[] _levelModes;
             private LoogaShadowCasterCache.Level[] _cachedLevels;
+            private bool[] _engineCached;
             private ShadowSplitData[] _staticSplits;
             private int[] _staticSplitLevels;
             private RectInt[] _staticSplitRects;
+            private int[] _staticSplitExposed;
             private int _staticSplitCount;
+            private LoogaShadowCasterViews _casterViews;
+            private int[] _exposedViews;
+            private int[] _levelViews;
             private readonly TextureHandle[] _cacheHandles = new TextureHandle[MaximumClipmapCount];
+            private readonly ProfilingSampler _casterSampler = new("Looga Shadows Prepare GPU Casters");
 
             private static readonly int CasterCacheId = Shader.PropertyToID("_LoogaShadowCasterCache");
             private static readonly int CasterCacheOffsetId = Shader.PropertyToID("_LoogaShadowCasterCacheOffset");
             private const int CacheClearShaderPass = 0;
             private const int CacheUnwrapShaderPass = 1;
+            private LoogaShadowPageTable.LevelSource[] _pageSources;
+            private bool _buildPageReference;
 
             public ClipmapAtlasPass()
             {
@@ -1142,6 +1678,8 @@ namespace LoogaSoft.Shadows
                     new RendererListHandle[MaximumClipmapCount];
                 public readonly RTHandle[] CacheTextures = new RTHandle[MaximumClipmapCount];
                 public readonly Vector4[] CacheOffsets = new Vector4[MaximumClipmapCount];
+                public readonly int[] LevelViews = new int[MaximumClipmapCount];
+                public LoogaShadowCasterViews CasterViews;
                 public Material CacheMaterial;
                 public MaterialPropertyBlock PropertyBlock;
                 public VisibleLight MainLight;
@@ -1200,24 +1738,199 @@ namespace LoogaSoft.Shadows
                 Material casterCacheMaterial,
                 LoogaCachedLevelMode[] levelModes,
                 LoogaShadowCasterCache.Level[] cachedLevels,
+                bool[] engineCached,
                 ShadowSplitData[] staticSplits,
                 int[] staticSplitLevels,
                 RectInt[] staticSplitRects,
+                int[] staticSplitExposed,
                 int staticSplitCount)
             {
                 _casterCacheMaterial = casterCacheMaterial;
                 _levelModes = levelModes;
                 _cachedLevels = cachedLevels;
+                _engineCached = engineCached;
                 _staticSplits = staticSplits;
                 _staticSplitLevels = staticSplitLevels;
                 _staticSplitRects = staticSplitRects;
+                _staticSplitExposed = staticSplitExposed;
                 _staticSplitCount = staticSplitCount;
             }
 
-            // True when the level draws its static casters from its cache and only its other casters itself.
+            // Paged levels skip the unwrap of their caches. The gate also needs the atlas as the clipmap path draws it.
+            public void SetupPages(LoogaShadowPageTable.LevelSource[] pageSources, bool buildPageReference)
+            {
+                _pageSources = pageSources;
+                _buildPageReference = buildPageReference;
+            }
+
+            private bool IsPaged(int level)
+            {
+                return _pageSources != null && _pageSources[level].Paged;
+            }
+
+            public void SetupCasters(LoogaShadowCasterViews casterViews, int[] exposedViews, int[] levelViews)
+            {
+                _casterViews = casterViews;
+                _exposedViews = exposedViews;
+                _levelViews = levelViews;
+            }
+
+            // True when the level unwraps its cache: the cache holds its static GPU-driven casters.
             private bool UsesCache(int level)
             {
                 return _levelModes[level] != LoogaCachedLevelMode.Uncached && _cachedLevels[level] != null;
+            }
+
+            // True when the level's cache also holds all its static engine casters.
+            private bool UsesEngineCache(int level)
+            {
+                return UsesCache(level) && _engineCached[level];
+            }
+
+            private bool HasCasterViews => _casterViews.Count > 0 && LoogaShadowCasters.Casters.Count > 0;
+
+            // Lets each GPU-driven caster select its casters for all views of the frame.
+            private void RecordPrepareCasters(RenderGraph renderGraph)
+            {
+                if (!HasCasterViews)
+                    return;
+
+                using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
+                    "Looga Shadows Prepare GPU Casters",
+                    out CasterPassData passData,
+                    _casterSampler);
+                passData.Views = _casterViews;
+                builder.AllowPassCulling(false);
+                builder.AllowGlobalStateModification(true);
+                builder.SetRenderFunc(static (CasterPassData data, UnsafeGraphContext context) =>
+                {
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    foreach (ILoogaShadowCaster caster in LoogaShadowCasters.Casters)
+                        caster.PrepareShadowViews(cmd, data.Views);
+                });
+            }
+
+            private sealed class CasterPassData
+            {
+                public LoogaShadowCasterViews Views;
+            }
+
+            private static void DrawCasters(RasterCommandBuffer cmd, LoogaShadowCasterViews views, int view,
+                LoogaShadowCasterPass pass = LoogaShadowCasterPass.Main)
+            {
+                if (view < 0)
+                    return;
+
+                foreach (ILoogaShadowCaster caster in LoogaShadowCasters.Casters)
+                {
+                    if (pass == LoogaShadowCasterPass.Main || caster.UsesShadowPostPass)
+                        caster.DrawShadowView(cmd, views, view, pass);
+                }
+            }
+
+            private bool HasPostCasters()
+            {
+                if (!HasCasterViews)
+                    return false;
+
+                foreach (ILoogaShadowCaster caster in LoogaShadowCasters.Casters)
+                {
+                    if (caster.UsesShadowPostPass)
+                        return true;
+                }
+
+                return false;
+            }
+
+            private sealed class CasterPostPassData
+            {
+                public LoogaShadowCasterViews Views;
+                public TextureHandle Atlas;
+            }
+
+            private sealed class CasterPostDrawPassData
+            {
+                public readonly int[] LevelViews = new int[MaximumClipmapCount];
+                public LoogaShadowCasterViews Views;
+                public VisibleLight MainLight;
+                public LoogaShadowResolvedSettings Settings;
+                public Matrix4x4[] ViewMatrices;
+                public Matrix4x4[] ProjectionMatrices;
+                public Vector4[] ClipmapRadii;
+                public Matrix4x4 CameraView;
+                public Matrix4x4 CameraProjection;
+            }
+
+            // Two-pass occlusion of GPU-driven casters: after the main draws, the casters test the casters that they
+            // held back against the atlas depth, then draw the visible ones into the level tiles.
+            private void RecordCasterPostPass(RenderGraph renderGraph, UniversalCameraData cameraData, TextureHandle atlas)
+            {
+                if (!HasPostCasters())
+                    return;
+
+                using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
+                           "Looga Shadows GPU Caster Occlusion",
+                           out CasterPostPassData passData,
+                           _casterSampler))
+                {
+                    passData.Views = _casterViews;
+                    passData.Atlas = atlas;
+                    builder.UseTexture(atlas, AccessFlags.Read);
+                    builder.AllowPassCulling(false);
+                    builder.AllowGlobalStateModification(true);
+                    builder.SetRenderFunc(static (CasterPostPassData data, UnsafeGraphContext context) =>
+                    {
+                        CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                        foreach (ILoogaShadowCaster caster in LoogaShadowCasters.Casters)
+                        {
+                            if (caster.UsesShadowPostPass)
+                                caster.PrepareShadowPostViews(cmd, data.Views, data.Atlas);
+                        }
+                    });
+                }
+
+                using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass(
+                           "Looga Shadows GPU Caster Post",
+                           out CasterPostDrawPassData passData,
+                           _profilingSampler))
+                {
+                    passData.Views = _casterViews;
+                    System.Array.Copy(_levelViews, passData.LevelViews, MaximumClipmapCount);
+                    passData.MainLight = _mainLight;
+                    passData.Settings = _settings;
+                    passData.ViewMatrices = _viewMatrices;
+                    passData.ProjectionMatrices = _projectionMatrices;
+                    passData.ClipmapRadii = _clipmapRadii;
+                    passData.CameraView = cameraData.GetViewMatrix();
+                    passData.CameraProjection = cameraData.GetProjectionMatrix();
+                    builder.SetRenderAttachmentDepth(atlas, AccessFlags.ReadWrite);
+                    builder.AllowGlobalStateModification(true);
+                    builder.SetRenderFunc(static (CasterPostDrawPassData data, RasterGraphContext context) =>
+                    {
+                        int tileResolution = data.Settings.TileResolution;
+                        Vector3 direction = -data.MainLight.light.transform.forward.normalized;
+                        context.cmd.SetGlobalVector(LightDirection, new Vector4(direction.x, direction.y, direction.z, 0f));
+                        context.cmd.SetGlobalVector(LightPosition, new Vector4(-direction.x, -direction.y, -direction.z, 0f));
+                        context.cmd.SetKeyword(LoogaShadowShaderIds.CastingPunctualLightShadow, false);
+                        context.cmd.SetGlobalDepthBias(1f, CasterSlopeBias);
+                        for (int level = 0; level < data.Settings.ClipmapCount; level++)
+                        {
+                            if (data.LevelViews[level] < 0)
+                                continue;
+
+                            context.cmd.SetViewport(new Rect(
+                                (level & 1) * tileResolution,
+                                (level >> 1) * tileResolution,
+                                tileResolution,
+                                tileResolution));
+                            context.cmd.SetGlobalVector(ShadowBias, GetCasterShadowBias(data.ClipmapRadii[level].y, data.Settings));
+                            context.cmd.SetViewProjectionMatrices(data.ViewMatrices[level], data.ProjectionMatrices[level]);
+                            DrawCasters(context.cmd, data.Views, data.LevelViews[level], LoogaShadowCasterPass.Post);
+                        }
+                        context.cmd.SetGlobalDepthBias(0f, 0f);
+                        context.cmd.SetViewProjectionMatrices(data.CameraView, data.CameraProjection);
+                    });
+                }
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -1236,10 +1949,12 @@ namespace LoogaSoft.Shadows
                 UniversalCameraData cameraData = frameData.Get<UniversalCameraData>();
                 CullingResults shadowCullResults = renderingData.cullResults;
                 LoogaShadowFrameData shadowFrameData = frameData.GetOrCreate<LoogaShadowFrameData>();
+                // The engine does not know the GPU-driven casters.
                 shadowFrameData.HasShadowCasters =
                     shadowCullResults.GetShadowCasterBounds(
                         _mainLightIndex,
-                        out _);
+                        out _) ||
+                    HasCasterViews;
                 if (!shadowFrameData.HasShadowCasters)
                     return;
 
@@ -1302,6 +2017,7 @@ namespace LoogaSoft.Shadows
                     shadowFrameData.DepthClipmaps[level] = depthAtlas;
                 }
 
+                RecordPrepareCasters(renderGraph);
                 RecordCasterCaches(renderGraph, cameraData, shadowCullResults);
 
                 IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass(
@@ -1310,16 +2026,20 @@ namespace LoogaSoft.Shadows
                     _profilingSampler);
                 passData.CacheMaterial = _casterCacheMaterial;
                 passData.PropertyBlock ??= new MaterialPropertyBlock();
+                passData.CasterViews = HasCasterViews ? _casterViews : null;
                 for (int level = 0; level < _settings.ClipmapCount; level++)
                 {
-                    // A cached level takes its static casters from its cache and draws the others itself.
-                    bool usesCache = UsesCache(level);
+                    // A cached level takes its static casters from its cache and draws the others itself. While the
+                    // cache owes engine casters, the level draws all its engine casters.
+                    // A paged level's static casters live in its pages, so its tile takes only the other casters.
+                    bool usesCache = UsesCache(level) && !IsPaged(level);
                     RendererListHandle rendererList = CreateShadowRendererList(
                         renderGraph,
                         shadowCullResults,
                         level,
-                        usesCache ? ShadowObjectsFilter.DynamicOnly : ShadowObjectsFilter.AllObjects);
+                        UsesEngineCache(level) ? ShadowObjectsFilter.DynamicOnly : ShadowObjectsFilter.AllObjects);
                     passData.RendererLists[level] = rendererList;
+                    passData.LevelViews[level] = _levelViews[level];
                     builder.UseRendererList(rendererList);
                     passData.CacheTextures[level] = usesCache ? _cachedLevels[level].Texture : null;
                     if (!usesCache)
@@ -1389,6 +2109,8 @@ namespace LoogaSoft.Shadows
                             context.cmd.SetGlobalDepthBias(1f, CasterSlopeBias);
                         }
                         context.cmd.DrawRendererList(data.RendererLists[level]);
+                        if (data.CasterViews != null)
+                            DrawCasters(context.cmd, data.CasterViews, data.LevelViews[level]);
                     }
                     context.cmd.SetGlobalDepthBias(0f, 0f);
                     context.cmd.SetViewProjectionMatrices(data.CameraView, data.CameraProjection);
@@ -1406,6 +2128,10 @@ namespace LoogaSoft.Shadows
                         data.Settings.ClipmapCount);
                 });
                 builder.Dispose();
+                RecordCasterPostPass(renderGraph, cameraData, atlas);
+                PublishPagedCaches(shadowFrameData);
+                if (_buildPageReference)
+                    shadowFrameData.PageReferenceAtlas = RecordPageReferenceAtlas(renderGraph, atlas, descriptor, shadowFrameData);
 
                 if (!useRawShadowDepth)
                 {
@@ -1418,15 +2144,86 @@ namespace LoogaSoft.Shadows
                 }
             }
 
+            private sealed class PageReferenceCopyData
+            {
+                public TextureHandle Source;
+                public TextureHandle Destination;
+            }
+
+            private void PublishPagedCaches(LoogaShadowFrameData shadowFrameData)
+            {
+                shadowFrameData.CacheMaterial = _casterCacheMaterial;
+                shadowFrameData.TileResolution = _settings.TileResolution;
+                for (int level = 0; level < _settings.ClipmapCount; level++)
+                {
+                    if (!IsPaged(level) || !_cacheHandles[level].IsValid())
+                        continue;
+
+                    Vector2Int wrapOffset = _cachedLevels[level].WrapOffset;
+                    shadowFrameData.PagedCaches[level] = _cacheHandles[level];
+                    shadowFrameData.PagedCacheTextures[level] = _cachedLevels[level].Texture;
+                    shadowFrameData.PagedCacheOffsets[level] =
+                        new Vector4(wrapOffset.x, wrapOffset.y, _settings.TileResolution, 0f);
+                    shadowFrameData.HasPagedLevels = true;
+                }
+            }
+
+            // The atlas as the clipmap path draws it: a copy of this frame's atlas with the caches of the paged levels
+            // unwrapped under its casters. Only the gate PagesVersusClipmaps reads it.
+            private TextureHandle RecordPageReferenceAtlas(
+                RenderGraph renderGraph,
+                TextureHandle atlas,
+                RenderTextureDescriptor descriptor,
+                LoogaShadowFrameData shadowFrameData)
+            {
+                TextureHandle reference = renderGraph.CreateTexture(new TextureDesc(descriptor)
+                {
+                    name = "Looga Virtual Shadow Page Check Atlas",
+                    clearBuffer = false,
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp
+                });
+                using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
+                           "Looga Shadows Page Check Atlas Copy",
+                           out PageReferenceCopyData passData,
+                           _profilingSampler))
+                {
+                    passData.Source = atlas;
+                    passData.Destination = reference;
+                    builder.UseTexture(atlas, AccessFlags.Read);
+                    builder.UseTexture(reference, AccessFlags.Write);
+                    builder.AllowPassCulling(false);
+                    builder.SetRenderFunc(static (PageReferenceCopyData data, UnsafeGraphContext context) =>
+                        context.cmd.CopyTexture(data.Source, data.Destination));
+                }
+
+                RecordUnwrapPagedCaches(
+                    renderGraph,
+                    "Looga Shadows Page Check Atlas Unwrap",
+                    _profilingSampler,
+                    reference,
+                    shadowFrameData,
+                    _settings.ClipmapCount);
+                return reference;
+            }
+
             private sealed class CachePassData
             {
                 // A rect of a level crosses the cache's wrap seams in at most two places, so it draws in up to
                 // four pieces, each with the projection of its part of the level. A renderer list executes once,
-                // so each piece has its own list of the rect's split.
-                public const int MaximumPieces = LoogaShadowCasterCache.MaximumExposedRects * 4;
+                // so each piece has its own list of the rect's split. The rects are the exposed rects and the owed
+                // rects that get a split this frame.
+                public const int MaximumPieces =
+                    (LoogaShadowCasterCache.MaximumExposedRects + LoogaShadowCasterCache.MaximumDebtRects) * 4;
                 public readonly RendererListHandle[] RendererLists = new RendererListHandle[MaximumPieces];
                 public readonly Rect[] Viewports = new Rect[MaximumPieces];
                 public readonly Matrix4x4[] Projections = new Matrix4x4[MaximumPieces];
+
+                // An exposed rect is cleared and takes the GPU-driven casters. An owed rect takes only engine casters.
+                public readonly bool[] Clears = new bool[MaximumPieces];
+                public readonly bool[] HasRendererList = new bool[MaximumPieces];
+                public readonly int[] CasterViews = new int[MaximumPieces];
+                public LoogaShadowCasterViews Views;
                 public int PieceCount;
                 public Matrix4x4 View;
                 public Vector4 ShadowBias;
@@ -1451,7 +2248,7 @@ namespace LoogaSoft.Shadows
 
                     LoogaShadowCasterCache.Level entry = _cachedLevels[level];
                     _cacheHandles[level] = renderGraph.ImportTexture(entry.Texture);
-                    if (entry.Mode == LoogaCachedLevelMode.Reuse)
+                    if (entry.ExposedCount == 0 && !HasStaticSplit(level))
                     {
                         LoogaShadowCasterCache.Commit(entry);
                         continue;
@@ -1461,31 +2258,21 @@ namespace LoogaSoft.Shadows
                         "Looga Shadows Cache Static Casters",
                         out CachePassData passData,
                         _profilingSampler);
-                    int resolution = _settings.TileResolution;
-                    float radius = _clipmapRadii[level].x;
                     passData.PieceCount = 0;
+                    passData.Views = HasCasterViews ? _casterViews : null;
+                    for (int rect = 0; rect < entry.ExposedCount; rect++)
+                    {
+                        int view = _exposedViews[level * LoogaShadowCasterCache.MaximumExposedRects + rect];
+                        AddCacheRect(renderGraph, builder, passData, shadowCullResults, entry, level,
+                            entry.Exposed[rect], FindStaticSplit(level, rect), true, view);
+                    }
+
                     for (int split = 0; split < _staticSplitCount; split++)
                     {
-                        if (_staticSplitLevels[split] != level)
-                            continue;
-
-                        int firstPiece = passData.PieceCount;
-                        AddCachePieces(
-                            passData,
-                            _staticSplitRects[split],
-                            entry.WrapOffset,
-                            resolution,
-                            radius,
-                            _settings.DepthRange);
-                        for (int piece = firstPiece; piece < passData.PieceCount; piece++)
+                        if (_staticSplitLevels[split] == level && _staticSplitExposed[split] < 0)
                         {
-                            RendererListHandle rendererList = CreateShadowRendererList(
-                                renderGraph,
-                                shadowCullResults,
-                                _settings.ClipmapCount + split,
-                                ShadowObjectsFilter.StaticOnly);
-                            builder.UseRendererList(rendererList);
-                            passData.RendererLists[piece] = rendererList;
+                            AddCacheRect(renderGraph, builder, passData, shadowCullResults, entry, level,
+                                _staticSplitRects[split], split, false, -1);
                         }
                     }
 
@@ -1509,21 +2296,90 @@ namespace LoogaSoft.Shadows
                         for (int piece = 0; piece < data.PieceCount; piece++)
                         {
                             context.cmd.SetViewport(data.Viewports[piece]);
-                            context.cmd.SetGlobalDepthBias(0f, 0f);
-                            context.cmd.DrawProcedural(
-                                Matrix4x4.identity,
-                                data.Material,
-                                CacheClearShaderPass,
-                                MeshTopology.Triangles,
-                                3);
+                            if (data.Clears[piece])
+                            {
+                                context.cmd.SetGlobalDepthBias(0f, 0f);
+                                context.cmd.DrawProcedural(
+                                    Matrix4x4.identity,
+                                    data.Material,
+                                    CacheClearShaderPass,
+                                    MeshTopology.Triangles,
+                                    3);
+                            }
+
                             context.cmd.SetGlobalDepthBias(1f, CasterSlopeBias);
                             context.cmd.SetViewProjectionMatrices(data.View, data.Projections[piece]);
-                            context.cmd.DrawRendererList(data.RendererLists[piece]);
+                            if (data.HasRendererList[piece])
+                                context.cmd.DrawRendererList(data.RendererLists[piece]);
+                            if (data.Views != null)
+                                DrawCasters(context.cmd, data.Views, data.CasterViews[piece]);
                         }
                         context.cmd.SetGlobalDepthBias(0f, 0f);
                         context.cmd.SetViewProjectionMatrices(data.CameraView, data.CameraProjection);
                     });
                     LoogaShadowCasterCache.Commit(entry);
+                }
+            }
+
+            private bool HasStaticSplit(int level)
+            {
+                for (int split = 0; split < _staticSplitCount; split++)
+                {
+                    if (_staticSplitLevels[split] == level)
+                        return true;
+                }
+
+                return false;
+            }
+
+            // The static split that draws the engine casters of an exposed rect, or -1 when the cache owes them.
+            private int FindStaticSplit(int level, int exposed)
+            {
+                for (int split = 0; split < _staticSplitCount; split++)
+                {
+                    if (_staticSplitLevels[split] == level && _staticSplitExposed[split] == exposed)
+                        return split;
+                }
+
+                return -1;
+            }
+
+            // Adds the pieces of a rect of a cached level. Split is the static split of its engine casters, or -1.
+            private void AddCacheRect(
+                RenderGraph renderGraph,
+                IRasterRenderGraphBuilder builder,
+                CachePassData passData,
+                CullingResults shadowCullResults,
+                LoogaShadowCasterCache.Level entry,
+                int level,
+                RectInt rect,
+                int split,
+                bool clear,
+                int casterView)
+            {
+                int firstPiece = passData.PieceCount;
+                AddCachePieces(
+                    passData,
+                    rect,
+                    entry.WrapOffset,
+                    _settings.TileResolution,
+                    _clipmapRadii[level].x,
+                    _settings.DepthRange);
+                for (int piece = firstPiece; piece < passData.PieceCount; piece++)
+                {
+                    passData.Clears[piece] = clear;
+                    passData.CasterViews[piece] = casterView;
+                    passData.HasRendererList[piece] = split >= 0;
+                    if (split < 0)
+                        continue;
+
+                    RendererListHandle rendererList = CreateShadowRendererList(
+                        renderGraph,
+                        shadowCullResults,
+                        _settings.ClipmapCount + split,
+                        ShadowObjectsFilter.StaticOnly);
+                    builder.UseRendererList(rendererList);
+                    passData.RendererLists[piece] = rendererList;
                 }
             }
 
@@ -1809,17 +2665,23 @@ namespace LoogaSoft.Shadows
                     texelSizes[level] = _clipmapRadii[level].y;
                 for (int index = 0; index < _staticSplitCount; index++)
                     texelSizes[_settings.ClipmapCount + index] = _clipmapRadii[_staticSplitLevels[index]].y;
-                // Cached levels draw static casters from their caches, so static instancing skips their splits.
+                // Cached levels draw static casters from their caches, so static instancing skips their splits. A
+                // cache that owes engine casters takes them from the level split.
                 int dynamicOnlySplits = 0;
                 for (int level = 0; level < _settings.ClipmapCount; level++)
                 {
-                    if (UsesCache(level))
+                    if (UsesEngineCache(level))
                         dynamicOnlySplits |= 1 << level;
                 }
+                // The static strips fill the caches, which stay between frames.
+                int persistentSplits = 0;
+                for (int index = 0; index < _staticSplitCount; index++)
+                    persistentSplits |= 1 << (_settings.ClipmapCount + index);
                 LoogaSoft.Instancing.InstanceShadowSplits.SetTexelSizes(
                     _mainLight.light,
                     texelSizes,
-                    dynamicOnlySplits);
+                    dynamicOnlySplits,
+                    persistentSplits);
 
                 cullContextData.CullShadowCasters(
                     cullResults,
@@ -1858,9 +2720,19 @@ namespace LoogaSoft.Shadows
             private const int ResolveShaderPass = 0;
             private const int DenoiseShaderPass = 8;
             private const int RefilterShaderPass = 9;
+            private const int UpsampleShaderPass = 10;
+            private const string PageCheckKeyword = "_LOOGA_PAGE_CHECK";
+            private const string PagesKeyword = "_LOOGA_SHADOW_PAGES";
             private readonly ProfilingSampler _profilingSampler = new("Looga Shadows Resolve Virtual Clipmaps");
             private Material _material;
             private LoogaShadowReceiverBounds _receiverBounds;
+            private LoogaShadowPageMarking _pageMarking;
+            private Vector4[] _pageOrigins;
+            private LoogaShadowPageCheck _pageCheck;
+            private LoogaShadowPageTable _pageTable;
+            private LoogaShadowPageTable.LevelKey[] _pageKeys;
+            private LoogaShadowPageTable.LevelSource[] _pageSources;
+            private LocalKeyword _pagesKeyword;
             private LoogaShadowResolvedSettings _settings;
             private Matrix4x4[] _worldToShadow;
             private Vector4[] _clipmapCenters;
@@ -1871,6 +2743,8 @@ namespace LoogaSoft.Shadows
             private LoogaShadowNormalsSource _normalsSource;
             private bool _requiresCameraNormals;
             private bool _normalsOctEncoded;
+            private bool _readsDepthAttachment;
+            private bool _halfResolution;
 
             private sealed class PassData
             {
@@ -1900,6 +2774,16 @@ namespace LoogaSoft.Shadows
                 public LoogaShadowNormalsSource NormalsSource;
                 public bool RequiresCameraNormals;
                 public bool NormalsOctEncoded;
+                public bool HalfResolution;
+                public LoogaShadowPageMarking PageMarking;
+                public LoogaShadowPageMarking.CameraState PageFrame;
+                public Vector4[] PageOrigins;
+                public LoogaShadowPageCheck PageCheck;
+                public TextureHandle PageCheckReference;
+                public LoogaShadowPageTable PageTable;
+                public LoogaShadowPageTable.CameraState PageTableFrame;
+                public LocalKeyword PagesKeyword;
+                public TextureHandle PageReferenceAtlas;
             }
 
             // One bilateral denoise pass along a direction in pixels of the source texture.
@@ -1918,13 +2802,6 @@ namespace LoogaSoft.Shadows
                 Blitter.BlitTexture(command, source, Vector2.one, material, DenoiseShaderPass);
             }
 
-            private static Vector4 GetTargetSize(RTHandle target)
-            {
-                int width = target.rt.width;
-                int height = target.rt.height;
-                return new Vector4(width, height, 1f / width, 1f / height);
-            }
-
             private sealed class FullyLitPassData
             {
             }
@@ -1932,6 +2809,12 @@ namespace LoogaSoft.Shadows
             public void Setup(
                 Material material,
                 LoogaShadowReceiverBounds receiverBounds,
+                LoogaShadowPageMarking pageMarking,
+                Vector4[] pageOrigins,
+                LoogaShadowPageCheck pageCheck,
+                LoogaShadowPageTable pageTable,
+                LoogaShadowPageTable.LevelKey[] pageKeys,
+                LoogaShadowPageTable.LevelSource[] pageSources,
                 LoogaShadowResolvedSettings settings,
                 Matrix4x4[] worldToShadow,
                 Vector4[] clipmapCenters,
@@ -1940,10 +2823,20 @@ namespace LoogaSoft.Shadows
                 Vector3 lightDirection,
                 Vector4 mainLightShadowParams,
                 bool usesDeferredLighting,
-                bool usesAccurateGBufferNormals)
+                bool usesAccurateGBufferNormals,
+                bool readsDepthAttachment,
+                bool halfResolution)
             {
                 _material = material;
                 _receiverBounds = receiverBounds;
+                _pageMarking = pageMarking;
+                _pageOrigins = pageOrigins;
+                _pageCheck = pageCheck;
+                _pageTable = pageTable;
+                _pageKeys = pageKeys;
+                _pageSources = pageSources;
+                _pagesKeyword = new LocalKeyword(material.shader, PagesKeyword);
+                _halfResolution = halfResolution;
                 _settings = settings;
                 _worldToShadow = worldToShadow;
                 _clipmapCenters = clipmapCenters;
@@ -1959,7 +2852,15 @@ namespace LoogaSoft.Shadows
                 _normalsOctEncoded =
                     _requiresCameraNormals && usesAccurateGBufferNormals;
                 _material.DisableKeyword("_LOOGA_SEPARATE_CLIPMAPS");
-                ConfigureInput(GetRequiredInputs(_normalsSource));
+                if (pageCheck != LoogaShadowPageCheck.Off && pageCheck != LoogaShadowPageCheck.PagesVersusClipmaps)
+                    _material.EnableKeyword(PageCheckKeyword);
+                else
+                    _material.DisableKeyword(PageCheckKeyword);
+                // URP adds a full depth prepass for a depth input before the opaque passes end, also in deferred.
+                // Without that input, the resolve reads the depth attachment, which the G-buffer pass completes.
+                _readsDepthAttachment = readsDepthAttachment;
+                ScriptableRenderPassInput inputs = GetRequiredInputs(_normalsSource);
+                ConfigureInput(_readsDepthAttachment ? inputs & ~ScriptableRenderPassInput.Depth : inputs);
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -1990,7 +2891,7 @@ namespace LoogaSoft.Shadows
                 TextureHandle depthClipmap1 = shadowFrameData.DepthClipmaps[1];
                 TextureHandle depthClipmap2 = shadowFrameData.DepthClipmaps[2];
                 TextureHandle depthClipmap3 = shadowFrameData.DepthClipmaps[3];
-                TextureHandle cameraDepth = resourceData.cameraDepthTexture.IsValid()
+                TextureHandle cameraDepth = resourceData.cameraDepthTexture.IsValid() && !_readsDepthAttachment
                     ? resourceData.cameraDepthTexture
                     : resourceData.activeDepthTexture;
                 TextureHandle cameraNormals = GetNormalsTexture(
@@ -2005,6 +2906,15 @@ namespace LoogaSoft.Shadows
                     return;
 
                 _receiverBounds?.RecordPass(renderGraph, cameraData, cameraDepth);
+                LoogaShadowPageMarking.CameraState pageFrame = _pageMarking?.RecordPass(
+                    renderGraph,
+                    cameraData,
+                    cameraDepth,
+                    _settings,
+                    _worldToShadow,
+                    _clipmapRadii,
+                    _pageOrigins,
+                    _pageCheck);
 
                 RenderTextureDescriptor descriptor = cameraData.cameraTargetDescriptor;
                 descriptor.depthStencilFormat = GraphicsFormat.None;
@@ -2013,22 +2923,25 @@ namespace LoogaSoft.Shadows
                 descriptor.graphicsFormat = GraphicsFormat.R16G16_SFloat;
                 descriptor.useMipMap = false;
                 descriptor.autoGenerateMips = false;
-                TextureHandle rawTarget = renderGraph.CreateTexture(new TextureDesc(descriptor)
-                {
-                    name = "Looga Main Light Shadow Raw",
-                    clearBuffer = true,
-                    clearColor = Color.white,
-                    filterMode = FilterMode.Point,
-                    wrapMode = TextureWrapMode.Clamp
-                });
-                TextureHandle denoiseTarget = renderGraph.CreateTexture(new TextureDesc(descriptor)
-                {
-                    name = "Looga Main Light Shadow Horizontal Reconstruction",
-                    clearBuffer = true,
-                    clearColor = Color.white,
-                    filterMode = FilterMode.Point,
-                    wrapMode = TextureWrapMode.Clamp
-                });
+                // At half resolution the filter and its denoise reuse the half resolution blocker textures.
+                TextureHandle rawTarget = _halfResolution ? TextureHandle.nullHandle : renderGraph.CreateTexture(
+                    new TextureDesc(descriptor)
+                    {
+                        name = "Looga Main Light Shadow Raw",
+                        clearBuffer = true,
+                        clearColor = Color.white,
+                        filterMode = FilterMode.Point,
+                        wrapMode = TextureWrapMode.Clamp
+                    });
+                TextureHandle denoiseTarget = _halfResolution ? TextureHandle.nullHandle : renderGraph.CreateTexture(
+                    new TextureDesc(descriptor)
+                    {
+                        name = "Looga Main Light Shadow Horizontal Reconstruction",
+                        clearBuffer = true,
+                        clearColor = Color.white,
+                        filterMode = FilterMode.Point,
+                        wrapMode = TextureWrapMode.Clamp
+                    });
                 TextureHandle target = renderGraph.CreateTexture(new TextureDesc(descriptor)
                 {
                     name = "Looga Main Light Shadow",
@@ -2059,7 +2972,7 @@ namespace LoogaSoft.Shadows
                     wrapMode = TextureWrapMode.Clamp
                 });
 
-                shadowFrameData.RawVisibility = rawTarget;
+                shadowFrameData.RawVisibility = _halfResolution ? target : rawTarget;
                 shadowFrameData.ResolvedVisibility = target;
 
                 using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
@@ -2093,6 +3006,36 @@ namespace LoogaSoft.Shadows
                 passData.RequiresCameraNormals = _requiresCameraNormals;
                 passData.NormalsOctEncoded = _normalsOctEncoded;
                 passData.MainLightShadowParams = _mainLightShadowParams;
+                passData.HalfResolution = _halfResolution;
+                passData.PageMarking = _pageMarking;
+                passData.PageFrame = pageFrame;
+                passData.PageOrigins = _pageOrigins;
+                passData.PageTable = _pageTable;
+                passData.PageTableFrame = _pageTable?.Prepare(
+                    cameraData.camera,
+                    _settings.ClipmapCount,
+                    _settings.TileResolution,
+                    _pageOrigins,
+                    _pageKeys,
+                    _pageSources);
+                passData.PagesKeyword = _pagesKeyword;
+                passData.PageReferenceAtlas = shadowFrameData.PageReferenceAtlas;
+                passData.PageCheck = pageFrame != null ? _pageCheck : LoogaShadowPageCheck.Off;
+                // Comparing pages with clipmaps needs the page table and the reference atlas.
+                if (passData.PageCheck == LoogaShadowPageCheck.PagesVersusClipmaps &&
+                    (passData.PageTableFrame == null || !passData.PageReferenceAtlas.IsValid()))
+                    passData.PageCheck = LoogaShadowPageCheck.Off;
+                if (passData.PageReferenceAtlas.IsValid())
+                    builder.UseTexture(passData.PageReferenceAtlas, AccessFlags.Read);
+                passData.PageCheckReference = passData.PageCheck != LoogaShadowPageCheck.Off
+                    ? renderGraph.CreateTexture(new TextureDesc(descriptor)
+                    {
+                        name = "Looga Main Light Shadow Page Check Reference",
+                        clearBuffer = false,
+                        filterMode = FilterMode.Point,
+                        wrapMode = TextureWrapMode.Clamp
+                    })
+                    : TextureHandle.nullHandle;
 
                 builder.UseAllGlobalTextures(true);
                 builder.UseTexture(clipmap0, AccessFlags.Read);
@@ -2103,9 +3046,14 @@ namespace LoogaSoft.Shadows
                 builder.UseTexture(depthClipmap1, AccessFlags.Read);
                 builder.UseTexture(depthClipmap2, AccessFlags.Read);
                 builder.UseTexture(depthClipmap3, AccessFlags.Read);
-                builder.UseTexture(rawTarget, AccessFlags.ReadWrite);
-                builder.UseTexture(denoiseTarget, AccessFlags.ReadWrite);
+                if (!_halfResolution)
+                {
+                    builder.UseTexture(rawTarget, AccessFlags.ReadWrite);
+                    builder.UseTexture(denoiseTarget, AccessFlags.ReadWrite);
+                }
                 builder.UseTexture(target, AccessFlags.ReadWrite);
+                if (passData.PageCheckReference.IsValid())
+                    builder.UseTexture(passData.PageCheckReference, AccessFlags.ReadWrite);
                 builder.UseTexture(blockerTarget, AccessFlags.ReadWrite);
                 builder.UseTexture(blockerDenoiseTarget, AccessFlags.ReadWrite);
                 builder.UseTexture(cameraDepth, AccessFlags.Read);
@@ -2117,114 +3065,186 @@ namespace LoogaSoft.Shadows
                 builder.SetGlobalTextureAfterPass(target, LoogaShadowShaderIds.UrpScreenSpaceShadowTexture);
                 builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
                 {
-                    RTHandle clipmap0 = data.Clipmap0;
-                    RTHandle clipmap1 = data.Clipmap1;
-                    RTHandle clipmap2 = data.Clipmap2;
-                    RTHandle clipmap3 = data.Clipmap3;
-                    RTHandle depthClipmap0 = data.DepthClipmap0;
-                    RTHandle depthClipmap1 = data.DepthClipmap1;
-                    RTHandle depthClipmap2 = data.DepthClipmap2;
-                    RTHandle depthClipmap3 = data.DepthClipmap3;
-                    RTHandle rawTarget = data.RawTarget;
-                    RTHandle denoiseTarget = data.DenoiseTarget;
-                    RTHandle target = data.Target;
-                    RTHandle blockerTarget = data.BlockerTarget;
-                    RTHandle blockerDenoiseTarget = data.BlockerDenoiseTarget;
-                    RTHandle cameraDepth = data.CameraDepth;
-                    RTHandle cameraNormals = data.RequiresCameraNormals
-                        ? data.CameraNormals
-                        : null;
-                    context.cmd.SetGlobalTexture(
-                        LoogaShadowShaderIds.ShadowDepthTexture,
-                        cameraDepth);
-                    context.cmd.SetGlobalVector(LoogaShadowShaderIds.ShadowDepthTexelSize,
-                        new Vector4(1f / cameraDepth.rt.width, 1f / cameraDepth.rt.height,
-                            cameraDepth.rt.width, cameraDepth.rt.height));
-                    if (cameraNormals != null)
+                    bool paged = data.PageTableFrame != null;
+                    if (paged)
                     {
-                        context.cmd.SetGlobalTexture(
-                            LoogaShadowShaderIds.CameraNormalsTexture,
-                            cameraNormals);
+                        data.PageTable.Execute(
+                            CommandBufferHelpers.GetNativeCommandBuffer(context.cmd),
+                            data.PageTableFrame,
+                            GetAtlasSize(data.Settings),
+                            (RTHandle)data.DepthClipmap0);
                     }
-                    context.cmd.SetRenderTarget(
-                        rawTarget,
-                        RenderBufferLoadAction.DontCare,
-                        RenderBufferStoreAction.Store);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[0], clipmap0);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[1], clipmap1);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[2], clipmap2);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[3], clipmap3);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[0], depthClipmap0);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[1], depthClipmap1);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[2], depthClipmap2);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[3], depthClipmap3);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowAtlas, clipmap0);
-                    context.cmd.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthAtlas, depthClipmap0);
-                    ApplySettings(context.cmd, data);
-                    // Half resolution: blocker search, then its denoise. The passes end in blockerTarget.
-                    context.cmd.SetRenderTarget(
-                        blockerTarget,
-                        RenderBufferLoadAction.DontCare,
-                        RenderBufferStoreAction.Store);
-                    context.cmd.SetGlobalVector(
-                        LoogaShadowShaderIds.ResolveTargetSize,
-                        GetTargetSize(blockerTarget));
-                    Blitter.BlitTexture(context.cmd, depthClipmap0, Vector2.one, data.Material, ResolveShaderPass);
-                    DenoiseInto(context.cmd, data.Material, blockerTarget, blockerDenoiseTarget, new Vector4(1f, 0f, 0f, 0f));
-                    DenoiseInto(context.cmd, data.Material, blockerDenoiseTarget, blockerTarget, new Vector4(0f, 1f, 0f, 0f));
-                    DenoiseInto(context.cmd, data.Material, blockerTarget, blockerDenoiseTarget, new Vector4(2f, 0f, 0f, 0f));
-                    DenoiseInto(context.cmd, data.Material, blockerDenoiseTarget, blockerTarget, new Vector4(0f, 2f, 0f, 0f));
 
-                    // Full resolution: filter with the upsampled penumbra, then denoise it.
-                    context.cmd.SetRenderTarget(
-                        rawTarget,
+                    if (data.PageCheck == LoogaShadowPageCheck.PagesVersusClipmaps)
+                    {
+                        // Resolve the same frame from the clipmaps, then through the pages, and count the changes.
+                        Resolve(context.cmd, data, LoogaShadowPageCheck.Off, false, data.PageReferenceAtlas);
+                        context.cmd.CopyTexture(data.Target, data.PageCheckReference);
+                        Resolve(context.cmd, data, LoogaShadowPageCheck.Off, true);
+                    }
+                    else
+                    {
+                        Resolve(context.cmd, data, LoogaShadowPageCheck.Off, paged);
+                        if (data.PageCheck != LoogaShadowPageCheck.Off)
+                        {
+                            // Coverage check of the page marking: resolve the same frame again with the check, then
+                            // count the pixels that changed.
+                            context.cmd.CopyTexture(data.Target, data.PageCheckReference);
+                            Resolve(context.cmd, data, data.PageCheck, paged);
+                        }
+                    }
+
+                    if (data.PageFrame != null)
+                    {
+                        data.PageMarking.FinishFrame(
+                            CommandBufferHelpers.GetNativeCommandBuffer(context.cmd),
+                            data.PageFrame,
+                            data.PageCheck != LoogaShadowPageCheck.Off ? (RTHandle)data.PageCheckReference : null,
+                            data.Target);
+                    }
+                });
+            }
+
+            private static void Resolve(
+                UnsafeCommandBuffer command,
+                PassData data,
+                LoogaShadowPageCheck pageCheck,
+                bool paged,
+                RTHandle atlasOverride = null)
+            {
+                CommandBufferHelpers.GetNativeCommandBuffer(command).SetKeyword(data.Material, data.PagesKeyword, paged);
+                RTHandle clipmap0 = data.Clipmap0;
+                RTHandle clipmap1 = data.Clipmap1;
+                RTHandle clipmap2 = data.Clipmap2;
+                RTHandle clipmap3 = data.Clipmap3;
+                RTHandle depthClipmap0 = data.DepthClipmap0;
+                RTHandle depthClipmap1 = data.DepthClipmap1;
+                RTHandle depthClipmap2 = data.DepthClipmap2;
+                RTHandle depthClipmap3 = data.DepthClipmap3;
+                RTHandle rawTarget = data.HalfResolution ? null : (RTHandle)data.RawTarget;
+                RTHandle denoiseTarget = data.HalfResolution ? null : (RTHandle)data.DenoiseTarget;
+                RTHandle target = data.Target;
+                RTHandle blockerTarget = data.BlockerTarget;
+                RTHandle blockerDenoiseTarget = data.BlockerDenoiseTarget;
+                RTHandle cameraDepth = data.CameraDepth;
+                RTHandle cameraNormals = data.RequiresCameraNormals
+                    ? data.CameraNormals
+                    : null;
+                command.SetGlobalTexture(
+                    LoogaShadowShaderIds.ShadowDepthTexture,
+                    cameraDepth);
+                command.SetGlobalVector(LoogaShadowShaderIds.ShadowDepthTexelSize,
+                    new Vector4(1f / cameraDepth.rt.width, 1f / cameraDepth.rt.height,
+                        cameraDepth.rt.width, cameraDepth.rt.height));
+                if (cameraNormals != null)
+                {
+                    command.SetGlobalTexture(
+                        LoogaShadowShaderIds.CameraNormalsTexture,
+                        cameraNormals);
+                }
+                command.SetRenderTarget(
+                    data.HalfResolution ? blockerTarget : rawTarget,
+                    RenderBufferLoadAction.DontCare,
+                    RenderBufferStoreAction.Store);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[0], clipmap0);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[1], clipmap1);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[2], clipmap2);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[3], clipmap3);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[0], depthClipmap0);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[1], depthClipmap1);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[2], depthClipmap2);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthClipmaps[3], depthClipmap3);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowAtlas, atlasOverride ?? clipmap0);
+                command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowDepthAtlas, atlasOverride ?? depthClipmap0);
+                ApplySettings(command, data);
+                if (pageCheck != LoogaShadowPageCheck.Off && pageCheck != LoogaShadowPageCheck.PagesVersusClipmaps)
+                    command.SetGlobalBuffer(LoogaShadowShaderIds.PageMarks, data.PageFrame.Buffer);
+                if (paged || pageCheck != LoogaShadowPageCheck.Off)
+                    command.SetGlobalVectorArray(LoogaShadowShaderIds.PageOrigins, data.PageOrigins);
+                command.SetGlobalInteger(
+                    LoogaShadowShaderIds.PageCheckMode,
+                    pageCheck == LoogaShadowPageCheck.PagesVersusClipmaps ? 0 : (int)pageCheck);
+                // Half resolution: blocker search, then its denoise. The passes end in blockerTarget.
+                command.SetRenderTarget(
+                    blockerTarget,
+                    RenderBufferLoadAction.DontCare,
+                    RenderBufferStoreAction.Store);
+                Blitter.BlitTexture(command, depthClipmap0, Vector2.one, data.Material, ResolveShaderPass);
+                DenoiseInto(command, data.Material, blockerTarget, blockerDenoiseTarget, new Vector4(1f, 0f, 0f, 0f));
+                DenoiseInto(command, data.Material, blockerDenoiseTarget, blockerTarget, new Vector4(0f, 1f, 0f, 0f));
+                DenoiseInto(command, data.Material, blockerTarget, blockerDenoiseTarget, new Vector4(2f, 0f, 0f, 0f));
+                DenoiseInto(command, data.Material, blockerDenoiseTarget, blockerTarget, new Vector4(0f, 2f, 0f, 0f));
+
+                if (data.HalfResolution)
+                {
+                    // Half resolution: filter into the free blocker texture, denoise, then upsample with depth.
+                    command.SetRenderTarget(
+                        blockerDenoiseTarget,
                         RenderBufferLoadAction.DontCare,
                         RenderBufferStoreAction.Store);
-                    context.cmd.SetGlobalVector(
-                        LoogaShadowShaderIds.ResolveTargetSize,
-                        GetTargetSize(rawTarget));
-                    Blitter.BlitTexture(
-                        context.cmd,
-                        blockerTarget,
-                        Vector2.one,
-                        data.Material,
-                        RefilterShaderPass);
-                    context.cmd.SetRenderTarget(
-                        denoiseTarget,
-                        RenderBufferLoadAction.DontCare,
-                        RenderBufferStoreAction.Store);
-                    context.cmd.SetGlobalVector(
-                        LoogaShadowShaderIds.DenoiseDirection,
-                        new Vector4(1f, 0f, 0f, 0f));
-                    Blitter.BlitTexture(
-                        context.cmd,
-                        rawTarget,
-                        Vector2.one,
-                        data.Material,
-                        DenoiseShaderPass);
-                    context.cmd.SetRenderTarget(
+                    Blitter.BlitTexture(command, blockerTarget, Vector2.one, data.Material, RefilterShaderPass);
+                    DenoiseInto(command, data.Material, blockerDenoiseTarget, blockerTarget, new Vector4(1f, 0f, 0f, 0f));
+                    DenoiseInto(command, data.Material, blockerTarget, blockerDenoiseTarget, new Vector4(0f, 1f, 0f, 0f));
+                    command.SetRenderTarget(
                         target,
                         RenderBufferLoadAction.DontCare,
                         RenderBufferStoreAction.Store);
-                    context.cmd.SetGlobalVector(
-                        LoogaShadowShaderIds.DenoiseDirection,
-                        new Vector4(0f, 1f, 0f, 0f));
-                    Blitter.BlitTexture(
-                        context.cmd,
-                        denoiseTarget,
-                        Vector2.one,
-                        data.Material,
-                        DenoiseShaderPass);
-                    context.cmd.SetGlobalInteger(LoogaShadowShaderIds.ShadowsEnabled, 1);
-                    // URP's lit shaders fade the screen-space shadow by these parameters. URP fills them
-                    // from its own shadow distance, so replace them with the Looga shadow distance.
-                    context.cmd.SetGlobalVector(
-                        LoogaShadowShaderIds.UrpMainLightShadowParams,
-                        data.MainLightShadowParams);
-                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadows, false);
-                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadowCascades, false);
-                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadowScreen, true);
-                });
+                    Blitter.BlitTexture(command, blockerDenoiseTarget, Vector2.one, data.Material, UpsampleShaderPass);
+                    FinishResolve(command, data);
+                    return;
+                }
+
+                // Full resolution: filter with the upsampled penumbra, then denoise it.
+                command.SetRenderTarget(
+                    rawTarget,
+                    RenderBufferLoadAction.DontCare,
+                    RenderBufferStoreAction.Store);
+                Blitter.BlitTexture(
+                    command,
+                    blockerTarget,
+                    Vector2.one,
+                    data.Material,
+                    RefilterShaderPass);
+                command.SetRenderTarget(
+                    denoiseTarget,
+                    RenderBufferLoadAction.DontCare,
+                    RenderBufferStoreAction.Store);
+                command.SetGlobalVector(
+                    LoogaShadowShaderIds.DenoiseDirection,
+                    new Vector4(1f, 0f, 0f, 0f));
+                Blitter.BlitTexture(
+                    command,
+                    rawTarget,
+                    Vector2.one,
+                    data.Material,
+                    DenoiseShaderPass);
+                command.SetRenderTarget(
+                    target,
+                    RenderBufferLoadAction.DontCare,
+                    RenderBufferStoreAction.Store);
+                command.SetGlobalVector(
+                    LoogaShadowShaderIds.DenoiseDirection,
+                    new Vector4(0f, 1f, 0f, 0f));
+                Blitter.BlitTexture(
+                    command,
+                    denoiseTarget,
+                    Vector2.one,
+                    data.Material,
+                    DenoiseShaderPass);
+                FinishResolve(command, data);
+            }
+
+            private static void FinishResolve(UnsafeCommandBuffer command, PassData data)
+            {
+                command.SetGlobalInteger(LoogaShadowShaderIds.ShadowsEnabled, 1);
+                // URP's lit shaders fade the screen-space shadow by these parameters. URP fills them
+                // from its own shadow distance, so replace them with the Looga shadow distance.
+                command.SetGlobalVector(
+                    LoogaShadowShaderIds.UrpMainLightShadowParams,
+                    data.MainLightShadowParams);
+                command.SetKeyword(LoogaShadowShaderIds.MainLightShadows, false);
+                command.SetKeyword(LoogaShadowShaderIds.MainLightShadowCascades, false);
+                command.SetKeyword(LoogaShadowShaderIds.MainLightShadowScreen, true);
             }
 
             private static void RecordFullyLitShadow(
@@ -2285,6 +3305,15 @@ namespace LoogaSoft.Shadows
                 });
             }
 
+            private static Vector4 GetAtlasSize(LoogaShadowResolvedSettings settings)
+            {
+                return new Vector4(
+                    settings.AtlasResolution,
+                    1f / settings.AtlasResolution,
+                    settings.TileResolution,
+                    1f / settings.TileResolution);
+            }
+
             private static void ApplySettings(IBaseCommandBuffer command, PassData data)
             {
                 LoogaShadowResolvedSettings settings = data.Settings;
@@ -2334,11 +3363,57 @@ namespace LoogaSoft.Shadows
         /// behind them, but URP's standard forward passes can sample this atlas at their own world
         /// position without requiring material changes.
         /// </summary>
+        // Deferred depth prepass for LoogaShadowDepthPrepass.OpaqueOccluders. The G-buffer pass then rejects hidden
+        // pixels of alpha tested foliage early, and foliage does not draw a second alpha tested depth pass.
+        private sealed class OccluderPrepass : ScriptableRenderPass
+        {
+            private static readonly ShaderTagId DepthOnlyTagId = new("DepthOnly");
+            private readonly ProfilingSampler _profilingSampler = new("Looga Occluder Depth Prepass");
+
+            private sealed class PassData
+            {
+                public RendererListHandle Renderers;
+            }
+
+            public OccluderPrepass()
+            {
+                renderPassEvent = RenderPassEvent.BeforeRenderingGbuffer;
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                UniversalResourceData resourceData = frameData.Get<UniversalResourceData>();
+                UniversalRenderingData renderingData = frameData.Get<UniversalRenderingData>();
+                UniversalCameraData cameraData = frameData.Get<UniversalCameraData>();
+                TextureHandle depth = resourceData.activeDepthTexture;
+                if (!depth.IsValid())
+                    return;
+
+                using IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass(
+                    "Looga Occluder Depth Prepass",
+                    out PassData passData,
+                    _profilingSampler);
+                var drawingSettings = new DrawingSettings(
+                    DepthOnlyTagId,
+                    new SortingSettings(cameraData.camera) { criteria = SortingCriteria.CommonOpaque });
+                var filteringSettings = new FilteringSettings(
+                    new RenderQueueRange(RenderQueueRange.opaque.lowerBound, (int)RenderQueue.AlphaTest - 1));
+                passData.Renderers = renderGraph.CreateRendererList(
+                    new RendererListParams(renderingData.cullResults, drawingSettings, filteringSettings));
+                builder.UseRendererList(passData.Renderers);
+                builder.SetRenderAttachmentDepth(depth, AccessFlags.Write);
+                builder.SetRenderFunc(static (PassData data, RasterGraphContext context) =>
+                    context.cmd.DrawRendererList(data.Renderers));
+            }
+        }
+
         private sealed class TransparentShadowReceiverPass : ScriptableRenderPass
         {
             private const int UrpShadowMatrixCount = MaximumClipmapCount + 1;
             private readonly ProfilingSampler _profilingSampler =
                 new("Looga Shadows Bind Transparent Clipmaps");
+            private readonly ProfilingSampler _fallbackSampler =
+                new("Looga Shadows Paged Transparent Fallback");
             private readonly Matrix4x4[] _worldToShadow =
                 new Matrix4x4[UrpShadowMatrixCount];
             private readonly Vector4[] _splitSpheres =
@@ -2346,6 +3421,7 @@ namespace LoogaSoft.Shadows
             private Vector4 _splitSphereRadii;
             private LoogaShadowResolvedSettings _settings;
             private Vector4 _shadowParams;
+            private bool _pagedFallback;
 
             private sealed class PassData
             {
@@ -2364,10 +3440,12 @@ namespace LoogaSoft.Shadows
                 Matrix4x4[] worldToShadow,
                 Vector4[] clipmapCenters,
                 Vector4[] clipmapRadii,
-                Vector4 shadowParams)
+                Vector4 shadowParams,
+                bool pagedFallback)
             {
                 _settings = settings;
                 _shadowParams = shadowParams;
+                _pagedFallback = pagedFallback;
 
                 Matrix4x4 noOpShadowMatrix = Matrix4x4.zero;
                 noOpShadowMatrix.m22 = SystemInfo.usesReversedZBuffer
@@ -2406,6 +3484,19 @@ namespace LoogaSoft.Shadows
                         shadowFrameData.Clipmaps[0].IsValid();
                     if (hasAtlas)
                         atlas = shadowFrameData.Clipmaps[0];
+
+                    // Paged levels: the opaque resolve read the static casters from pages. Transparent receivers
+                    // read the atlas, so it gets the caches now.
+                    if (hasAtlas && _pagedFallback && shadowFrameData.HasPagedLevels)
+                    {
+                        RecordUnwrapPagedCaches(
+                            renderGraph,
+                            "Looga Shadows Paged Transparent Fallback",
+                            _fallbackSampler,
+                            atlas,
+                            shadowFrameData,
+                            _settings.ClipmapCount);
+                    }
                 }
 
                 using IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass(
