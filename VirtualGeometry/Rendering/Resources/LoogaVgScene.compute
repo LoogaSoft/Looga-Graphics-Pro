@@ -1,0 +1,40 @@
+// Looga virtual geometry GPU scene: the copy of a buffer that grows, and the upload of changed instance records.
+#pragma kernel VgCopyWords
+#pragma kernel VgScatterInstances
+
+// The words of one instance record (VgScene.InstanceWords).
+#define INSTANCE_WORDS 32
+
+ByteAddressBuffer _VgCopySource;
+RWByteAddressBuffer _VgCopyTarget;
+// The first word of this dispatch and the number of words to copy in it.
+uint _VgCopyStart;
+uint _VgCopyCount;
+
+[numthreads(64, 1, 1)]
+void VgCopyWords(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgCopyCount) return;
+
+    uint address = (_VgCopyStart + id.x) * 4;
+    _VgCopyTarget.Store(address, _VgCopySource.Load(address));
+}
+
+// Uploads: the slot, then the record words, for each changed instance.
+ByteAddressBuffer _VgUploads;
+uint _VgUploadCount;
+RWByteAddressBuffer _VgInstances;
+
+[numthreads(64, 1, 1)]
+void VgScatterInstances(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgUploadCount) return;
+
+    uint source = id.x * (INSTANCE_WORDS + 1) * 4;
+    uint target = _VgUploads.Load(source) * INSTANCE_WORDS * 4;
+    [unroll]
+    for (uint word = 0; word < INSTANCE_WORDS; word++)
+    {
+        _VgInstances.Store(target + word * 4, _VgUploads.Load(source + 4 + word * 4));
+    }
+}

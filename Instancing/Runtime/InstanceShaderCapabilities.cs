@@ -9,7 +9,9 @@ namespace LoogaSoft.Instancing
     [UnityEngine.Scripting.APIUpdating.MovedFrom(true, "LoogaSoft.Terrain.Instances", "LoogaSoft.Terrain.Instances", "InstanceShaderCapabilities")]
     public enum InstanceShaderCapabilities
     {
-        None = 0, Surface = 1, Depth = 2, DepthNormals = 4, Shadow = 8, Motion = 16, Deferred = 32
+        None = 0, Surface = 1, Depth = 2, DepthNormals = 4, Shadow = 8, Motion = 16, Deferred = 32,
+        /// <summary>Looga Shadows page writes (the LoogaShadowPages pass, LoogaShadowPageWrite.hlsl).</summary>
+        ShadowPages = 64
     }
 
     /// <summary>Shader diagnostics without a shader-name allow-list.</summary>
@@ -38,6 +40,7 @@ namespace LoogaSoft.Instancing
                     case "depthnormals": case "depthnormalsonly": result |= InstanceShaderCapabilities.DepthNormals; break;
                     case "shadowcaster": result |= InstanceShaderCapabilities.Shadow; break;
                     case "motionvectors": result |= InstanceShaderCapabilities.Motion; break;
+                    case "loogashadowpages": result |= InstanceShaderCapabilities.ShadowPages; break;
                 }
             }
             return result;
@@ -87,8 +90,11 @@ namespace LoogaSoft.Instancing
             {
                 string mode = shader.FindPassTagValue(subshader, i, new ShaderTagId("LightMode")).name;
                 string lower = mode.ToLowerInvariant();
+                // Virtual geometry draws its passes (resolve, masked rasters) with its own data. The instance renderer
+                // never draws them.
                 if (!material.GetShaderPassEnabled(mode) || lower == "meta" || lower == "sceneselectionpass" ||
-                    lower == "picking" || lower == "universal2d" || lower == "xrmotionvectors")
+                    lower == "picking" || lower == "universal2d" || lower == "xrmotionvectors" ||
+                    InstancePrototype.IsVirtualGeometryPass(mode))
                 {
                     continue;
                 }
@@ -117,6 +123,25 @@ namespace LoogaSoft.Instancing
             if (value.Length > 0) return value;
             int subshader = FindUrpSubshader(material.shader);
             return subshader < 0 ? string.Empty : material.shader.FindSubshaderTagValue(subshader, new ShaderTagId(tag)).name;
+        }
+
+        /// <summary>
+        /// True when the material's shader can move vertices over time (wind, interaction or displacement), so a
+        /// cached shadow of it would not follow the motion. Deforming: a Looga deformation or displacement tag, or a
+        /// shader property whose name contains "wind" (vendor wind shaders have no Looga tag). A false "deforming"
+        /// result only keeps a caster dynamic.
+        /// </summary>
+        public static bool CanDeform(Material material)
+        {
+            if (!material || !material.shader) return false;
+            if (GetTag(material, "LoogaInstanceDeformation").Length > 0 ||
+                GetTag(material, "LoogaInstanceDisplacement").Length > 0) return true;
+            Shader shader = material.shader;
+            for (int i = 0; i < shader.GetPropertyCount(); i++)
+            {
+                if (shader.GetPropertyName(i).IndexOf("wind", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
         }
 
         // Unity 6.3 declares the keyword as 1. Unity 6.7 declares a keyword type flag, for example (1 << 0).

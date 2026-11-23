@@ -1,0 +1,75 @@
+// Test kernels of VgResolveDecodeTests: the GPU decoding of LoogaVgData.hlsl writes every vertex attribute and every
+// triangle of one mesh, so that the test compares them with VgMeshDecoder (the CPU reference). FXC, as the resolve
+// passes of the material shaders.
+#pragma kernel VgDecodeAttributes
+#pragma kernel VgDecodeTriangles
+#pragma kernel VgDecodeVertexInputs
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+uint _VgTestMeshSlot;
+uint _VgTestChannel;
+// The first output entry of each cluster (vertices or triangles of the clusters before it).
+StructuredBuffer<uint> _VgTestBase;
+RWStructuredBuffer<float4> _VgTestAttributes;
+// 1 for each cluster where VgFindAttribute found the channel.
+RWStructuredBuffer<uint> _VgTestFound;
+// Local indices and material slot of each triangle.
+RWStructuredBuffer<uint4> _VgTestTriangles;
+
+// One group for each cluster of the mesh.
+[numthreads(64, 1, 1)]
+void VgDecodeAttributes(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    VgClusterRecord cluster = VgLoadCluster(VgClusterId(mesh, clusterIndex));
+    VgAttributeLayout layout = VgFindAttribute(_VgTestMeshSlot, mesh, clusterIndex, _VgTestChannel);
+    if (thread == 0u)
+    {
+        _VgTestFound[clusterIndex] = layout.found ? 1u : 0u;
+    }
+
+    uint base = _VgTestBase[clusterIndex];
+    for (uint local = thread; local < cluster.vertexCount; local += 64u)
+    {
+        _VgTestAttributes[base + local] = VgReadAttribute(cluster, layout, local);
+    }
+}
+
+// The vertex input of a channel as VgResolveAttribute reads it (VgMeshDecoder.VertexInput): the nearest lower UV
+// stream for a missing UV channel, else the default of a missing input.
+[numthreads(64, 1, 1)]
+void VgDecodeVertexInputs(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    VgClusterRecord cluster = VgLoadCluster(VgClusterId(mesh, clusterIndex));
+    VgAttributeLayout layout = VgFindVertexInput(_VgTestMeshSlot, mesh, clusterIndex, _VgTestChannel);
+    float4 missing = VgMissingVertexInput(_VgTestMeshSlot, mesh, clusterIndex, _VgTestChannel);
+    uint base = _VgTestBase[clusterIndex];
+    for (uint local = thread; local < cluster.vertexCount; local += 64u)
+    {
+        _VgTestAttributes[base + local] = layout.found ? VgReadAttribute(cluster, layout, local) : missing;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void VgDecodeTriangles(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    VgClusterRecord cluster = VgLoadCluster(VgClusterId(mesh, clusterIndex));
+    uint base = _VgTestBase[clusterIndex];
+    for (uint clusterTriangle = thread; clusterTriangle < cluster.triangleCount; clusterTriangle += 64u)
+    {
+        _VgTestTriangles[base + clusterTriangle] = uint4(VgClusterTriangle(cluster, clusterTriangle),
+            VgClusterTriangleMaterial(cluster, clusterTriangle));
+    }
+}

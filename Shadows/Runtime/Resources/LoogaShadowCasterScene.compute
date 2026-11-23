@@ -1,0 +1,221 @@
+// Looga Shadows GPU caster scene: instance uploads, and the per-view culling of instances into the indirect
+// arguments and visible lists of the scene's BatchRendererGroup draws.
+#pragma kernel LoogaCasterScatter
+#pragma kernel LoogaCasterGrow
+#pragma kernel LoogaCasterClearArgs
+#pragma kernel LoogaCasterCull
+#pragma kernel LoogaCasterViewPages
+
+#define MAXIMUM_VIEWS 64
+#define PLANES_PER_VIEW 10
+#define MASK_ROWS 32
+#define PAGE_TEXELS 128.0
+#define HEADER_BYTES 256
+#define MATRIX_BYTES 48
+
+// Upload records, 10 float4 each: x of the first = instance index (asuint), then unity_ObjectToWorld and
+// unity_WorldToObject (3 float4 each, DOTS float3x4 order), bounds min (w = batch) and max, LOD band.
+StructuredBuffer<float4> _LoogaCasterUploads;
+uint _LoogaCasterUploadCount;
+// The instance capacity: the size of each matrix block in the instance data.
+uint _LoogaCasterCapacity;
+RWByteAddressBuffer _LoogaCasterInstanceData;
+RWStructuredBuffer<float4> _LoogaCasterBoundsOutput;
+RWStructuredBuffer<float4> _LoogaCasterLodsOutput;
+
+[numthreads(64, 1, 1)]
+void LoogaCasterScatter(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _LoogaCasterUploadCount) return;
+
+    uint record = id.x * 10;
+    uint instance = asuint(_LoogaCasterUploads[record].x);
+    uint objectToWorld = HEADER_BYTES + instance * MATRIX_BYTES;
+    uint worldToObject = HEADER_BYTES + (_LoogaCasterCapacity + instance) * MATRIX_BYTES;
+    [unroll]
+    for (uint row = 0; row < 3; row++)
+    {
+        _LoogaCasterInstanceData.Store4(objectToWorld + row * 16, asuint(_LoogaCasterUploads[record + 1 + row]));
+        _LoogaCasterInstanceData.Store4(worldToObject + row * 16, asuint(_LoogaCasterUploads[record + 4 + row]));
+    }
+    _LoogaCasterBoundsOutput[instance * 2 + 0] = _LoogaCasterUploads[record + 7];
+    _LoogaCasterBoundsOutput[instance * 2 + 1] = _LoogaCasterUploads[record + 8];
+    _LoogaCasterLodsOutput[instance] = _LoogaCasterUploads[record + 9];
+}
+
+// Capacity growth: copies the instances of the old buffers into the new layout (the second matrix block moves) and
+// marks the new slots dead.
+ByteAddressBuffer _LoogaCasterOldInstanceData;
+StructuredBuffer<float4> _LoogaCasterOldBounds;
+StructuredBuffer<float4> _LoogaCasterOldLods;
+uint _LoogaCasterOldCapacity;
+
+[numthreads(64, 1, 1)]
+void LoogaCasterGrow(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _LoogaCasterCapacity) return;
+
+    if (id.x < _LoogaCasterOldCapacity)
+    {
+        uint oldObjectToWorld = HEADER_BYTES + id.x * MATRIX_BYTES;
+        uint oldWorldToObject = HEADER_BYTES + (_LoogaCasterOldCapacity + id.x) * MATRIX_BYTES;
+        uint newWorldToObject = HEADER_BYTES + (_LoogaCasterCapacity + id.x) * MATRIX_BYTES;
+        [unroll]
+        for (uint row = 0; row < 3; row++)
+        {
+            _LoogaCasterInstanceData.Store4(oldObjectToWorld + row * 16,
+                _LoogaCasterOldInstanceData.Load4(oldObjectToWorld + row * 16));
+            _LoogaCasterInstanceData.Store4(newWorldToObject + row * 16,
+                _LoogaCasterOldInstanceData.Load4(oldWorldToObject + row * 16));
+        }
+        _LoogaCasterBoundsOutput[id.x * 2 + 0] = _LoogaCasterOldBounds[id.x * 2 + 0];
+        _LoogaCasterBoundsOutput[id.x * 2 + 1] = _LoogaCasterOldBounds[id.x * 2 + 1];
+        _LoogaCasterLodsOutput[id.x] = _LoogaCasterOldLods[id.x];
+        return;
+    }
+
+    _LoogaCasterBoundsOutput[id.x * 2 + 0] = float4(3.4e38, 3.4e38, 3.4e38, asfloat(0xffffffffu));
+    _LoogaCasterBoundsOutput[id.x * 2 + 1] = float4(-3.4e38, -3.4e38, -3.4e38, 0.0);
+    _LoogaCasterLodsOutput[id.x] = 0.0;
+}
+
+// Views. Unused planes are (0, 0, 0, 1).
+float4 _LoogaCasterViewPlanes[MAXIMUM_VIEWS * PLANES_PER_VIEW];
+// World position to global level texels: x = dot(TexelX, (position, 1)), y = dot(TexelY, (position, 1)).
+float4 _LoogaCasterViewTexelX[MAXIMUM_VIEWS];
+float4 _LoogaCasterViewTexelY[MAXIMUM_VIEWS];
+// x = world size of the level window (LOD bands), yz = first window page (global), w = window pages per axis.
+float4 _LoogaCasterViewInfo[MAXIMUM_VIEWS];
+uint _LoogaCasterViewCount;
+// Dirty pages: MASK_ROWS words per view. Row = window page row, bit = window page column.
+StructuredBuffer<uint> _LoogaCasterDirty;
+
+// A GPU-owned page table: the dirty pages of a view come from the pages to fill of its level (toroidal words, page row
+// and column modulo 32, from word _LoogaCasterFillWord). Per view: x = level (below 0: the view keeps its rows), yz = the
+// global page of the first window page.
+float4 _LoogaCasterViewPages[MAXIMUM_VIEWS];
+StructuredBuffer<uint> _LoogaCasterPageMasks;
+RWStructuredBuffer<uint> _LoogaCasterDirtyOutput;
+uint _LoogaCasterFillWord;
+
+[numthreads(64, 1, 1)]
+void LoogaCasterViewPages(uint3 id : SV_DispatchThreadID)
+{
+    uint view = id.x / MASK_ROWS;
+    if (view >= _LoogaCasterViewCount) return;
+
+    float4 pages = _LoogaCasterViewPages[view];
+    if (pages.x < 0) return;
+
+    uint row = id.x % MASK_ROWS;
+    uint window = (uint)_LoogaCasterViewInfo[view].w;
+    uint bits = 0;
+    if (row < window)
+    {
+        uint word = _LoogaCasterFillWord + (uint)pages.x * MASK_ROWS + (uint)(((int)pages.z + (int)row) & (MASK_ROWS - 1));
+        uint shift = (uint)((int)pages.y & (MASK_ROWS - 1));
+        uint fill = _LoogaCasterPageMasks[word];
+        bits = shift == 0 ? fill : (fill >> shift) | (fill << (MASK_ROWS - shift));
+        bits &= window >= MASK_ROWS ? 0xffffffffu : (1u << window) - 1u;
+    }
+
+    _LoogaCasterDirtyOutput[id.x] = bits;
+}
+
+StructuredBuffer<float4> _LoogaCasterBounds;
+StructuredBuffer<float4> _LoogaCasterLods;
+// Per batch two entries. First: x = first visible entry of the batch for each list slot, y = index count, z = first index,
+// w = base vertex. Second: x = the entries of one list, y = 1 for a batch with page writes.
+StructuredBuffer<uint4> _LoogaCasterBatches;
+// Per view: x = its list slot, y = the list slot of the batches with page writes, z = the bits that these batches' entries
+// take (the page level of a merged list).
+float4 _LoogaCasterViewLists[MAXIMUM_VIEWS];
+uint _LoogaCasterInstanceCount;
+uint _LoogaCasterBatchCount;
+RWByteAddressBuffer _LoogaCasterArgs;
+RWByteAddressBuffer _LoogaCasterVisible;
+
+[numthreads(64, 1, 1)]
+void LoogaCasterClearArgs(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _LoogaCasterBatchCount * _LoogaCasterViewCount) return;
+
+    uint4 batch = _LoogaCasterBatches[(id.x % _LoogaCasterBatchCount) * 2];
+    uint address = id.x * 20;
+    _LoogaCasterArgs.Store4(address, uint4(batch.y, 0, batch.z, batch.w));
+    _LoogaCasterArgs.Store(address + 16, 0);
+}
+
+bool InPlanes(uint view, float3 center, float3 extent)
+{
+    bool inside = true;
+    [unroll]
+    for (uint plane = 0; plane < PLANES_PER_VIEW; plane++)
+    {
+        float4 value = _LoogaCasterViewPlanes[view * PLANES_PER_VIEW + plane];
+        inside = inside && !(dot(value.xyz, center) + dot(abs(value.xyz), extent) + value.w < 0);
+    }
+    return inside;
+}
+
+bool TouchesDirtyPage(uint view, float3 center, float3 extent)
+{
+    float4 info = _LoogaCasterViewInfo[view];
+    float4 rowX = _LoogaCasterViewTexelX[view];
+    float4 rowY = _LoogaCasterViewTexelY[view];
+    float2 texel = float2(dot(rowX.xyz, center) + rowX.w, dot(rowY.xyz, center) + rowY.w);
+    float2 reach = float2(dot(abs(rowX.xyz), extent), dot(abs(rowY.xyz), extent));
+    int2 first = int2(floor((texel - reach) / PAGE_TEXELS)) - int2(info.yz);
+    int2 last = int2(floor((texel + reach) / PAGE_TEXELS)) - int2(info.yz);
+    int window = (int)info.w;
+    bool touches = false;
+    if (last.x >= 0 && last.y >= 0 && first.x < window && first.y < window)
+    {
+        first = max(first, 0);
+        last = min(last, window - 1);
+        uint width = (uint)(last.x - first.x + 1);
+        uint bits = (width >= 32 ? 0xffffffffu : ((1u << width) - 1u)) << (uint)first.x;
+        for (int row = first.y; row <= last.y && !touches; row++)
+        {
+            touches = (_LoogaCasterDirty[view * MASK_ROWS + row] & bits) != 0;
+        }
+    }
+    return touches;
+}
+
+[numthreads(64, 1, 1)]
+void LoogaCasterCull(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _LoogaCasterInstanceCount) return;
+
+    float4 boundsMin = _LoogaCasterBounds[id.x * 2 + 0];
+    uint batchIndex = asuint(boundsMin.w);
+    // Dead instances, and instances of batches that are newer than the batch table.
+    if (batchIndex >= _LoogaCasterBatchCount) return;
+
+    float3 boundsMax = _LoogaCasterBounds[id.x * 2 + 1].xyz;
+    float3 center = (boundsMin.xyz + boundsMax) * 0.5;
+    float3 extent = (boundsMax - boundsMin.xyz) * 0.5;
+    uint firstVisible = _LoogaCasterBatches[batchIndex * 2].x;
+    uint2 lists = _LoogaCasterBatches[batchIndex * 2 + 1].xy;
+    float4 lod = _LoogaCasterLods[id.x];
+    for (uint view = 0; view < _LoogaCasterViewCount; view++)
+    {
+        // A LOD group member draws only in the views where its relative size is inside its band.
+        if (lod.x > 0)
+        {
+            float relative = lod.x / _LoogaCasterViewInfo[view].x;
+            if (relative < lod.y || relative >= lod.z) continue;
+        }
+        if (!InPlanes(view, center, extent)) continue;
+        if (!TouchesDirtyPage(view, center, extent)) continue;
+
+        // The lists of a batch lie together (one for each list slot), so a merged list continues in the next slots.
+        uint3 viewLists = (uint3)_LoogaCasterViewLists[view].xyz;
+        uint list = lists.y != 0 ? viewLists.y : viewLists.x;
+        uint slot;
+        _LoogaCasterArgs.InterlockedAdd((list * _LoogaCasterBatchCount + batchIndex) * 20 + 4, 1u, slot);
+        _LoogaCasterVisible.Store((firstVisible * MAXIMUM_VIEWS + list * lists.x + slot) << 2,
+            id.x | (lists.y != 0 ? viewLists.z << 20 : 0u));
+    }
+}

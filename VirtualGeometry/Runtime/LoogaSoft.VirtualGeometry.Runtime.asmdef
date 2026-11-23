@@ -1,7 +1,11 @@
 {
   "name": "LoogaSoft.VirtualGeometry.Runtime",
   "rootNamespace": "LoogaSoft.VirtualGeometry",
-  "references": [],
-  "allowUnsafeCode": false,
+  "references": [
+    "Unity.Burst",
+    "Unity.Collections",
+    "Unity.Mathematics"
+  ],
+  "allowUnsafeCode": true,
   "autoReferenced": true
 }

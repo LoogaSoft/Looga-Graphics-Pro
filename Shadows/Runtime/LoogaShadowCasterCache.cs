@@ -35,7 +35,10 @@ namespace LoogaSoft.Shadows
     /// </summary>
     internal sealed class LoogaShadowCasterCache : IDisposable
     {
-        internal const int MaximumExposedRects = 2;
+        // Rects drawn into a cache in one frame: a scroll uses up to 2 (and a changed rect, else a refill); a paged level
+        // draws the fill rects of its page table (LoogaShadowPageTable.GetFillRects).
+        internal const int MaximumExposedRects = 4;
+        private const int MaximumScrollRects = 2;
 
         // Rects whose engine casters a level still owes its cache. More rects merge into one bounding rect.
         internal const int MaximumDebtRects = 4;
@@ -53,10 +56,18 @@ namespace LoogaSoft.Shadows
             private readonly float _depthRange;
             private readonly float _lightDepth;
             private readonly Vector4 _casterBias;
+            // Which static casters with shader motion (wind) the cache holds: the number of freeze distances that the
+            // level is safe for (InstanceShadowSplits.GetWindCacheClass).
+            private readonly int _windClass;
+            // The caster filters of the engine shadow pass: the camera's culling mask and the light's shadow layers.
+            private readonly uint _cullingMask;
+            private readonly uint _renderingLayers;
 
             internal Key(int light, Quaternion rotation, float radius, int resolution, float depthRange,
-                float lightDepth, Vector4 casterBias)
+                float lightDepth, Vector4 casterBias, int windClass, uint cullingMask, uint renderingLayers)
             {
+                _cullingMask = cullingMask;
+                _renderingLayers = renderingLayers;
                 _light = light;
                 _rotation = rotation;
                 _radius = radius;
@@ -64,6 +75,7 @@ namespace LoogaSoft.Shadows
                 _depthRange = depthRange;
                 _lightDepth = lightDepth;
                 _casterBias = casterBias;
+                _windClass = windClass;
             }
 
             // Exact comparisons: any change moves cached depths or texels.
@@ -71,7 +83,9 @@ namespace LoogaSoft.Shadows
             {
                 return _light == other._light && _rotation.Equals(other._rotation) && _radius == other._radius &&
                     _resolution == other._resolution && _depthRange == other._depthRange &&
-                    _lightDepth == other._lightDepth && _casterBias == other._casterBias;
+                    _lightDepth == other._lightDepth && _casterBias == other._casterBias &&
+                    _windClass == other._windClass && _cullingMask == other._cullingMask &&
+                    _renderingLayers == other._renderingLayers;
             }
 
             public override bool Equals(object obj) => obj is Key other && Equals(other);
@@ -351,7 +365,7 @@ namespace LoogaSoft.Shadows
             if (changed.width > 0)
             {
                 // A scroll on both axes uses all rects.
-                if (entry.ExposedCount == MaximumExposedRects)
+                if (entry.ExposedCount == MaximumScrollRects)
                     return Refill(entry, resolution);
 
                 entry.Exposed[entry.ExposedCount++] = changed;
@@ -359,6 +373,67 @@ namespace LoogaSoft.Shadows
 
             entry.Mode = LoogaCachedLevelMode.Scroll;
             return entry.Mode;
+        }
+
+        // Plans a paged level (receiver-driven pages, stage C1). Its pages hold the static casters, so the level has no
+        // cache texture: this frame's fill rects (SetExposed) draw into the level's atlas tile, without the toroidal
+        // wrap, and are copied into the pages. Returns Uncached when the key changed (the level is drawn like any level
+        // this frame). refillAll is true when every allocated page needs its casters again (a first plan, a new
+        // revision, or lost change regions); else changed is the rect of the static caster regions published since
+        // the last frame (empty when none).
+        internal LoogaCachedLevelMode PlanPaged(Camera camera, int level, Key key, Quaternion rotation,
+            float lightDepth, Vector2Int origin, int resolution, float texelSize, float padding, bool refillOnKeyChange,
+            out bool refillAll, out RectInt changed)
+        {
+            CameraState state = GetState(camera);
+            Level entry = state.Levels[level];
+            entry.ExposedCount = 0;
+            entry.PlannedDebtCount = 0;
+            entry.PlannedOrigin = origin;
+            entry.PlannedRevision = CurrentRevision;
+            entry.PlannedRegionRevision = LoogaSoft.Instancing.InstanceShadowSplits.StaticCasterRegionRevision;
+            entry.WrapOffset = Vector2Int.zero;
+            // A level that was cached without pages frees its texture.
+            if (entry.Texture != null)
+                Release(entry);
+            refillAll = false;
+            changed = default;
+            if (!entry.HasKey || !entry.Key.Equals(key))
+            {
+                entry.HasKey = true;
+                entry.Key = key;
+                entry.Rotation = rotation;
+                entry.LightDepth = lightDepth;
+                entry.Valid = false;
+                // Doubling levels (stage C2 step 6c) stay paged: the page table frees the pages of a new grid and the
+                // level fills all its pages in this frame. Else the level draws without pages for one frame.
+                if (refillOnKeyChange)
+                {
+                    refillAll = true;
+                    entry.Mode = LoogaCachedLevelMode.Scroll;
+                    return entry.Mode;
+                }
+
+                entry.Mode = LoogaCachedLevelMode.Uncached;
+                return entry.Mode;
+            }
+
+            refillAll = !entry.Valid || entry.Revision != entry.PlannedRevision ||
+                !TryGetChangedRect(entry, rotation, origin, resolution, texelSize, padding, out changed);
+            if (refillAll)
+                changed = default;
+            else
+                KeepDebt(entry, resolution);
+
+            entry.Mode = LoogaCachedLevelMode.Scroll;
+            return entry.Mode;
+        }
+
+        // The fill rects (level texels) that a paged level draws into its cache this frame.
+        internal static void SetExposed(Level entry, RectInt[] rects, int count)
+        {
+            entry.ExposedCount = Mathf.Min(count, MaximumExposedRects);
+            Array.Copy(rects, entry.Exposed, entry.ExposedCount);
         }
 
         private static LoogaCachedLevelMode Refill(Level entry, int resolution)
@@ -398,6 +473,13 @@ namespace LoogaSoft.Shadows
                 rect = Union(rect, entry.PlannedDebt[index]);
             entry.PlannedDebt[0] = rect;
             entry.PlannedDebtCount = 1;
+        }
+
+        // Drops the owed rects of a level without an engine split (stage C2 step 6b3): the engine casters never draw
+        // into it.
+        internal static void ClearDebt(Level entry)
+        {
+            entry.PlannedDebtCount = 0;
         }
 
         // Takes one owed rect, in level texels, for a split that draws its engine casters this frame.
@@ -498,6 +580,18 @@ namespace LoogaSoft.Shadows
 
             Release(state.Levels[level]);
             state.Levels[level].HasKey = false;
+        }
+
+        /// <summary>Frees the cache levels of a camera (an idle camera).</summary>
+        internal bool ReleaseCamera(Camera camera)
+        {
+            if (!_cameras.TryGetValue(camera, out CameraState state))
+                return true;
+
+            foreach (Level level in state.Levels)
+                Release(level);
+            _cameras.Remove(camera);
+            return true;
         }
 
         internal void RemoveDestroyedCameras()

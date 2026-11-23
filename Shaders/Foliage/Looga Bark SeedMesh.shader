@@ -176,6 +176,24 @@ Shader "LoogaSoft/Bark/SeedMesh"
             #include "LoogaFoliageAuxiliary.hlsl"
             ENDHLSL
         }
+        // Looga Shadows page writes (LoogaShadowPageWrite.hlsl): the ShadowCaster pass into the shadow pages.
+        Pass
+        {
+            Name "LoogaShadowPages"
+            Tags { "LightMode"="LoogaShadowPages" }
+            ZWrite Off ZTest Always
+            ColorMask 0
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #pragma vertex LoogaFoliageAuxShadow
+            #pragma fragment LoogaFoliageAuxPageWrite
+            #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
+            #define LOOGA_SHADOW_PAGE_WRITE 1
+            #include "LoogaFoliageAuxiliary.hlsl"
+            ENDHLSL
+        }
         Pass
         {
             Name "DepthOnly"

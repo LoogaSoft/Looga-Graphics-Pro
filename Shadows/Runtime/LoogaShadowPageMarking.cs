@@ -27,18 +27,36 @@ namespace LoogaSoft.Shadows
         /// Resolves the frame from the clipmaps, then through the shadow pages (PagedResolve), and counts the pixels
         /// that differ.
         /// </summary>
-        PagesVersusClipmaps = 4
+        PagesVersusClipmaps = 4,
+
+        /// <summary>
+        /// Check of the receiver-driven allocation (PagedResolve): a tap on a page without a physical page returns
+        /// shadowed instead of the next coarser level. Pixels must not change when the allocation covers every tap.
+        /// </summary>
+        UnallocatedShadowed = 5,
+
+        /// <summary>
+        /// Check of the page budget (PagedResolve): a tap whose fallback chain ends on a paged level without a physical
+        /// page returns shadowed. Pixels must not change: under a small budget, receivers read coarser levels, never no
+        /// page.
+        /// </summary>
+        Holes = 6
     }
 
     /// <summary>
     /// Experimental: the virtual shadow pages that one camera frame marked. Pages are 128 x 128 texels on a fixed
-    /// light-space grid of each clipmap level. The statistics arrive one or more frames after the frame.
+    /// light-space grid of each clipmap level. The statistics arrive one or more frames after the frame. The paged
+    /// resolve allocates its pages from the newest statistics (receiver-driven allocation).
     /// </summary>
     public sealed class LoogaShadowPageStatistics
     {
         public const int PageTexels = 128;
         public const int TableSize = 32;
-        public const int LevelCount = 4;
+        /// <summary>
+        /// The most clipmap levels (capacity). The arrays of the statistics, the marks, the page table and the shader
+        /// arrays (LOOGA_SHADOW_LEVEL_CAPACITY) have this length; a frame uses its clipmap count of them.
+        /// </summary>
+        public const int LevelCount = 10;
 
         internal const int LevelWords = TableSize;
         internal const int MinimumMarksOffset = LevelCount * LevelWords;
@@ -60,7 +78,10 @@ namespace LoogaSoft.Shadows
         /// <summary>Pages that the resolve can read, per level: the reach of every sample and level handoff.</summary>
         public int[] MarkedPages { get; } = new int[LevelCount];
 
-        /// <summary>Pages under the receivers of each level without the sample reach: the smallest possible set.</summary>
+        /// <summary>
+        /// Pages under the receivers of each level without the sample reach: the smallest possible set. Marked only in
+        /// frames with a page check (else 0), because the marking costs time in every frame.
+        /// </summary>
         public int[] MinimumPages { get; } = new int[LevelCount];
 
         /// <summary>Pages that touch the level window (up to 17 x 17 for a 2,048 texel level).</summary>
@@ -89,6 +110,11 @@ namespace LoogaSoft.Shadows
 
         internal uint[] Marks { get; } = new uint[BufferWords];
 
+        // The camera's marked frame count at this frame (LoogaShadowPageMarking), and the level keys of the frame. The
+        // page table maps marks of an earlier level key onto the current grid.
+        internal int Sequence { get; set; }
+        internal LoogaShadowPageTable.LevelKey[] LevelKeys { get; } = new LoogaShadowPageTable.LevelKey[LevelCount];
+
         public int TotalMarkedPages => Sum(MarkedPages);
         public int TotalMinimumPages => Sum(MinimumPages);
 
@@ -114,14 +140,20 @@ namespace LoogaSoft.Shadows
 
     /// <summary>
     /// Marks the virtual shadow pages that the screen-space resolve of each camera reads (virtual shadow pages,
-    /// phase 1a), and reads the marks back asynchronously for statistics. Rendering does not change, except for the
-    /// optional coverage check of the resolve.
+    /// phase 1a), and reads the marks of every frame back asynchronously. The paged resolve allocates its pages from
+    /// them (one or more frames late); the statistics show them. The marking does not change the image, except for
+    /// the optional coverage check of the resolve.
     /// </summary>
     internal sealed class LoogaShadowPageMarking : IDisposable
     {
         private const int MarkGroupSize = 8;
+        // The marking kernel: 8 x 8 threads of 2 x 2 pixels each.
+        private const int MarkGroupPixels = 16;
         private const int ClearGroupSize = 64;
         private const string PassName = "Looga Shadows Mark Pages";
+        // Mark buffers per camera. A readback takes about 3 to 4 frames, so each frame finds a buffer without a pending
+        // readback. A frame without one marks into the spare buffer and reads nothing back.
+        private const int ReadbackSlots = 6;
 
         // Texels around each tap: bilinear footprint and the 3 x 3 texel tent of the resolve.
         private const float TapMarginTexels = 2f;
@@ -134,23 +166,38 @@ namespace LoogaSoft.Shadows
         private static readonly int InverseViewProjectionId = Shader.PropertyToID("_LoogaPageMarkInverseViewProjection");
         private static readonly int ScreenId = Shader.PropertyToID("_LoogaPageMarkScreen");
         private static readonly int ReachId = Shader.PropertyToID("_LoogaPageMarkReach");
+        private static readonly int OptionsId = Shader.PropertyToID("_LoogaPageMarkOptions");
         private static readonly int PageOriginsId = Shader.PropertyToID("_LoogaPageOrigins");
         private static readonly int CheckReferenceId = Shader.PropertyToID("_LoogaPageCheckReference");
         private static readonly int CheckResultId = Shader.PropertyToID("_LoogaPageCheckResult");
 
-        /// <summary>The marking state of one camera. The resolve reads its buffer and finishes its frame.</summary>
-        internal sealed class CameraState
+        /// <summary>A mark buffer and the frame whose marks it reads back.</summary>
+        internal sealed class MarkSlot
         {
             public GraphicsBuffer Buffer;
             public Action<AsyncGPUReadbackRequest> OnReadback;
             public bool ReadbackPending;
-            public bool RequestsReadback;
             public LoogaShadowPageCheck PendingCheck;
-            public string CameraName;
             public int PendingFrame;
+            public int PendingSequence;
             public int PendingClipmapCount;
             public int PendingTileResolution;
             public readonly Vector4[] PendingOrigins = new Vector4[LoogaShadowPageStatistics.LevelCount];
+            public readonly LoogaShadowPageTable.LevelKey[] PendingKeys =
+                new LoogaShadowPageTable.LevelKey[LoogaShadowPageStatistics.LevelCount];
+        }
+
+        /// <summary>The marking state of one camera. The resolve reads this frame's buffer and finishes its frame.</summary>
+        internal sealed class CameraState
+        {
+            // This frame's mark buffer (the coverage check of the resolve reads it) and its slot (null: no readback).
+            public GraphicsBuffer Buffer;
+            public MarkSlot Slot;
+            public readonly MarkSlot[] Slots = new MarkSlot[ReadbackSlots];
+            public GraphicsBuffer SpareBuffer;
+            public string CameraName;
+            // Frames that the camera marked, this frame included.
+            public int Sequence;
             public LoogaShadowPageStatistics Statistics;
         }
 
@@ -169,7 +216,9 @@ namespace LoogaSoft.Shadows
             public Vector4[] PageOrigins;
             public Vector4 AtlasSize;
             public Vector4 SoftShadowData;
+            public Vector4 LevelOptions;
             public int ClipmapCount;
+            public Vector4 Options;
         }
 
         private readonly Dictionary<Camera, CameraState> _states = new();
@@ -213,6 +262,22 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>
+        /// The newest read-back marks of the camera for page allocation, and their age in marked frames (1: the
+        /// previous frame). Call before RecordPass of this frame (the pages are allocated before the frame marks).
+        /// </summary>
+        public bool TryGetAllocationMarks(Camera camera, out LoogaShadowPageStatistics marks, out int age)
+        {
+            marks = null;
+            age = 0;
+            if (camera == null || !_states.TryGetValue(camera, out CameraState state) || state.Statistics == null)
+                return false;
+
+            marks = state.Statistics;
+            age = state.Sequence + 1 - marks.Sequence;
+            return true;
+        }
+
+        /// <summary>
         /// Records the marking pass before the resolve. Returns the camera's marking state, whose buffer the coverage
         /// check of the resolve reads, or null when the camera cannot mark. The resolve then calls FinishFrame.
         /// </summary>
@@ -224,7 +289,10 @@ namespace LoogaSoft.Shadows
             Matrix4x4[] worldToShadow,
             Vector4[] clipmapRadii,
             Vector4[] pageOrigins,
-            LoogaShadowPageCheck check)
+            LoogaShadowPageTable.LevelKey[] levelKeys,
+            LoogaShadowPageCheck check,
+            bool kernelTexelLevels,
+            bool readback)
         {
             Camera camera = cameraData.camera;
             // Single-pass XR depth is a texture array, which the marking does not read.
@@ -246,7 +314,6 @@ namespace LoogaSoft.Shadows
             passData.ClearKernel = _clearKernel;
             passData.MarkKernel = _markKernel;
             passData.Depth = cameraDepth;
-            passData.Buffer = state.Buffer;
             passData.InverseViewProjection = inverseViewProjection;
             passData.Screen = new Vector4(
                 descriptor.width,
@@ -266,7 +333,10 @@ namespace LoogaSoft.Shadows
                 settings.Softness,
                 settings.MaximumPenumbra,
                 settings.ClipmapBlend);
+            // The marks follow the resolve's kernel level (stage C2 step 6d2, _LoogaShadowLevelOptions).
+            passData.LevelOptions = new Vector4(kernelTexelLevels ? 1f : 0f, 0f, 0f, 0f);
             passData.ClipmapCount = settings.ClipmapCount;
+            passData.Options = new Vector4(check != LoogaShadowPageCheck.Off ? 1f : 0f, 0f, 0f, 0f);
             for (int level = 0; level < LoogaShadowPageStatistics.LevelCount; level++)
             {
                 float texelSize = Mathf.Max(clipmapRadii[level].y, 0.00001f);
@@ -278,16 +348,23 @@ namespace LoogaSoft.Shadows
                 passData.Reach[level] = new Vector4(reachWorld / texelSize + TapMarginTexels, 0f, 0f, 0f);
             }
 
-            state.RequestsReadback = !state.ReadbackPending;
-            if (state.RequestsReadback)
+            state.Sequence++;
+            state.CameraName = camera.name;
+            // The GPU-owned page table needs no readback of the marks: only the diagnostics read them.
+            state.Slot = readback ? TakeFreeSlot(state) : null;
+            state.Buffer = state.Slot != null ? state.Slot.Buffer : state.SpareBuffer;
+            passData.Buffer = state.Buffer;
+            if (state.Slot != null)
             {
-                state.ReadbackPending = true;
-                state.PendingCheck = check;
-                state.CameraName = camera.name;
-                state.PendingFrame = Time.frameCount;
-                state.PendingClipmapCount = settings.ClipmapCount;
-                state.PendingTileResolution = settings.TileResolution;
-                Array.Copy(pageOrigins, state.PendingOrigins, LoogaShadowPageStatistics.LevelCount);
+                MarkSlot slot = state.Slot;
+                slot.ReadbackPending = true;
+                slot.PendingCheck = check;
+                slot.PendingFrame = Time.frameCount;
+                slot.PendingSequence = state.Sequence;
+                slot.PendingClipmapCount = settings.ClipmapCount;
+                slot.PendingTileResolution = settings.TileResolution;
+                Array.Copy(pageOrigins, slot.PendingOrigins, LoogaShadowPageStatistics.LevelCount);
+                Array.Copy(levelKeys, slot.PendingKeys, LoogaShadowPageStatistics.LevelCount);
             }
 
             builder.UseTexture(cameraDepth, AccessFlags.Read);
@@ -312,12 +389,14 @@ namespace LoogaSoft.Shadows
                 cmd.SetComputeVectorArrayParam(data.Shader, LoogaShadowShaderIds.ClipmapRadii, data.ClipmapRadii);
                 cmd.SetComputeVectorParam(data.Shader, LoogaShadowShaderIds.AtlasSize, data.AtlasSize);
                 cmd.SetComputeVectorParam(data.Shader, LoogaShadowShaderIds.SoftShadowData, data.SoftShadowData);
+                cmd.SetComputeVectorParam(data.Shader, LoogaShadowShaderIds.ShadowLevelOptions, data.LevelOptions);
                 cmd.SetComputeIntParam(data.Shader, LoogaShadowShaderIds.ClipmapCount, data.ClipmapCount);
+                cmd.SetComputeVectorParam(data.Shader, OptionsId, data.Options);
                 cmd.DispatchCompute(
                     data.Shader,
                     data.MarkKernel,
-                    Mathf.CeilToInt(data.Screen.x / MarkGroupSize),
-                    Mathf.CeilToInt(data.Screen.y / MarkGroupSize),
+                    Mathf.CeilToInt(data.Screen.x / MarkGroupPixels),
+                    Mathf.CeilToInt(data.Screen.y / MarkGroupPixels),
                     1);
             });
 
@@ -349,16 +428,44 @@ namespace LoogaSoft.Shadows
                     1);
             }
 
-            if (state.RequestsReadback)
-                cmd.RequestAsyncReadback(state.Buffer, state.OnReadback);
+            if (state.Slot != null)
+                cmd.RequestAsyncReadback(state.Slot.Buffer, state.Slot.OnReadback);
         }
 
         public void Dispose()
         {
             foreach (CameraState state in _states.Values)
-                state.Buffer?.Release();
+                Release(state);
 
             _states.Clear();
+        }
+
+        private static MarkSlot TakeFreeSlot(CameraState state)
+        {
+            for (int index = 0; index < ReadbackSlots; index++)
+            {
+                MarkSlot slot = state.Slots[(state.Sequence + index) % ReadbackSlots];
+                if (!slot.ReadbackPending)
+                    return slot;
+            }
+
+            return null;
+        }
+
+        private static GraphicsBuffer CreateBuffer()
+        {
+            return new GraphicsBuffer(GraphicsBuffer.Target.Structured, LoogaShadowPageStatistics.BufferWords, sizeof(uint))
+            {
+                name = PassName
+            };
+        }
+
+        private static void Release(CameraState state)
+        {
+            foreach (MarkSlot slot in state.Slots)
+                slot?.Buffer?.Release();
+
+            state.SpareBuffer?.Release();
         }
 
         private CameraState GetOrCreateState(Camera camera)
@@ -366,35 +473,34 @@ namespace LoogaSoft.Shadows
             if (_states.TryGetValue(camera, out CameraState state))
                 return state;
 
-            state = new CameraState
+            state = new CameraState { SpareBuffer = CreateBuffer() };
+            for (int index = 0; index < ReadbackSlots; index++)
             {
-                Buffer = new GraphicsBuffer(
-                    GraphicsBuffer.Target.Structured,
-                    LoogaShadowPageStatistics.BufferWords,
-                    sizeof(uint))
-                {
-                    name = PassName
-                }
-            };
-            CameraState capturedState = state;
-            state.OnReadback = request => OnReadback(capturedState, request);
+                var slot = new MarkSlot { Buffer = CreateBuffer() };
+                CameraState capturedState = state;
+                slot.OnReadback = request => OnReadback(capturedState, slot, request);
+                state.Slots[index] = slot;
+            }
+
             _states.Add(camera, state);
             return state;
         }
 
-        private void OnReadback(CameraState state, AsyncGPUReadbackRequest request)
+        private void OnReadback(CameraState state, MarkSlot slot, AsyncGPUReadbackRequest request)
         {
-            state.ReadbackPending = false;
+            slot.ReadbackPending = false;
             if (request.hasError)
                 return;
 
             var statistics = new LoogaShadowPageStatistics
             {
                 CameraName = state.CameraName,
-                Frame = state.PendingFrame,
-                ClipmapCount = state.PendingClipmapCount,
-                Check = state.PendingCheck
+                Frame = slot.PendingFrame,
+                Sequence = slot.PendingSequence,
+                ClipmapCount = slot.PendingClipmapCount,
+                Check = slot.PendingCheck
             };
+            Array.Copy(slot.PendingKeys, statistics.LevelKeys, LoogaShadowPageStatistics.LevelCount);
             request.GetData<uint>().CopyTo(statistics.Marks);
             if (statistics.Check != LoogaShadowPageCheck.Off)
             {
@@ -413,9 +519,9 @@ namespace LoogaSoft.Shadows
                     statistics.Marks,
                     LoogaShadowPageStatistics.MinimumMarksOffset + levelWord);
                 var firstTexel = new Vector2Int(
-                    (int)state.PendingOrigins[level].x,
-                    (int)state.PendingOrigins[level].y);
-                Vector2Int lastTexel = firstTexel + Vector2Int.one * (state.PendingTileResolution - 1);
+                    (int)slot.PendingOrigins[level].x,
+                    (int)slot.PendingOrigins[level].y);
+                Vector2Int lastTexel = firstTexel + Vector2Int.one * (slot.PendingTileResolution - 1);
                 // Arithmetic shifts, so negative texels go to the page below them.
                 var firstPage = new Vector2Int(firstTexel.x >> 7, firstTexel.y >> 7);
                 var lastPage = new Vector2Int(lastTexel.x >> 7, lastTexel.y >> 7);
@@ -424,7 +530,9 @@ namespace LoogaSoft.Shadows
                 statistics.WindowPages[level] = (lastPage.x - firstPage.x + 1) * (lastPage.y - firstPage.y + 1);
             }
 
-            state.Statistics = statistics;
+            // Readbacks can complete out of order; the camera keeps the newest frame.
+            if (state.Statistics == null || statistics.Sequence > state.Statistics.Sequence)
+                state.Statistics = statistics;
             LastStatistics = statistics;
         }
 
@@ -440,17 +548,43 @@ namespace LoogaSoft.Shadows
             return count;
         }
 
+        /// <summary>
+        /// Frees the state of a camera (an idle camera). Returns false while a mark readback is pending; the caller
+        /// tries again later.
+        /// </summary>
+        public bool ReleaseCamera(Camera camera)
+        {
+            if (!_states.TryGetValue(camera, out CameraState state))
+                return true;
+
+            foreach (MarkSlot slot in state.Slots)
+            {
+                if (slot.ReadbackPending)
+                    return false;
+            }
+
+            Release(state);
+            _states.Remove(camera);
+            return true;
+        }
+
         private void RemoveDestroyedCameras()
         {
             foreach (KeyValuePair<Camera, CameraState> entry in _states)
             {
-                if (entry.Key == null && !entry.Value.ReadbackPending)
+                if (entry.Key != null)
+                    continue;
+
+                bool pending = false;
+                foreach (MarkSlot slot in entry.Value.Slots)
+                    pending |= slot.ReadbackPending;
+                if (!pending)
                     _destroyedCameras.Add(entry.Key);
             }
 
             foreach (Camera camera in _destroyedCameras)
             {
-                _states[camera].Buffer?.Release();
+                Release(_states[camera]);
                 _states.Remove(camera);
             }
 

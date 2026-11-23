@@ -1,5 +1,10 @@
 using System;
 using System.Collections.Generic;
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.Jobs;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
@@ -11,13 +16,28 @@ namespace LoogaSoft.VirtualGeometry
     /// <remarks>
     /// Locked per level: classes that triangles of two groups share, and classes on the open edges of the level surface
     /// (the mesh border, non-manifold edges and the border of root clusters). So every edge that two drawn clusters
-    /// share is equal on both sides, for any cut. The builder uses no UnityEditor API and runs in a player too.
+    /// share is equal on both sides, for any cut. Burst jobs do the work. The groups of one level simplify in parallel
+    /// and write to their own output slots, so the result is the same for each run. The simplifier is meshoptimizer, a
+    /// native library for Windows x64 only (<see cref="IsSupported"/>). The builder uses no UnityEditor API and runs in
+    /// a Windows x64 player too.
     /// </remarks>
     public static class ClusterDagBuilder
     {
+        /// <summary>
+        /// True when this editor or player can build: Windows x64, where the native simplifier (meshoptimizer) ships.
+        /// Data that a Windows editor built draws on every platform.
+        /// </summary>
+        public static bool IsSupported => ClusterSimplifier.IsSupported;
+
+        /// <summary>The message of a build on a platform that cannot build.</summary>
+        public const string UnsupportedMessage = "Virtual geometry builds need the meshoptimizer plugin of Looga " +
+            "Graphics Pro (meshoptimizer_looga), which ships for Windows x64 editors and players only, or the plugin " +
+            "did not load. Build the virtual geometry data in a Windows x64 editor.";
+
         /// <summary>Builds the cluster hierarchy.</summary>
         /// <param name="positions">Source vertex positions in object space.</param>
-        /// <param name="normals">Source vertex normals. Can be null. Used to keep attribute seams apart.</param>
+        /// <param name="normals">Source vertex normals. Can be null. Not used by the simplification (stage M: positions
+        /// only gave the fewest triangles at the same look); kept for the callers.</param>
         /// <param name="indices">Triangle indices into the source vertices.</param>
         /// <param name="settings">Cluster and group sizes.</param>
         public static ClusterDag Build(Vector3[] positions, Vector3[] normals, int[] indices, ClusterDagSettings settings)
@@ -25,88 +45,119 @@ namespace LoogaSoft.VirtualGeometry
             return Build(positions, normals, null, indices, settings);
         }
 
-        /// <summary>Builds the cluster hierarchy. The simplification keeps attribute edges longer.</summary>
+        /// <summary>Builds the cluster hierarchy. The simplification error includes the attributes.</summary>
         /// <param name="positions">Source vertex positions in object space.</param>
-        /// <param name="normals">Source vertex normals. Can be null.</param>
+        /// <param name="normals">Source vertex normals. Can be null. Not used by the simplification.</param>
         /// <param name="attributes">Source vertex attributes, for example the color. Can be null.</param>
         /// <param name="indices">Triangle indices into the source vertices.</param>
-        /// <param name="settings">Cluster and group sizes, attribute weights.</param>
+        /// <param name="settings">Cluster and group sizes.</param>
         public static ClusterDag Build(Vector3[] positions, Vector3[] normals, Vector4[] attributes, int[] indices,
             ClusterDagSettings settings)
         {
+            return Build(positions, normals, attributes, indices, null, settings);
+        }
+
+        /// <summary>Builds the cluster hierarchy and keeps the material slot of each triangle.</summary>
+        /// <param name="positions">Source vertex positions in object space.</param>
+        /// <param name="normals">Source vertex normals. Can be null. Not used by the simplification.</param>
+        /// <param name="attributes">Source vertex attributes, for example the color. Can be null.</param>
+        /// <param name="indices">Triangle indices into the source vertices.</param>
+        /// <param name="triangleMaterials">The material slot of each triangle. Can be null.</param>
+        /// <param name="settings">Cluster and group sizes.</param>
+        /// <exception cref="PlatformNotSupportedException">Not a Windows x64 editor or player.</exception>
+        public static ClusterDag Build(Vector3[] positions, Vector3[] normals, Vector4[] attributes, int[] indices,
+            int[] triangleMaterials, ClusterDagSettings settings)
+        {
+            if (!IsSupported) throw new PlatformNotSupportedException(UnsupportedMessage);
             if (positions == null) throw new ArgumentNullException(nameof(positions));
             if (indices == null || indices.Length % 3 != 0) throw new ArgumentException("Indices must be triangles.");
+            if (normals != null && normals.Length != positions.Length)
+            {
+                throw new ArgumentException("Normals must have one entry for each position.");
+            }
+            if (attributes != null && attributes.Length != positions.Length)
+            {
+                throw new ArgumentException("Attributes must have one entry for each position.");
+            }
+            foreach (int index in indices)
+            {
+                if ((uint)index >= (uint)positions.Length) throw new ArgumentException("An index is out of range.");
+            }
+            if (triangleMaterials != null && triangleMaterials.Length != indices.Length / 3)
+            {
+                throw new ArgumentException("Triangle materials must have one entry for each triangle.");
+            }
+            if (settings.ClusterTriangles < 1 || settings.GroupClusters < 1)
+            {
+                throw new ArgumentException("Cluster and group sizes must be at least 1.");
+            }
 
-            var weld = new ClusterWeld(positions);
+            var source = new SourceData(positions, attributes, indices, triangleMaterials);
+            try
+            {
+                return Build(source, settings);
+            }
+            finally
+            {
+                source.Dispose();
+            }
+        }
+
+        #region Build
+        private static ClusterDag Build(in SourceData source, in ClusterDagSettings settings)
+        {
+            int sourceTriangles = source.Indices.Length / 3;
             var clusters = new List<Cluster>();
             var groups = new List<ClusterGroup>();
-            var allIndices = new List<int>(indices.Length * 2);
-            var clusterIndices = new List<List<int>>();
-
-            var current = new List<int>();
-            AddClusters(new List<int>(indices), 0, 0f, Vector4.zero, weld, settings, clusters, clusterIndices, current);
+            ClusterWeld weld = ClusterWeld.Create(source.Positions);
+            var locked = new NativeArray<byte>(weld.Positions.Length, Allocator.Persistent);
+            var groupOfClass = new NativeArray<int>(weld.Positions.Length, Allocator.Persistent);
+            var dagIndices = new NativeList<int>(source.Indices.Length * 2, Allocator.Persistent);
+            var dagMaterials = new NativeList<int>(sourceTriangles * 2, Allocator.Persistent);
+            var output = new ClusterOutput(sourceTriangles);
             int level = 0;
-            while (current.Count > 1 && level + 1 < settings.MaximumLevels)
+            try
             {
-                var levelIndices = new List<List<int>>(current.Count);
-                foreach (int cluster in current)
+                var current = new List<int>();
+                var levelZero = new LevelZeroJob
                 {
-                    levelIndices.Add(clusterIndices[cluster]);
-                }
-                List<List<int>> levelGroups = ClusterPartitioner.Groups(levelIndices, weld, settings.GroupClusters);
-                HashSet<int> locked = LockedClasses(levelIndices, levelGroups, weld);
-                var next = new List<int>();
-                foreach (List<int> group in levelGroups)
+                    Indices = source.Indices,
+                    Materials = source.Materials,
+                    ClassOf = weld.ClassOf,
+                    Positions = weld.Positions.AsArray(),
+                    MemberStart = weld.MemberStart.AsArray(),
+                    Members = weld.Members,
+                    ClusterTriangles = settings.ClusterTriangles,
+                    Output = output,
+                    ClusterCount = new NativeArray<int>(1, Allocator.Persistent)
+                };
+                levelZero.Run();
+                AddClusters(output, 0, 0, levelZero.ClusterCount[0], 0, 0f, Vector4.zero, dagIndices, dagMaterials,
+                    clusters, current);
+                levelZero.ClusterCount.Dispose();
+
+                // Up to one root cluster, as Nanite: the clusters of a group that does not simplify go on to the next
+                // level, where they join other groups with other locked borders. Only a level with no progress at all
+                // ends the build with several roots.
+                while (current.Count > 1 && level + 1 < settings.MaximumLevels)
                 {
-                    var merged = new List<int>();
-                    float childError = 0f;
-                    foreach (int member in group)
+                    var next = new List<int>();
+                    if (!BuildLevel(current, level, weld, source, settings, locked, groupOfClass, dagIndices,
+                        dagMaterials, clusters, groups, next))
                     {
-                        merged.AddRange(levelIndices[member]);
-                        childError = Mathf.Max(childError, clusters[current[member]].LodError);
+                        break;
                     }
-                    int sourceTriangles = merged.Count / 3;
-                    var original = new List<int>(merged);
-                    ClusterSimplifier.Simplify(merged, Mathf.Max(1,
-                        Mathf.RoundToInt(sourceTriangles * settings.GroupReduction)), weld, normals, attributes, settings,
-                        locked);
-                    // A group that hardly simplifies (most of it locked) stays a set of roots.
-                    if (merged.Count / 3 > sourceTriangles * settings.MinimumProgress) continue;
 
-                    float error = Deviation(original, merged, weld);
-
-                    var memberBounds = new List<Vector4>(group.Count);
-                    foreach (int member in group)
-                    {
-                        memberBounds.Add(clusters[current[member]].LodBounds);
-                    }
-                    var groupData = new ClusterGroup
-                    {
-                        Level = level,
-                        Error = Mathf.Max(error, childError),
-                        Bounds = EnclosingSphere(memberBounds),
-                        ClusterCount = group.Count,
-                        FirstChild = clusters.Count
-                    };
-                    int groupIndex = groups.Count;
-                    foreach (int member in group)
-                    {
-                        Cluster cluster = clusters[current[member]];
-                        cluster.Group = groupIndex;
-                        cluster.ParentError = groupData.Error;
-                        cluster.ParentBounds = groupData.Bounds;
-                        clusters[current[member]] = cluster;
-                    }
-                    int before = next.Count;
-                    AddClusters(merged, level + 1, groupData.Error, groupData.Bounds, weld, settings, clusters,
-                        clusterIndices, next);
-                    groupData.ChildCount = next.Count - before;
-                    groups.Add(groupData);
+                    current = next;
+                    level++;
                 }
-                if (next.Count == 0) break;
-
-                current = next;
-                level++;
+            }
+            finally
+            {
+                output.Dispose();
+                locked.Dispose();
+                groupOfClass.Dispose();
+                weld.Dispose();
             }
 
             var dag = new ClusterDag
@@ -114,170 +165,197 @@ namespace LoogaSoft.VirtualGeometry
                 Clusters = clusters.ToArray(),
                 Groups = groups.ToArray(),
                 LevelCount = level + 1,
-                SourceTriangles = indices.Length / 3
+                SourceTriangles = sourceTriangles,
+                Indices = dagIndices.AsArray().ToArray(),
+                TriangleMaterials = source.HasMaterials ? dagMaterials.AsArray().ToArray() : null
             };
+            dagIndices.Dispose();
+            dagMaterials.Dispose();
             for (int index = 0; index < dag.Clusters.Length; index++)
             {
                 ref Cluster cluster = ref dag.Clusters[index];
-                cluster.IndexStart = allIndices.Count;
-                allIndices.AddRange(clusterIndices[index]);
-                if (cluster.Group < 0)
-                {
-                    cluster.ParentError = float.PositiveInfinity;
-                    cluster.ParentBounds = cluster.LodBounds;
-                }
+                if (cluster.Group >= 0) continue;
+
+                cluster.ParentError = float.PositiveInfinity;
+                cluster.ParentBounds = cluster.LodBounds;
             }
-            dag.Indices = allIndices.ToArray();
             return dag;
         }
 
-        // Splits triangles into clusters. Level 0 clusters measure their error on their own bounds.
-        private static void AddClusters(List<int> indices, int level, float lodError, Vector4 lodBounds,
-            ClusterWeld weld, ClusterDagSettings settings, List<Cluster> clusters, List<List<int>> clusterIndices,
-            List<int> added)
+        // Groups the clusters of one level, simplifies the groups in parallel and adds the clusters of the next level. The
+        // clusters of a group that does not simplify go to the next level unchanged. False when no group simplified.
+        private static bool BuildLevel(List<int> current, int level, in ClusterWeld weld, in SourceData source,
+            in ClusterDagSettings settings, NativeArray<byte> locked, NativeArray<int> groupOfClass,
+            NativeList<int> dagIndices, NativeList<int> dagMaterials, List<Cluster> clusters, List<ClusterGroup> groups,
+            List<int> next)
         {
-            foreach (List<int> triangles in ClusterPartitioner.Clusters(indices, weld, settings.ClusterTriangles))
+            var clusterIndexStart = new NativeArray<int>(current.Count, Allocator.Persistent);
+            var clusterTriangleCount = new NativeArray<int>(current.Count, Allocator.Persistent);
+            int levelTriangles = 0;
+            for (int member = 0; member < current.Count; member++)
             {
-                var clusterIndexList = new List<int>(triangles.Count * 3);
-                var points = new List<Vector3>(triangles.Count * 3);
-                foreach (int triangle in triangles)
+                Cluster cluster = clusters[current[member]];
+                clusterIndexStart[member] = cluster.IndexStart;
+                clusterTriangleCount[member] = cluster.TriangleCount;
+                levelTriangles += cluster.TriangleCount;
+            }
+            var groupMembers = new NativeList<int>(current.Count, Allocator.Persistent);
+            var groupStart = new NativeList<int>(current.Count / math.max(1, settings.GroupClusters) + 2,
+                Allocator.Persistent);
+            new GroupJob
+            {
+                Indices = dagIndices.AsArray(),
+                ClusterIndexStart = clusterIndexStart,
+                ClusterTriangleCount = clusterTriangleCount,
+                ClassOf = weld.ClassOf,
+                Positions = weld.Positions.AsArray(),
+                MemberStart = weld.MemberStart.AsArray(),
+                Members = weld.Members,
+                GroupSize = settings.GroupClusters,
+                GroupMembers = groupMembers,
+                GroupStart = groupStart
+            }.Run();
+            var levelEdges = new NativeList<long>(levelTriangles * 2 + 1, Allocator.Persistent);
+            new LockJob
+            {
+                Indices = dagIndices.AsArray(),
+                ClusterIndexStart = clusterIndexStart,
+                ClusterTriangleCount = clusterTriangleCount,
+                ClassOf = weld.ClassOf,
+                GroupMembers = groupMembers.AsArray(),
+                GroupStart = groupStart.AsArray(),
+                GroupOfClass = groupOfClass,
+                Locked = locked,
+                LevelEdges = levelEdges
+            }.Run();
+
+            int groupCount = groupStart.Length - 1;
+            var groupTriangleOffset = new NativeArray<int>(groupCount, Allocator.Persistent);
+            int offset = 0;
+            for (int group = 0; group < groupCount; group++)
+            {
+                groupTriangleOffset[group] = offset;
+                for (int member = groupStart[group]; member < groupStart[group + 1]; member++)
                 {
-                    for (int corner = 0; corner < 3; corner++)
-                    {
-                        int vertex = indices[triangle * 3 + corner];
-                        clusterIndexList.Add(vertex);
-                        points.Add(weld.Positions[weld.ClassOf[vertex]]);
-                    }
+                    offset += clusterTriangleCount[groupMembers[member]];
                 }
-                Vector4 bounds = BoundingSphere(points);
+            }
+            var output = new ClusterOutput(levelTriangles);
+            var groupClusterCount = new NativeArray<int>(groupCount, Allocator.Persistent);
+            var groupError = new NativeArray<float>(groupCount, Allocator.Persistent);
+            new SimplifyJob
+            {
+                Indices = dagIndices.AsArray(),
+                Materials = dagMaterials.AsArray(),
+                ClusterIndexStart = clusterIndexStart,
+                ClusterTriangleCount = clusterTriangleCount,
+                GroupMembers = groupMembers.AsArray(),
+                GroupStart = groupStart.AsArray(),
+                GroupTriangleOffset = groupTriangleOffset,
+                ClassOf = weld.ClassOf,
+                Positions = weld.Positions.AsArray(),
+                MemberStart = weld.MemberStart.AsArray(),
+                Members = weld.Members,
+                Attributes = source.Attributes,
+                Locked = locked,
+                LevelEdges = levelEdges.AsArray(),
+                Settings = settings,
+                Output = output,
+                GroupClusterCount = groupClusterCount,
+                GroupError = groupError
+            }.Schedule(groupCount, 1).Complete();
+
+            var memberBounds = new List<Vector4>(settings.GroupClusters * 2);
+            bool progress = false;
+            for (int group = 0; group < groupCount; group++)
+            {
+                // A group that hardly simplifies (most of it locked): its clusters try again in the next level.
+                if (groupClusterCount[group] < 0)
+                {
+                    for (int member = groupStart[group]; member < groupStart[group + 1]; member++)
+                    {
+                        next.Add(current[groupMembers[member]]);
+                    }
+                    continue;
+                }
+
+                progress = true;
+
+                float childError = 0f;
+                memberBounds.Clear();
+                for (int member = groupStart[group]; member < groupStart[group + 1]; member++)
+                {
+                    Cluster cluster = clusters[current[groupMembers[member]]];
+                    childError = Mathf.Max(childError, cluster.LodError);
+                    memberBounds.Add(cluster.LodBounds);
+                }
+                var groupData = new ClusterGroup
+                {
+                    Level = level,
+                    Error = Mathf.Max(groupError[group], childError),
+                    Bounds = EnclosingSphere(memberBounds),
+                    ClusterCount = groupStart[group + 1] - groupStart[group],
+                    FirstChild = clusters.Count
+                };
+                int groupIndex = groups.Count;
+                for (int member = groupStart[group]; member < groupStart[group + 1]; member++)
+                {
+                    int clusterIndex = current[groupMembers[member]];
+                    Cluster cluster = clusters[clusterIndex];
+                    cluster.Group = groupIndex;
+                    cluster.ParentError = groupData.Error;
+                    cluster.ParentBounds = groupData.Bounds;
+                    clusters[clusterIndex] = cluster;
+                }
+                int before = next.Count;
+                AddClusters(output, groupTriangleOffset[group], groupTriangleOffset[group], groupClusterCount[group],
+                    level + 1, groupData.Error, groupData.Bounds, dagIndices, dagMaterials, clusters, next);
+                groupData.ChildCount = next.Count - before;
+                groups.Add(groupData);
+            }
+
+            levelEdges.Dispose();
+            groupError.Dispose();
+            groupClusterCount.Dispose();
+            output.Dispose();
+            groupTriangleOffset.Dispose();
+            groupStart.Dispose();
+            groupMembers.Dispose();
+            clusterTriangleCount.Dispose();
+            clusterIndexStart.Dispose();
+            return progress;
+        }
+
+        // Adds the clusters that a job wrote at the given slots. Level 0 clusters measure their error on their own
+        // bounds.
+        private static void AddClusters(in ClusterOutput output, int clusterSlot, int triangleSlot, int count, int level,
+            float lodError, Vector4 lodBounds, NativeList<int> dagIndices, NativeList<int> dagMaterials,
+            List<Cluster> clusters, List<int> added)
+        {
+            int triangleCursor = triangleSlot;
+            for (int item = 0; item < count; item++)
+            {
+                int slot = clusterSlot + item;
+                int triangles = output.TriangleCount[slot];
+                var bounds = (Vector4)output.Spheres[slot];
+                var box = new Bounds();
+                box.SetMinMax(output.BoxMin[slot], output.BoxMax[slot]);
                 added.Add(clusters.Count);
-                clusterIndices.Add(clusterIndexList);
                 clusters.Add(new Cluster
                 {
-                    TriangleCount = triangles.Count,
+                    IndexStart = dagIndices.Length,
+                    TriangleCount = triangles,
                     Bounds = bounds,
+                    Box = box,
                     LodBounds = level == 0 ? bounds : lodBounds,
                     LodError = lodError,
                     Level = level,
                     Group = -1
                 });
+                dagIndices.AddRange(output.Indices.GetSubArray(triangleCursor * 3, triangles * 3));
+                dagMaterials.AddRange(output.Materials.GetSubArray(triangleCursor, triangles));
+                triangleCursor += triangles;
             }
-        }
-
-        // Locked classes of one level: classes that two groups share, and classes on edges that do not have exactly
-        // two triangles in the level surface (mesh border, non-manifold edges, the border of root clusters).
-        private static HashSet<int> LockedClasses(List<List<int>> levelIndices, List<List<int>> groups, ClusterWeld weld)
-        {
-            var levelSurface = new List<int>();
-            var groupOfClass = new Dictionary<int, int>();
-            var locked = new HashSet<int>();
-            for (int group = 0; group < groups.Count; group++)
-            {
-                foreach (int member in groups[group])
-                {
-                    List<int> indices = levelIndices[member];
-                    levelSurface.AddRange(indices);
-                    foreach (int vertex in indices)
-                    {
-                        int positionClass = weld.ClassOf[vertex];
-                        if (!groupOfClass.TryGetValue(positionClass, out int owner))
-                        {
-                            groupOfClass.Add(positionClass, group);
-                        }
-                        else if (owner != group)
-                        {
-                            locked.Add(positionClass);
-                        }
-                    }
-                }
-            }
-            foreach (KeyValuePair<long, int> edge in weld.EdgeCounts(levelSurface))
-            {
-                if (edge.Value == 2) continue;
-
-                locked.Add((int)(edge.Key >> 32));
-                locked.Add((int)(edge.Key & 0xffffffff));
-            }
-            return locked;
-        }
-
-        // The largest distance from a class of the group before simplification to the simplified triangles. It measures
-        // the error against the level below; the group error also takes the largest error of its clusters.
-        private static float Deviation(List<int> before, List<int> after, ClusterWeld weld)
-        {
-            var points = new HashSet<int>();
-            foreach (int vertex in before)
-            {
-                points.Add(weld.ClassOf[vertex]);
-            }
-            float largest = 0f;
-            foreach (int positionClass in points)
-            {
-                Vector3 point = weld.Positions[positionClass];
-                float nearest = float.MaxValue;
-                for (int corner = 0; corner < after.Count && nearest > 0f; corner += 3)
-                {
-                    nearest = Mathf.Min(nearest, PointTriangleDistanceSquared(point,
-                        weld.Positions[weld.ClassOf[after[corner]]], weld.Positions[weld.ClassOf[after[corner + 1]]],
-                        weld.Positions[weld.ClassOf[after[corner + 2]]]));
-                }
-                largest = Mathf.Max(largest, nearest);
-            }
-            return Mathf.Sqrt(largest);
-        }
-
-        // Squared distance from a point to a triangle (closest point by region, Ericson, Real-Time Collision Detection).
-        private static float PointTriangleDistanceSquared(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
-        {
-            Vector3 ab = b - a;
-            Vector3 ac = c - a;
-            Vector3 ap = p - a;
-            float d1 = Vector3.Dot(ab, ap);
-            float d2 = Vector3.Dot(ac, ap);
-            if (d1 <= 0f && d2 <= 0f) return ap.sqrMagnitude;
-
-            Vector3 bp = p - b;
-            float d3 = Vector3.Dot(ab, bp);
-            float d4 = Vector3.Dot(ac, bp);
-            if (d3 >= 0f && d4 <= d3) return bp.sqrMagnitude;
-
-            float vc = d1 * d4 - d3 * d2;
-            if (vc <= 0f && d1 >= 0f && d3 <= 0f) return (p - (a + ab * (d1 / (d1 - d3)))).sqrMagnitude;
-
-            Vector3 cp = p - c;
-            float d5 = Vector3.Dot(ab, cp);
-            float d6 = Vector3.Dot(ac, cp);
-            if (d6 >= 0f && d5 <= d6) return cp.sqrMagnitude;
-
-            float vb = d5 * d2 - d1 * d6;
-            if (vb <= 0f && d2 >= 0f && d6 <= 0f) return (p - (a + ac * (d2 / (d2 - d6)))).sqrMagnitude;
-
-            float va = d3 * d6 - d5 * d4;
-            if (va <= 0f && d4 - d3 >= 0f && d5 - d6 >= 0f)
-            {
-                return (p - (b + (c - b) * ((d4 - d3) / (d4 - d3 + (d5 - d6))))).sqrMagnitude;
-            }
-
-            float denominator = 1f / (va + vb + vc);
-            return (p - (a + ab * (vb * denominator) + ac * (vc * denominator))).sqrMagnitude;
-        }
-
-        #region Spheres
-        private static Vector4 BoundingSphere(List<Vector3> points)
-        {
-            if (points.Count == 0) return Vector4.zero;
-
-            var box = new Bounds(points[0], Vector3.zero);
-            foreach (Vector3 point in points)
-            {
-                box.Encapsulate(point);
-            }
-            float radius = 0f;
-            foreach (Vector3 point in points)
-            {
-                radius = Mathf.Max(radius, Vector3.Distance(point, box.center));
-            }
-            return new Vector4(box.center.x, box.center.y, box.center.z, radius);
         }
 
         // A sphere that holds all given spheres, so a parent error never projects smaller than a child error.
@@ -295,6 +373,341 @@ namespace LoogaSoft.VirtualGeometry
             }
             // A small margin keeps the containment exact under float rounding.
             return new Vector4(box.center.x, box.center.y, box.center.z, radius * 1.0001f + 1e-6f);
+        }
+        #endregion
+
+        #region Data
+        // Native copies of the source arrays. Missing attributes are an empty array.
+        private readonly struct SourceData : IDisposable
+        {
+            public readonly NativeArray<float3> Positions;
+            public readonly NativeArray<float4> Attributes;
+            public readonly NativeArray<int> Indices;
+            public readonly NativeArray<int> Materials;
+            public readonly bool HasMaterials;
+
+            public SourceData(Vector3[] positions, Vector4[] attributes, int[] indices,
+                int[] materials)
+            {
+                Positions = new NativeArray<float3>(positions.Length, Allocator.Persistent);
+                Positions.Reinterpret<Vector3>().CopyFrom(positions);
+                Attributes = new NativeArray<float4>(attributes?.Length ?? 0, Allocator.Persistent);
+                if (attributes != null)
+                {
+                    Attributes.Reinterpret<Vector4>().CopyFrom(attributes);
+                }
+                Indices = new NativeArray<int>(indices, Allocator.Persistent);
+                HasMaterials = materials != null;
+                Materials = HasMaterials ? new NativeArray<int>(materials, Allocator.Persistent) :
+                    new NativeArray<int>(indices.Length / 3, Allocator.Persistent);
+            }
+
+            public void Dispose()
+            {
+                Positions.Dispose();
+                Attributes.Dispose();
+                Indices.Dispose();
+                Materials.Dispose();
+            }
+        }
+
+        // Clusters that a job wrote. A source of n triangles makes at most n clusters, so each group writes its
+        // clusters and triangles at the slot of its first source triangle.
+        private struct ClusterOutput : IDisposable
+        {
+            [NativeDisableParallelForRestriction] public NativeArray<int> Indices;
+            [NativeDisableParallelForRestriction] public NativeArray<int> Materials;
+            [NativeDisableParallelForRestriction] public NativeArray<int> TriangleCount;
+            [NativeDisableParallelForRestriction] public NativeArray<float4> Spheres;
+            [NativeDisableParallelForRestriction] public NativeArray<float3> BoxMin;
+            [NativeDisableParallelForRestriction] public NativeArray<float3> BoxMax;
+
+            public ClusterOutput(int triangles)
+            {
+                Indices = new NativeArray<int>(triangles * 3, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                Materials = new NativeArray<int>(triangles, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                TriangleCount = new NativeArray<int>(triangles, Allocator.Persistent,
+                    NativeArrayOptions.UninitializedMemory);
+                Spheres = new NativeArray<float4>(triangles, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                BoxMin = new NativeArray<float3>(triangles, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                BoxMax = new NativeArray<float3>(triangles, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            }
+
+            // Splits the triangles into clusters and writes them at the given slot. Returns the cluster count.
+            public int Write(in UnsafeList<int> indices, in UnsafeList<int> materials, in ClusterWeldView weld,
+                int maxTriangles, int slot)
+            {
+                var clusterTriangles = new UnsafeList<int>(indices.Length / 3 + 1, Allocator.Persistent);
+                var clusterStart = new UnsafeList<int>(indices.Length / 3 / math.max(1, maxTriangles) + 8,
+                    Allocator.Persistent);
+                ClusterPartitioner.Clusters(indices, weld, maxTriangles, ref clusterTriangles, ref clusterStart);
+                int count = clusterStart.Length - 1;
+                int indexCursor = slot * 3;
+                int triangleCursor = slot;
+                for (int cluster = 0; cluster < count; cluster++)
+                {
+                    int first = clusterStart[cluster];
+                    int end = clusterStart[cluster + 1];
+                    float3 minimum = weld.Position(indices[clusterTriangles[first] * 3]);
+                    float3 maximum = minimum;
+                    for (int entry = first; entry < end; entry++)
+                    {
+                        int triangle = clusterTriangles[entry];
+                        Materials[triangleCursor++] = materials[triangle];
+                        for (int corner = 0; corner < 3; corner++)
+                        {
+                            int vertex = indices[triangle * 3 + corner];
+                            Indices[indexCursor++] = vertex;
+                            float3 point = weld.Position(vertex);
+                            minimum = math.min(minimum, point);
+                            maximum = math.max(maximum, point);
+                        }
+                    }
+                    // The sphere center is the box center, as in UnityEngine.Bounds.
+                    float3 center = minimum + (maximum - minimum) * 0.5f;
+                    float radius = 0f;
+                    for (int entry = first; entry < end; entry++)
+                    {
+                        int triangle = clusterTriangles[entry];
+                        for (int corner = 0; corner < 3; corner++)
+                        {
+                            radius = math.max(radius, math.distance(weld.Position(indices[triangle * 3 + corner]),
+                                center));
+                        }
+                    }
+                    TriangleCount[slot + cluster] = end - first;
+                    Spheres[slot + cluster] = new float4(center, radius);
+                    BoxMin[slot + cluster] = minimum;
+                    BoxMax[slot + cluster] = maximum;
+                }
+                clusterStart.Dispose();
+                clusterTriangles.Dispose();
+                return count;
+            }
+
+            public void Dispose()
+            {
+                Indices.Dispose();
+                Materials.Dispose();
+                TriangleCount.Dispose();
+                Spheres.Dispose();
+                BoxMin.Dispose();
+                BoxMax.Dispose();
+            }
+        }
+        #endregion
+
+        #region Jobs
+        [BurstCompile(CompileSynchronously = true)]
+        private struct LevelZeroJob : IJob
+        {
+            [ReadOnly] public NativeArray<int> Indices;
+            [ReadOnly] public NativeArray<int> Materials;
+            [ReadOnly] public NativeArray<int> ClassOf;
+            [ReadOnly] public NativeArray<float3> Positions;
+            [ReadOnly] public NativeArray<int> MemberStart;
+            [ReadOnly] public NativeArray<int> Members;
+            public int ClusterTriangles;
+            public ClusterOutput Output;
+            public NativeArray<int> ClusterCount;
+
+            public void Execute()
+            {
+                var weld = new ClusterWeldView(ClassOf, Positions, MemberStart, Members);
+                var indices = new UnsafeList<int>(Indices.Length + 1, Allocator.Persistent);
+                for (int index = 0; index < Indices.Length; index++)
+                {
+                    indices.Add(Indices[index]);
+                }
+                var materials = new UnsafeList<int>(Materials.Length + 1, Allocator.Persistent);
+                for (int index = 0; index < Materials.Length; index++)
+                {
+                    materials.Add(Materials[index]);
+                }
+                ClusterCount[0] = Output.Write(indices, materials, weld, ClusterTriangles, 0);
+                materials.Dispose();
+                indices.Dispose();
+            }
+        }
+
+        [BurstCompile(CompileSynchronously = true)]
+        private struct GroupJob : IJob
+        {
+            [ReadOnly] public NativeArray<int> Indices;
+            [ReadOnly] public NativeArray<int> ClusterIndexStart;
+            [ReadOnly] public NativeArray<int> ClusterTriangleCount;
+            [ReadOnly] public NativeArray<int> ClassOf;
+            [ReadOnly] public NativeArray<float3> Positions;
+            [ReadOnly] public NativeArray<int> MemberStart;
+            [ReadOnly] public NativeArray<int> Members;
+            public int GroupSize;
+            public NativeList<int> GroupMembers;
+            public NativeList<int> GroupStart;
+
+            public void Execute()
+            {
+                var weld = new ClusterWeldView(ClassOf, Positions, MemberStart, Members);
+                var members = new UnsafeList<int>(ClusterIndexStart.Length + 1, Allocator.Persistent);
+                var starts = new UnsafeList<int>(ClusterIndexStart.Length / math.max(1, GroupSize) + 8,
+                    Allocator.Persistent);
+                ClusterPartitioner.Groups(Indices, ClusterIndexStart, ClusterTriangleCount, weld, GroupSize, ref members,
+                    ref starts);
+                for (int index = 0; index < members.Length; index++)
+                {
+                    GroupMembers.Add(members[index]);
+                }
+                for (int index = 0; index < starts.Length; index++)
+                {
+                    GroupStart.Add(starts[index]);
+                }
+                starts.Dispose();
+                members.Dispose();
+            }
+        }
+
+        // Locked classes of one level: classes that two groups share, and classes on edges that do not have exactly
+        // two triangles in the level surface (mesh border, non-manifold edges, the border of root clusters). Also the
+        // class edges of the level, sorted and each once, for the result check of the simplifier.
+        [BurstCompile(CompileSynchronously = true)]
+        private struct LockJob : IJob
+        {
+            [ReadOnly] public NativeArray<int> Indices;
+            [ReadOnly] public NativeArray<int> ClusterIndexStart;
+            [ReadOnly] public NativeArray<int> ClusterTriangleCount;
+            [ReadOnly] public NativeArray<int> ClassOf;
+            [ReadOnly] public NativeArray<int> GroupMembers;
+            [ReadOnly] public NativeArray<int> GroupStart;
+            public NativeArray<int> GroupOfClass;
+            public NativeArray<byte> Locked;
+            public NativeList<long> LevelEdges;
+
+            public void Execute()
+            {
+                for (int positionClass = 0; positionClass < Locked.Length; positionClass++)
+                {
+                    GroupOfClass[positionClass] = -1;
+                    Locked[positionClass] = 0;
+                }
+                int corners = 0;
+                for (int group = 0; group < GroupStart.Length - 1; group++)
+                {
+                    for (int member = GroupStart[group]; member < GroupStart[group + 1]; member++)
+                    {
+                        int cluster = GroupMembers[member];
+                        int start = ClusterIndexStart[cluster];
+                        int end = start + ClusterTriangleCount[cluster] * 3;
+                        corners += end - start;
+                        for (int index = start; index < end; index++)
+                        {
+                            int positionClass = ClassOf[Indices[index]];
+                            int owner = GroupOfClass[positionClass];
+                            if (owner < 0)
+                            {
+                                GroupOfClass[positionClass] = group;
+                            }
+                            else if (owner != group)
+                            {
+                                Locked[positionClass] = 1;
+                            }
+                        }
+                    }
+                }
+
+                var edges = new UnsafeList<long>(corners + 1, Allocator.Persistent);
+                for (int cluster = 0; cluster < ClusterIndexStart.Length; cluster++)
+                {
+                    int start = ClusterIndexStart[cluster];
+                    int end = start + ClusterTriangleCount[cluster] * 3;
+                    for (int corner = start; corner < end; corner += 3)
+                    {
+                        for (int edge = 0; edge < 3; edge++)
+                        {
+                            edges.Add(ClusterWeld.EdgeKey(ClassOf[Indices[corner + edge]],
+                                ClassOf[Indices[corner + (edge + 1) % 3]]));
+                        }
+                    }
+                }
+                edges.Sort();
+                for (int start = 0; start < edges.Length;)
+                {
+                    int end = start + 1;
+                    while (end < edges.Length && edges[end] == edges[start]) end++;
+                    if (end - start != 2)
+                    {
+                        Locked[(int)(edges[start] >> 32)] = 1;
+                        Locked[(int)(edges[start] & 0xffffffff)] = 1;
+                    }
+                    LevelEdges.Add(edges[start]);
+                    start = end;
+                }
+                edges.Dispose();
+            }
+        }
+
+        // Simplifies one group, measures its error and splits the result into clusters of the next level.
+        [BurstCompile(CompileSynchronously = true)]
+        private struct SimplifyJob : IJobParallelFor
+        {
+            [ReadOnly] public NativeArray<int> Indices;
+            [ReadOnly] public NativeArray<int> Materials;
+            [ReadOnly] public NativeArray<int> ClusterIndexStart;
+            [ReadOnly] public NativeArray<int> ClusterTriangleCount;
+            [ReadOnly] public NativeArray<int> GroupMembers;
+            [ReadOnly] public NativeArray<int> GroupStart;
+            [ReadOnly] public NativeArray<int> GroupTriangleOffset;
+            [ReadOnly] public NativeArray<int> ClassOf;
+            [ReadOnly] public NativeArray<float3> Positions;
+            [ReadOnly] public NativeArray<int> MemberStart;
+            [ReadOnly] public NativeArray<int> Members;
+            [ReadOnly] public NativeArray<float4> Attributes;
+            [ReadOnly] public NativeArray<byte> Locked;
+            [ReadOnly] public NativeArray<long> LevelEdges;
+            public ClusterDagSettings Settings;
+            public ClusterOutput Output;
+            public NativeArray<int> GroupClusterCount;
+            public NativeArray<float> GroupError;
+
+            public void Execute(int group)
+            {
+                var weld = new ClusterWeldView(ClassOf, Positions, MemberStart, Members);
+                var merged = new UnsafeList<int>(Settings.ClusterTriangles * Settings.GroupClusters * 6,
+                    Allocator.Persistent);
+                var mergedMaterials = new UnsafeList<int>(Settings.ClusterTriangles * Settings.GroupClusters * 2,
+                    Allocator.Persistent);
+                for (int member = GroupStart[group]; member < GroupStart[group + 1]; member++)
+                {
+                    int cluster = GroupMembers[member];
+                    int start = ClusterIndexStart[cluster];
+                    int end = start + ClusterTriangleCount[cluster] * 3;
+                    for (int index = start; index < end; index++)
+                    {
+                        merged.Add(Indices[index]);
+                    }
+                    for (int triangle = start / 3; triangle < end / 3; triangle++)
+                    {
+                        mergedMaterials.Add(Materials[triangle]);
+                    }
+                }
+                int sourceTriangles = merged.Length / 3;
+                var original = new UnsafeList<int>(merged.Length + 1, Allocator.Persistent);
+                original.AddRange(merged);
+                int target = math.max(1, (int)math.round(sourceTriangles * Settings.GroupReduction));
+                bool kept = ClusterSimplifier.Simplify(ref merged, target, weld, Attributes, Locked, LevelEdges,
+                    ref mergedMaterials);
+                if (!kept || merged.Length / 3 > sourceTriangles * Settings.MinimumProgress)
+                {
+                    GroupClusterCount[group] = -1;
+                }
+                else
+                {
+                    GroupError[group] = ClusterSimplifier.Deviation(original, merged, weld);
+                    GroupClusterCount[group] = Output.Write(merged, mergedMaterials, weld, Settings.ClusterTriangles,
+                        GroupTriangleOffset[group]);
+                }
+                mergedMaterials.Dispose();
+                original.Dispose();
+                merged.Dispose();
+            }
         }
         #endregion
     }

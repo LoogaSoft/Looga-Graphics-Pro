@@ -1,0 +1,284 @@
+// Looga virtual geometry: the visibility raster of the selected clusters, the shadow caster of the Looga Shadows views,
+// the copy of the visibility depth into the camera depth texture, and the debug views. VgCameraRenderer draws these
+// passes.
+Shader "Hidden/Looga/Virtual Geometry"
+{
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" }
+
+        HLSLINCLUDE
+        #pragma target 4.5
+        #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+        #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+        ByteAddressBuffer _VgVisible;
+
+        // A small integer hash for the debug colors.
+        half3 VgHashColor(uint key)
+        {
+            uint hash = key * 747796405u + 2891336453u;
+            hash = ((hash >> ((hash >> 28u) + 4u)) ^ hash) * 277803737u;
+            hash = (hash >> 22u) ^ hash;
+            return half3(hash & 255u, (hash >> 8) & 255u, (hash >> 16) & 255u) / 255.0h;
+        }
+        ENDHLSL
+
+        // Visibility raster into a render texture (GPUs without 64-bit atomics, LoogaVgVisibility.hlsl): the color target
+        // gets the pixel id and the depth bits, the depth target gets the depth. With 64-bit atomics the hardware raster
+        // writes the visibility buffer instead (Hidden/Looga/Virtual Geometry Atomic).
+        Pass
+        {
+            Name "VgVisibility"
+            ZWrite On
+            ZTest LEqual
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma vertex VgVisibilityVertex
+            #pragma fragment VgVisibilityFragment
+
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
+
+            uint2 VgVisibilityFragment(VgVisibilityVaryings input) : SV_Target
+            {
+                return uint2(input.id, asuint(input.positionCS.z));
+            }
+            ENDHLSL
+        }
+
+        // Shadow caster of the Looga Shadows views (VgShadowCaster): one draw instance for each cluster of the list.
+        // Looga Shadows sets the view, the caster bias (_ShadowBias), the light direction and the hardware depth bias.
+        // The bias is ApplyShadowBias of URP, except that a surface turned away from the light gets no normal inset (NdotL
+        // already darkens it). With VG_SHADOW_ALONG_LIGHT the vertex moves along the light only: split normals on hard
+        // edges then keep the copies of an edge together.
+        Pass
+        {
+            Name "VgShadowCaster"
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma vertex VgShadowVertex
+            #pragma fragment VgShadowFragment
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowCaster.hlsl"
+
+            float4 VgShadowVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) : SV_POSITION
+            {
+                uint2 visible = _VgVisible.Load2((_VgList * _VgMaxVisible + instanceId) * 8u);
+                VgInstanceRecord instance = VgLoadInstance(visible.x);
+                VgClusterRecord cluster = VgLoadCluster(visible.y);
+                uint clusterTriangle = vertexId / 3u;
+                uint corner = vertexId % 3u;
+                // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
+                if ((instance.flags & VG_MIRRORED) != 0u && corner != 0u)
+                {
+                    corner = 3u - corner;
+                }
+                // Corners past the triangle count collapse onto one point (no area, nothing drawn).
+                if (clusterTriangle >= cluster.triangleCount)
+                {
+                    clusterTriangle = 0u;
+                    corner = 0u;
+                }
+                uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
+                uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+                float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
+                return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS);
+            }
+
+            half4 VgShadowFragment() : SV_Target
+            {
+                return 0;
+            }
+            ENDHLSL
+        }
+
+        // Shadow software raster merge (VgShadowCaster, LoogaVgShadowRaster.compute): one quad for each listed bin of the
+        // view writes the depth of its block where a caster is, with the depth test against the hardware casters. Looga
+        // Shadows sets the tile viewport; the depth bias is 0 during the merge (the depths already carry it).
+        Pass
+        {
+            Name "VgShadowMerge"
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgShadowMergeVertex
+            #pragma fragment VgShadowMergeFragment
+
+            #define VG_SHADOW_BIN 32u
+            #define VG_SHADOW_BLOCK_WORDS 1024u
+
+            // The listed bins of all views: two words each (x | y << 16, block).
+            ByteAddressBuffer _VgShadowBinList;
+            ByteAddressBuffer _VgShadowPool;
+            // xy = the tile origin in target pixels, z = the tile size, w = the first list word of the view.
+            float4 _VgShadowMergeTile;
+
+            struct VgShadowMergeVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                nointerpolation uint2 bin : TEXCOORD0;
+            };
+
+            // Corners (0, 0), (1, 0), (0, 1) and (1, 0), (1, 1), (0, 1). Clip y = +1 is texel row 0 (D3D viewport).
+            VgShadowMergeVaryings VgShadowMergeVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+            {
+                uint2 item = _VgShadowBinList.Load2(((uint)_VgShadowMergeTile.w + instanceId * 2u) * 4u);
+                uint corner = vertexId < 3u ? vertexId : vertexId - 2u;
+                float2 offset = float2(corner == 1u || corner == 3u ? 1.0 : 0.0, corner >= 2u ? 1.0 : 0.0);
+                float2 texel = (float2(item.x & 0xFFFFu, item.x >> 16) + offset) * VG_SHADOW_BIN;
+                VgShadowMergeVaryings output;
+                output.positionCS = float4(texel.x / _VgShadowMergeTile.z * 2.0 - 1.0,
+                    1.0 - texel.y / _VgShadowMergeTile.z * 2.0, 0.5, 1.0);
+                output.bin = item;
+                return output;
+            }
+
+            float VgShadowMergeFragment(VgShadowMergeVaryings input) : SV_Depth
+            {
+                uint2 texel = (uint2)(input.positionCS.xy - _VgShadowMergeTile.xy);
+                uint2 local = texel - uint2(input.bin.x & 0xFFFFu, input.bin.x >> 16) * VG_SHADOW_BIN;
+                if (any(local >= VG_SHADOW_BIN)) discard;
+
+                uint bits = _VgShadowPool.Load((input.bin.y * VG_SHADOW_BLOCK_WORDS + local.y * VG_SHADOW_BIN + local.x) * 4u);
+                if (bits == 0u) discard;
+
+                return asfloat(bits);
+            }
+            ENDHLSL
+        }
+
+        // Copies the visibility depth as a color value into a separate camera depth texture (written by the depth
+        // prepass), which screen-space effects read. ZTest Equal against the depth attachment keeps only pixels where
+        // the clusters are in front.
+        Pass
+        {
+            Name "VgDepthCopy"
+            ZWrite Off
+            ZTest Equal
+            ColorMask R
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgDepthCopyFragment
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            float VgDepthCopyFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth) : SV_Target
+            {
+                uint2 visibility = VgLoadVisibility((uint2)pixel.xy);
+                if (visibility.x == 0u) discard;
+
+                depth = asfloat(visibility.y);
+                return depth;
+            }
+            ENDHLSL
+        }
+
+        // Render texture mode: merges the software raster buffer (LoogaVgRaster.compute) into the visibility target and
+        // the depth. The depth test keeps the nearer of the software and the hardware raster.
+        Pass
+        {
+            Name "VgMerge"
+            ZWrite On
+            ZTest LEqual
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgMergeFragment
+
+            // One 64-bit value for each pixel: x = id, y = device depth bits. Zero = empty.
+            StructuredBuffer<uint2> _VgRasterTarget;
+            uint _VgRasterWidth;
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            uint2 VgMergeFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth) : SV_Target
+            {
+                uint2 packed = _VgRasterTarget[(uint)pixel.y * _VgRasterWidth + (uint)pixel.x];
+                if (packed.y == 0u) discard;
+
+                depth = asfloat(packed.y);
+                return packed;
+            }
+            ENDHLSL
+        }
+
+        // Debug views over the camera color: 1 cluster, 2 level, 3 instance, 4 triangle, 5 raster path (blue
+        // software, orange hardware), 6 occlusion pass (green main pass, red post pass), 7 material bin. ZTest Equal with the
+        // visibility depth shows only pixels where no later geometry covers the clusters.
+        Pass
+        {
+            Name "VgDebug"
+            ZWrite Off
+            ZTest Equal
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgDebugFragment
+
+            int _VgDebugView;
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            half4 VgDebugFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth) : SV_Target
+            {
+                uint2 visibility = VgLoadVisibility((uint2)pixel.xy);
+                if (visibility.x == 0u) discard;
+
+                depth = asfloat(visibility.y);
+                uint entry = (visibility.x >> 7) - 1u;
+                uint clusterTriangle = visibility.x & 127u;
+                uint2 visible = _VgVisible.Load2(entry * 8u);
+                uint key;
+                if (_VgDebugView == 5)
+                {
+                    bool software = (entry / _VgMaxVisible) % 4u == 3u;
+                    return software ? half4(0.15h, 0.35h, 0.95h, 1.0h) : half4(0.95h, 0.55h, 0.1h, 1.0h);
+                }
+                if (_VgDebugView == 6)
+                {
+                    bool post = entry / _VgMaxVisible >= 4u;
+                    return post ? half4(0.9h, 0.1h, 0.1h, 1.0h) : half4(0.1h, 0.8h, 0.15h, 1.0h);
+                }
+                if (_VgDebugView == 7)
+                {
+                    uint bin = VgMaterialBin(VgInstanceMaterialSet(visible.x),
+                        VgTriangleMaterialSlot(visible.y, clusterTriangle));
+                    return half4(VgHashColor(bin * 2654435761u + 17u), 1.0h);
+                }
+                if (_VgDebugView == 2)
+                {
+                    key = VgLoadCluster(visible.y).level * 977u + 3u;
+                }
+                else
+                {
+                    // The colors use the cluster index in its mesh, not the global id.
+                    uint index = visible.y - VgLoadMesh(VgInstanceMesh(visible.x)).clusterStart / VG_CLUSTER_WORDS;
+                    key = _VgDebugView == 1 ? visible.x * 7919u + index : _VgDebugView == 3 ? visible.x :
+                        index * 131u + clusterTriangle;
+                }
+                return half4(VgHashColor(key), 1.0h);
+            }
+            ENDHLSL
+        }
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "LoogaSoft.VirtualGeometry.Rendering",
+  "rootNamespace": "LoogaSoft.VirtualGeometry",
+  "references": [
+    "LoogaSoft.VirtualGeometry.Runtime",
+    "LoogaSoft.Shadows.Runtime",
+    "LoogaSoft.Instancing.Runtime",
+    "Unity.Mathematics",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "allowUnsafeCode": false,
+  "autoReferenced": true
+}

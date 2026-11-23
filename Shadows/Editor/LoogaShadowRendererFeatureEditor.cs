@@ -24,6 +24,17 @@ namespace LoogaSoft.Shadows.Editor
                 EditorGUILayout.PropertyField(
                     serializedObject.FindProperty("_halfResolutionResolve"),
                     new GUIContent("Half Resolution Resolve"));
+                SerializedProperty tracking = serializedObject.FindProperty("_automaticCasterTracking");
+                EditorGUILayout.PropertyField(tracking, new GUIContent("Automatic Caster Tracking"));
+                using (new EditorGUI.DisabledScope(!tracking.boolValue))
+                {
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("_casterCullLayer"),
+                        new GUIContent("Caster Cull Layer"));
+                }
+                EditorGUILayout.PropertyField(
+                    serializedObject.FindProperty("_windCasterCacheDistance"),
+                    new GUIContent("Wind Caster Cache Distance"));
             });
 
             serializedObject.ApplyModifiedProperties();

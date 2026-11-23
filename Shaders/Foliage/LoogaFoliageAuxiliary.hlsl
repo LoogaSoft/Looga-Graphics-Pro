@@ -4,6 +4,9 @@
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/MotionVectorsCommon.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/LODCrossFade.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/MetaInput.hlsl"
+#if defined(LOOGA_SHADOW_PAGE_WRITE)
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+#endif
 struct LoogaFoliageAuxOutput
 {
     float4 positionCS : SV_POSITION;
@@ -100,6 +103,28 @@ LoogaFoliageAuxOutput LoogaFoliageAuxShadow(FoliageAttributes input)
 #endif
     return output;
 }
+#if defined(LOOGA_SHADOW_PAGE_WRITE)
+// The LoogaShadowPages pass: the shadow caster's depth straight into the Looga Shadows pages.
+half4 LoogaFoliageAuxPageWrite(LoogaFoliageAuxOutput input) : SV_Target
+{
+    UNITY_SETUP_INSTANCE_ID(input);
+    // The clips of LoogaFoliageAuxClip, with the alpha test after the hidden pixel test.
+#if defined(LOD_FADE_CROSSFADE)
+    LODFadeCrossFade(input.positionCS);
+#endif
+    uint2 texel;
+    uint depth;
+    if (!LoogaShadowPageWriteBegin(input.positionCS, texel, depth))
+        discard;
+    float alpha = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv).a;
+#if defined(LOOGA_BARK_GEOMETRY)
+    alpha *= _BaseColor.a;
+#endif
+    if (_AlphaClip > 0.5) clip(alpha - _Cutoff);
+    LoogaShadowPageWriteEnd(texel, depth);
+    return 0;
+}
+#endif
 struct LoogaFoliageExtrasOutput
 {
     half4 materialExtras : SV_Target0;

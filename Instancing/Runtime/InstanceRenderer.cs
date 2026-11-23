@@ -223,10 +223,10 @@ namespace LoogaSoft.Instancing
         private readonly ConditionalWeakTable<Camera, CameraEvaluation> _cameraEvaluations = new();
         private long _cameraEvaluationSequence;
         private readonly List<InstancePrototypeRegistration> _prototypeRegistrations = new();
-        private readonly Vector4[] _planes = new Vector4[64];
+        // Sixteen views of a view cull with up to ten planes each.
+        private readonly Vector4[] _planes = new Vector4[160];
         private readonly Vector4[] _splits = new Vector4[16];
         private readonly Vector4[] _splitRules = new Vector4[16];
-        private readonly Vector4[] _hierarchyPlanes = new Vector4[64];
         private readonly Matrix4x4[] _bakedOccluders = new Matrix4x4[BakedInstanceOcclusion.MaximumBoxes];
         private readonly int _reset;
         private readonly int _resetAll;
@@ -237,6 +237,15 @@ namespace LoogaSoft.Instancing
         private readonly int _clampVisible;
         // Bound as _BucketRegions when a view uses full-capacity lists.
         private readonly GraphicsBuffer _noRegions;
+        // Bound as the split overflow flags in culls that do not record them (see InstanceShadowSplits.SetViewCull).
+        private readonly GraphicsBuffer _noSplitOverflow;
+        // Bound as the shadow page marks and their views in culls that mark no pages.
+        private readonly GraphicsBuffer _noPageMarks;
+        private readonly GraphicsBuffer _noPageMarkViews;
+        // The page marks of the cull that is recorded.
+        private GraphicsBuffer _pageMarks;
+        private GraphicsBuffer _pageMarkViews;
+        private GraphicsBuffer _residentPages;
         // The bucket demand of all populations in one buffer, so one readback each DemandReadbackSeconds serves the
         // whole renderer. Each population owns DemandLength entries from its DemandBase. A readback of a buffer of each
         // population made a GPU readback resource for each population and readback (Kubera World: 34 in each frame,
@@ -272,8 +281,6 @@ namespace LoogaSoft.Instancing
         private InstanceWorldHierarchy _worldHierarchy;
         private InstanceHierarchySettings _hierarchySettings = InstanceHierarchySettings.Default;
         private bool _disposed;
-        /// <summary>Suspend GPU drawing while a streaming owner uses native fallback.</summary>
-        public bool RenderingEnabled { get; set; } = true;
         /// <summary>Visibility path. Direct remains the default until workload measurements select another policy.</summary>
         public InstanceVisibilityMode VisibilityMode { get; set; }
 
@@ -352,10 +359,11 @@ namespace LoogaSoft.Instancing
         private bool _unboundedStaticCasterChanges;
 
         /// <summary>
-        /// Mark the instances as static shadow casters, like <see cref="Renderer.staticShadowCaster"/>. Shadow
+        /// Mark all instances as static shadow casters, like <see cref="Renderer.staticShadowCaster"/>. Shadow
         /// renderers may cache them instead of drawing them every frame, and redraw them when
         /// <see cref="InstanceShadowSplits.StaticCasterRevision"/> changes. Defaults to true for static transforms.
-        /// Shader motion such as wind then stays as it was drawn in cached shadows.
+        /// Prototypes whose shaders move vertices (wind) stay cached only in the splits where the shadow renderer
+        /// allows it (see <see cref="InstanceShadowSplits.SetTexelSizes"/>), and draw every frame in the others.
         /// </summary>
         public bool StaticShadowCaster
         {
@@ -368,6 +376,51 @@ namespace LoogaSoft.Instancing
                 InstanceShadowSplits.NotifyStaticCastersChanged();
             }
         }
+
+        private bool _automaticStaticShadowCasters = true;
+
+        /// <summary>
+        /// When <see cref="StaticShadowCaster"/> is false, draw the prototypes as static shadow casters while they
+        /// rest. A prototype whose instances change on several frames in a row draws as a dynamic caster until it
+        /// rests for two seconds. Instance changes publish their bounds, so shadow renderers redraw only the cached
+        /// parts that changed. Prototypes with shader motion (wind) follow the rule of <see cref="StaticShadowCaster"/>.
+        /// Defaults to true.
+        /// </summary>
+        public bool AutomaticStaticShadowCasters
+        {
+            get => _automaticStaticShadowCasters;
+            set
+            {
+                if (_automaticStaticShadowCasters == value) return;
+                _automaticStaticShadowCasters = value;
+                _hasStaticCasterChanges = false;
+                InstanceShadowSplits.NotifyStaticCastersChanged();
+            }
+        }
+
+        /// <summary>
+        /// True when the last cull drew the prototype's instances as static shadow casters (see
+        /// <see cref="StaticShadowCaster"/> and <see cref="AutomaticStaticShadowCasters"/>).
+        /// </summary>
+        public bool IsStaticShadowCaster(int prototype)
+        {
+            CheckDisposed();
+            if ((uint)prototype >= (uint)_populations.Count) throw new ArgumentOutOfRangeException(nameof(prototype));
+            return _populations[prototype].StaticCaster;
+        }
+
+        /// <summary>True when a shader of the prototype can move its vertices over time (wind or displacement).</summary>
+        public bool PrototypeDeforms(int prototype)
+        {
+            CheckDisposed();
+            if ((uint)prototype >= (uint)_populations.Count) throw new ArgumentOutOfRangeException(nameof(prototype));
+            return _populations[prototype].Prototype.Deforms;
+        }
+
+        // A prototype changes on this many frames, each within the window of the last change: it is moving.
+        private const int MovingChangeRounds = 3;
+        private const double MovingWindowSeconds = 0.5;
+        private const double RestSeconds = 2;
 
         /// <summary>Current live source instance count, before camera and shadow culling.</summary>
         public int InstanceCount { get; private set; }
@@ -530,11 +583,15 @@ namespace LoogaSoft.Instancing
             }
             _disabledHistory = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8);
             _noRegions = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8);
+            _noSplitOverflow = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4);
+            _noPageMarks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4);
+            _noPageMarkViews = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
             RenderPipelineManager.endContextRendering += EndContext;
             RenderPipelineManager.beginCameraRendering += BeginCamera;
             RenderPipelineManager.endCameraRendering += EndCamera;
             InstanceOcclusion.Add(this);
             InstancePrototypeCompiler.SourceAssetsChanged += RefreshSourceAssets;
+            InitializeVirtualGeometry();
         }
 
         #region Sources
@@ -572,6 +629,8 @@ namespace LoogaSoft.Instancing
                 registration.Dispose();
                 throw;
             }
+            // The first cull classifies automatic static casters. Explicit static casters are static from the start.
+            population.StaticCaster = _staticShadowCaster;
             _populations.Add(population);
             _prototypeRegistrations.Add(registration);
             _registry.Add(registration.Id, index);
@@ -597,7 +656,47 @@ namespace LoogaSoft.Instancing
             float viewDistance = quality.ViewDistance > 0 ? quality.ViewDistance :
                 (population.Prototype.NativeLodDistance ? float.MaxValue : MaxDistance);
             population.SetQuality(quality, viewDistance);
+            RefreshVirtualGeometry(population);
             _unboundedStaticCasterChanges = true;
+            PublishFreezeDistances();
+        }
+
+        // The freeze distances of the FreezeBeyond prototypes, for the cache classes of the shadow renderer.
+        private void PublishFreezeDistances()
+        {
+            var distances = new List<float>();
+            foreach (Population population in _populations)
+            {
+                if (population.Quality.ShadowMotion == InstanceShadowMotion.FreezeBeyond &&
+                    !distances.Contains(population.Quality.ShadowFreezeDistance))
+                    distances.Add(population.Quality.ShadowFreezeDistance);
+            }
+            InstanceShadowSplits.SetFreezeDistances(this, distances.ToArray());
+        }
+
+        // The splits where a static population stays cached (see InstanceShadowSplits.SetTexelSizes). Without wind
+        // safe distances, FreezeBeyond caches only where the distance is zero.
+        private static int GetCacheableSplits(Population population, int windCachedSplits, float[] windSafeDistances,
+            int splitCount)
+        {
+            switch (population.Quality.ShadowMotion)
+            {
+                case InstanceShadowMotion.Animated:
+                    return 0;
+                case InstanceShadowMotion.Static:
+                    return ~0;
+                case InstanceShadowMotion.FreezeBeyond:
+                    int splits = 0;
+                    float distance = population.Quality.ShadowFreezeDistance;
+                    for (int split = 0; split < splitCount; split++)
+                    {
+                        float safe = windSafeDistances != null ? windSafeDistances[split] : 0;
+                        if (safe >= distance) splits |= 1 << split;
+                    }
+                    return splits;
+                default:
+                    return population.Prototype.Deforms ? windCachedSplits : ~0;
+            }
         }
 
         /// <summary>Read the current runtime quality policy for one prototype.</summary>
@@ -687,6 +786,14 @@ namespace LoogaSoft.Instancing
             if (!TryResolve(handle, out Population population)) return false;
             if (population.Visible[handle.Slot] == visible) return true;
             population.Visible[handle.Slot] = visible;
+            if (visible)
+            {
+                AddVirtualGeometry(population, handle.Slot);
+            }
+            else
+            {
+                RemoveVirtualGeometry(population, handle.Slot);
+            }
             IncludeStaticCasterChange(population, population.Transforms[handle.Slot]);
             population.Dirty.Add(handle.Slot);
             population.SourceRevision++;
@@ -734,6 +841,7 @@ namespace LoogaSoft.Instancing
             ChangeWorldCellCount(prototype, transform, 1);
             _worldCellsDirty = true;
             InstanceCount++;
+            AddVirtualGeometry(population, slot);
             return new InstanceHandle(_owner, prototype, slot, population.Generations[slot]);
         }
 
@@ -776,6 +884,7 @@ namespace LoogaSoft.Instancing
             ValidateTransform(transform);
             Matrix4x4 previous = population.Transforms[handle.Slot];
             population.SetTransform(handle.Slot, transform);
+            MoveVirtualGeometry(population, handle.Slot);
             population.HasMirrored |= transform.determinant < 0;
             population.Dirty.Add(handle.Slot);
             population.SourceRevision++;
@@ -800,6 +909,7 @@ namespace LoogaSoft.Instancing
             if (!TryResolve(handle, out Population population)) return false;
             IncludeStaticCasterChange(population, population.Transforms[handle.Slot]);
             ChangeWorldCellCount(handle.Prototype, population.Transforms[handle.Slot], -1);
+            RemoveVirtualGeometry(population, handle.Slot);
             population.Active[handle.Slot] = false;
             population.Visible[handle.Slot] = false;
             population.Generations[handle.Slot]++;
@@ -988,8 +1098,12 @@ namespace LoogaSoft.Instancing
 
         private void IncludeStaticCasterChange(Population population, Matrix4x4 transform)
         {
-            if (!_staticShadowCaster) return;
-            Bounds bounds = InstancePrototype.TransformBounds(population.Prototype.Bounds, transform);
+            if (!population.StaticCaster) return;
+            IncludeStaticCasterBounds(InstancePrototype.TransformBounds(population.Prototype.Bounds, transform));
+        }
+
+        private void IncludeStaticCasterBounds(Bounds bounds)
+        {
             if (_hasStaticCasterChanges)
             {
                 _staticCasterChanges.Encapsulate(bounds);
@@ -1006,9 +1120,15 @@ namespace LoogaSoft.Instancing
         {
             if (_disposed) return;
             _disposed = true;
-            if (_staticShadowCaster && InstanceCount > 0) InstanceShadowSplits.NotifyStaticCastersChanged();
+            if (InstanceCount > 0 && HasStaticCasters())
+            {
+                if (TryGetStaticCasterReach(out Bounds reach)) InstanceShadowSplits.NotifyStaticCastersChanged(reach);
+                else InstanceShadowSplits.NotifyStaticCastersChanged();
+            }
+            DisposeVirtualGeometry();
             InstanceCullScheduler.CancelOwner(this);
             InstanceOcclusion.Remove(this);
+            InstanceShadowSplits.SetFreezeDistances(this, null);
             InstancePrototypeCompiler.SourceAssetsChanged -= RefreshSourceAssets;
             RenderPipelineManager.endContextRendering -= EndContext;
             RenderPipelineManager.beginCameraRendering -= BeginCamera;
@@ -1026,6 +1146,9 @@ namespace LoogaSoft.Instancing
             _group = null;
             _disabledHistory.Dispose();
             _noRegions.Dispose();
+            _noSplitOverflow.Dispose();
+            _noPageMarks.Dispose();
+            _noPageMarkViews.Dispose();
             _bucketDemand?.Dispose();
             _bucketDemand = null;
             DisposeBatch();
@@ -1288,6 +1411,12 @@ namespace LoogaSoft.Instancing
             internal static readonly int Bounds = Shader.PropertyToID("_Bounds");
             internal static readonly int BucketCount = Shader.PropertyToID("_BucketCount");
             internal static readonly int BucketDemand = Shader.PropertyToID("_BucketDemand");
+            internal static readonly int SplitOverflow = Shader.PropertyToID("_SplitOverflow");
+            internal static readonly int SplitOverflowEnabled = Shader.PropertyToID("_SplitOverflowEnabled");
+            internal static readonly int PageMarks = Shader.PropertyToID("_PageMarks");
+            internal static readonly int PageMarkViews = Shader.PropertyToID("_PageMarkViews");
+            internal static readonly int PageMarksEnabled = Shader.PropertyToID("_PageMarksEnabled");
+            internal static readonly int ResidentPages = Shader.PropertyToID("_ResidentPages");
             internal static readonly int BucketDemandBase = Shader.PropertyToID("_BucketDemandBase");
             internal static readonly int BucketRegions = Shader.PropertyToID("_BucketRegions");
             internal static readonly int BucketStride = Shader.PropertyToID("_BucketStride");
@@ -1330,6 +1459,10 @@ namespace LoogaSoft.Instancing
             internal static readonly int PartLod = Shader.PropertyToID("_PartLod");
             internal static readonly int PartMaterialFade = Shader.PropertyToID("_PartMaterialFade");
             internal static readonly int PartParameters = Shader.PropertyToID("_PartParameters");
+            internal static readonly int SplitPages = Shader.PropertyToID("_SplitPages");
+            internal static readonly int MergePages = Shader.PropertyToID("_MergePages");
+            internal static readonly int PartPages = Shader.PropertyToID("_PartPages");
+            internal static readonly int MergedLists = Shader.PropertyToID("_MergedLists");
             internal static readonly int PercentageLods = Shader.PropertyToID("_PercentageLods");
             internal static readonly int PlaneCount = Shader.PropertyToID("_PlaneCount");
             internal static readonly int Planes = Shader.PropertyToID("_Planes");
@@ -1352,6 +1485,14 @@ namespace LoogaSoft.Instancing
 
         // One CPU marker for each content kind. Profiles then show which renderers own the culling callbacks.
         private static readonly Unity.Profiling.ProfilerMarker[] CullMarkers = CreateCullMarkers();
+        // CPU sections of a cull callback: the draw command output and the end of the cull (batch passes, submit).
+        private static readonly Unity.Profiling.ProfilerMarker CullCommandsMarker = new("Looga.Cull Commands");
+        private static readonly Unity.Profiling.ProfilerMarker CullEndMarker = new("Looga.Cull End");
+        private static readonly Unity.Profiling.ProfilerMarker CullBatchPlanMarker = new("Looga.Cull Batch Plan");
+        private static readonly Unity.Profiling.ProfilerMarker CullRulesMarker = new("Looga.Cull Rules");
+        private static readonly Unity.Profiling.ProfilerMarker CullBatchAddMarker = new("Looga.Cull Batch Add");
+        private static readonly Unity.Profiling.ProfilerMarker CullHierarchyMarker = new("Looga.Cull Hierarchy");
+        private static readonly Unity.Profiling.ProfilerMarker CullPartsMarker = new("Looga.Cull Parts");
         // GPU samplers: a sampler made with GPU data gives the GPU time of its command buffer section. A string sample
         // gives only CPU time.
         private static readonly UnityEngine.Profiling.CustomSampler CullCameraGpuSample =
@@ -1460,8 +1601,13 @@ namespace LoogaSoft.Instancing
 
         private unsafe JobHandle CullViews(BatchCullingContext context, BatchCullingOutput output)
         {
-            Camera camera = context.viewType == BatchCullingViewType.Camera && _cameraViews.Count > 0 ?
-                _cameraViews.Peek() : null;
+            // A shadow renderer's view cull is a camera cull whose views are shadow splits of a light.
+            InstanceShadowSplits.ViewCull viewCull = context.viewType == BatchCullingViewType.Camera &&
+                InstanceShadowSplits.TryGetViewCull(context.viewID.GetInstanceID(), out InstanceShadowSplits.ViewCull found)
+                ? found
+                : null;
+            Camera camera = viewCull == null && context.viewType == BatchCullingViewType.Camera &&
+                _cameraViews.Count > 0 ? _cameraViews.Peek() : null;
             _viewFilter = camera && camera.TryGetComponent(out InstanceCameraFilter filter) &&
                 filter.isActiveAndEnabled ? filter : null;
             // Advance camera diagnostics before an empty cull can return.
@@ -1477,10 +1623,23 @@ namespace LoogaSoft.Instancing
                 _cullStatsFrame = Time.frameCount;
             }
             if (!RenderingEnabled) return default;
-            if (_disposed || InstanceCount == 0 || (context.cullingLayerMask & (1u << _layer)) == 0 ||
+            // A view cull culls on its own layer. The rendering camera's mask decides whether the casters draw.
+            uint cullingMask = viewCull != null ? viewCull.CameraCullingMask : context.cullingLayerMask;
+            if (_disposed || InstanceCount == 0 || (cullingMask & (1u << _layer)) == 0 ||
                 (context.viewType != BatchCullingViewType.Camera && context.viewType != BatchCullingViewType.Light)) return default;
             if (context.viewType == BatchCullingViewType.Light &&
                 InstanceShadowSplits.IsIgnored(context.viewID.GetInstanceID())) return default;
+            // A view cull of the light selects with the LOD parameters of the light's cull.
+            if (context.viewType == BatchCullingViewType.Light)
+            {
+                InstanceShadowSplits.RecordLightLod(context.viewID.GetInstanceID(), context.lodParameters);
+            }
+            // A light cull whose splits a view cull draws has no work.
+            if (context.viewType == BatchCullingViewType.Light && DrawsAllSplitsInViewCull(context)) return default;
+            bool shadow = context.viewType == BatchCullingViewType.Light || viewCull != null;
+            BeginVirtualGeometryView(shadow,
+                viewCull != null ? viewCull.LightInstanceId : context.viewID.GetInstanceID(),
+                _cameraViews.Count > 0 ? _cameraViews.Peek() : null);
             int commandCount = 0;
             int rangeCount = 0;
             foreach (Population population in _populations)
@@ -1492,8 +1651,8 @@ namespace LoogaSoft.Instancing
                 }
             }
             if (commandCount == 0) return default;
-            int planeCount = context.cullingPlanes.Length;
-            int splitCount = context.cullingSplits.Length;
+            int planeCount = viewCull != null ? viewCull.PlaneCount : context.cullingPlanes.Length;
+            int splitCount = viewCull != null ? viewCull.Count : context.cullingSplits.Length;
             // Fail visible when a view exceeds the fixed plane budget.
             if (planeCount > _planes.Length || splitCount > _splits.Length)
             {
@@ -1501,25 +1660,79 @@ namespace LoogaSoft.Instancing
                 splitCount = 0;
             }
             // A shadow view with several splits draws each split from its own visible list. One shared list
-            // would draw every split's casters into every split.
-            bool splitOutput = context.viewType == BatchCullingViewType.Light && splitCount > 1;
-            if (splitOutput) commandCount *= splitCount;
+            // would draw every split's casters into every split. Each view of a view cull is a split.
+            bool splitOutput = context.viewType == BatchCullingViewType.Light && splitCount > 1 ||
+                viewCull != null && splitCount > 0;
+            // With split output a part can have a static range (cache strips) and a dynamic range (levels). A view cull
+            // has one range for each view (one batch layer each).
+            if (splitOutput)
+            {
+                commandCount *= splitCount;
+                rangeCount *= viewCull != null ? splitCount : 2;
+            }
             float[] splitTexels = null;
             int dynamicOnlySplits = 0;
-            bool texelRules = splitOutput && context.projectionType == BatchCullingProjectionType.Orthographic &&
-                InstanceShadowSplits.TryGetTexelSizes(context.viewID.GetInstanceID(), splitCount, out splitTexels,
-                    out dynamicOnlySplits);
-            for (int i = 0; i < planeCount; i++)
+            int persistentSplits = 0;
+            int windCachedSplits = 0;
+            int cameraFreeSplits = 0;
+            int viewCullSplits = 0;
+            float[] windSafeDistances = null;
+            bool texelRules;
+            if (viewCull != null)
             {
-                Plane plane = context.cullingPlanes[i];
-                _planes[i] = new Vector4(plane.normal.x, plane.normal.y, plane.normal.z, plane.distance);
+                texelRules = splitOutput;
+                splitTexels = viewCull.TexelSizes;
+                windSafeDistances = viewCull.WindSafeDistances;
+                for (int split = 0; split < splitCount; split++)
+                {
+                    InstanceShadowViewFlags flags = viewCull.Views[split].Flags;
+                    int bit = 1 << split;
+                    if ((flags & InstanceShadowViewFlags.DynamicOnly) != 0) dynamicOnlySplits |= bit;
+                    if ((flags & InstanceShadowViewFlags.Persistent) != 0) persistentSplits |= bit;
+                    if ((flags & InstanceShadowViewFlags.WindCached) != 0) windCachedSplits |= bit;
+                    if ((flags & InstanceShadowViewFlags.CameraFree) != 0) cameraFreeSplits |= bit;
+                }
+                // As for the light splits below: the cache strips select their static casters without the camera.
+                cameraFreeSplits |= persistentSplits;
             }
-            for (int i = 0; i < splitCount; i++)
+            else
             {
-                _splits[i] = new Vector4(context.cullingSplits[i].cullingPlaneOffset, context.cullingSplits[i].cullingPlaneCount, 0, 0);
+                texelRules = splitOutput && context.projectionType == BatchCullingProjectionType.Orthographic &&
+                    InstanceShadowSplits.TryGetTexelSizes(context.viewID.GetInstanceID(), splitCount, out splitTexels,
+                        out dynamicOnlySplits, out persistentSplits, out windCachedSplits, out windSafeDistances);
+                // The splits whose static casters select without the camera: the cache strips (persistent) and the
+                // splits that the shadow renderer marks (a cached level drawing its owed static casters).
+                cameraFreeSplits = texelRules
+                    ? persistentSplits | InstanceShadowSplits.GetCameraFreeSplits(context.viewID.GetInstanceID())
+                    : 0;
+                // The splits that a view cull draws get no casters here.
+                viewCullSplits = texelRules ? InstanceShadowSplits.GetViewCullSplits(context.viewID.GetInstanceID()) : 0;
+            }
+            if (viewCull != null)
+            {
+                Array.Copy(viewCull.Planes, _planes, planeCount);
+                for (int i = 0; i < splitCount; i++)
+                {
+                    _splits[i] = new Vector4(viewCull.Views[i].PlaneOffset, viewCull.Views[i].PlaneCount, 0, 0);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < planeCount; i++)
+                {
+                    Plane plane = context.cullingPlanes[i];
+                    _planes[i] = new Vector4(plane.normal.x, plane.normal.y, plane.normal.z, plane.distance);
+                }
+                for (int i = 0; i < splitCount; i++)
+                {
+                    _splits[i] = new Vector4(context.cullingSplits[i].cullingPlaneOffset, context.cullingSplits[i].cullingPlaneCount, 0, 0);
+                }
             }
             var lod = context.lodParameters;
-            bool shadow = context.viewType == BatchCullingViewType.Light;
+            if (viewCull != null && InstanceShadowSplits.TryGetLightLod(viewCull.LightInstanceId, out LODParameters lightLod))
+            {
+                lod = lightLod;
+            }
             bool hasOcclusion = InstanceVisibility.TryGet(camera, out InstanceVisibilityContext visibility);
             InstanceVisibilityMode adaptiveMode = VisibilityMode;
             if (_worldHierarchy != null)
@@ -1533,11 +1746,13 @@ namespace LoogaSoft.Instancing
                     hierarchyDistance = Mathf.Max(hierarchyDistance, range);
                     hierarchyReach = Mathf.Max(hierarchyReach, population.HierarchyReach);
                 }
+                using (CullHierarchyMarker.Auto())
                 LastHierarchyDecision = EvaluateHierarchy(planeCount, splitCount, lod.cameraPosition,
                     hierarchyDistance, hasOcclusion, hierarchyReach);
                 // Reject the view before the allocations and the command buffer.
                 // Each renderer gets one callback for each camera and shadow view, also when it is out of range.
-                if (!LastHierarchyDecision.Visible)
+                // Cache splits select without the camera, so a camera distance never rejects a view with them.
+                if (!LastHierarchyDecision.Visible && cameraFreeSplits == 0)
                 {
                     _viewCursor++;
                     return default;
@@ -1579,11 +1794,39 @@ namespace LoogaSoft.Instancing
                     cmd.SetComputeMatrixArrayParam(_shader, CullIds.BakedOccluders, _bakedOccluders);
                 }
                 // The renderer-wide passes need the list layout of all populations before the first draw command.
+                CullBatchPlanMarker.Begin();
                 BatchView batch = UseBatchedCulling ? BeginBatch(cmd, context, shadow, splitOutput, planeCount,
                     splitCount, measure, ref work) : null;
+                CullBatchPlanMarker.End();
                 _lastCullBatched = batch != null;
                 _lastCullClusterLists = false;
                 cmd.SetComputeIntParam(_shader, CullIds.ArgumentBase, 0);
+                // A view cull records which of its views dropped list entries, so the shadow renderer can redraw them.
+                GraphicsBuffer splitOverflow = viewCull?.DroppedViews != null ? viewCull.DroppedViews : _noSplitOverflow;
+                cmd.SetComputeIntParam(_shader, CullIds.SplitOverflowEnabled, splitOverflow != _noSplitOverflow ? 1 : 0);
+                // The merged page write lists of a view cull.
+                bool cullMergesPages = viewCull != null && viewCull.MergesLists;
+                cmd.SetComputeIntParam(_shader, CullIds.MergedLists, cullMergesPages ? 1 : 0);
+                cmd.SetComputeIntParam(_shader, CullIds.MergePages, 0);
+                cmd.SetComputeIntParam(_shader, CullIds.PartPages, 0);
+                if (cullMergesPages)
+                {
+                    cmd.SetComputeVectorArrayParam(_shader, CullIds.SplitPages, viewCull.PageLists);
+                }
+                // A view cull of a shadow renderer with shadow pages marks the pages that its casters can touch.
+                _pageMarks = viewCull?.PageMarks ?? _noPageMarks;
+                _pageMarkViews = viewCull?.PageMarks != null ? viewCull.PageMarkViews : _noPageMarkViews;
+                // Any buffer of words when the cull marks nothing.
+                _residentPages = viewCull?.PageMarks != null ? viewCull.ResidentPages : _noSplitOverflow;
+                cmd.SetComputeIntParam(_shader, CullIds.PageMarksEnabled, viewCull?.PageMarks != null ? 1 : 0);
+                if (_clampVisible >= 0)
+                {
+                    cmd.SetComputeBufferParam(_shader, _clampVisible, CullIds.SplitOverflow, splitOverflow);
+                }
+                if (_batchClamp >= 0)
+                {
+                    cmd.SetComputeBufferParam(_shader, _batchClamp, CullIds.SplitOverflow, splitOverflow);
+                }
                 bool measuredLists = _clampVisible >= 0;
                 for (int populationIndex = 0; populationIndex < _populations.Count; populationIndex++)
                 {
@@ -1611,25 +1854,43 @@ namespace LoogaSoft.Instancing
                     int admittedSplits = limitSplits ? Mathf.Min(splitCount, quality.ShadowSplits) : splitCount;
                     int outputSplits = splitOutput ? admittedSplits : 0;
                     int listSplits = Mathf.Max(1, outputSplits);
-                    // Splits that the shadow renderer draws from its cache of static casters. The split rules cull them
-                    // to zero instances, so they get no draw commands.
-                    int cachedSplits = outputSplits > 0 && texelRules && _staticShadowCaster ? dynamicOnlySplits : 0;
+                    // Skipped splits: the levels that the shadow renderer draws from its cache, and the cache strips that
+                    // must not hold this population. A static population is cached in all of them; a static one with
+                    // shader motion (wind) only where the shadow renderer allows it or its freeze distance is safe
+                    // (InstanceShadowMotion); a dynamic one in none. The split rules cull skipped splits to zero
+                    // instances, so they get no draw commands.
+                    CullRulesMarker.Begin();
+                    int cacheable = !population.StaticCaster ? 0 :
+                        GetCacheableSplits(population, windCachedSplits, windSafeDistances, splitCount);
+                    int cachedSplits = outputSplits > 0 && texelRules ?
+                        (dynamicOnlySplits & cacheable) | (persistentSplits & ~cacheable) | viewCullSplits : 0;
+                    // A view cull admits the views of the first ShadowSplits levels (cascades).
+                    if (viewCull != null && quality.ShadowSplits > 0)
+                    {
+                        cachedSplits |= ViewsBeyondLevel(viewCull, quality.ShadowSplits);
+                    }
                     // A population outside a split gets no draw commands for it, and one outside all splits no culling
                     // work. Each part, bucket and split was one indirect draw, also when it drew nothing.
                     int visibleSplits = batch != null ? batch.PlannedVisibleSplits[populationIndex] :
                         VisibleSplits(population, planeCount, splitCount, splitOutput);
+                    CullRulesMarker.End();
                     if (visibleSplits == 0) continue;
                     work.Populations++;
                     work.ResidentInstances += population.ResidentCount;
                     work.Parts += population.Prototype.PartCount;
                     work.OutputSplits += listSplits;
                     work.CachedSplits += math.countbits(cachedSplits);
+                    // The level has bits of its own in the visible entry, so the slots must fit below them.
+                    bool mergePages = cullMergesPages && measuredLists && listSplits == viewCull.Count &&
+                        population.Capacity <= InstanceShadowSplits.MaximumMergedInstances;
+                    if (mergePages) population.UseMergedLists();
                     // GPU writes set the winding of GPU-resident instances, so their renderer keeps both buckets.
                     bool bothWindings = _gpuResident || population.HasMirrored;
                     if (outputSplits > 0)
                     {
+                        using var rulesScope = CullRulesMarker.Auto();
                         SetSplitRules(quality, lod, lodBias, texelRules ? splitTexels : null,
-                            _staticShadowCaster ? dynamicOnlySplits : 0, outputSplits);
+                            cachedSplits, cameraFreeSplits & cacheable, outputSplits);
                     }
                     float minimumPixels = shadow ? 0 :
                         Mathf.Max(quality.MinimumPixels, _viewFilter ? _viewFilter.MinimumPixels : 0);
@@ -1678,8 +1939,10 @@ namespace LoogaSoft.Instancing
                             OutputSplits = (uint)outputSplits,
                             SplitCount = (uint)admittedSplits
                         };
-                        AddBatchPopulation(batch, populationIndex, population, data, outputSplits, cmd, context, lod,
-                            viewForward, ref work);
+                        CullBatchAddMarker.Begin();
+                        AddBatchPopulation(batch, populationIndex, population, data, outputSplits, mergePages, cmd, context,
+                            lod, viewForward, ref work);
+                        CullBatchAddMarker.End();
                         arguments = batch.Arguments;
                         visibleList = batch.Visible;
                     }
@@ -1688,6 +1951,7 @@ namespace LoogaSoft.Instancing
                         cmd.SetComputeVectorParam(_shader, CullIds.Lod, lodParameters);
                         cmd.SetComputeIntParam(_shader, CullIds.SplitCount, admittedSplits);
                         cmd.SetComputeIntParam(_shader, CullIds.OutputSplits, outputSplits);
+                        cmd.SetComputeIntParam(_shader, CullIds.MergePages, mergePages ? 1 : 0);
                         cmd.SetComputeIntParam(_shader, CullIds.SplitBucketStride, population.Prototype.PartCount * population.BucketsPerPart);
                         if (outputSplits > 0)
                         {
@@ -1848,6 +2112,7 @@ namespace LoogaSoft.Instancing
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Arguments, arguments);
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Visible, visibleList);
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.BucketRegions, regions);
+                        SetPageMarks(cmd, cullKernel);
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Bounds, population.BoundsBuffer);
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.InstanceData, population.Buffer);
                         float meshMetric = 2 * (lod.isOrthographic ? lod.orthoSize : Mathf.Tan(lod.fieldOfView * Mathf.Deg2Rad * 0.5f));
@@ -1860,6 +2125,7 @@ namespace LoogaSoft.Instancing
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Arguments, arguments);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Visible, visibleList);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.BucketRegions, regions);
+                            SetPageMarks(cmd, cullPartsKernel);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Bounds, population.BoundsBuffer);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.InstanceData, population.Buffer);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Selection, view.Selection);
@@ -1883,11 +2149,14 @@ namespace LoogaSoft.Instancing
                             work.SlotsWalked += (long)population.HighWater * population.Prototype.PartCount;
                         }
                     }
+                    using (CullPartsMarker.Auto())
                     for (int partIndex = 0; partIndex < population.Prototype.PartCount; partIndex++)
                     {
                         InstancePrototype.Part part = population.Prototype.Parts[partIndex];
+                        bool partPages = mergePages && part.HasShadowPages;
                         if (!batched)
                         {
+                            cmd.SetComputeIntParam(_shader, CullIds.PartPages, partPages ? 1 : 0);
                             cmd.SetComputeIntParam(_shader, CullIds.Part, partIndex);
                             cmd.SetComputeIntParam(_shader, CullIds.PartData, population.DataPartOf(partIndex));
                             cmd.SetComputeIntParam(_shader, CullIds.PartLod, part.Lod);
@@ -1951,67 +2220,127 @@ namespace LoogaSoft.Instancing
                                 work.Dispatches++;
                             }
                         }
-                        int begin = result->indirectDrawCommandCount;
                         int splitBuckets = population.Prototype.PartCount * population.BucketsPerPart;
                         // The bucket parity is the instance winding flip XOR the part flip. See CullPart.
                         int usedParity = bothWindings ? -1 : part.Local.determinant < 0 ? 1 : 0;
                         ushort viewSplitMask = limitSplits ? (ushort)((1u << quality.ShadowSplits) - 1) : ushort.MaxValue;
-                        for (int split = 0; split < listSplits; split++)
-                        for (int entry = 0; entry < population.BucketsPerPart; entry++)
+                        ShadowCastingMode shadowMode = quality.ShadowMode switch
                         {
-                            if ((cachedSplits >> split & 1) != 0 || (visibleSplits >> split & 1) == 0) continue;
-                            if (usedParity >= 0 && (entry & 1) != usedParity) continue;
-                            int bucket = split * splitBuckets + partIndex * population.BucketsPerPart + entry;
-                            bool packedFade = entry >= 2;
-                            result->indirectDrawCommands[result->indirectDrawCommandCount++] = new BatchDrawCommandIndirect
+                            InstanceShadowMode.On => ShadowCastingMode.On,
+                            InstanceShadowMode.Off => ShadowCastingMode.Off,
+                            InstanceShadowMode.TwoSided => ShadowCastingMode.TwoSided,
+                            _ => part.Shadows
+                        };
+                        // A view cull has no engine shadow filters: it applies the shadow pass's tests itself.
+                        if (viewCull != null && (shadowMode == ShadowCastingMode.Off ||
+                            (part.RenderingLayers & viewCull.ShadowRenderingLayers) == 0)) continue;
+                        // For a shadow renderer that publishes its splits, only the strip commands are static casters:
+                        // its strips draw static casters only, its cached levels dynamic casters only, also in frames
+                        // without strips. Pass 0: the other splits; pass 1: the strips. Other views keep one pass
+                        // with the population's class. A view cull has one pass for each view (its batch layer).
+                        bool splitClasses = outputSplits > 0 && texelRules;
+                        int passes = viewCull != null ? listSplits : splitClasses ? 2 : 1;
+                        // The merged page writes: two more passes (the fill views, the other views) before the passes of
+                        // the single views.
+                        uint mergedViews = partPages
+                            ? (uint)visibleSplits & ~(uint)cachedSplits & viewCull.PageWriteViews
+                            : 0;
+                        int mergedPasses = mergedViews != 0 ? 2 : 0;
+                        using var commandsScope = CullCommandsMarker.Auto();
+                        for (int pass = -mergedPasses; pass < passes; pass++)
+                        {
+                            int begin = result->indirectDrawCommandCount;
+                            bool merged = pass < 0;
+                            bool mergedFill = pass == -1;
+                            uint passViews = !merged ? 0 : mergedViews & (mergedFill ? viewCull.FillViews : ~viewCull.FillViews);
+                            if (merged && passViews == 0 || !merged && (mergedViews >> pass & 1) != 0) continue;
+                            // A view cull pass writes only its own view: one split per pass, not all splits.
+                            int firstSplit = merged ? InstanceShadowSplits.ViewCull.GetMergedList(mergedFill) : viewCull != null ? pass : 0;
+                            int endSplit = viewCull != null ? firstSplit + 1 : listSplits;
+                            // The list of the pass: a part with merged page writes has its own list layout.
+                            int passList = partPages && !merged ? (int)viewCull.PageLists[pass].x : -1;
+                            for (int split = firstSplit; split < endSplit; split++)
+                            for (int entry = 0; entry < population.BucketsPerPart; entry++)
                             {
-                                batchID = population.Batches[partIndex],
-                                meshID = population.Meshes[partIndex],
-                                materialID = population.Materials[partIndex],
-                                flags = (HasMotionVectors(part) ? BatchDrawCommandFlags.HasMotion : BatchDrawCommandFlags.None) |
-                                    (part.LightmapIndex != ushort.MaxValue ? BatchDrawCommandFlags.IsLightMapped : BatchDrawCommandFlags.None) |
-                                    BatchDrawCommandFlags.UseLegacyLightmapsKeyword |
-                                    ((entry & 1) == 0 ? BatchDrawCommandFlags.None : BatchDrawCommandFlags.FlipWinding) |
-                                    (packedFade ? (part.Lod < population.Prototype.PercentageLods ?
-                                        BatchDrawCommandFlags.LODCrossFadeValuePacked : BatchDrawCommandFlags.LODCrossFade) :
-                                        BatchDrawCommandFlags.None),
-                                splitVisibilityMask = outputSplits > 0 ? (ushort)(1u << split) : viewSplitMask,
-                                lightmapIndex = part.LightmapIndex,
-                                topology = MeshTopology.Triangles,
-                                visibleOffset = (uint)(batch != null ? batch.ListStart(argumentBase + bucket) :
-                                    view.ListStart(population, bucket)),
-                                visibleInstancesBufferHandle = visibleList.bufferHandle,
-                                visibleInstancesBufferWindowSizeBytes = 0,
-                                indirectArgsBufferHandle = arguments.bufferHandle,
-                                indirectArgsBufferOffset =
-                                    (uint)((argumentBase + bucket) * GraphicsBuffer.IndirectDrawIndexedArgs.size)
+                                if (!merged &&
+                                    ((cachedSplits >> split & 1) != 0 || (visibleSplits >> split & 1) == 0)) continue;
+                                if (viewCull == null && splitClasses &&
+                                    ((persistentSplits >> split & 1) != 0) != (pass == 1)) continue;
+                                if (usedParity >= 0 && (entry & 1) != usedParity) continue;
+                                int bucket = (passList >= 0 ? passList : split) * splitBuckets +
+                                    partIndex * population.BucketsPerPart + entry;
+                                bool packedFade = entry >= 2;
+                                result->indirectDrawCommands[result->indirectDrawCommandCount++] = new BatchDrawCommandIndirect
+                                {
+                                    batchID = population.Batches[partIndex],
+                                    meshID = population.Meshes[partIndex],
+                                    materialID = population.Materials[partIndex],
+                                    flags = (HasMotionVectors(part) ? BatchDrawCommandFlags.HasMotion : BatchDrawCommandFlags.None) |
+                                        (part.LightmapIndex != ushort.MaxValue ? BatchDrawCommandFlags.IsLightMapped : BatchDrawCommandFlags.None) |
+                                        BatchDrawCommandFlags.UseLegacyLightmapsKeyword |
+                                        ((entry & 1) == 0 ? BatchDrawCommandFlags.None : BatchDrawCommandFlags.FlipWinding) |
+                                        (packedFade ? (part.Lod < population.Prototype.PercentageLods ?
+                                            BatchDrawCommandFlags.LODCrossFadeValuePacked : BatchDrawCommandFlags.LODCrossFade) :
+                                            BatchDrawCommandFlags.None),
+                                    // A camera cull (view cull) has one split: its batch layer selects the view.
+                                    splitVisibilityMask = viewCull != null ? (ushort)0xff :
+                                        outputSplits > 0 ? (ushort)(1u << split) : viewSplitMask,
+                                    lightmapIndex = part.LightmapIndex,
+                                    topology = MeshTopology.Triangles,
+                                    visibleOffset = (uint)(batch != null ? batch.ListStart(argumentBase + bucket) :
+                                        view.ListStart(population, bucket)),
+                                    visibleInstancesBufferHandle = visibleList.bufferHandle,
+                                    visibleInstancesBufferWindowSizeBytes = 0,
+                                    indirectArgsBufferHandle = arguments.bufferHandle,
+                                    indirectArgsBufferOffset =
+                                        (uint)((argumentBase + bucket) * GraphicsBuffer.IndirectDrawIndexedArgs.size)
+                                };
+                            }
+                            int emitted = result->indirectDrawCommandCount - begin;
+                            if (emitted == 0) continue;
+                            int batchLayer = 0;
+                            uint renderingLayers = part.RenderingLayers;
+                            if (merged)
+                            {
+                                bool twoSided = shadowMode == ShadowCastingMode.TwoSided;
+                                batchLayer = InstanceShadowSplits.GetMergedPageBatchLayer(mergedFill, twoSided);
+                                renderingLayers = InstanceShadowSplits.MergedPageRenderingLayer;
+                                viewCull.AddMergedPageDraw(passViews, twoSided);
+                            }
+                            else if (viewCull != null)
+                            {
+                                InstanceShadowView shadowView = viewCull.Views[pass];
+                                batchLayer = shadowMode == ShadowCastingMode.TwoSided ? shadowView.TwoSidedBatchLayer :
+                                    shadowView.BatchLayer;
+                                // The cull tested the part's rendering layers, so the mask only tells page writes from
+                                // shadow casters.
+                                bool pages = part.HasShadowPages &&
+                                    (shadowView.Flags & InstanceShadowViewFlags.PageWrites) != 0;
+                                renderingLayers = pages ? InstanceShadowSplits.PageWriteRenderingLayer :
+                                    ~(InstanceShadowSplits.PageWriteRenderingLayer |
+                                        InstanceShadowSplits.MergedPageRenderingLayer);
+                                if (pages) viewCull.AddDrawnPageBatchLayer(batchLayer);
+                                else viewCull.AddDrawnBatchLayer(batchLayer);
+                            }
+                            result->drawRanges[result->drawRangeCount++] = new BatchDrawRange
+                            {
+                                drawCommandsType = BatchDrawCommandType.Indirect,
+                                drawCommandsBegin = (uint)begin,
+                                drawCommandsCount = (uint)emitted,
+                                filterSettings = new BatchFilterSettings
+                                {
+                                    layer = (byte)(viewCull != null ? viewCull.Layer : _layer),
+                                    batchLayer = (byte)batchLayer,
+                                    renderingLayerMask = renderingLayers,
+                                    sceneCullingMask = ulong.MaxValue,
+                                    shadowCastingMode = shadowMode,
+                                    receiveShadows = part.ReceiveShadows,
+                                    staticShadowCaster = viewCull == null && (splitClasses ? pass == 1 : population.StaticCaster),
+                                    motionMode = DrawsObjectMotion(part) ? MotionVectorGenerationMode.Object :
+                                        MotionVectorGenerationMode.Camera
+                                }
                             };
                         }
-                        int emitted = result->indirectDrawCommandCount - begin;
-                        if (emitted == 0) continue;
-                        result->drawRanges[result->drawRangeCount++] = new BatchDrawRange
-                        {
-                            drawCommandsType = BatchDrawCommandType.Indirect,
-                            drawCommandsBegin = (uint)begin,
-                            drawCommandsCount = (uint)emitted,
-                            filterSettings = new BatchFilterSettings
-                            {
-                                layer = (byte)_layer,
-                                renderingLayerMask = part.RenderingLayers,
-                                sceneCullingMask = ulong.MaxValue,
-                                shadowCastingMode = quality.ShadowMode switch
-                                {
-                                    InstanceShadowMode.On => ShadowCastingMode.On,
-                                    InstanceShadowMode.Off => ShadowCastingMode.Off,
-                                    InstanceShadowMode.TwoSided => ShadowCastingMode.TwoSided,
-                                    _ => part.Shadows
-                                },
-                                receiveShadows = part.ReceiveShadows,
-                                staticShadowCaster = _staticShadowCaster,
-                                motionMode = DrawsObjectMotion(part) ? MotionVectorGenerationMode.Object :
-                                    MotionVectorGenerationMode.Camera
-                            }
-                        };
                     }
                     if (measuredLists)
                     {
@@ -2037,9 +2366,12 @@ namespace LoogaSoft.Instancing
                         }
                     }
                 }
+                using var endScope = CullEndMarker.Auto();
                 if (batch != null) EndBatch(batch, cmd, shadow, measure, ref work);
                 if (_demandUsers.Count > 0) RequestDemandReadback(cmd);
                 cmd.EndSample(gpuSample);
+                work.DrawCommands = result->indirectDrawCommandCount;
+                work.DrawRanges = result->drawRangeCount;
                 if (measure)
                 {
                     if (shadow) _lightCullStats.Add(work);
@@ -2047,7 +2379,8 @@ namespace LoogaSoft.Instancing
                 }
                 // URP submits the culling work after all view requests are known.
                 Camera renderCamera = _cameraViews.Count > 0 ? _cameraViews.Peek() : null;
-                queued = _hasRenderContext && InstanceCullScheduler.TryQueue(this, renderCamera, _renderContext, cmd);
+                queued = viewCull != null && viewCull.TryDefer(cmd) ||
+                    _hasRenderContext && InstanceCullScheduler.TryQueue(this, renderCamera, _renderContext, cmd);
                 if (!queued)
                 {
                     if (_hasRenderContext) _renderContext.ExecuteCommandBuffer(cmd);
@@ -2062,6 +2395,36 @@ namespace LoogaSoft.Instancing
             return default;
         }
 
+        // Binds the page marks of the recorded cull. The cull kernels use them with _PageMarksEnabled.
+        private void SetPageMarks(CommandBuffer cmd, int kernel)
+        {
+            cmd.SetComputeBufferParam(_shader, kernel, CullIds.PageMarks, _pageMarks);
+            cmd.SetComputeBufferParam(_shader, kernel, CullIds.PageMarkViews, _pageMarkViews);
+            cmd.SetComputeBufferParam(_shader, kernel, CullIds.ResidentPages, _residentPages);
+        }
+
+        // True when the shadow renderer draws every split of this light cull through a view cull.
+        private static bool DrawsAllSplitsInViewCull(BatchCullingContext context)
+        {
+            int splitCount = context.cullingSplits.Length;
+            if (splitCount == 0 || splitCount > InstanceShadowSplits.MaximumSplits) return false;
+            int lightId = context.viewID.GetInstanceID();
+            int all = (1 << splitCount) - 1;
+            return (InstanceShadowSplits.GetViewCullSplits(lightId) & all) == all &&
+                InstanceShadowSplits.TryGetTexelSizes(lightId, splitCount, out _, out _, out _, out _, out _);
+        }
+
+        // The views of a view cull whose level is not below the admitted level count.
+        private static int ViewsBeyondLevel(InstanceShadowSplits.ViewCull viewCull, int levels)
+        {
+            int views = 0;
+            for (int view = 0; view < viewCull.Count; view++)
+            {
+                if (viewCull.Views[view].Level >= levels) views |= 1 << view;
+            }
+            return views;
+        }
+
         // A view with several splits covers the union of its splits, so a region visible in any split is visible.
         // All planes together would bound only the splits' intersection, which is empty for disjoint splits.
         // The decision of the split with the most candidates chooses the visibility work.
@@ -2072,17 +2435,8 @@ namespace LoogaSoft.Instancing
             {
                 return _worldHierarchy.Evaluate(_planes, planeCount, camera, distance, occlusion, VisibilityMode, reach);
             }
-            InstanceHierarchyDecision chosen = default;
-            for (int split = 0; split < splitCount; split++)
-            {
-                int offset = (int)_splits[split].x;
-                int count = (int)_splits[split].y;
-                Array.Copy(_planes, offset, _hierarchyPlanes, 0, count);
-                InstanceHierarchyDecision decision = _worldHierarchy.Evaluate(_hierarchyPlanes, count, camera, distance,
-                    occlusion, VisibilityMode, reach);
-                if (split == 0 || decision.CandidateInstances > chosen.CandidateInstances) chosen = decision;
-            }
-            return chosen;
+            return _worldHierarchy.EvaluateViews(_planes, _splits, splitCount, camera, distance, occlusion,
+                VisibilityMode, reach);
         }
 
         // Every view sees the content its culls draw, so any change since the last view, including uploads that
@@ -2090,11 +2444,14 @@ namespace LoogaSoft.Instancing
         // until their uploads are complete.
         private void TrackStaticCasterChanges()
         {
-            if (!_staticShadowCaster) return;
+            ClassifyStaticCasters();
+            if (!_staticShadowCaster && !_automaticStaticShadowCasters) return;
             long signature = RenderingEnabled ? 1 : 2;
             bool anyPending = false;
             foreach (Population population in _populations)
             {
+                // Dynamic casters are not cached: their changes need no redraw.
+                if (!population.StaticCaster) continue;
                 bool pending = population.Dirty.Count > 0 || population.GpuCommitPending;
                 anyPending |= pending;
                 signature = unchecked(signature * 31 + population.SourceRevision * 2 + (pending ? 1 : 0));
@@ -2106,14 +2463,71 @@ namespace LoogaSoft.Instancing
             {
                 InstanceShadowSplits.NotifyStaticCastersChanged(_staticCasterChanges);
             }
-            else
+            else if (TryGetStaticCasterReach(out Bounds reach))
             {
-                InstanceShadowSplits.NotifyStaticCastersChanged();
+                // Layout, quality and rendering changes stay inside the bounds of all drawn instances.
+                InstanceShadowSplits.NotifyStaticCastersChanged(reach);
             }
+            // Without bounds the renderer drew nothing, so no cached shadow changes.
             _staticCasterLayout = layout;
             if (anyPending) return;
             _hasStaticCasterChanges = false;
             _unboundedStaticCasterChanges = false;
+        }
+
+        // Each source revision that a cull sees is one change round. A population that changes or stops being a
+        // static caster publishes its bounds, so the caches drop or take its casters.
+        private void ClassifyStaticCasters()
+        {
+            double now = Time.realtimeSinceStartupAsDouble;
+            foreach (Population population in _populations)
+            {
+                if (population.SourceRevision != population.ObservedRevision)
+                {
+                    population.ObservedRevision = population.SourceRevision;
+                    population.ChangeRounds = now - population.LastChangeTime <= MovingWindowSeconds ?
+                        population.ChangeRounds + 1 : 1;
+                    population.LastChangeTime = now;
+                }
+                bool moving = population.ChangeRounds >= MovingChangeRounds && now - population.LastChangeTime < RestSeconds;
+                // Shader motion does not block the class: the shadow renderer's wind splits decide where such
+                // casters stay cached (see CullViews).
+                bool isStatic = _staticShadowCaster || _automaticStaticShadowCasters && !moving;
+                if (isStatic == population.StaticCaster) continue;
+                population.StaticCaster = isStatic;
+                if (population.HasWorldBounds) IncludeStaticCasterBounds(population.WorldBounds);
+            }
+        }
+
+        // The bounds of everything the renderer draws or drew since the last publication: the world bounds of the
+        // populations and the pending changes (removed instances included). False when both are empty.
+        private bool TryGetStaticCasterReach(out Bounds reach)
+        {
+            bool any = _hasStaticCasterChanges;
+            reach = _staticCasterChanges;
+            foreach (Population population in _populations)
+            {
+                if (!population.HasWorldBounds) continue;
+                if (any)
+                {
+                    reach.Encapsulate(population.WorldBounds);
+                }
+                else
+                {
+                    reach = population.WorldBounds;
+                    any = true;
+                }
+            }
+            return any;
+        }
+
+        private bool HasStaticCasters()
+        {
+            foreach (Population population in _populations)
+            {
+                if (population.StaticCaster) return true;
+            }
+            return false;
         }
 
         private static unsafe T* Allocate<T>(int count) where T : unmanaged
@@ -2283,7 +2697,8 @@ namespace LoogaSoft.Instancing
         // True when the camera filter of the current view skips the whole population.
         private bool FilteredOut(Population population, bool shadow)
         {
-            return !shadow && _viewFilter && _viewFilter.SkipDecorative && population.Quality.Decorative;
+            return SkippedForVirtualGeometry(population) ||
+                !shadow && _viewFilter && _viewFilter.SkipDecorative && population.Quality.Decorative;
         }
 
         // The view distance, limited by the maximum distance of the camera filter of the current view.
@@ -2310,15 +2725,47 @@ namespace LoogaSoft.Instancing
         {
             if (planeCount == 0 || !population.HasWorldBounds) return -1;
             if (splitCount == 0) return Intersects(population.WorldBounds, 0, planeCount) ? -1 : 0;
-            int mask = 0;
-            for (int split = 0; split < splitCount; split++)
-            {
-                if (Intersects(population.WorldBounds, (int)_splits[split].x, (int)_splits[split].y))
-                {
-                    mask |= 1 << split;
-                }
-            }
+            int mask = SplitMask(population.WorldBounds, splitCount);
             return splitOutput || mask == 0 ? mask : -1;
+        }
+
+        // The splits whose planes the bounds intersect (bit = split), as Intersects for each split.
+        private unsafe int SplitMask(Bounds bounds, int splitCount)
+        {
+            float3 center = bounds.center;
+            float3 extents = bounds.extents;
+            fixed (Vector4* planes = _planes)
+            fixed (Vector4* splits = _splits)
+            {
+                return SplitMaskKernel.Execute(&center, &extents, (float4*)planes, (float4*)splits, splitCount);
+            }
+        }
+
+        [BurstCompile]
+        private static class SplitMaskKernel
+        {
+            [BurstCompile(FloatMode = FloatMode.Strict, FloatPrecision = FloatPrecision.Standard)]
+            internal static unsafe int Execute(float3* center, float3* extents, float4* planes, float4* splits,
+                int splitCount)
+            {
+                int mask = 0;
+                for (int split = 0; split < splitCount; split++)
+                {
+                    int first = (int)splits[split].x;
+                    int end = first + (int)splits[split].y;
+                    bool inside = true;
+                    for (int index = first; index < end && inside; index++)
+                    {
+                        float4 plane = planes[index];
+                        float radius = math.abs(plane.x) * extents->x + math.abs(plane.y) * extents->y +
+                            math.abs(plane.z) * extents->z;
+                        inside = !(plane.x * center->x + plane.y * center->y + plane.z * center->z + plane.w <
+                            -radius);
+                    }
+                    if (inside) mask |= 1 << split;
+                }
+                return mask;
+            }
         }
 
         private bool Intersects(Bounds bounds, int firstPlane, int planeCount)
@@ -2334,8 +2781,11 @@ namespace LoogaSoft.Instancing
             return true;
         }
 
+        // cacheSplits: the splits that draw the population's static casters without the camera (cache strips, and
+        // level splits that draw what their cache owes; InCacheSplit in LoogaInstanceCulling.compute), so the cached
+        // levels and the frames that draw their static casters show the same instances.
         private void SetSplitRules(InstanceQualitySettings quality, LODParameters lod, float lodBias, float[] texelSizes,
-            int skippedSplits, int splits)
+            int skippedSplits, int cacheSplits, int splits)
         {
             float minimumTexels = quality.MinimumShadowTexels > 0 ? quality.MinimumShadowTexels : MinimumShadowTexels;
             for (int split = 0; split < splits; split++)
@@ -2350,7 +2800,7 @@ namespace LoogaSoft.Instancing
                     minimumTexels * texel,
                     ShadowTexelLod ? QualitySettings.lodBias * lodBias / (texel * Mathf.Max(1, lod.cameraPixelHeight)) : 0,
                     ShadowTexelLod ? QualitySettings.meshLodThreshold * texel / lodBias : 0,
-                    (skippedSplits >> split & 1) != 0 ? 1 : 0);
+                    (skippedSplits >> split & 1) != 0 ? 1 : (cacheSplits >> split & 1) != 0 ? -1 : 0);
             }
         }
 
@@ -2454,6 +2904,12 @@ namespace LoogaSoft.Instancing
             // winding bucket of each part stays empty. Uploads lag the transforms, so the flag does not clear earlier.
             internal bool HasMirrored;
             internal uint SourceRevision;
+            // Static shadow caster classification (see AutomaticStaticShadowCasters): the source revision of the last
+            // cull, the change rounds in a row and the time of the last change.
+            internal bool StaticCaster;
+            internal uint ObservedRevision;
+            internal int ChangeRounds;
+            internal double LastChangeTime = double.NegativeInfinity;
             internal uint[] VisibilityKeys = Array.Empty<uint>();
             internal bool[] Visible = Array.Empty<bool>();
             internal readonly Stack<int> Free = new Stack<int>();
@@ -2531,12 +2987,27 @@ namespace LoogaSoft.Instancing
 
             private int SplitBuckets => Prototype.PartCount * BucketsPerPart;
 
-            // The list size of one bucket of a view split, at most the capacity.
+            // A merged list holds an instance once for each level (InstanceShadowSplits.SetViewCull, mergePages).
+            private const int MergedLevels = 10;
+            private bool _mergedLists;
+
+            internal void UseMergedLists()
+            {
+                if (_mergedLists) return;
+                _mergedLists = true;
+                LayoutVersion++;
+            }
+
+            // The list size of one bucket of a view split, at most the capacity (for each level of a merged list).
             internal int RegionSize(int split, int bucket)
             {
                 int capacity = Math.Max(1, Capacity);
                 if (_listSizes == null) return Math.Min(capacity, Math.Max(1024, capacity / 4));
-                return Math.Min(capacity, _listSizes[Math.Min(split, DemandSplits - 1) * SplitBuckets + bucket]);
+                bool merged = _mergedLists && (split == InstanceShadowSplits.ViewCull.GetMergedList(false) ||
+                    split == InstanceShadowSplits.ViewCull.GetMergedList(true)) &&
+                    Prototype.Parts[bucket / BucketsPerPart].HasShadowPages;
+                long limit = merged ? (long)capacity * MergedLevels : capacity;
+                return (int)Math.Min(limit, _listSizes[Math.Min(split, DemandSplits - 1) * SplitBuckets + bucket]);
             }
 
             internal void ApplyDemand(NativeArray<uint> demand)
@@ -2586,10 +3057,11 @@ namespace LoogaSoft.Instancing
                 if (changed) LayoutVersion++;
             }
 
-            // Twice the demand plus one granularity step, rounded up to the granularity.
-            private static int ListSize(long demand)
+            // Twice the demand plus one granularity step, rounded up to the granularity. A merged list gets at most one more
+            // capacity.
+            private int ListSize(long demand)
             {
-                long need = demand * 2 + ListGranularity;
+                long need = demand + Math.Min(demand, Math.Max(1, Capacity)) + ListGranularity;
                 return (int)Math.Min(int.MaxValue - ListGranularity, (need + ListGranularity - 1) / ListGranularity *
                     ListGranularity);
             }
@@ -2736,7 +3208,9 @@ namespace LoogaSoft.Instancing
                         // W holds the shared data block. Mesh LOD selection reads this part's transform from it.
                         Center = new Vector4(part.Mesh.bounds.center.x, part.Mesh.bounds.center.y,
                             part.Mesh.bounds.center.z, _dataPart[index]),
-                        Extents = part.Mesh.bounds.extents
+                        // W: the part has page writes.
+                        Extents = new Vector4(part.Mesh.bounds.extents.x, part.Mesh.bounds.extents.y,
+                            part.Mesh.bounds.extents.z, part.HasShadowPages ? 1 : 0)
                     };
                 }
                 PartParameters = new GraphicsBuffer(GraphicsBuffer.Target.Structured,

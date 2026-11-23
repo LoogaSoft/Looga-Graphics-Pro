@@ -44,6 +44,10 @@ namespace LoogaSoft.Instancing
         /// their culls, because the GPU sets their size.
         /// </summary>
         public int ClusterLists;
+        /// <summary>Indirect draw commands that the culls wrote.</summary>
+        public int DrawCommands;
+        /// <summary>Draw ranges that the culls wrote.</summary>
+        public int DrawRanges;
 
         internal void Add(in InstanceCullStats other)
         {
@@ -62,6 +66,8 @@ namespace LoogaSoft.Instancing
             Occlusion += other.Occlusion;
             Batched += other.Batched;
             ClusterLists += other.ClusterLists;
+            DrawCommands += other.DrawCommands;
+            DrawRanges += other.DrawRanges;
         }
     }
 }

@@ -124,14 +124,15 @@ float3 WeightedAverage(FilterGroups groups)
 // Quadratic soft knee below the threshold, linear above it.
 float3 ApplyThreshold(float3 color)
 {
-    if (_Threshold.x <= 0.0)
+    float3 result = color;
+    if (_Threshold.x > 0.0)
     {
-        return color;
+        float brightness = Max3(color.r, color.g, color.b);
+        float soft = clamp(brightness - _Threshold.y, 0.0, _Threshold.z);
+        soft = soft * soft * _Threshold.w;
+        result = color * max(soft, brightness - _Threshold.x) / max(brightness, 1e-4);
     }
-    float brightness = Max3(color.r, color.g, color.b);
-    float soft = clamp(brightness - _Threshold.y, 0.0, _Threshold.z);
-    soft = soft * soft * _Threshold.w;
-    return color * max(soft, brightness - _Threshold.x) / max(brightness, 1e-4);
+    return result;
 }
 
 float3 Tent(Texture2D<float4> source, float2 uv, float2 texel)

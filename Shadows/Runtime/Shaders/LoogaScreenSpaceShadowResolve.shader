@@ -27,7 +27,6 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
         TEXTURE2D_X(_LoogaDebugFinalTexture);
         TEXTURE2D_X(_LoogaDebugRawTexture);
 
-        float4 _LoogaClipmapCenters[4];
         float4 _LoogaShadowLightDirection;
         float4 _LoogaShadowSampleCounts;
         float4 _LoogaShadowBiasData;
@@ -39,6 +38,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
 
         #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowClipmapLevels.hlsl"
         #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPages.hlsl"
+
+        float4 _LoogaClipmapCenters[LOOGA_SHADOW_LEVEL_CAPACITY];
 
         #define LOOGA_MAX_BLOCKER_SAMPLES 16
         #define LOOGA_MAX_FILTER_SAMPLES 48
@@ -140,9 +141,19 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             return clamp(atlasUv, tileMin, tileMax);
         }
 
+        // The page check reads a reference taller than the atlas when there are more than 4 levels (2 level tiles per
+        // row): its UV y scales. 0 (not set) counts as 1.
+        float _LoogaAtlasUvScaleY;
+
+        float2 LoogaAtlasSampleUv(float2 uv)
+        {
+            return float2(uv.x, uv.y * (_LoogaAtlasUvScaleY > 0.0 ? _LoogaAtlasUvScaleY : 1.0));
+        }
+
         float LoogaSampleComparisonDepth(
             float2 uv,
-            float comparisonDepth)
+            float comparisonDepth,
+            int level)
         {
         #if defined(_LOOGA_PAGE_CHECK)
             // Coverage check of the page marking: a tap on an unmarked page returns a wrong value on purpose.
@@ -150,18 +161,19 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 return LoogaPageCheckShadowsUnmarked() ? 0.0 : 1.0;
         #endif
         #if defined(_LOOGA_SHADOW_PAGES)
-            return LoogaSamplePagedComparison(uv, comparisonDepth);
+            return LoogaSamplePagedComparison(uv, comparisonDepth, level);
         #endif
             return SAMPLE_TEXTURE2D_SHADOW(
                 _LoogaVirtualShadowAtlas,
                 sampler_LoogaVirtualShadowAtlas,
-                float3(uv, comparisonDepth));
+                float3(LoogaAtlasSampleUv(uv), comparisonDepth));
         }
 
         float LoogaSampleComparison(
             float2 uv,
             float receiverDepth,
-            float receiverBiasWorld)
+            float receiverBiasWorld,
+            int level)
         {
             float normalizedBias =
                 receiverBiasWorld / max(_LoogaShadowBiasData.z, 0.00001);
@@ -172,10 +184,11 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
         #endif
             return LoogaSampleComparisonDepth(
                 uv,
-                comparisonDepth);
+                comparisonDepth,
+                level);
         }
 
-        float LoogaSampleRawDepth(float2 uv)
+        float LoogaSampleRawDepth(float2 uv, int level)
         {
         #if defined(_LOOGA_PAGE_CHECK)
             // An unmarked page returns the far plane (no blocker) or the near plane (blocker).
@@ -189,12 +202,12 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             }
         #endif
         #if defined(_LOOGA_SHADOW_PAGES)
-            return LoogaSamplePagedRawDepth(uv);
+            return LoogaSamplePagedRawDepth(uv, level);
         #endif
             return SAMPLE_TEXTURE2D_LOD(
                 _LoogaVirtualShadowDepthAtlas,
                 sampler_PointClamp,
-                uv,
+                LoogaAtlasSampleUv(uv),
                 0.0).r;
         }
 
@@ -314,7 +327,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             return LoogaSampleComparison(
                 shadowCoord.xy,
                 shadowCoord.z,
-                receiverBiasWorld);
+                receiverBiasWorld,
+                level);
         }
 
         // Four bilinear comparisons at half-texel offsets form a 3x3 texel
@@ -337,7 +351,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 visibility += LoogaSampleComparison(
                     LoogaClampToTile(shadowCoord.xy + offset, level),
                     shadowCoord.z,
-                    receiverBiasWorld);
+                    receiverBiasWorld,
+                    level);
             }
 
             return visibility * 0.25;
@@ -422,7 +437,7 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                     maximumDepthOffset);
                 float receiverDepth =
                     shadowCoord.z + receiverDepthOffset;
-                float storedDepth = LoogaSampleRawDepth(sampleUv);
+                float storedDepth = LoogaSampleRawDepth(sampleUv, level);
                 float rawTexelHalfExtentUv =
                     worldTexel * atlasUvPerWorldUnit * 0.5;
                 float rawDepthPlaneBias =
@@ -579,7 +594,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 visibility += LoogaSampleComparison(
                     sampleUv,
                     receiverDepth,
-                    receiverBiasWorld);
+                    receiverBiasWorld,
+                    level);
                 weightSum += 1.0;
             }
 
@@ -800,6 +816,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             if (level < 0)
                 return lit;
 
+            // The finer levels would hand this kernel to the kernel level in full (stage C2 step 6d2).
+            level = LoogaKernelLevel(level, penumbraWorld);
             LoogaShadowEvaluation result = LoogaFilterLevel(
                 biasedPosition,
                 level,
@@ -837,7 +855,7 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                     next.rawVisibility,
                     edgeBlend);
                 level++;
-                if (edgeBlend < 0.999)
+                if (edgeBlend < LOOGA_FULL_HANDOFF)
                     break;
             }
 
@@ -1184,7 +1202,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 edgeProximity * 16.0 * LOOGA_PI);
             float pattern = lerp(0.25, 1.0, edgeProximity);
             pattern *= lerp(0.7, 1.0, contour);
-            float3 color = colors[level] * pattern;
+            // More than 4 levels repeat the colours, darker from the fifth level on.
+            float3 color = colors[level & 3] * pattern * (level < 4 ? 1.0 : 0.6);
             return half4(color, 1.0);
         }
 

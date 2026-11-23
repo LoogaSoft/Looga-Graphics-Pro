@@ -826,6 +826,24 @@ Shader "LoogaSoft/Lit"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaStaticMeshPasses.hlsl"
             ENDHLSL
         }
+        // Looga Shadows page writes (LoogaShadowPageWrite.hlsl): the ShadowCaster pass into the shadow pages.
+        Pass
+        {
+            Name "LoogaShadowPages"
+            Tags { "LightMode"="LoogaShadowPages" }
+            Cull [_Cull]
+            ZWrite Off ZTest Always ColorMask 0
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma multi_compile_instancing
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #pragma vertex LoogaStaticShadow
+            #pragma fragment LoogaStaticPageWrite
+            #define LOOGA_SHADOW_PAGE_WRITE 1
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaStaticMeshPasses.hlsl"
+            ENDHLSL
+        }
         Pass
         {
             Name "DepthOnly"

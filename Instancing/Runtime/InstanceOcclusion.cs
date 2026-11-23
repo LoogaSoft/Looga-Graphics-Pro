@@ -25,6 +25,9 @@ namespace LoogaSoft.Instancing
         /// <summary>Number of registered renderer owners.</summary>
         public static int RendererCount => _renderers.Count;
 
+        /// <summary>The live instance renderers, for diagnostics (for example a shadow caster audit). Do not change them while you read the list.</summary>
+        public static IReadOnlyList<InstanceRenderer> Renderers => _renderers;
+
         /// <summary>Number of systems that need shared visibility.</summary>
         public static int ConsumerCount => _renderers.Count + _externalConsumers;
 

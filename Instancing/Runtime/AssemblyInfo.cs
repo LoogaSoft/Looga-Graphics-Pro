@@ -6,3 +6,5 @@ using System.Runtime.CompilerServices;
 
 [assembly: InternalsVisibleTo("LoogaSoft.Instancing.Tests.Editor")]
 [assembly: InternalsVisibleTo("LoogaSoft.Instancing.Editor")]
+// The virtual geometry tests check the resolve pass name and the prototype parts.
+[assembly: InternalsVisibleTo("LoogaSoft.VirtualGeometry.Tests.Editor")]

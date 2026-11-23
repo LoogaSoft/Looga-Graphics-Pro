@@ -5,6 +5,9 @@
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/LODCrossFade.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/MetaInput.hlsl"
+#if defined(LOOGA_SHADOW_PAGE_WRITE)
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+#endif
 
 struct LoogaStaticAttributes
 {
@@ -99,6 +102,18 @@ LoogaStaticVaryings LoogaStaticShadow(LoogaStaticAttributes input)
 #endif
     return output;
 }
+
+#if defined(LOOGA_SHADOW_PAGE_WRITE)
+// The LoogaShadowPages pass: the shadow caster's depth straight into the Looga Shadows pages.
+half4 LoogaStaticPageWrite(LoogaStaticVaryings input) : SV_Target
+{
+    UNITY_SETUP_INSTANCE_ID(input);
+    float bias = LoogaShadowPageWriteBias(input.positionCS.z);
+    LoogaStaticDepth(input);
+    LoogaShadowPageWrite(input.positionCS, bias);
+    return 0;
+}
+#endif
 
 LoogaStaticVaryings LoogaStaticMetaVertex(LoogaStaticAttributes input)
 {

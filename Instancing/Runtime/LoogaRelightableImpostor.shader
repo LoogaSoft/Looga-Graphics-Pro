@@ -248,6 +248,44 @@ Shader "Looga/Instancing/Relightable Impostor"
             #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
             ENDHLSL
         }
+        // Looga Shadows page writes (LoogaShadowPageWrite.hlsl): the ShadowCaster pass into the shadow pages.
+        Pass
+        {
+            Name "LoogaShadowPages"
+            Tags { "LightMode"="LoogaShadowPages" }
+            ZWrite Off ZTest Always ColorMask 0
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex PageWriteVertex
+            #pragma fragment PageWriteFragment
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+            // The shadow part of ImpostorVertex, with the page level of the instance.
+            ImpostorVaryings PageWriteVertex(ImpostorAttributes input)
+            {
+                ImpostorVaryings output = (ImpostorVaryings)0;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_TRANSFER_INSTANCE_ID(input, output);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                float3 originWS = TransformObjectToWorld(float3(0, 0, 0));
+                float frame = FrameFromCamera(originWS, input.view.x);
+                output.positionWS = ImpostorWorldPosition(input.positionOS, originWS, _Time.y);
+                output.positionCS = TransformWorldToHClip(output.positionWS);
+                output.uv = AtlasUv(input.uv, frame);
+                return output;
+            }
+            half4 PageWriteFragment(ImpostorVaryings input) : SV_Target
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                float bias = LoogaShadowPageWriteBias(input.positionCS.z);
+                SampleAlbedo(input);
+                LoogaShadowPageWrite(input.positionCS, bias);
+                return 0;
+            }
+            ENDHLSL
+        }
         Pass
         {
             Name "DepthOnly"

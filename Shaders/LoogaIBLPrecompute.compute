@@ -42,12 +42,13 @@ float LoogaPow5(float value)
 float3 FaceUvToDirection(uint face, float2 uv)
 {
     float2 p = uv * 2.0 - 1.0;
-    if (face == 0) return normalize(float3(1.0, -p.y, -p.x));
-    if (face == 1) return normalize(float3(-1.0, -p.y, p.x));
-    if (face == 2) return normalize(float3(p.x, 1.0, p.y));
-    if (face == 3) return normalize(float3(p.x, -1.0, -p.y));
-    if (face == 4) return normalize(float3(p.x, -p.y, 1.0));
-    return normalize(float3(-p.x, -p.y, -1.0));
+    float3 direction = float3(-p.x, -p.y, -1.0);
+    if (face == 0) direction = float3(1.0, -p.y, -p.x);
+    else if (face == 1) direction = float3(-1.0, -p.y, p.x);
+    else if (face == 2) direction = float3(p.x, 1.0, p.y);
+    else if (face == 3) direction = float3(p.x, -1.0, -p.y);
+    else if (face == 4) direction = float3(p.x, -p.y, 1.0);
+    return normalize(direction);
 }
 
 void BuildBasis(float3 normal, out float3 tangent, out float3 bitangent)
@@ -164,8 +165,9 @@ float SmithBeckmannG1(float NoX, float roughness)
     float alpha = max(roughness * roughness, 0.01);
     float tanTheta = sqrt(saturate(1.0 - NoX * NoX)) / max(NoX, 1e-4);
     float a = rcp(max(alpha * tanTheta, 1e-4));
-    if (a >= 1.6) return 1.0;
-    return (3.535 * a + 2.181 * a * a) / max(1.0 + 2.276 * a + 2.577 * a * a, 1e-4);
+    float g1 = 1.0;
+    if (a < 1.6) g1 = (3.535 * a + 2.181 * a * a) / max(1.0 + 2.276 * a + 2.577 * a * a, 1e-4);
+    return g1;
 }
 
 float2 IntegrateMicrofacet(float NoV, float roughness, bool beckmann)

@@ -40,6 +40,7 @@ namespace LoogaSoft.Shadows.Editor
                 EditorGUILayout.TextField("Main Light", LoogaShadowRuntimeDiagnostics.MainLightName);
                 EditorGUILayout.TextField("Settings Source", LoogaShadowRuntimeDiagnostics.SettingsSource);
                 EditorGUILayout.IntField("Clipmap Levels", LoogaShadowRuntimeDiagnostics.ClipmapCount);
+                EditorGUILayout.IntField("Engine Split Levels", LoogaShadowRuntimeDiagnostics.EngineSplitLevels);
                 EditorGUILayout.IntField("Atlas Resolution", LoogaShadowRuntimeDiagnostics.AtlasResolution);
                 EditorGUILayout.Vector2IntField(
                     "Output Size",
@@ -49,6 +50,8 @@ namespace LoogaSoft.Shadows.Editor
                 EditorGUILayout.IntField("Last Frame", LoogaShadowRuntimeDiagnostics.LastRenderedFrame);
                 EditorGUILayout.EnumPopup("Debug View", LoogaShadowRuntimeDiagnostics.DebugView);
             }
+
+            DrawEngineSplitWarning();
 
             EditorGUILayout.Space(8f);
             EditorGUILayout.LabelField("Pipeline", EditorStyles.boldLabel);
@@ -67,6 +70,26 @@ namespace LoogaSoft.Shadows.Editor
             EditorGUILayout.HelpBox(
                 "Debug visualizations use renderer-feature settings unless the active Looga Shadow Light has an override profile. The rendered atlas and resolve path are owned by Looga Shadows.",
                 MessageType.None);
+        }
+
+        // Unity culls at most 6 splits per light, so only the finest levels have an engine split. Renderers that the
+        // GPU caster scene does not draw cast no shadows into the coarser levels.
+        private static void DrawEngineSplitWarning()
+        {
+            int levels = LoogaShadowRuntimeDiagnostics.ClipmapCount;
+            int engineLevels = LoogaShadowRuntimeDiagnostics.EngineSplitLevels;
+            if (!LoogaShadowRuntimeDiagnostics.IsRendering || engineLevels >= levels)
+                return;
+
+            LoogaShadowRendererSource source = LoogaShadowCasterTracking.Source;
+            string casters = source != null
+                ? source.CountEngineCasters() + " tracked MeshRenderers (moving in Edit mode, or not drawable by the " +
+                    "caster scene)"
+                : "All MeshRenderers (caster tracking is not active)";
+            EditorGUILayout.HelpBox(
+                casters + ", skinned meshes and other renderer kinds cast shadows only into levels 0 to " +
+                (engineLevels - 1) + ". Levels " + engineLevels + " to " + (levels - 1) + " have no engine split.",
+                MessageType.Warning);
         }
     }
 }

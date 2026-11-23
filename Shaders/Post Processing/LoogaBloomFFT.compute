@@ -61,13 +61,14 @@ float2 Conjugate(float2 value)
 // The angle does not go below half a texel, so that the center texel does not contain a singular value.
 float DefaultKernel(float radius, float halfTexel)
 {
-    if (radius > 1.0)
+    float value = 0.0;
+    if (radius <= 1.0)
     {
-        return 0.0;
+        float angle = max(radius, halfTexel) * DEFAULT_KERNEL_ANGLE + 0.02;
+        float window = 1.0 - smoothstep(0.7, 1.0, radius);
+        value = (0.478 * 20.91 / (angle * angle * angle) + 0.138 * 72.37 / (angle * angle)) * window;
     }
-    float angle = max(radius, halfTexel) * DEFAULT_KERNEL_ANGLE + 0.02;
-    float window = 1.0 - smoothstep(0.7, 1.0, radius);
-    return (0.478 * 20.91 / (angle * angle * angle) + 0.138 * 72.37 / (angle * angle)) * window;
+    return value;
 }
 
 // Writes the kernel with its center at texel 0. The texels above N / 2 hold the negative offsets.

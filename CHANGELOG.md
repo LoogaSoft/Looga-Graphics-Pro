@@ -2,6 +2,938 @@
 
 ## Unreleased
 
+- Looga Shadows (stage D2 step 4, PagedResolve with PagedScratchTarget and PagedDoublingLevels): the GPU owns the page table.
+  - A scratch frame draws its pages after the GBuffer (in forward after the depth prepass), directly before the resolve:
+    `LoogaShadowRendererFeature.PagesAfterGBuffer` (default on). The page passes restore `unity_MatrixInvV`.
+  - `GpuPageTable` (default on, doubling frames with propagated entries): the GPU allocates the pages from the marks of the
+    same frame (`LoogaShadowGpuPages`, `LoogaShadowPageTable.compute`): free list, kept pages, changed pages, budget with
+    the pages nearest the camera, fill and merge lists with indirect arguments, page masks for the casters. The pool has
+    the size of the tier's budget, and static and dynamic pages share it. Wanted pages are the exact marks, their parents
+    and the whole windows of the four coarsest levels. The mark readback runs only for `PageMarking` diagnostics.
+  - The CPU records static draws for the planned pages: while the camera moves, the pages that the view of the camera can
+    read; else the last known wanted pages; minus the pages that the last feedback shows clean. One fill view per level.
+    Engine casters of the levels with an engine split draw in each frame as dynamic casters (no strips or owed rects).
+  - Off, and in frames of other layouts, the CPU table allocates from late marks as before.
+  - Looga Instancing: `InstanceShadowSplits.SetViewCull` takes fill views (page mark view level below 0, the pages to fill
+    after the resident pages) and a list for deferred culls (`ViewCull.TryDefer`, `PageViews`, `PageMasks`): the shadow
+    renderer executes them after the page allocation. `LoogaShadowCasterScene.SetViewMaskPages` and `RecordCull` with page
+    masks. `LoogaShadowPageTarget.GpuCounters`: the page ranges of a GPU-owned table for page casters.
+  - The feedback reads back every second frame while the camera moves, and every fourth frame at rest.
+  - `SinglePassPages` (default on): one page write draw for each caster and all levels. The GPU culls write the level into bits 20 to
+    23 of the visible entries of a merged list (`InstanceShadowSplits.SetViewCull` mergePages, `MergedPageRenderingLayer`,
+    `ViewCull.AddMergedPageDraw`, `GetMergedPageBatchLayer`, `LoogaShadowCasterScene.SetViewMergedLevel`). Populations and caster
+    scenes with more than 2^20 instances, and Instancing culls with 6 or fewer views, keep one draw for each level.
+  - `LoogaShadowPageWrite.hlsl` is included before the vertex function: it redefines `UNITY_SETUP_INSTANCE_ID`, `TransformWorldToHClip`,
+    `ApplyShadowBias` and `_ShadowBias`, so the vertex gets the level's clip position and bias. A fragment must call
+    `UNITY_SETUP_INSTANCE_ID` or `LoogaPageWriteSetLevel` first. `_LoogaPageWriteWindow` is replaced by the per-level arrays.
+  - The caster scene keeps the visible lists of a batch together (`_LoogaCasterViewLists`).
+  - The caster scene's draw plan skips views without dirty pages and walks the touched batches once per view.
+  - Diagnostics: `LastGpuPages`, `LastLatePages`, `LastPlannedPages`, `LastWantedPages`, `GpuPageMarkMargin`.
+
+- Looga Shadows (stage D2 step 3, PagedResolve with PagedScratchTarget): Looga Instancing and Looga Terrain casters write
+  shadow pages, static and dynamic.
+  - `LoogaShadowPages` pass in the foliage family (`LoogaFoliageAuxPageWrite`: SeedMesh, Foliage, Bark, SpeedTree8, Grass),
+    `Looga/Terrain/Vegetation Lit` and the relightable impostor. `InstanceShaderCapabilities.ShadowPages`.
+  - `LoogaShadowPageWrite.hlsl`: the lookup has the toroidal index of the page table. `LoogaShadowPageWriteBegin` and
+    `LoogaShadowPageWriteEnd` for alpha tests: a pixel without a page or behind a stored caster stops before its texture
+    work. Cheaper exponent of the constant bias (same value).
+  - View culls (`InstanceShadowSplits.SetViewCull`): `InstanceShadowViewFlags.PageWrites` draws parts with the pass in ranges
+    of `InstanceShadowSplits.PageWriteRenderingLayer`, `GetViewCullPageBatchLayers`, `ViewCull.AddDrawnPageBatchLayer`. The
+    GPU cull of a level view marks the resident pages under each visible instance and drops an instance without one
+    (`pageMarks`, `pageMarkViews`, `residentPages`).
+  - Dynamic pages: the merge kernel makes dynamic pages from the marks (copies of the static pages) and writes their lookup;
+    the pass "Looga Shadows Dynamic Page Writes" draws all levels. Only a level with other dynamic casters (engine casters,
+    materials without the pass, GPU casters with content) draws a scratch tile and merges it. Fill rects without such
+    casters clear their pages in compute. The page write passes draw into a small color target of the tile's size.
+  - `LoogaShadowRendererFeature.DynamicPageWrites` (diagnostics, default on, with `ScenePageWrites`), `LastScratchLevels`,
+    `LastScratchFillLevels`. `ILoogaShadowCasterContent`: a GPU caster can report that it has no casters (VG does).
+
+- Looga Shadows (stage D2 step 2, PagedResolve with PagedScratchTarget): the GPU caster scene writes shadow pages.
+  - `LoogaShadowPageWrite.hlsl`: a shadow caster pass with LightMode `LoogaShadowPages` writes its depth into the
+    physical pages with `InterlockedMax` (pool as random write target 1, a per-level lookup of window page to pool
+    texel). The pixel shader adds the hardware depth bias of the hardware raster (constant x 2^(exponent - 23) +
+    slope-scaled x the largest depth slope), so the pages match the scratch path. `LoogaSoft/Lit` has the pass.
+  - In a scratch frame, the fill views of the paged levels allow page writes: scene batches with the pass draw in
+    their own ranges (rendering layer `LoogaShadowCasterScene.PageWriteRenderingLayer`) and the new pass "Looga Shadows
+    Scene Page Writes" draws them after the page copies, clipped to each fill rect. Other batches draw into the scratch
+    target as before (`PlannedCompatibilityDrawCount`). Page check frames draw everything into the scratch target.
+  - `LoogaShadowRendererFeature.ScenePageWrites` (diagnostics, default on). `LoogaShadowCasterScene`: `AddView` with
+    page writes, `HasPageDraws`, `GetRendererListParams` with page writes, `PlannedPageDrawCount`. The scratch lists
+    now filter out the page write rendering layer.
+
+- Looga Shadows (stage C2 step 7, PagedResolve): quality tiers and editor camera caps.
+  - Doubling frames: the quality tier scales the finest level radius and sets the page pool budget. Low x2 radius
+    (one level fewer, 128 MB), Medium and High x1 (160 MB), Ultra x0.5 (256 MB). Every tier uses level tiles of 2,048
+    texels (16 x 16 pages); a 4,096 tile does not fit the 32 x 32 page table. The quality table of receiver-fitted
+    levels does not change.
+  - `PagePoolBudget` and `SceneViewPagePoolBudget` default to 0: the tier's budget. A value above 0 overrides it.
+    Scene views now use the game tier's budget (was 64 MB).
+  - `LoogaShadowSceneView.Quality` (editor only, per user): the tier of Scene views (Same As Game, Low, Medium, High,
+    Ultra), in the Scene Camera menu of each Scene view under "Shadows (Looga)".
+  - A camera that did not render during 300 renders of other cameras frees its page table, page marks, caster caches
+    and receiver bounds. The count advances only when cameras render.
+  - Kubera editor (Medium): unchanged pages and `PagedCheck` 0 px; each tier within its budget on a 330 m traversal
+    with no holes and no denied pages; a moving Scene view leaves the game camera's pages unchanged.
+
+- Looga Instancing (stage C2 6f CPU, view culls with many views): less main-thread time per cull.
+  - `InstanceRenderer.CullViews`: a view cull pass writes the draw commands of its own view only. The split loop ran
+    over all views and skipped all but one, so the cost grew with the square of the view count. Same commands.
+  - `InstanceWorldHierarchy.EvaluateViews` (Burst): one walk over regions and cells for all views of a cull, one
+    distance test per region and cell, then the plane test of each view. It returns the decision of the view with the
+    most candidates, as one `Evaluate` call per view did (test `ViewsMatchOneEvaluationForEachView`).
+  - `VisibleSplits` tests the population bounds against the split planes in Burst (`SplitMaskKernel`), with the same
+    arithmetic as `Intersects`.
+  - CPU markers inside the cull: `Looga.Cull Hierarchy`, `Looga.Cull Batch Plan`, `Looga.Cull Rules`, `Looga.Cull
+    Batch Add`, `Looga.Cull Parts`, `Looga.Cull Commands`, `Looga.Cull End`. `InstanceCullStats.DrawCommands` and
+    `DrawRanges` count the written commands and ranges (with `MeasureCulling`).
+  - Kubera editor (review pose, Looga Shadows paged): GPU caster scene cull 2.57 -> 1.92 ms with 4 views, 4.15 -> 2.06
+    ms with 10 views (doubling levels); the same draw commands; `PagedCheck` 0 px.
+
+- Looga Shadows (stage C2 step 6e, PagedResolve): transparent receivers that read pages take the level of the opaque
+  resolve. `LoogaTransparentMainLightShadow` (`LoogaTransparentShadowPages.hlsl`, used by Looga Water and Water Mist)
+  chooses the level with `LoogaFindClipmap` over all levels and the transform `_LoogaWorldToShadow[level]`, one level
+  per sample (no blend between levels), with URP's tap offsets and weights. URP's cascades hold only levels 0 to 3,
+  so with doubling levels water and mist past 64 m got wrong shadows (Kubera review pose: 75 % of the far pixels
+  disagreed with the opaque resolve; now 0.2 %, penumbrae only). The file now includes
+  `LoogaShadowClipmapLevels.hlsl`. Diagnostics `PagedTransparentLevels` (default on; off: URP's cascade).
+
+- Looga Shadows (stage C2 step 6d2): the PCSS filter starts at its kernel level (`LoogaKernelLevel` in
+  `LoogaShadowClipmapLevels.hlsl`): the finest level from the receiver's level whose footprint blend is below 0.999
+  (with 2,048 texel tiles, a kernel radius below about 203 texels). The handoff chain gave the finer levels at most
+  0.001 weight, so the result is the same without their filter, and the 3 handoffs now count from the kernel level.
+  The page marking marks the levels up to the maximum penumbra's kernel level. `_LoogaShadowLevelOptions` (x: kernel
+  level, y: transparent level diagnostics); feature diagnostics `KernelTexelLevels` (default on). Kubera editor: same
+  image and marks, resolve cost equal within 0.005 ms.
+
+- Looga Shadows (stage C2 step 6d1, PagedResolve with doubling levels): propagated page table entries.
+  - Entry encoding: bits 0 to 13 pool x, 14 to 27 pool y, 28 to 31 level difference + 1 (0: no page). 14 bits hold
+    every texel of a D3D12 texture. The table and the merge write difference 0 (`LoogaEncodePageEntry`,
+    `LoogaPageEntryLevelDifference`, `LoogaPropagatePageEntry`, `LoogaPageTableIndex`).
+  - In doubling scratch frames, `FinishMerges` runs a propagation pass after the aprons ("Looga Shadows Page
+    Propagation", `LoogaPropagatePageEntries`): each empty window entry points at the nearest coarser ancestor page.
+    The resolve reads one entry per tap: a propagated entry reads the ancestor page at the shifted texel with the
+    depth offset of the two levels (`_LoogaPageDepthRows`), and `_LoogaPageFallback` is (0, 1) on every level, so the
+    fallback loop does not run. A bilinear tap whose first coarser texel is on the neighbouring coarser page reads
+    that page's entry when it is a page of the same level, else it clamps into the ancestor page on that axis. The
+    Unallocated check shadows taps with a propagated entry. The quality table's 4 levels keep the fallback loop.
+  - `LoogaShadowPageTable.Prepare(..., propagateEntries)`; feature diagnostics `PropagatedPageEntries` (default on).
+  - Kubera editor: same results as the loop at rest (resolve 1.340 ms both, pass 0.008 ms); with a 40 MB page budget
+    the resolve went from 2.88 to 1.55 ms.
+
+- Looga Shadows (stage C2 step 6d0, diagnostics): the PagesVersusClipmaps page check covers more than 4 levels. Its
+  reference atlas is 2 level tiles wide and as many rows high as the levels need (10 levels: 4,096 x 10,240, check
+  frames only); the reference resolve scales its atlas UV y (`_LoogaAtlasUvScaleY`, 1 otherwise). The reference
+  capture (`PageReferenceCapture`) keeps levels 0 to 3.
+
+- Looga Shadows (stage C2 step 6c, PagedResolve): paged levels of doubling radius.
+  - Feature `PagedDoublingLevels` (default on, paged frames only): the levels double their radius from the near
+    clipmap radius until they reach the shadow distance (at most 10; Kubera: 8 m to 4,096 m, 10 levels). Each level
+    is centred on the camera's light-space position, rounded to whole pages: no frustum fit, a fixed texel size per
+    level, and the window moves by whole pages. Cached Levels without pages keeps the quality table's 4
+    receiver-fitted levels (`FitReceiverLevel`, unchanged).
+  - Every doubling frame is a scratch frame (levels beyond 4 have no atlas tiles): a level whose key changes refills
+    all its pages in the same frame (`LoogaShadowCasterCache.PlanPaged` `refillOnKeyChange`), the paged transparent
+    fallback is off, and debug views of the atlas show no levels. A platform without raw shadow depth sampling or a
+    caster with a post pass keeps the quality table's levels.
+  - The view matrix of a doubling level holds only the light rotation and depth; the centre goes into the
+    projection. With a power-of-two near radius the window origin is an exact offset, so static casters drawn at
+    another origin give the same texels (Kubera: 0 differing texels, before up to 124,000 in a level).
+  - `LoogaShadowResolvedSettings.Resolve(..., maximumDoublingLevels)`, `DoublingLevels`, `GetDoublingRadius`;
+    diagnostics `DoublingLevelLimit` (1 to 10; 4 lets the page check's 4-tile reference hold every level).
+  - Page check fix: the marks check found the level of a tap from a 2 x 2 tile grid, so taps on levels 4 and up read
+    the marks of levels 2 and 3 (`LoogaIsAtlasTexelMarked`).
+
+- Looga Shadows and Looga Instancing (stage C2 steps 6b3 and 6b4, PagedResolve): engine splits on the finest levels only.
+  - Feature: Unity culls at most 6 splits per light, so only the finest 4 levels get an engine split (2 strips stay).
+    A coarser paged level has no engine split and owes no engine rects (`LoogaShadowCasterCache.ClearDebt`); the
+    GPU caster scene, Looga Instancing and Looga Terrain draw it through the scene's views. The static splits follow
+    the engine levels. With 4 levels or fewer nothing changes. Diagnostics `EngineSplitLevelLimit` (1 to 4) and
+    `LastEngineSplitLevels`; `LoogaShadowRuntimeDiagnostics.EngineSplitLevels`.
+  - Paged frames request the automatic caster tracking also when Automatic Caster Tracking is off, so plain
+    MeshRenderers reach every level through the scene (turning the setting off does not stop it while PagedResolve
+    is on).
+  - `LoogaShadowRendererSource`: a submesh whose material has no ShadowCaster pass casts nothing, so the scene skips
+    it instead of rejecting the renderer (before, a renderer with such a submesh stayed on the engine path).
+    `CountEngineCasters` counts the tracked renderers that only the engine path draws.
+  - Debugger window: "Engine Split Levels" and a warning when levels have no engine split, with the count of
+    engine-path casters (they cast shadows only into the finest levels).
+  - Instancing: `InstanceShadowSplits.ViewCull` and `TryGetViewCull` are public (`ViewCount`, `DrawLayer`,
+    `ShadowLightId`, `RenderingCullingMask`, `GetView`, `GetPlanes`, `AddDrawnBatchLayer`, `DropAllViews`), so other
+    BatchRendererGroups (Looga Terrain) can draw into the views of a view cull.
+
+- Looga Shadows (stage C2 step 6b2, PagedResolve): the GPU caster scene culls more than 16 views.
+  - `LoogaShadowCasterScene`: `MaximumViews` 64, `ViewsPerCull` 16. The views are culled in groups, each with its own
+    cull camera (`GetCullCamera`, `TryGetCullingParameters(cull, ...)`, `CullCount`, `GetCull`); a view's batch layer
+    is its index in its group (`GetBatchLayer` is now an instance method). `AddExternalDraws(cull, layers)`.
+    Diagnostics `CullViewLimit`.
+  - Feature: one cull and one Looga Instancing view cull per group; one overflow repair flag buffer per group.
+    Diagnostics `SceneCullViewLimit`, `LastInstancingViewCulls`.
+  - Kubera editor: check frames draw 17 views in 2 culls; parity and coverage as before. Each added cull costs about
+    0.19 ms GPU, 0.46 ms CPU and 3.3 MB (Instancing culls again per cull).
+
+- Looga Shadows and Looga Instancing (stage C2 step 6b1, PagedResolve): Instancing draws in the GPU caster scene's views.
+  - Instancing: view culls (`InstanceShadowSplits.SetViewCull`, `InstanceShadowView`, `InstanceShadowViewFlags`,
+    `SetViewCullSplits`, `GetViewCullBatchLayers`, `ClearViewCull`). A shadow renderer describes a camera cull whose
+    views are shadow splits of a light. Instancing culls each view on the GPU with the rules of a light split (texel
+    size, dynamic-only, persistent, wind-cached, camera-free), with the LOD parameters of that light's cull, and draws
+    each view on its batch layer. A view admits the levels below `InstanceQualitySettings.ShadowSplits` (by its
+    level). A light cull whose splits a view cull draws does no work. The culling shader takes 160 planes.
+  - `LoogaShadowCasterScene`: `CullCamera`, `GetBatchLayer`, `AddExternalDraws` (renderer lists for draws of other
+    groups).
+  - Feature: `PagedInstancingViews` (default on): in paged frames, Instancing draws its static casters in the fill
+    views and its other casters in one view per level, not in the main light's engine splits. A level whose view does
+    not fit (16 views) and the owed rects keep the engine path. `LastInstancingViewCount`, `LastInstancingSplits`.
+  - Diagnostics: `PageReferenceCapture` (copy of the page check's reference atlas, or with
+    `PageReferenceCaptureStatics` its static casters), `LevelSplitViewCulling`.
+  - `LoogaShadowCasterScene` view lists sort with `SortingCriteria.OptimizeStateChanges` (emission order cost about
+    0.13 ms more GPU time for Instancing's level views).
+  - A paged level's fill rects draw with the level's projection over the whole tile and a scissor to the rect, so
+    their raster equals the level's draws (page check residual at rest 207 -> 61 px in Kubera).
+  - Kubera editor review pose: same-frame parity exact inside the fill rects (L0) and at the wind floor (L1 to L3),
+    page check 0 px; Mark Pages + Resolve + Render Clipmaps equal to the engine path (2.52 ms); about +0.3 ms CPU (the
+    scene's cull runs every frame).
+  - Overflow repair: Instancing's culling kernels flag each view cull view whose visible lists dropped instances
+    (`SetViewCull` takes the flag buffer). The feature reads the flags back and publishes the dropped fill rects as
+    changed static casters, so their pages refill one or more frames later (`InstancingRepairedViews`).
+
+- Looga Shadows (stage C2 step 6a): level capacity 10 (no look change; quality settings still use at most 4 levels).
+  - `LoogaShadowPageStatistics.LevelCount` 10; the feature, page table, marks and dirty pages size their per-level
+    arrays from it. Shaders: `LOOGA_SHADOW_LEVEL_CAPACITY` (`LoogaShadowClipmapLevels.hlsl`, `LoogaShadowPages.hlsl`)
+    sizes `_LoogaWorldToShadow`, `_LoogaClipmapRadii`, `_LoogaClipmapCenters`, `_LoogaPageOrigins` and
+    `_LoogaPageFallback`. Unity keeps a global array's length from its first set: restart the editor after the update.
+  - The page marking keeps 5 level slots per thread (other levels go into the group's marks at once) and clears and
+    flushes only the frame's levels; `LoogaFindClipmap` is a loop. Editor review pose: Mark Pages + Resolve + Render
+    Clipmaps 2.750 / 2.727 -> 2.729 / 2.729 ms.
+  - The transparent receiver binding stays at URP's 4 cascades.
+
+- Looga Shadows (stage C2 step 5, PagedResolve): one scratch draw target for the paged levels.
+  - A frame with every level paged (no `PagedTransparentFallback`, no debug view, no GPU caster with a post pass)
+    draws the levels in turn into one scratch target of one tile (2,048 x 2,048, 16 MB) instead of one 4,096 atlas
+    (64 MB): per level the static casters and their page copies, then per level from the coarsest the other casters
+    and their merge into dynamic pages. The draw target no longer grows with the level count. Other frames keep the
+    atlas. New `PagedScratchTarget` (default on; off keeps the atlas for comparisons) and `LastScratchFrame`.
+  - In such a frame `LoogaShadowCasterView.WorldToShadow` and `AtlasRect` give the scratch target's coordinates (the
+    level's tile at the origin), and a last-level texel without a physical page has no blocker (no atlas tile to read).
+  - `LoogaShadowPageTable`: per-level copies (`ExecuteLevelCopies`) and the merge in parts (`BeginMerges`,
+    `MergeLevel`, `FinishMerges`, `BindPages`); `Execute` keeps the single merge of atlas frames.
+  - The dynamic page merge uses 32 x 32 threads per page (editor review pose: one merge 0.122 -> 0.110 ms; four
+    per-level merges 0.220 -> 0.127 ms). The scratch target is cleared with a target clear per level.
+  - Kubera editor review pose: Mark Pages + Resolve + Render Clipmaps 2.632 -> 2.534 ms; same-frame page check 0 px.
+
+- Looga Shadows (stage C2 step 2, PagedResolve): cheaper page marking (editor review pose 0.144 -> 0.123 ms).
+  - The minimum mark set (`LoogaShadowPageStatistics.MinimumPages`) is marked only in frames with a page check; it
+    is 0 otherwise.
+  - Each marking thread covers 2 x 2 pixels and marks one page rectangle per level for them (up to 3 % more marked
+    pages; the marks stay conservative, the unmarked page check stays at 0 pixels).
+- Looga Shadows (stage C1 step 4, experimental PagedResolve): every level is paged and a camera's page pool has a budget.
+  - PagedResolve pages every clipmap level; Cached Levels then has no effect. The `_LOOGA_SHADOW_PAGES_ALL_LEVELS`
+    resolve variant is removed (it compiled the same reads as `_LOOGA_SHADOW_PAGES`).
+  - New `PagePoolBudget` (MB, default 160) and `SceneViewPagePoolBudget` (MB, default 64). Under the budget the levels
+    keep their pages from the coarsest, each with room for its dynamic pages; the first level that does not fit keeps
+    the pages nearest the camera, and finer receivers read a coarser level (coarser shadows, no holes). The floor is
+    two windows of last-level pages.
+  - Dynamic page merge: a page without a free dynamic page now reads the next coarser level instead of losing its
+    dynamic casters; only last-level pages still drop them (`LastDroppedPages`). Under pressure the last level merges
+    in a first dispatch and the dynamic part keeps room for it; without pressure the merge stays one dispatch. New
+    counters `LastFallbackPages`, `LastDeniedPages` and `LastBudgetPages`.
+  - New page check `Holes`: a tap whose fallback chain finds no physical page on any level returns shadowed.
+
+- Looga Shadows (stage C1 step 3j): the last static casters that the engine cached with its camera-dependent culling.
+  - Static batch members (Play mode and players): with take-over, the scene draws the renderer's own submeshes of the
+    combined mesh (`Renderer.subMeshStartIndex`, one per material; `localToWorldMatrix` is the space of that mesh).
+  - Edit mode: the scene draws a copy of each resting static shadow caster that it can draw (not a LOD group member);
+    the engine path and the saved state stay. The engine culls a subset of the same casters, so the cache holds them
+    all. New `LoogaShadowRendererSource.CopyCount`.
+
+- Looga Shadows / Looga Instancing (stage C1 step 3h, item 4): a cached level that still owes static casters draws
+  them in its own split with the cache's rules, so the frame (and the page check reference) shows the casters that the
+  cache will hold. New `InstanceShadowSplits.SetCameraFreeSplits` / `GetCameraFreeSplits`: the feature marks those
+  level splits; static instance populations select there without the camera (as in the cache splits), and Looga
+  Terrain's shadow group treats them as persistent splits (its patches do not follow the camera LOD there). Kubera
+  (editor): page check after a long still 1,306 px (max change 1.0) -> 161 px (max 0.25).
+
+- Looga Shadows (stage C1 step 3h): cached static shadows no longer depend on the camera. The shadow caster culling
+  of the engine depends on the camera (it keeps casters whose shadows reach what the camera sees), so a level cache or
+  static page filled through it could keep a stale shadow after the camera moved. Now:
+  - `GeneratedShadowCasters` (Looga Instancing) lists the renderers it marks (`GetMarked`, `Marked`, `Unmarked`; the
+    list survives script reloads in the editor).
+  - The automatic caster tracking owns its `LoogaShadowCasterScene` in every mode. `LoogaShadowRendererSource.TrackGenerated`
+    puts the marked generated renderers that are never saved (hidden generated rocks, caves, vines) on the scene, which
+    culls in light space and picks LOD bands from the level window. One that the scene cannot draw (a material
+    without DOTS instancing) loses its static mark while tracked, so the engine draws it each frame.
+  - With take-over (Play mode and players), resting scene renderers also stay on the scene instead of the engine's
+    static path. Edit mode keeps the static marks on scene renderers; static batch members keep the engine path.
+  - `LoogaShadowCasterScene.MaximumViews` 8 -> 16 (four levels with four fill rects each). With 8, the views of the
+    later fill rects were missing and their pages lost the scene's casters.
+  Kubera (editor): stale texels of the coarsest cache after a 378 m move 50,930 -> 1,763; paged check jump 16,424 ->
+  22 px, camera turn 1,856 -> 153 px, traversal p95 7,411 -> 270 px.
+- Looga Instancing (stage C1 step 3g): cache splits (persistent splits that draw a population) select instances
+  without the camera: no camera distance, thinning, fade or cross-fade, LODs from the texel size
+  (`InCacheSplit` in `LoogaInstanceCulling.compute`, split rule w = -1; `BatchSelect` binds the split rules).
+
+- Looga Shadows (stage C1 step 3f): owed engine-caster rects of a paged level are cleared before they draw and draw
+  before the fill rects (a paged tile holds old content, not static casters, so the old order could copy stale
+  casters into the static pages). The owed copies (keep the nearer depth) run in a second dispatch after the fill
+  copies (replace), so they do not race on the same texel. Page check frames keep the old order.
+
+- Looga Shadows (stage C1 step 3d'): the page pool is sized to need. The static part follows the allocated pages (one
+  pool row of headroom); the dynamic part follows the read-back merge count (1.25 x + 16) and grows in the same frame
+  when a paged level's tile holds static casters (owed engine casters, page check reference). Each part shrinks after
+  it stayed two rows too large for 120 frames. The pool rows have a fixed width (`_LoogaPagePoolData.yz` = one over
+  the pool width and height); a resize copies the kept static pages into the new pool (kernel `LoogaMovePages`).
+  New `LastDynamicCapacity` and `LastDroppedPages` (merged pages without a free dynamic page). Kubera review view,
+  Cached Levels 4 paged: 148 MB per camera (pool 84, atlas 64) instead of 216 MB.
+
+- Looga Shadows (stage C1 step 3c): paged levels have no cache texture. Their fill rects and paid owed rects draw into
+  the level's atlas tile, a copy pass ("Looga Shadows Page Copy", `LoogaShadowPageTable.ExecuteCopies`) copies exactly
+  the drawn texels into the pages (owed engine casters keep the nearer depth), and the atlas pass then clears the
+  paged tiles for the other casters. Page check frames keep a copy of the atlas as the reference's static casters.
+  Kubera, Cached Levels 4 paged: 216 MB per camera (pool 152, atlas 64) instead of about 301 MB.
+
+- Looga Shadows (stage C1 step 3b): the page table decides what the caches of paged levels draw. It allocates the
+  pages while the levels are planned (`LoogaShadowPageTable.Allocate`), and each paged level draws only its fill rects
+  (`GetFillRects`: new pages, pages under changed static casters, the window's scroll strips on allocated pages, all
+  pages after a refill), up to 4 rects per level (`LoogaShadowCasterCache.MaximumExposedRects`). The transparent
+  fallback writes the pages into the atlas (cache shader pass "Unwrap Pages") instead of the caches. The page check
+  `PagesVersusClipmaps` now draws every allocated page into the caches as its reference while the pages copy only
+  their normal fills, so stale page content shows. Still views: 0 pixels above 1/255.
+
+- Looga Shadows (stage C1 step 2): receiver-driven page allocation for the experimental paged resolve. A window page
+  gets a physical page only when the resolve can read it: the page marks of every frame are read back (a ring of six
+  buffers per camera; the paged resolve now marks without `PageMarking`), extended by a margin that follows each
+  level window's motion, plus the pages under the finer level's pages and the whole last level. A page stays 8 frames
+  after it was last wanted. A tap on a page without a physical page reads the next coarser level (`_LoogaPageFallback`
+  in `LoogaShadowPages.hlsl`, also for transparent receivers); aprons next to such a page repeat the page's edge. The
+  page level key compares the held light depth and depth range instead of the shadow transform's depth row (that row
+  changed by float rounding whenever a level window moved, so moving cameras copied whole levels every frame); a
+  new light depth copies the pages again instead of freeing them. The pool grows with the
+  pages and shrinks after 120 frames below 80 % (`LastPoolPages`, `LastPageMarksAge`). New check
+  `LoogaShadowPageCheck.UnallocatedShadowed`. Kubera review view: 955 of 1,156 window pages; still views 0 pixels
+  above 1/255 against the clipmaps, 0 taps on missing pages. Editor paged resolve +0.08 ms (+5.6 %) for the fallback
+  test per tap.
+
+- Looga Shadows (stage D1 step 1): the shadow page pool stores depth as R32 uint bits, so GPU casters can write pages
+  with atomics. New contract `ILoogaShadowPageCaster.DrawShadowPages(CommandBuffer, LoogaShadowPageTarget)`: the pool,
+  the page table and this frame's refilled static pages per level, called after the page copies and before the merge
+  (sampler "Looga Shadows Page Casters"). The resolve's comparison taps gather the four pool texels and compare them in
+  the shader (integer textures have no comparison filtering); transparent receivers read them with loads (no sampler).
+  Same-frame pages vs clipmaps: 0 pixels above 1/255 (max 0.002, was 0.004). Editor paged resolve +0.03 ms (+2.2 %),
+  accepted. The atlas comparison is strict (an equal depth is in shadow); the shader matches it.
+
+- Virtual geometry: meshoptimizer 1.3 (MIT, "Third Party Notices.md") replaces the cluster simplifier (stage M). Cut
+  density at 1 px (package benchmark, 2560 x 1440, 10,000 instances): RockLarge_01 10.99 / 6.01 / 4.21 triangles per
+  covered pixel (down / low / close; was 11.75 / 6.45 / 4.52), whole path 0.48 ms (was 0.51); procedural rock 13.93 /
+  8.99 / 7.70 (was 18.23 / 11.66 / 9.95), whole path 0.64 ms (was 0.73). The error metric holds positions and colors,
+  not normals: the cut follows the largest geometric error that a group carries up, and normal weights 0.1 to 0.5 drew
+  more triangles (stage M step 3 sweep) with no visible gain. The plugin `VirtualGeometry/Plugins/Windows/x86_64/meshoptimizer_looga.dll` (Windows x64
+  editor and player) is a patched build (`meshoptimizer-looga.patch`): the option `meshopt_SimplifyLoogaStrictTopology`
+  rejects collapses that break the link condition or join two locked border vertices with a new edge. Stock
+  meshoptimizer folded a triangle pair onto itself (a flap) or reached across a concave group border in 1 of about 40
+  to 90 groups, and a cut then drew that spot twice. The builder checks each result again (border edges unchanged, no
+  repeated triangle, no edge of a neighbor group) and retries with more locks; a group that still fails does not
+  simplify. Groups split their vertices by material, and material borders are protected.
+  - Builds need Windows x64: `ClusterDagBuilder.IsSupported`, `ClusterDagBuilder.UnsupportedMessage`
+    (PlatformNotSupportedException), an importer error and the support report line "builds data". Built data draws on
+    every platform. A missing plugin is reported in the same way (it made a broken 2-level hierarchy before the check).
+  - Removed: the edge-collapse code and the settings `ClusterDagSettings.NormalWeight`, `AttributeWeight` and
+    `SliverQuality`. Builder version 4, importer version 4: `.vgmesh` assets rebuild.
+  - Tests: `MatchesReferenceBuilder` stays; the managed reference calls the same plugin through a managed P/Invoke, so the
+    test still compares the Burst weld, partitioner, locks and result checks. Build time unchanged (1 M triangles
+    1.46 s, was 1.49 s).
+
+- Virtual geometry: cluster hierarchies go up to one root, as Nanite (stage B step 10). Before, the clusters of a
+  simplification group that did not simplify (shared borders locked) stayed roots, so every visible instance drew at
+  least its whole root set however small it was on the screen (RockLarge_01: about 7 clusters, 370 triangles; the
+  procedural benchmark rock: about 26 clusters, 1,450 triangles). They now go to the next level and join other groups.
+  10,000 rocks at 4 px: 2.4-3 clusters per rock; procedural whole path -27 % at 1 px, -51 % at 2 px. `.vgmesh` assets
+  rebuild (builder version 3, importer version 3). New test `ClosedMeshesBuildOneRoot`.
+
+- Console cleanup (stage B step 9i): no package warnings or errors in the console.
+  - Looga Shadows: no "No valid shadow casters" error in a view that has only GPU-driven casters (virtual geometry,
+    caster views, caster scene). The feature makes and draws the engine shadow renderer lists only when the engine
+    culling found casters of the main light.
+  - Shaders: FXC (Direct3D 11, and Vulkan for kernels without `#pragma use_dxc`) warned "use of potentially
+    uninitialized variable" (X4000) for functions with an early return. Each such function now has one return, with
+    the same results: virtual geometry data helpers (`LoogaVgData.hlsl`), Looga Shadows levels and caster scene,
+    Instancing culling, GTBN, bloom, bloom FFT and IBL precompute. An offline scan of all package kernels with the DXC
+    and FXC of the editor (Vulkan and Direct3D defines) finds no warning.
+  - Virtual geometry tests: the warnings and errors that a test causes on purpose no longer reach the console (new
+    test helper `VgExpectedLog` in place of `LogAssert.Expect`, which passes the test but still shows the message).
+  - Vulkan: the software raster runs (stage B step 9j). The 64-bit target was a raw buffer, and DXC makes invalid
+    SPIR-V for `RWByteAddressBuffer.InterlockedMax64` ("AtomicUMax: expected Value to be of type Result Type"), so the
+    kernel did not compile on Vulkan (one shader error) and all clusters took the hardware raster. The target (and the
+    shared visibility buffer) is now a structured buffer of 64-bit values: `RWStructuredBuffer<uint64_t>` with
+    `InterlockedMax` in the software raster and the atomic visibility raster, `StructuredBuffer<uint2>` in the readers
+    (`VgMerge`, `VgDepthEmit`, `VgLoadVisibility`). Direct3D 12: images equal (15/15, 0 pixels), interleaved A/B whole
+    path -0.03 % to +0.9 % (noise). Vulkan (RTX 5080): images within 0.0002 % of Direct3D 12 above 8/255, visibility
+    buffer mode equal to the render texture mode, whole path 0.95 to 1.08 ms (hardware only 2.2 ms), tests pass (the
+    Instancing tests are ignored: Instancing is Direct3D 12 only). The support report names Vulkan as verified.
+  - Looga Instancing: a material whose shader has the masked virtual geometry passes (`VgVisibilityMasked`,
+    `VgShadowCasterMasked`) can be an instance prototype again. The editor check for DOTS instancing variants now skips
+    all virtual geometry passes (`InstancePrototype.IsVirtualGeometryPass`), not only `VgResolve`.
+  - `.vgmesh` importer: a new file with no source mesh no longer logs a warning (each use of the create menu did, before
+    the menu set the source). A source reference to a deleted mesh logs "The source mesh of the virtual geometry is
+    missing."
+
+- Virtual geometry: optional shared 64-bit visibility buffer (stage B step 9b, opt-in, off by default: the speed cost
+  is kept out of the default path; one optimization round found no cheap cut).
+  - New `VgCameraRenderer.UseVisibilityBuffer` (default false) and `UsesVisibilityBuffer`. With 64-bit atomics, the
+    hardware visibility raster writes the 64-bit buffer of the software raster (new shader
+    `Hidden/Looga/Virtual Geometry Atomic`: `VgVisibilityAtomic` with a pixel-shader UAV and `VgDepthEmit`), so the
+    frame needs no R32G32 visibility render texture (28 MB at 2560 x 1440) and no merge color write. Images equal to
+    the render texture path except exact depth ties (at most 0.0003 % of pixels). Measured cost on RockLarge_01: whole
+    path +0.6 % to +4.7 % (hardware-bin fragments do 64-bit atomics).
+  - All visibility readers (tile classification, `VgLoadResolvePixel`, debug view, depth copy) use the new
+    `VgLoadVisibility` in `LoogaVgData.hlsl`: the buffer or the render texture by a uniform, one shader variant.
+    `LoogaVgResolve.hlsl` no longer declares `_VgVisibilityTexture` itself.
+  - New `ShaderLibrary/LoogaVgVisibility.hlsl` (the vertex function of the hardware visibility raster, shared by both
+    shaders).
+  - Fix: `VgView.BindForDraws` now always binds `_VgBinTiles` and `_VgMaterialBins` (a 1-element placeholder before
+    the tile list or the material bins exist). Before, a view without them kept the global of an earlier renderer, which
+    can be a released buffer. The draw shaders declare both, so the draw bound that stale buffer.
+
+- Virtual geometry: platforms (stage B step 9h).
+  - Direct3D 11 is not supported: it has no buffer that is raw and structured, and no raw draw-argument buffer
+    ("IndirectArguments & Raw" is invalid there, so the compute passes could not write the draw counts and the draws
+    read random counts). `VgScene.IsSupported` is false on Direct3D 11; the support report names the reason; virtual
+    geometry does no GPU work, Looga Instancing draws the meshes and Looga Terrain keeps the generated rock on meshes.
+  - Vulkan (editor `-force-vulkan`, RTX 5080): works with the hardware raster only (the 64-bit atomic software raster
+    kernel is not supported there; step 9j makes it run, see the console cleanup entry). 15 benchmark images against Direct3D 12: at most 0.0005 % of pixels above 8/255.
+    Whole path 2.2 to 2.3 ms on the procedural content (Direct3D 12 hardware only: 2.23 ms). Tests pass.
+  - Fix: a change of the source mesh did not rebuild its `.vgmesh` (the importer declared an artifact dependency that
+    Unity does not register for a source asset). The importer now declares a source asset dependency (version 2: all
+    `.vgmesh` assets import again once).
+  - Fix: `VgMeshAsset.Data` kept the decoded data of the bytes before a reimport (the asset now clears it after
+    deserialization).
+  - Tests: the Looga Instancing renderer tests are ignored on APIs other than Direct3D 12 (Instancing renders on
+    Direct3D 12 only); the capture tests are ignored where virtual geometry does not run. `VgMeshImportTests` passes.
+
+- Virtual geometry: public API, support report, documentation (stage B step 9g).
+  - API review: the GPU buffers (`VgScene.MeshData`, `MeshTable`, `Instances`, `MaterialBins`), the record layout
+    (`InstanceWords`, `MeshEntryWords`, `MaterialSetWords`, `NoBin`, `DeadMesh`, the instance flags, `GetRecord`,
+    `GetMeshSlot`, `GetMeshOffset`, `MeshSlotCount`, `GetMaterialSet`, `GetMaterialBin`, `IsMaskedBin`) and the
+    recording entry points (`VgCameraRenderer.RecordStandalone`, `RecordResolveStandalone`, `RecordDebugStandalone`,
+    `RecordLastShadowViews`, `LastShadowTileSize`) are now internal. The package Editor assembly (benchmark) keeps
+    access. Handles stay `int` (documented: valid until `Remove`; the number can be reused).
+  - New `VgSupport` / `VgSupportReport`: graphics API, compute, scene and renderer shaders, software rasters (64-bit
+    atomics), wave operations, asynchronous readback, raw + structured buffers, URP rendering mode, XR, the active
+    path and what is missing. `LoogaVirtualGeometryFeature.Support` is made in `Create`, logged once when virtual
+    geometry is off or slower, and shown in the new feature inspector (`LoogaVirtualGeometryFeatureEditor`). When
+    virtual geometry cannot draw (for example a Forward renderer), the feature draws nothing and Looga Instancing
+    draws the meshes of its virtual geometry prototypes.
+  - New `VgShaderStripping` (build): without an active feature in any URP renderer of the build, the `VgResolve` and
+    masked passes, the hidden virtual geometry shaders and the virtual geometry compute shaders are removed.
+  - Documentation: new `Documentation~/virtual-geometry.md` (setup, content, code API, material contract, masked
+    materials, memory and speed, limits, build, benchmark); README section. Doc comments for all public members.
+  - Tests `VgSupportTests`; `VgMeshImportTests` (explicit: a source change rebuilds the `.vgmesh`; it creates assets,
+    so run it in an editor without unsaved work).
+
+- Virtual geometry: scale and robustness (stage B step 9f).
+  - The mesh upload budget is per rendered frame: `VgScene.MeshUploadBytesPerFlush` is now `MeshUploadBytesPerFrame`
+    (default 8 MB). The flushes of one frame (one per render context in the editor) share it; a frame always uploads
+    at least one mesh; when the frame count stands still (edit mode) the budget starts again after 50 ms.
+  - New optional `VgScene.MeshPoolBudgetBytes` (0 = none) and `MeshBytes`: `Add` refuses an instance whose new mesh does
+    not fit, with an `InvalidOperationException` that names the budget, and changes nothing.
+  - Fix: `VgCameraRenderer.Dispose` no longer throws `MissingReferenceException` when a script reload destroyed its
+    placeholder render texture first.
+  - Tests `MeshPoolBudgetRefusesANewMeshClearly`, `FlushesOfOneFrameShareTheUploadBudget`, `VgStressTests` (400 unique
+    meshes over many frames with a 64 KB budget: GPU data equal, pool shrinks when empty; cluster lists capped at 64
+    entries: fewer clusters drawn, one clear warning, no error).
+  - Reload soak (Kubera World, lever on, 10 script reloads with about 450 MB of rock uploads each): no hang, no error,
+    graphics driver memory flat.
+
+- Virtual geometry: masked materials (stage B step 9e, D2), as Unreal masked materials with a programmable raster.
+  - A material is masked when its shader has the passes `VgVisibilityMasked` and `VgShadowCasterMasked`, the material
+    sets `_VgMasked` = 1 (when the shader has that property) and the visibility pass is not disabled
+    (`VgScene.IsMasked`, `MaskedVisibilityPassName`, `MaskedShadowPassName`, `MaskedPropertyName`). The scene reads
+    the state when the material gets its bin. The materials of one instance are all masked or all opaque (else
+    `Add` / `SetMaterials` throw). New instance flag `VgScene.MaskedFlag`, `MaskedBinCount`, `IsMaskedBin`.
+  - The selection puts the clusters of a masked instance into a masked list of the pass (camera: lists 8 and 9,
+    shadow view: list 4; `_VgMaskedLists`), never into the software raster. The renderer draws the masked list once
+    for each masked bin with the material's pass (`_VgMaskedBin`); triangles of other bins collapse. Shadow level
+    views and cache rects draw the masked list with `VgShadowCasterMasked`.
+  - The masked lists are allocated only while the scene has masked materials (`VgFrameBuffers.EnsureLists(...,
+    masked)`); the largest list capacity then fits the pixel id with 10 lists. The shared visibility buffer
+    (`UseVisibilityBuffer`) falls back to the render texture while masked materials exist.
+  - Shader library: `VgLoadMaskedCorner`, `VgMaskedVertexInput`, `VgMaskedVisibilityOutput`, `_VgMaskedBin`
+    (`LoogaVgVisibility.hlsl`); new `LoogaVgShadowCaster.hlsl` (`VgShadowCasterClip`, `VgLoadMaskedShadowCorner`;
+    the VgShadowCaster pass of Hidden/Looga/Virtual Geometry now uses it, same result). Draw arguments: the merge
+    draws moved after the masked lists (`VgView.ArgumentLists`).
+  - New package material `Hidden/Looga/VG Benchmark Masked` (benchmark surface cut at world x below `_MaskX`).
+  - Opaque path unchanged: interleaved A/B (2 rounds x 3 runs) whole path -0.6 % to +0.3 %; 15 gate images equal.
+  - Tests `VgMaskedTests` (state, no mixing, raster clip: keep-all equals the opaque hardware image, cut-all draws
+    nothing, half keeps a subset).
+
+- Virtual geometry: per-instance custom data (stage B step 9d, D1).
+  - New `VgInstance.CustomData` (a `Vector4`), `VgScene.SetCustomData` and `GetCustomData`. The instance record grows
+    from 28 to 32 words (`VgScene.InstanceWords`; row 7 holds the custom data; 16 bytes more per instance slot).
+  - Resolve contract: `VgResolveCustomData(VgResolvePixel)` in `LoogaVgResolve.hlsl` (`VgInstanceCustomData(slot)` in
+    `LoogaVgData.hlsl`). `VgLoadInstance` does not read the new row, so the cull and the rasters do not load it.
+  - A custom data change uploads the record and does not mark shadow pages. Looga Instancing instances pass it
+    through `VgInstance` (default zero).
+  - Interleaved benchmark (2 rounds x 3 runs): whole path -0.7 % to +0.6 % (noise); 15 gate images equal.
+  - Test `CustomDataReachesTheGpuRecord`.
+
+- Virtual geometry: shadow error limit in metres (stage B step 9d, default 0.25 m; 0 = off, the cut before).
+  - New `VgCameraRenderer.ShadowErrorLimit` and the feature setting Shadow Error Limit: the largest world error of a
+    shadow cluster. A view whose texels are larger than the limit / `ShadowErrorTexels` takes a finer cut
+    (`GetShadowErrorTexels`, at least 0.05 texels), so far shadow levels keep the shape of thin parts. The cut does not
+    depend on the camera; a change redraws the cached levels.
+  - Measured (1,024 RockLarge_01, overview, level texels 0.09 / 0.27 / 0.81 / 2.44 m): image share > 8/255 against the
+    mesh path 12.54 % (off), 11.39 % (0.5 m), 10.65 % (0.25 m), 9.05 % (0.1 m); 8.70 % with sun shadows off (camera
+    cut). Level views per frame 0.382 / 0.452 / 0.550 / 1.192 ms; full redraw of the cached level 0.06 / 0.20 / 0.28 /
+    0.56 ms; shadow lists 65,536 entries up to 0.25 m, 262,144 at 0.1 m (+18 MB).
+  - Test `ShadowErrorLimitCutsOnlyCoarseLevels`.
+
+- Virtual geometry: shadow cache check (stage B step 9d, no behavior change).
+  - Documentation: `VgCameraRenderer.ShadowSoftwarePixels` needs no cache redraw. The cache rects always use the
+    hardware raster, and only the level views without a cache (drawn again in each frame) use the software raster.
+  - Checked: a change of a feature setting in the inspector (also Render Scene View and the active state) calls
+    `Create`; the old renderer's `Dispose` sets `CastShadows` to false, which redraws the cached levels. The VG scene
+    reports old and new instance bounds to the cached levels before the cameras plan their shadows.
+  - Known limit: `ScriptableRendererFeature.SetActive` from a script does not call `Create`. The cached levels drawn
+    while the feature was off do not hold the virtual geometry casters until a VG change redraws them.
+  - Finding (Kubera World review rock): the virtual geometry shadows equal the LOD0 mesh shadows. A dark crack band
+    that only the mesh path shows comes from the LOD1 mesh (interpolated vertex normals that face away from the sun),
+    not from a missing shadow caster.
+
+- Virtual geometry: vertex channels read as a mesh draw reads them (stage B step 9d).
+  - Measured in Unity 6.3 (Direct3D 12) with a mesh draw: a missing UV channel reads the nearest lower UV channel that
+    the mesh has (else 0), a channel with fewer components has w = 1, a missing color is white, a missing normal
+    (0, 0, 1, 0). `VgResolveAttribute` now follows these rules (new shader functions `VgFindVertexInput` and
+    `VgMissingVertexInput`; `VgDecodeCodes` sets w = 1 for fewer than four components). Before, a missing UV channel
+    and missing components were 0. Example: a material that reads UV3 on a mesh with UV2 only got 0 on virtual geometry
+    and UV2 on the mesh path.
+  - `VgMeshDecoder.VertexInput` is the CPU reference; `TryGetAttribute` also gives w = 1 for fewer components.
+  - Test `VertexInputsFollowTheMeshDrawRules` (GPU and CPU, two meshes without some channels).
+
+- Virtual geometry: the Looga Instancing sink answers per camera (stage B step 9d).
+  - `LoogaVirtualGeometryFeature` marks the camera of its current culling in `OnCameraPreCull` (URP calls it only for
+    the renderers that have the feature, right before the culling where Looga Instancing asks the sink). Before, the
+    sink said yes for every Game and Scene view camera, so a camera of a URP renderer without the feature drew neither
+    the virtual geometry nor the meshes of the virtual geometry prototypes. Overlay cameras are not marked.
+  - Test `FeatureDrawsOnlyTheCameraThatItCulls`; the test assembly references the URP runtime.
+
+- Virtual geometry: faster cluster selection for the hardware-only raster (stage B step 9c).
+  - `LoogaVgCull.compute` has a `VG_WAVE_APPEND` variant that `VgView` enables when the software raster is off
+    (`SoftwarePixels` 0, `ForceHardwareRaster`, or a GPU without 64-bit atomics). With wave operations
+    (`UNITY_DEVICE_SUPPORTS_WAVE_ANY`, no wave size assumed) a wave adds one atomic for each hardware bin that it uses,
+    instead of one for each cluster. Main selection on the RTX 5080: -61 % procedural (0.162 to 0.063 ms), -34 %
+    RockLarge_01 (0.083 to 0.055 ms); same cut and images. The software raster path keeps the old code (its clusters
+    go to one list, and the GPU already joins those atomics; the wave variant measured 3 to 8 % slower there).
+  - The selection tests and the append are in the functions `SelectCluster`, `DeferCluster`, `ClusterList` and
+    `StoreCluster`, shared by both variants.
+
+- Virtual geometry: the mesh pool gives memory back (stage B step 9b).
+  - `VgScene` shrinks the mesh pool in a flush when the end of the last used range is at most a quarter of the pool:
+    to that end and 1/64 more, at least the minimum (256 KB). An empty pool keeps only the minimum. Meshes keep their
+    offsets, so no mesh moves. A free range between used ranges stays in the pool. Before, the pool kept its largest
+    size: the Kubera rock lever off kept 448 MB of GPU memory with no mesh; now 0.3 MB.
+  - Tests `MeshPoolShrinksWhenMeshesGo`, `RangeAllocatorShrinksToTheUsedEnd`.
+
+- Virtual geometry: performance benchmark and image check in the package (stage B step 9a).
+  - New window LoogaSoft > Graphics Pro > Virtual Geometry > Benchmark, and the editor API `VgBenchmark`,
+    `VgBenchmarkSession`, `VgBenchmarkContent`, `VgBenchmarkCase`, `VgBenchmarkStore` (assembly
+    `LoogaSoft.VirtualGeometry.Editor`). The benchmark uses its own `VgScene`, renderer and hidden cameras, so it does
+    not change the open scene. The standard content is package-owned: a procedural rock (81,920 triangles, about 12 m
+    wide) on a 100 x 100 grid, with the material `Hidden/Looga/VG Benchmark Resolve`. A caller can give its own mesh,
+    matrices and materials.
+  - Standard cases at 2560 x 1440: down, low and close views, the down view with occlusion, and the down view with the
+    hardware raster only. Each case reports the GPU time of each stage (selection kernels, clears, hardware bins,
+    software raster, merge, Hi-Z, post pass, whole path, resolve), the cut statistics and the memory. A stage time is
+    the median of 9 runs of 40 recorded repeats in isolated command buffers. The spread of three results is about 2 %
+    for the whole path and the rasters on an RTX 5080.
+  - Interleaved A/B comparison of two renderer variants (`VgBenchmark.Compare`), with one untimed round first.
+  - Results as JSON with the GPU, the graphics API and the package version. Baselines per graphics API and reference
+    images in `UserSettings/LoogaVirtualGeometry/Benchmarks` (one machine, not for version control). The image check
+    captures a debug view of each case and counts the pixels that differ by more than 8 and 32 of 255.
+  - New `VgCameraRenderer.RecordDebugStandalone`: records a debug view outside URP (tools and image checks).
+  - The warm-up waits for each statistics readback, so the cluster lists grow inside one call (no editor frame runs
+    during a measurement).
+
+- Looga Instancing: virtual geometry prototypes (stage B step 8d).
+  - New component `InstanceVirtualGeometry` (on the root of a prototype prefab, with the `VgMeshAsset` of the LOD0
+    mesh) and `InstancePrototype.WithVirtualGeometry(asset)` / `UsesVirtualGeometry`. All Instancing entry points that
+    compile prefabs (`InstanceContainer`, `SceneInstanceProvider`, scatter) read it. If the setup does not match (more
+    than one LOD0 renderer, a material slot count different from the submeshes, a material without a `VgResolve`
+    pass, an asset of another mesh, a shadows-only renderer, an empty asset), the prototype keeps its meshes and the
+    compiler reports a `VirtualGeometry` warning (also logged).
+  - New `IInstanceVirtualGeometrySink` and `InstanceVirtualGeometryHost` (Attach, Detach, `Enabled` session switch,
+    `Changed`). `InstanceRenderer` adds the visible instances of virtual geometry prototypes to the active sink and
+    keeps them current (add, move, show, hide, remove, quality, `RenderingEnabled`, dispose, sink changes). It skips
+    those populations only in the views that the sink draws: Game and Scene cameras, and the Looga Shadows views of
+    the main light. Reflection probes, previews and other shadow renderers still draw the meshes. A refused instance
+    (for example over the material bin limit) logs an error, and the population draws its meshes. GPU-resident
+    renderers keep their meshes. New `InstanceRenderer.VirtualGeometryInstanceCount` and
+    `DrawsThroughVirtualGeometry(prototype)`. `RenderingEnabled` is now a property with a setter.
+  - `LoogaVirtualGeometryFeature` attaches the sink (`VgScene.Default`) while it can draw.
+  - `VgInstance` moved to `LoogaSoft.VirtualGeometry.Runtime` (same namespace). `LoogaSoft.Instancing.Runtime` now
+    references `LoogaSoft.VirtualGeometry.Runtime`, which has no dependencies.
+  - `InstanceShaderInspection.TryValidate` ignores the `VgResolve` pass (the instance renderer never draws it), so
+    `Kubera/Rock Face` style materials pass the DOTS instancing check.
+  - Fixed: `VgResolveAttribute` gave 0 for a vertex channel that the mesh does not have. A mesh draw gets white for a
+    missing color, so an imported mesh without vertex colors looked lighter on virtual geometry (34 % of pixels above
+    8/255 on RockLarge_01 with `Kubera/Rock Face`, 0.65 % after the fix). A missing color is now white.
+  - Fixed: the Assets/Create/LoogaSoft/Virtual Geometry Mesh menu made empty assets. It set the importer source but
+    did not mark the importer dirty, so `SaveAndReimport` did not save it.
+  - Tests `VgInstancingTests` (7): resolve pass contract, component part and identity, invalid setups with warnings,
+    instance flow into a sink (late attach, move, hide, remove, switch, rendering state, detach, dispose), prototypes
+    without virtual geometry, refused instances, `VgScene` sink records. Test shader `Hidden/Looga/VG Test Instance`.
+- Virtual geometry: changes for the first large production scene (stage B step 8, the Kubera rock: 1,265 instances).
+  - Fixed: `VgScene` read the released instance buffer when the instance buffer grew a second time
+    (NullReferenceException; the new slots were not marked free and the uploads of that flush were lost). New test
+    `InstanceBufferGrowsTwice`.
+  - Fixed: the low-use period of the list capacities started at frame 0, so in a long session the first readback shrank
+    the lists at once. It now starts when the capacities are made.
+  - `VgScene` keeps the mesh data only until the upload (the entry keeps the hash, bounds and material count), so the
+    caller can free its copy. New `SetMaterials(handle, materials)` (test `SetMaterialsMovesTheInstanceToAnotherBin`).
+  - The mesh pool grows once per flush to the need of the flush plus 1/64 (a scene load copies the pool once and keeps
+    little free space); a later growth is 1.5 times instead of 2 times.
+  - `VgMeshSource.FromMesh(mesh, subMesh)` reads one sub-mesh as material slot 0.
+  - List capacities shrink to twice the recent need, down to a new minimum instead of the initial capacity:
+    `MinimumClusterCapacity` (16,384), `MinimumShadowClusterCapacity` (4,096), `MinimumShadowRasterBins` (512). The
+    initial capacities stay the first sizes. A Kubera view needs about 2,800 entries in its largest list, against the
+    262,144 of the initial capacity (16 MB of lists).
+  - New `VgCameraRenderer.GpuMemoryReport()`: the GPU memory by part (shared frame buffers, views, shadows).
+  - Mesh uploads spread over flushes: new `VgScene.MeshUploadBytesPerFlush` (default 8 MB, at least one mesh per
+    flush) and `PendingMeshCount`. An instance record reaches the GPU in the flush that uploads its mesh, so no
+    instance reads an empty mesh slot. Before, a scene load uploaded all meshes in one frame (441 MB for the Kubera
+    rock) and the driver reported "Ran out of Graphics Ring Buffer space". A waiting instance whose handle was live on
+    the GPU (a removed instance whose handle a new instance took before the flush) gets a dead record at once, as its
+    old mesh range can already hold another mesh. Tests `MeshUploadsSpreadOverFlushesAndInstancesWaitForTheirMesh`,
+    `ReusedHandleWaitingForItsMeshIsDeadOnTheGpu`.
+- Virtual geometry: shadow software raster and shadow cache updates (stage B steps 7b and 7c).
+  - New `Resources/LoogaVgShadowRaster.compute` (32-bit atomics only, so it also runs without 64-bit atomics): in the
+    level views of Looga Shadows, small clusters (`ShadowSoftwarePixels`, default 64 texels, and
+    `SoftwareTriangleArea`) take a compute raster into a sparse bin pool. The selection marks the 32 x 32 texel bins of
+    each software cluster (`LoogaVgCull.compute` `MarkShadowBins`), one allocation and one clear per frame give each
+    marked bin a 4 KB block, the raster writes the nearest biased depth (the rules of the hardware caster: bias, clamp,
+    D3D depth bias, top-left rule), and the new `VgShadowMerge` pass copies the blocks into the atlas. Cache rects keep
+    the hardware raster. The pool grows from a readback (initial 2,048 bins = 8 MB, `InitialShadowRasterBins`); a full
+    pool drops software casters in the bins without a block for one frame. New renderer API: `ShadowSoftwarePixels`,
+    `ShadowSoftwareRasterSupported`, `InitialShadowRasterBins`, `ShadowRasterBinCapacity`, `LastShadowRasterBins`;
+    feature field `_shadowSoftwarePixels`. Measured in a 10,000-rock test: equal atlas coverage and depths within the
+    float rounding of the hardware path; 9-15 % faster than the hardware casters at a 1-texel cut, about 35 % faster at
+    a 0.25-texel cut.
+  - `EdgeFixed` and `EdgeBias` moved to the new `ShaderLibrary/LoogaVgRasterCommon.hlsl` (shared by both rasters).
+  - The renderer flushes its scene at `RenderPipelineManager.beginContextRendering`, so a moved instance updates the
+    Looga Shadows caches in the same frame (before, Looga Shadows planned its caches before the flush: one frame late).
+  - `CastShadows` and `ShadowErrorTexels` changes invalidate the shadow caches, so no stale casters stay cached.
+- Virtual geometry: shadows through the Looga Shadows caster hook (stage B step 7a). New internal `VgShadowCaster`
+  (`ILoogaShadowCaster`, owned by `VgCameraRenderer`): each Looga Shadows view that takes static casters (exposed cache
+  rects and levels without their cache) selects the clusters of the shadow-casting instances with the texel cut (an
+  error of at most `ShadowErrorTexels` texels of the view, independent of the camera, so the cached levels stay valid),
+  the view's culling planes (up to 10) and no occlusion, into its own lists (`VgCapacity` growth, initial
+  `InitialShadowClusterCapacity` 32,768). The draws use the new generic pass `VgShadowCaster` of Hidden/Looga/Virtual
+  Geometry for all materials: URP shadow bias without a normal inset on faces turned away from the light, or with
+  `VgInstance.ShadowBiasAlongLight` a bias along the light only (split hard-edge normals). New `CastShadows` (renderer
+  and feature, default on in the feature), `ShadowErrorTexels`, `ShadowClusterListCapacity`, and the tool API
+  `RecordLastShadowViews` / `LastShadowTileSize`. The selection kernel takes a plane count and skips instances that do not
+  cast shadows in shadow views; a view without occlusion keeps a 1 x 1 Hi-Z. The list policy of step 6 moved to the
+  internal class `VgCapacity` (tests updated).
+- Virtual geometry: several cameras, overflow and the hardware raster fallback (stage B step 6).
+  - Cameras: each camera keeps only its view state (Hi-Z history, statistics, bin data). All cameras of a
+    `VgCameraRenderer` share one set of frame buffers (new internal `VgFrameBuffers`: cluster lists, deferred list,
+    instance lists, software raster target, tile buffers), so memory does not grow with the camera count. A view
+    that did not render for 300 frames releases its state. `LoogaVirtualGeometryFeature` skips overlay cameras (and,
+    as before, preview and reflection cameras). New `ViewCount` and `GpuMemoryBytes`.
+  - Overflow: the selection writes the uncapped largest list count and the deferred count (word 7 now holds the
+    software cluster count). An asynchronous readback each camera frame grows the lists for the next frame (next power
+    of two of the need plus a quarter); after 600 frames at or below a quarter of the capacity they shrink, never
+    below the initial capacity. A frame that overflows only misses clusters. A material bin that does not fit the tile
+    list draws one full-screen pass with the per-pixel bin test in that frame, and the tile list grows for the next
+    frames (before, those tiles were not resolved). New settings `InitialClusterCapacity` (default 262,144, was a
+    fixed 1,048,576), `MaximumClusterCapacity` (at most 4,194,303: the 25-bit visible entry of a pixel id; larger
+    values silently broke the ids before), `TileListFactor`; read-only `ClusterListCapacity`,
+    `DeferredListCapacity`. `MaximumVisibleClusters` is replaced (the feature field is renamed with
+    `FormerlySerializedAs`). One warning when a frame needs more than the maximum. New
+    `TryGetLastStatistics` (no GPU wait); `VgViewStatistics` gains `LargestList`, `ListCapacity`, `DeferredCapacity`.
+    `GetBinTiles` now returns the tile count of each bin from the bin data.
+  - Fallback: new `ForceHardwareRaster` (renderer and feature) draws all clusters with the hardware raster, as on a
+    GPU without 64-bit buffer atomics (the views restart without the software raster shader). The software raster
+    target is released when no view uses the software raster. A GPU without 64-bit buffer atomics logs one message.
+  - Tests: `VgCapacityTests` (growth, shrink, pixel id limit, setting clamps).
+- Virtual geometry: faster attribute decode and a standalone resolve (stage B step 5d). `VgFindAttribute` scans the
+  field list without loads and sums 4 bit counts per load; `VgReadAttribute` reads a channel with one window load and
+  takes the codes off its front with funnel shifts (no dynamic vector index); `VgDecodeCodes` decodes the components as
+  a vector with one branch per channel. Same values (the decode test is unchanged). `VgCameraRenderer.RecordResolveStandalone`
+  records the material resolve outside URP for tools and benchmarks.
+- Virtual geometry: material binning (stage B step 5c). Tile classification `Resources/LoogaVgClassify.compute`
+  (FXC): each 8 x 8 pixel tile gets the material bins of its pixels (bit masks in group-shared memory, per-triangle
+  material slots), a prefix sum gives each bin its first tile and its indirect draw arguments, and a scatter writes the
+  tile lists; each bin then draws one quad per tile (`DrawProceduralIndirect`), and the resolve skips pixels of other
+  bins before any record load. `VgCameraRenderer.Binning` (`VgResolveBinning`: Automatic = full screen with one bin,
+  tiles with more; FullScreen; Tiles), `GetBinTiles`, debug view `MaterialBin`. `VgScene.MaterialBins` (GPU table:
+  32 words per material set, the bin of each material slot), `MaximumMaterialBins` 256 (`Add` rejects the next
+  distinct material, before any state change). Shader library: `VgTriangleMaterialSlot`, `VgMaterialBin`,
+  `VgInstanceMaterialSet`; `VgResolveVertex` takes the instance id. New tests `MaterialBinTableMatchesTheSets`,
+  `MaterialBinLimitRejectsTheNextMaterial`.
+- Virtual geometry: material resolve (stage B step 5b). `VgCameraRenderer` draws a resolve pass after the G-buffer
+  pass: the `VgResolve` pass of the material writes each virtual geometry pixel into the G-buffer (full screen with one
+  material; several materials follow with the tile classification), with the scene ambient probe as SH. Without a
+  G-buffer (Forward paths) the renderer reports once that it needs Deferred or Deferred+. `VgScene` keeps material
+  bins (one for each distinct material of the live instances, `MaterialBinCount`, `GetMaterialBin`) and rejects in
+  `Add` a material whose shader has no `VgResolve` pass (`VgScene.ResolvePassName`). New test shader
+  `Hidden/Looga/VG Test Resolve` and test `MaterialBinsFollowTheLiveMaterials`.
+- Virtual geometry: resolve contract and GPU vertex attribute decoding (stage B step 5a). `LoogaVgData.hlsl` decodes the
+  range-packed vertex attributes of a cluster (`VgFindAttribute`, `VgReadAttribute`; octahedral, half, unorm8, float
+  and fixed encodings), the HLSL twin of `VgMeshDecoder.TryGetAttribute`. New `ShaderLibrary/LoogaVgResolve.hlsl`: the
+  contract of a `VgResolve` material pass (render state, no discard after the pixel load, analytic derivatives only),
+  `VgResolveVertex`, `VgLoadResolvePixel` (visible triangle, world position, perspective-correct barycentric weights and
+  their pixel steps), `VgResolveAttribute` and `VgResolveNormalWS` (values with x and y steps), debug colors. New test
+  `VgResolveDecodeTests`: the GPU decoding equals `VgMeshDecoder` for every vertex, channel and triangle of a mesh with
+  all channels, all encodings and two material slots.
+- Virtual geometry: visibility rendering (stage B step 4). Selection is faster than the spike reference; the raster
+  is within 4 % of it with bit-packed positions; GPU memory stays below the LOD meshes it replaces. New `VgCameraRenderer` (per-camera views,
+  settings `ErrorPixels`, `MaximumVisibleClusters`, `SoftwarePixels`, `SoftwareTriangleArea`, `Occlusion`, `DebugView`,
+  `TryGetStatistics`, `RecordStandalone` for tools and benchmarks) and the renderer feature
+  `LoogaVirtualGeometryFeature` (not added to a renderer asset). Before the G-buffer, a compute selection culls the
+  instances and selects the clusters of the cut (own error at most the pixel limit, parent error above it); the clusters
+  are sorted by parent error, so the selection stops at the first chunk that cannot be in the cut, and it reads each
+  test's own record fields first. Hardware raster: one indirect draw per size bin into an R32G32 UInt visibility target
+  (id and depth), then a copy into the camera depth. Software raster (64-bit buffer atomics, D3D coverage rules) for
+  small clusters, then a merge; without 64-bit atomics all clusters take the hardware bins. Two-pass Hi-Z occlusion
+  (main pass against the previous frame's pyramid, post pass against this frame's). Debug views: cluster, level,
+  instance, triangle, raster path, occlusion pass. GPU decoding in `ShaderLibrary/LoogaVgData.hlsl` (positions and
+  triangles from one load each). `VgMeshBuilder` sorts the clusters by parent error (`BuildVersion` 2, new
+  `ClusterOrder`). `RecordStandalone` takes `VgStandaloneSteps` (flags: selection, target clears, hardware bins,
+  software raster, merge, Hi-Z, post pass) instead of a raster flag, so tools can time each stage. New
+  `VgViewStatistics.SoftwareClusters`. The software raster dispatch uses rows of equal width (`VgDispatchGrid`), so
+  no dispatch row is mostly empty groups. `VgScene` starts each mesh range at a multiple of 32 words and uploads
+  self-contained cluster records (absolute position, attribute and triangle starts; the grid step in the group word;
+  the CPU `VgMeshData` is unchanged). The visible and deferred cluster lists hold a global cluster id, so the rasters
+  and the post pass read no mesh table entry. `LoogaVgCull.compute` compiles with DXC where Unity supports it
+  (Direct3D 12; Direct3D 11 keeps FXC): the main selection is about 10 % faster with the same code and the same cut.
+  `VgStandaloneSteps.MainSelection` is now the union of `SelectionClear`, `InstanceCull`, `SelectPrepare`,
+  `ClusterSelect` and `SelectionFinish`, so benchmarks can time each selection kernel; a selection-only
+  `RecordStandalone` binds no render target. The `VgScene` buffers (`MeshData`, `MeshTable`, `Instances`) are raw and
+  structured (16-byte rows) at the same time: the shaders read records as `StructuredBuffer<uint4>` rows (128-bit
+  loads) and only the bit streams through `ByteAddressBuffer`; each mesh stream starts at a 16-byte row with zero
+  padding. The main selection is about 25 % faster (GPU Trace: no more memory-instruction throttle). The software
+  raster reads the row width of its dispatch from the dispatch arguments (`VgDispatchEntry(group, rowWidth)`)
+  instead of two integer divisions in each thread (about 9 % of its GPU time).
+- Virtual geometry: GPU scene (stage B step 3). New assembly `LoogaSoft.VirtualGeometry.Rendering` (references
+  Shadows and Instancing). `VgScene` (or the shared `VgScene.Default`) keeps instances of `VgMeshData`:
+  `Add(VgInstance)`, `SetTransform`, `Remove`, `Flush`. Mesh data lives in one resident pool (`MeshData`, raw words:
+  clusters and streams per mesh, first-fit ranges that join when freed, growth by copy on the GPU); equal data (same
+  source hash) is resident once with a reference count, and leaves the pool with its last instance. `MeshTable` holds
+  the stream starts, format values, bounds and vertex fields of each mesh; `Instances` holds 28-word records
+  (object-to-world and world-to-object rows, mesh slot, material set, flags, rendering layer mask). `Flush` uploads
+  only new meshes and changed records (a compute scatter) and does no work when nothing changed. Each change of a
+  shadow-casting instance reports its old and new world bounds to `ChangeSink`; the default invalidates the Looga
+  Shadows caster scene log (dirty pages) and the level caches. New tests: `VgSceneTests`.
+- Virtual geometry: baked mesh data in the compact GPU format (stage B step 2). `VgMeshBuilder.Build(VgMeshSource,
+  VgMeshSettings)` makes `VgMeshData`: the cluster hierarchy with 128-byte `VgCluster` records and bit-packed
+  streams. Positions use one grid for the mesh (default step 1/2048, power of two), so shared vertices stay equal and
+  cuts do not crack. Each cluster stores its positions, attribute codes and triangles with only the bits of its own
+  ranges (no loss against the encodings, a channel that is constant in a cluster uses no bits). Attributes: octahedral
+  normal (`NormalBits` 8 to 16, default 16), normal w, color, UV 0 to 3 as Half (round to nearest even), Unorm8,
+  Float or Fixed (power-of-two step). Up to 32 material slots per mesh; the builder keeps the material of each
+  triangle through the simplification (`ClusterDag.TriangleMaterials`, new `ClusterDagBuilder.Build` overload).
+  `VgMeshSource.FromMesh` reads all triangle sub-meshes and 4-component normals. `VgMeshDecoder` is the CPU reference
+  of the decoding. `VgMeshSerializer` writes and reads a versioned byte format (also for generator cache files).
+  `VgMeshAsset` holds the bytes. New editor assembly `LoogaSoft.VirtualGeometry.Editor`: `VgMeshImporter` imports
+  `.vgmesh` files (source mesh and settings in the import settings, rebuilt when the source mesh changes) and the
+  menu Assets > Create > LoogaSoft > Virtual Geometry Mesh. New tests: `VgMeshTests`.
+- Virtual geometry: the cluster builder runs as Burst jobs (stage B step 1). `ClusterDagBuilder.Build` keeps its API
+  and gives the same hierarchy as the managed builder on real meshes (RockLarge_01: 0.06 s, was 4.8 s; a generated
+  89k-triangle boulder: 0.12 s, was 8.6 s; a 1 M-triangle grid: 1.3 s). The groups of one level simplify in parallel
+  and write to their own slots, so a build gives the same bytes on each run. New `Cluster.Box`: the tight
+  object-space box of the cluster triangles, for occlusion tests. `ClusterDagBuilder.Build` now checks the index
+  range and the normal and attribute lengths. The assembly `LoogaSoft.VirtualGeometry.Runtime` references Burst,
+  Collections and Mathematics. The managed builder moved to the tests (`ReferenceClusterDagBuilder`) as the parity
+  reference. New tests: noisy rock, separate pieces, determinism, cluster boxes, parity with the reference, build time.
+- Looga Instancing + Looga Shadows: per-object shadow motion for wind casters. New `InstanceShadowMotion` and
+  `InstanceQualitySettings.ShadowMotion` / `ShadowFreezeDistance` (defaults keep today's rule): Automatic (shader
+  motion follows the shadow renderer's wind distance), Animated (never cached), FreezeBeyond (cached only in levels
+  whose receivers are all farther than the freeze distance) and Static (cached in all levels with frozen motion).
+  The Looga Shadows renderer feature has a new setting Wind Caster Cache Distance (Performance section, property
+  `WindCasterCacheDistance`, default 60 m, was a constant) and publishes per split the largest receiver distance that
+  the split is safe for (new `InstanceShadowSplits.SetTexelSizes` overload). The level caches are keyed by
+  `InstanceShadowSplits.GetWindCacheClass` (the freeze distances in use that a level is safe for), so they redraw only
+  when a freeze distance is crossed. Plain renderers: new `ShadowMotionOverride` component (Automatic, Animated,
+  Static; FreezeBeyond acts as Automatic, because the engine caches a static caster in every cached level), used by
+  the caster tracking and by `GeneratedShadowCasters.Mark`. The caster audit counts animated prototypes and lists
+  Animated plain renderers as Animated. New tests `InstanceShadowMotionTests`. Kubera (Edit mode, Cached Levels 4,
+  113 wind prototypes): Automatic 144 dynamic pages (unchanged), Static 19, Animated 178, FreezeBeyond 120 m 178;
+  one prototype changes only its own pages.
+- Looga Shadows: automatic caster tracking in Edit mode. The tracking now also runs in the Scene and Game views in
+  Edit mode, without take-over: resting scene MeshRenderers are marked as static shadow casters (staticShadowCaster),
+  and moving renderers stay engine-dynamic until they rest. Edit mode has no caster scene. New editor guards
+  (`LoogaShadowCasterTrackingEditorGuards`, Shadows editor assembly) keep the marks out of saved files: they remove
+  the marks before scene saves and asset saves (`OnWillSaveAssets`, also prefab saves) and set them again after,
+  stop the tracking before script reloads, the Play mode start, player builds and the editor quit, track new and
+  changed renderers (`ObjectChangeEvents`, `sceneOpened`), clear the mark that a duplicate or paste of a plain
+  renderer copies, and remove the `m_StaticShadowCaster` override that an inspector edit of a marked prefab instance
+  records. Edit mode tracking runs only while `LoogaShadowCasterTracking.EditModeSaveGuards` is true (set by the guards)
+  and never while a player builds. Only renders with a Game or Scene view camera count for the request; renders
+  without a camera no longer stop the tracking. Renderers in preview scenes (Prefab Mode) are not tracked, in any
+  mode. New source API: `takeOver = false` means marks only (the scene can be null), `SuspendStaticMarks`,
+  `ResumeStaticMarks`, `StaticMarksSuspended`, `IsStaticMarked`, `GetStaticMarked`, `ClearCopiedMark`; tracking API
+  `SuspendStaticMarks`, `ResumeStaticMarks`, `EditModeSaveGuards`. The state poll sets a mark again when other code
+  removed it (an Undo, a prefab merge). The caster audit lists `UntrackedEditMode` only while no tracking runs. Kubera
+  (Edit mode): 436 tracked, 401 marked, audit 0 offenders and 0 untracked; dynamic pages 153 -> 144 with Cached Levels
+  4; source update 0.17 ms per editor frame. A test scene saved with the tracking off and on gives the same file.
+- Looga Shadows, `LoogaShadowRendererSource`: entries of destroyed renderers now leave the source (the poll and each
+  scan rebuild remove them). They stayed before, so deleted or rebuilt objects added poll work for ever (Kubera open
+  in Edit mode: 1,671 entries for 436 renderers). The poll cursor no longer goes back to the start after an untrack,
+  so a poll that releases renderers in each frame reaches all of them (200 probes, half hidden by another system:
+  all 100 released after 6 updates, was 80 after 20).
+
+- Looga Shadows: caster audit (menu LoogaSoft > Graphics Pro > Shadows > Caster Audit; API
+  `LoogaShadowCasterAudit.Run(allowedOffenders)` in the Shadows editor assembly). Lists every shadow caster of the
+  open scenes, hidden and generated objects included, by class: drawn elsewhere (Looga Instancing sources), static,
+  static by the automatic tracking, moving, wind, animated, untracked in Edit mode, and no reason. Casters drawn each
+  frame without a reason, Looga Instancing prototypes without a static class, and Unity terrains with heightmap
+  shadows are offenders; the audit fails above the allowed count and names them. New queries
+  `LoogaShadowRendererSource.IsTracked` / `IsMoving` and `InstanceOcclusion.Renderers`; the Shadows editor assembly
+  references Looga Instancing. Kubera: Edit mode and Play mode pass with 0 offenders; one unmarked generated rock chunk
+  fails it with its path.
+- Looga Instancing: new `GeneratedShadowCasters` (static class) for generated objects that do not move.
+  `Mark(renderer)` sets `staticShadowCaster` when the renderer casts shadows and no material moves vertices
+  (`InstanceShaderInspection.CanDeform`); `Publish(bounds)` and `PublishRenderers(root)` publish the changed bounds
+  (`InstanceShadowSplits.NotifyStaticCastersChanged`). Generators call them when they build, load, change materials
+  and release, because hidden objects give no editor change event.
+- Looga Shadows, `LoogaShadowRendererSource`: renderers at rest stay on the engine path as static shadow casters (the
+  source sets `staticShadowCaster`, publishes their bounds and restores the value on release), as Looga Instancing
+  does with resting populations. A single move publishes the old and new bounds and keeps the renderer static. A
+  renderer that moves in `DynamicMoveRun` (3) scans in a row, each within `MoveGapSeconds` (0.5 s), is moving: the
+  caster scene takes it over (or the engine draws it dynamic when the scene cannot) until it rests `RestSeconds`
+  (2 s). Renderers with shaders that move vertices are never marked static; renderers without a mesh are left alone
+  (they no longer count as changed in each poll). In steady state the caster scene is empty, so it plans and culls
+  nothing. Kubera (editor, Play mode, Cached Levels 1): 436 tracked, 401 marked static, 0 in the scene; source 0.080,
+  plan 0.006 ms, no scene cull (was 0.107 ms); dynamic pages unchanged (147).
+- Looga Shadows, `LoogaShadowRendererSource`: static batch members (which cannot move) are no longer in the
+  transform scan, and the state poll checks a thirty-second of them in each frame (at least 4). The poll checks an
+  eighth of the movable renderers (at least 16, was 64). Up to 256 movable renderers, the scan runs on the main thread
+  (a job's schedule and wait cost more). New CPU markers "Looga Shadows Caster Source Scan" and "... Poll". Kubera
+  (editor, Play mode, 436 tracked, 377 static batch members): source update 0.118 -> 0.082 ms per frame.
+- Looga Shadows: automatic caster tracking, on by default (Looga Shadows renderer feature, Performance section:
+  Automatic Caster Tracking, Caster Cull Layer; property `AutomaticCasterTracking`). In Play mode and players the
+  feature owns a GPU caster scene and a MeshRenderer source (new static class `LoogaShadowCasterTracking`), as the
+  experimental `LoogaShadowCasterSceneHost` did, so the shadows of plain MeshRenderers stay in the cached levels until
+  they change, with no Static flags and no scene component. The feature asks for the tracking in each frame that it
+  renders; it starts on the next frame (once per frame, before the cameras cull) and stops 30 frames after the last
+  request, on `Release`, on the Play mode exit and at quit. It starts only while no other caster scene is registered;
+  a `LoogaShadowCasterSceneHost` now releases the tracking and replaces it. Edit mode is not tracked yet. Kubera
+  (editor, Play mode): 436 tracked, 21 in the scene, 377 static batch members marked static; markers Source 0.125,
+  Plan 0.018, Cull 0.106 ms per frame, as the host; dynamic pages in the still review view 153 -> 147.
+- Looga Shadows, virtual shadow pages: `LoogaLoadPagedDepth` and `LoogaSamplePagedComparison`
+  (`LoogaShadowPages.hlsl`) and `LoogaTransparentShadowFiltered` (`LoogaTransparentShadowPages.hlsl`) have one exit.
+  FXC reported their early returns as "use of potentially uninitialized variable" in the resolve variant without
+  pages on all levels, and in Looga Water and Looga Water Mist with `_LOOGA_TRANSPARENT_SHADOW_PAGES`. Same result;
+  the D3D11 compiles of these variants now give no message.
+- Looga Shadows, virtual shadow pages: the CPU page table keeps resident pages in the slots of each level's toroidal
+  table instead of a dictionary with an LRU list, and works only on pages that enter or leave a level window. Pages
+  that leave stay in the pool as spares (oldest evicted first). Same table and copies; `Prepare` went from 0.26 to
+  0.02 ms per frame in Kubera (editor). New CPU markers "Looga Shadows Page Table Prepare" and
+  "Looga Shadows Page Table Commands".
+- Looga Shadows, virtual shadow pages: a page table entry now holds the pool texel of its physical page (15 bits per
+  axis and a flag bit) instead of the physical page + 1 (`LoogaEncodePageEntry` and `LoogaPageEntryOrigin` in
+  `LoogaShadowPages.hlsl`). The page reads no longer compute the page's row and column per tap. Same result; the paged
+  resolve in Kubera (2560 x 1440) went from 0.82 to 0.79 ms.
+- Looga Shadows, virtual shadow pages: new resolve variant `_LOOGA_SHADOW_PAGES_ALL_LEVELS` for frames in which every
+  clipmap level has pages. Its page reads skip the per-tap test for a level without pages (`LOOGA_PAGES_ON_ALL_LEVELS`
+  in `LoogaShadowPages.hlsl`). Same result; the paged resolve in Kubera (2560 x 1440, Cached Levels 4) went from
+  0.87 to 0.81 ms. Frames with levels without pages keep `_LOOGA_SHADOW_PAGES`.
+- Looga Shadows, virtual shadow pages: transparent receivers can read the pages, so the transparent fallback (the
+  unwrap of the paged caches into the atlas, 0.13 ms in Kubera at 2560 x 1440) can be off.
+  - New `Shadows/Runtime/Shaders/LoogaTransparentShadowPages.hlsl`: `LoogaTransparentMainLightShadow(positionWS)` and
+    an overload with the shadow mask. They give the same value as URP's main light shadow on the unwrapped atlas (same
+    cascade, filter taps, weights, strength, fade and baked shadow), with each comparison tap read through the page
+    table. The include adds no sampler: it uses URP's `sampler_LinearClampCompare` and `_MainLightShadowmapTexture`.
+  - With `PagedTransparentFallback` off and paged levels in the frame, the transparent bind pass enables the global
+    keyword `_LOOGA_TRANSPARENT_SHADOW_PAGES`. Each camera starts with it off. Transparent shaders that do not include
+    the file still miss the paged static casters without the fallback, so the default stays on.
+  - `LoogaShadowPages.hlsl`: an includer can name the pool's comparison sampler (`LOOGA_PAGE_POOL_SAMPLER`) and the
+    atlas comparison of levels without pages (`LOOGA_PAGE_ATLAS_COMPARISON`).
+- Looga Shadows, virtual shadow pages: cheaper paged resolve (Kubera editor, 2560 x 1440: resolve 1.25 -> 0.88 ms;
+  the clipmap resolve is 0.61 ms). The paged result now matches the clipmap resolve more closely (same-frame check:
+  0 pixels above 1/255, before 3).
+  - Each pool page has a one-texel apron (pool stride 129). A new kernel `LoogaFillPageAprons` copies the first column
+    and row of the next pages into it after the merge, so every bilinear comparison tap is one hardware sample. The
+    four-load emulation at page borders is gone.
+  - The page lookup takes the level from the resolve (no tile search, integer division or clamps per tap), and the
+    pool row and column use float math.
+  - GPU samplers "Looga Shadows Page Copy", "Looga Shadows Page Merge" and "Looga Shadows Page Aprons" inside the
+    resolve pass.
+- Looga Shadows, experimental (GPU caster scene, roadmap stage A; used only when a scene is registered):
+  `LoogaShadowCasterScene` keeps shadow caster instances (mesh, submesh, material, transform, bounds, LOD band) in
+  GPU buffers and draws each batch with the material's own ShadowCaster pass from a GPU-culled visible list.
+  - Draws go through the scene's own BatchRendererGroup. The group answers only the scene's cull: a hidden camera
+    culled with a culling mask of one empty layer (`CullLayer`, default 31). Renderers and other groups do not draw
+    in this cull. Each view slot uses its own batch layers (0 to 7 for one-sided casters, 8 to 15 for two-sided
+    casters), so each view draws its own renderer lists (`GetRendererListParams`) into any target with its own view
+    and projection. The engine binds its own DOTS
+    instance data for DOTS-instanced draws outside a BatchRendererGroup, so a direct indirect draw cannot do this.
+  - The engine drops BatchRendererGroup draw ranges whose layer is not in the cull's culling mask. The scene uses
+    `CullLayer` for its mask and its draw ranges, so that layer must hold no renderers.
+  - Uploads: changed instances go to the GPU through a Burst-written locked buffer and a scatter kernel, up to
+    `MaximumUploadsPerFrame` (default 16,384, 160 bytes each). A capacity change copies the GPU data into the new
+    buffers on the GPU.
+  - Change log: each upload logs the old bounds on the GPU and the new bounds, so a page becomes dirty when its data
+    reaches the GPU. `Invalidate(Bounds)` marks pages for changes that are not instance transforms.
+  - `LoogaShadowDirtyPages` tracks the dirty pages of one camera's clipmap levels in global page coordinates (as the
+    page table): pages under changes (Burst job), pages that enter the level window and all pages after a level key
+    change.
+  - Per-view culling on the GPU: culling planes, LOD band, and the dirty pages of the view. `PlanDraws` skips views
+    without dirty pages. It also skips a batch in a view when no 64 m grid cell with instances of the batch touches a
+    dirty page of the view (Burst job).
+  - The Shadows runtime assembly now references Burst, Collections and Mathematics, and allows unsafe code.
+  - `LoogaShadowCasters.Scene` registers a scene with Looga Shadows. The scene draws its casters into the exposed
+    rects of the level caches (so they stay cached until they change) and into the levels without their cache each
+    frame. Scene changes publish static caster regions, so the caches redraw only the texels under them. The scene's
+    cull runs after the main light cull. Profiler markers: "Looga Shadows Caster Scene Plan", "... Cull",
+    "... Commands" (the group's draw commands), "... Draw" and "... Source" (the host's source update). Without a registered
+    scene, rendering does not change. The scene's casters must not also cast through the engine for the main light.
+  - Culling parity with the engine shadow pass: instances carry `TwoSided`, `Layer` and `RenderingLayerMask` (part of
+    the batch). `BeginViews(cameraCullingMask, shadowRenderingLayers)` drops batches whose layer the camera does not
+    cull or whose rendering layers miss the light's shadow layers (when URP rendering layers are on). Two-sided
+    casters draw in their own renderer list with face culling off, as `ShadowCastingMode.TwoSided`. The camera's
+    culling mask and the light's shadow layers are part of each level cache key, so a change redraws the caches.
+  - `LoogaShadowRendererSource` feeds MeshRenderers into a scene: a Burst transform scan finds moved renderers, and a
+    time-sliced poll (an eighth of the renderers per frame) finds enabled, active, shadow mode, layer, rendering layer,
+    mesh and material changes. Tracked renderers stop casting through the engine: shadow casting mode Off, or
+    `forceRenderingOff` for Shadows Only renderers (mode Off would show them in the camera). Untrack and Dispose
+    restore only what the source changed. `TrackScenes(includeInactive)` can also track renderers on inactive objects
+    (each tracked renderer adds to the poll). Static batch members (players and Play mode) are not taken over: the
+    source marks them as static shadow casters (`staticShadowCaster`, restored on Untrack and Dispose) and publishes
+    their bounds on each state change, so the level caches keep them through the engine path and levels without a
+    cache draw them from their static batch. Drawn through the scene, the 377 Kubera members gave about 360 scene
+    draws per frame in the uncached levels. `StaticCount` reports them. Renderers with a shader with motion (wind)
+    keep the engine path. A tracked
+    renderer that gets forceRenderingOff from another system (Looga Instancing sources, also after `TrackScenes`)
+    is untracked.
+  - `LoogaShadowCasterSceneHost` (component "Looga Shadow Caster Scene") owns a scene in Play mode and players,
+    registers it and tracks the shadow-casting MeshRenderers of the loaded scenes. It does nothing in Edit mode.
+  - `LoogaShadowCasterScene.InvalidateMaterial` redraws the shadows of a material's instances. In the editor, material
+    edits call it.
+- Looga Shadows: caster passes set `unity_MatrixInvV` to the light view, and the camera's value comes back after the
+  casters. `SetViewProjectionMatrices` does not set it, so view-facing shaders (SpeedTree leaf facing) faced the main
+  camera in the shadow map, and cached levels kept that facing. Leaf cards now face the light: their shadows do not
+  change with the camera rotation.
+- Looga Shadows: wind rule for cached levels. A cached level keeps static casters with shader motion (wind) only
+  when the finer level's usable square holds a 60 m circle around the camera, so no receiver nearer than 60 m reads
+  the frozen wind. Elsewhere such casters draw every frame. The decision is part of the level's cache key: a change
+  redraws that level. The feature publishes it with `InstanceShadowSplits.SetTexelSizes(..., windCachedSplits)`.
+  While a cache still owes engine casters (more rects than strip splits), its level also draws the wind casters each
+  frame for those frames.
+- Looga Instancing: `InstanceRenderer.AutomaticStaticShadowCasters` (default on). When `StaticShadowCaster` is off, a
+  prototype draws as a static shadow caster while it rests, so shadow renderers that cache static casters (Looga
+  Shadows cached levels) keep it in their caches. A prototype whose instances change on 3 frames in a row (each
+  within 0.5 s of the last change) draws as a dynamic caster until it rests for 2 s. A change of class publishes the
+  prototype's bounds. Set the property to false for the earlier behaviour.
+  - Static prototypes with shader motion (wind), also of `StaticShadowCaster` renderers, stay cached only in the splits
+    that the shadow renderer marks in `windCachedSplits`, and draw every frame in the others. Before, such casters
+    stayed frozen in every cached level. Shader motion: `InstanceShaderInspection.CanDeform(Material)` (a Looga
+    deformation or displacement tag, or a shader property whose name contains "wind") or a material profile with
+    bounds padding. `IsStaticShadowCaster(prototype)` and `PrototypeDeforms(prototype)` report the class.
+  - For a shadow renderer that publishes its splits, only the commands of the cache strips are static casters; the
+    level commands are dynamic. Dynamic prototypes skip the cache strips.
+  - Static caster changes without instance bounds now publish bounds too: GPU range allocation, release and writes
+    publish the range bounds, and layout, quality, rendering and disposal changes publish the bounds of the drawn
+    instances. Before, they redrew all cached shadows (in Kubera, one stamp edit gave 25 full redraws through the
+    barrier rebuilds; now 0).
 - Lighting: the leaf contact shadow march (`LoogaLeafContactShadow`) skips samples that are still in the start pixel.
   Far from the camera a step is shorter than a pixel, and the sample compared its depth with the depth of its own pixel
   center. When the march went away from the camera (camera facing partly toward the sun), the grass shadowed itself

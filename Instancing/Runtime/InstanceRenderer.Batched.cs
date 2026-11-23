@@ -335,7 +335,7 @@ namespace LoogaSoft.Instancing
 
         // Adds one population to the renderer-wide passes of the view: its table entry, split rules and dispatch groups.
         private void AddBatchPopulation(BatchView view, int populationIndex, Population population,
-            in BatchPopulationData data, int outputSplits, CommandBuffer cmd, BatchCullingContext context,
+            in BatchPopulationData data, int outputSplits, bool mergePages, CommandBuffer cmd, BatchCullingContext context,
             LODParameters lod, Vector3 viewForward, ref InstanceCullStats work)
         {
             BatchPopulationData entry = data;
@@ -362,7 +362,8 @@ namespace LoogaSoft.Instancing
             for (int partIndex = 0; partIndex < population.Prototype.PartCount; partIndex++)
             {
                 InstancePrototype.Part part = population.Prototype.Parts[partIndex];
-                uint lodAndFlip = (uint)part.Lod | (part.Local.determinant < 0 ? 1u << 16 : 0);
+                uint lodAndFlip = (uint)part.Lod | (part.Local.determinant < 0 ? 1u << 16 : 0) |
+                    (mergePages && part.HasShadowPages ? 1u << 17 : 0);
                 for (int chunk = 0; chunk < chunks; chunk++)
                 {
                     view.AddCullGroup((uint)table, (uint)partIndex, (uint)(chunk * 64), lodAndFlip);
@@ -392,6 +393,8 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.Selection, view.Selection);
                 cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.BatchPopulations, view.Populations);
                 cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.BatchSelectGroups, view.SelectGroups);
+                // The selection keeps instances that only a cache split draws (InCacheSplit).
+                cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.BatchSplitRules, view.Rules);
                 DispatchGroups(cmd, _batchSelect, view.SelectGroupCount);
                 if (measure) cmd.EndSample(SectionSample(CullSection.Select, shadow));
                 work.Dispatches++;
@@ -424,6 +427,7 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.BatchSplitRules, view.Rules);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.BatchPopulations, view.Populations);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.BatchCullGroups, view.CullGroups);
+                SetPageMarks(cmd, _batchCull);
                 DispatchGroups(cmd, _batchCull, view.CullGroupCount);
                 if (measure) cmd.EndSample(SectionSample(CullSection.Append, shadow));
                 work.Dispatches++;

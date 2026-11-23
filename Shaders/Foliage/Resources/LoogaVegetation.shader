@@ -229,6 +229,49 @@ Shader "Looga/Terrain/Vegetation Lit"
             }
             ENDHLSL
         }
+        // Looga Shadows page writes (LoogaShadowPageWrite.hlsl): the ShadowCaster pass into the shadow pages.
+        Pass
+        {
+            Name "LoogaShadowPages"
+            Tags { "LightMode"="LoogaShadowPages" }
+            ZWrite Off ZTest Always ColorMask 0
+            HLSLPROGRAM
+            #pragma vertex VegetationVertex
+            #pragma fragment VegetationPageWrite
+            #pragma target 4.5
+            #pragma multi_compile _ LOOGA_GROUND_CACHE
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #pragma shader_feature_local _ALPHATEST_ON
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "../VegetationInput.hlsl"
+            #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
+            #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/Shaders/ShadowCasterPass.hlsl"
+            Varyings VegetationVertex(LoogaVegetationAttributes source)
+            {
+                Attributes input = (Attributes)0;
+                UNITY_TRANSFER_INSTANCE_ID(source, input);
+                input.positionOS = source.positionOS;
+                input.normalOS = source.normalOS;
+                input.texcoord = source.texcoord;
+                UNITY_SETUP_INSTANCE_ID(input);
+                input.positionOS.xyz = VegetationOrient(input.positionOS.xyz, UNITY_MATRIX_I_M);
+                float2 derivative = VegetationBend(input.positionOS.xyz, source.color);
+                input.normalOS = VegetationOrient(input.normalOS, UNITY_MATRIX_I_M);
+                VegetationNormal(input.normalOS, derivative);
+                return ShadowPassVertex(input);
+            }
+            half4 VegetationPageWrite(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                float bias = LoogaShadowPageWriteBias(input.positionCS.z);
+                ShadowPassFragment(input);
+                LoogaShadowPageWrite(input.positionCS, bias);
+                return 0;
+            }
+            ENDHLSL
+        }
         Pass
         {
             Name "DepthOnly"

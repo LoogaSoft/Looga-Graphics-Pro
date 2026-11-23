@@ -144,6 +144,10 @@ The **Looga GTAO** renderer feature owns ground-truth ambient occlusion. Enable 
 
 The **Looga Shadows** renderer feature owns the package's virtual shadow-map path. Its runtime, editor tooling, validation content, and documentation live under the `Shadows` module in this package.
 
+## Virtual Geometry
+
+Virtual geometry draws dense static meshes as clusters, with a GPU-selected cut, a software raster for small clusters and a G-buffer resolve (Nanite-like) in Deferred and Deferred+. It supports `.vgmesh` assets, Looga Instancing prototypes, per-instance custom data, masked materials and Looga Shadows. See [Virtual Geometry](Documentation~/virtual-geometry.md) for setup, the material contract, the support report and limits.
+
 ## Streaming virtual texturing
 
 Graphics Pro includes an optional disk-tile streaming module for opaque mesh materials. It has offline texture baking, GPU feedback, bounded residency, parent-mip fallback, and inspector diagnostics. Looga Terrain remains independent. See [Streaming virtual texturing](Documentation~/streaming-virtual-texturing.md) for setup, budgets, and compatibility limits.

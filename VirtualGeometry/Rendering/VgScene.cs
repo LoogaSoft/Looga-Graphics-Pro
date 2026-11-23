@@ -1,0 +1,1327 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using LoogaSoft.Instancing;
+using LoogaSoft.Shadows;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace LoogaSoft.VirtualGeometry
+{
+    /// <summary>
+    /// The GPU scene of virtual geometry: a resident pool of mesh data and a buffer of instance records. Changes cost
+    /// CPU time in proportion to the changed instances: <see cref="Flush"/> uploads only changed records and does no
+    /// work for unchanged instances.
+    /// </summary>
+    /// <remarks>
+    /// Buffers (32-bit words, raw):
+    /// <list type="bullet">
+    /// <item><see cref="MeshData"/>: per mesh one range with its clusters (<see cref="VgCluster"/>, 32 words each),
+    /// then the position, attribute, range and triangle streams of <see cref="VgMeshData"/>, each stream from a 16-byte
+    /// row (zero padding after it). Each range starts at a multiple of 32 words, so a cluster has a global index
+    /// (range start / 32 + cluster index). The GPU copy of a
+    /// cluster record is self-contained: its position, attribute and triangle starts are absolute words in
+    /// <see cref="MeshData"/>, and its last word (<see cref="VgCluster.Group"/> on the CPU) holds the grid step of the
+    /// mesh.</item>
+    /// <item><see cref="MeshTable"/>: <see cref="MeshEntryWords"/> words per mesh slot: the stream starts in
+    /// <see cref="MeshData"/>, the format values, the object box and sphere, the vertex fields.</item>
+    /// <item><see cref="Instances"/>: <see cref="InstanceWords"/> words per instance slot: object-to-world and
+    /// world-to-object rows (3 x 4 each), the mesh slot (<see cref="DeadMesh"/> for a free slot), the material set,
+    /// the flags, the rendering layer mask and the custom data (4 floats).</item>
+    /// </list>
+    /// All three buffers are raw and structured (16-byte rows) at the same time: shaders read the records as
+    /// <c>StructuredBuffer&lt;uint4&gt;</c> rows (128-bit loads; a raw load has no known alignment and can split into
+    /// 32-bit loads) and the bit streams as <c>ByteAddressBuffer</c> words.
+    /// A change of a shadow-casting instance reports its old and new world bounds to <see cref="ChangeSink"/>. The
+    /// default sink invalidates the Looga Shadows pages and level caches under those bounds.
+    /// </remarks>
+    public sealed class VgScene : IDisposable
+    {
+        /// <summary>
+        /// The name of the material pass that writes virtual geometry pixels into the G-buffer (the resolve contract of
+        /// <c>LoogaVgResolve.hlsl</c>). Every material of an instance needs it.
+        /// </summary>
+        public const string ResolvePassName = "VgResolve";
+
+        /// <summary>
+        /// The largest number of material bins (distinct materials of the live instances). The tile classification
+        /// keeps one bit for each bin in group-shared memory.
+        /// </summary>
+        public const int MaximumMaterialBins = 256;
+
+        /// <summary>The words of one material set in <see cref="MaterialBins"/>: one for each possible material slot.</summary>
+        internal const int MaterialSetWords = VgMeshData.MaximumMaterials;
+
+        /// <summary>The bin of an empty material slot in <see cref="MaterialBins"/>.</summary>
+        internal const uint NoBin = 0xFFFFFFFFu;
+
+        /// <summary>The words of one mesh table entry.</summary>
+        internal const int MeshEntryWords = 28;
+
+        /// <summary>The words of one instance record.</summary>
+        internal const int InstanceWords = 32;
+
+        // The first word of the custom data (VgInstance.CustomData) in an instance record.
+        private const int CustomDataWord = 28;
+
+        /// <summary>The mesh slot of a free instance slot.</summary>
+        internal const uint DeadMesh = 0xFFFFFFFFu;
+
+        /// <summary>Instance flag: the instance casts shadows.</summary>
+        internal const uint CastShadowsFlag = 1u;
+
+        /// <summary>Instance flag: the matrix mirrors the mesh (negative determinant).</summary>
+        internal const uint MirroredFlag = 2u;
+
+        /// <summary>The flag of <see cref="VgInstance.ShadowBiasAlongLight"/>.</summary>
+        internal const uint ShadowAlongLightFlag = 4u;
+
+        /// <summary>Instance flag: the materials of the instance are masked (<see cref="IsMasked"/>).</summary>
+        internal const uint MaskedFlag = 8u;
+
+        /// <summary>
+        /// The name and "LightMode" tag of the pass of a masked material in the hardware visibility raster
+        /// (<c>VgMaskedVisibilityVertex</c>, LoogaVgVisibility.hlsl). The pass clips the pixels that the material cuts away.
+        /// </summary>
+        public const string MaskedVisibilityPassName = "VgVisibilityMasked";
+
+        /// <summary>
+        /// The name and "LightMode" tag of the pass of a masked material in the Looga Shadows views
+        /// (<c>VgMaskedShadowVertex</c>, LoogaVgVisibility.hlsl). It clips the same pixels as the visibility pass.
+        /// </summary>
+        public const string MaskedShadowPassName = "VgShadowCasterMasked";
+
+        // Bits 8 to 12 of the flags hold the layer.
+        private const int LayerShift = 8;
+        private const int ClusterWords = VgCluster.Stride / 4;
+        // The words of one 16-byte row of the structured buffer views.
+        private const int RowWords = 4;
+        // Words of a VgCluster record that the upload changes (VgCluster field order).
+        private const int PositionStartWord = 24;
+        private const int AttributeStartWord = 25;
+        private const int TriangleStartWord = 27;
+        private const int GroupWord = 31;
+        private const int MinimumInstances = 256;
+        private const int MinimumMeshWords = 1 << 16;
+        private const int MinimumMeshSlots = 64;
+        // A raw buffer holds at most 2 GB.
+        private const int MaximumMeshWords = 1 << 29;
+        // More reports than this in one flush report their union, so the shadow trackers get few large changes.
+        private const int MaximumReportsPerFlush = 64;
+        private const int GroupSize = 64;
+        private const int MaximumGroups = 65535;
+
+        private static readonly int CopySourceId = Shader.PropertyToID("_VgCopySource");
+        private static readonly int CopyTargetId = Shader.PropertyToID("_VgCopyTarget");
+        private static readonly int CopyStartId = Shader.PropertyToID("_VgCopyStart");
+        private static readonly int CopyCountId = Shader.PropertyToID("_VgCopyCount");
+        private static readonly int UploadsId = Shader.PropertyToID("_VgUploads");
+        private static readonly int UploadCountId = Shader.PropertyToID("_VgUploadCount");
+        private static readonly int InstancesId = Shader.PropertyToID("_VgInstances");
+
+        private static VgScene s_Default;
+
+        // The scene keeps the mesh data only until the upload: the GPU pool holds it after that (a pool growth copies on
+        // the GPU), so the caller can free its CPU copy.
+        private sealed class MeshEntry
+        {
+            public VgMeshData Data;
+            public Hash128 Hash;
+            public Bounds Bounds;
+            public int MaterialCount;
+            public int Slot;
+            public int Offset = -1;
+            public int Words;
+            public int References;
+        }
+
+        private sealed class MaterialSet
+        {
+            public Material[] Materials;
+            // The material bin of each slot.
+            public int[] Bins;
+            public int References;
+        }
+
+        private readonly ComputeShader _shader;
+        private readonly int _copyKernel;
+        private readonly int _scatterKernel;
+        private readonly CommandBuffer _commands = new() { name = "Looga Virtual Geometry Scene" };
+
+        private readonly Dictionary<Hash128, MeshEntry> _meshesByHash = new();
+        private readonly List<MeshEntry> _meshSlots = new();
+        private readonly Stack<int> _freeMeshSlots = new();
+        private readonly List<MeshEntry> _pendingMeshes = new();
+        private readonly VgRangeAllocator _meshAllocator = new(0);
+
+        private readonly Dictionary<string, int> _materialSetIndices = new();
+        private readonly List<MaterialSet> _materialSets = new();
+        private readonly Stack<int> _freeMaterialSets = new();
+        // Material bins: one for each distinct material of the live material sets. The resolve draws each bin once.
+        private readonly Dictionary<Material, int> _binIndices = new();
+        private readonly List<Material> _bins = new();
+        private readonly List<int> _binReferences = new();
+        private readonly List<bool> _binMasked = new();
+        // The words of all meshes, resident and pending (the pool budget).
+        private long _meshWordsTotal;
+        private readonly Stack<int> _freeBins = new();
+        // Material sets whose bin words the next flush uploads.
+        private readonly List<int> _dirtySets = new();
+        private readonly uint[] _setWords = new uint[MaterialSetWords];
+        private readonly List<Material> _newMaterials = new();
+
+        // CPU state of each instance slot.
+        private uint[] _records = Array.Empty<uint>();
+        private MeshEntry[] _instanceMeshes = Array.Empty<MeshEntry>();
+        private int[] _instanceMaterialSets = Array.Empty<int>();
+        private Bounds[] _worldBounds = Array.Empty<Bounds>();
+        private bool[] _uploadQueued = Array.Empty<bool>();
+        // The bounds and the shadow flag of each slot as the GPU has them. The change reports follow the GPU data.
+        private Bounds[] _gpuBounds = Array.Empty<Bounds>();
+        private bool[] _gpuCasts = Array.Empty<bool>();
+        // True when the GPU record of the slot is live (it has a mesh).
+        private bool[] _gpuLive = Array.Empty<bool>();
+        private readonly List<int> _pendingUploads = new();
+        private readonly Stack<int> _freeInstances = new();
+        private readonly List<Bounds> _reports = new();
+        private int _instanceCapacity;
+
+        private GraphicsBuffer _meshData;
+        private GraphicsBuffer _meshTable;
+        private GraphicsBuffer _instances;
+        private GraphicsBuffer _materialBins;
+        private GraphicsBuffer _uploads;
+        private int _meshTableSlots;
+        private uint[] _uploadWords = Array.Empty<uint>();
+        private bool _disposed;
+
+        /// <summary>Creates an empty scene.</summary>
+        public VgScene()
+        {
+            _shader = Resources.Load<ComputeShader>("LoogaVgScene");
+            if (_shader != null)
+            {
+                _copyKernel = _shader.FindKernel("VgCopyWords");
+                _scatterKernel = _shader.FindKernel("VgScatterInstances");
+            }
+            ChangeSink = ReportToShadows;
+        }
+
+        /// <summary>
+        /// The shared scene of the application. It exists from the first use until the application quits or the
+        /// scripts reload.
+        /// </summary>
+        public static VgScene Default
+        {
+            get
+            {
+                if (s_Default != null) return s_Default;
+
+                s_Default = new VgScene();
+                Application.quitting += DisposeDefault;
+                AppDomain.CurrentDomain.DomainUnload += OnDomainUnload;
+                return s_Default;
+            }
+        }
+
+        /// <summary>True when the platform can run the scene (compute shaders).</summary>
+        public bool IsSupported => _shader != null && SystemInfo.supportsComputeShaders &&
+            SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Direct3D11;
+
+        /// <summary>
+        /// Receives the world bounds of each change of a shadow-casting instance (old and new bounds). The default
+        /// invalidates the Looga Shadows pages and level caches under the bounds.
+        /// </summary>
+        public Action<Bounds> ChangeSink { get; set; }
+
+        /// <summary>The number of live instances.</summary>
+        public int InstanceCount { get; private set; }
+
+        /// <summary>The number of instance slots that a GPU pass must scan (the highest used slot plus one).</summary>
+        public int InstanceHighWater { get; private set; }
+
+        /// <summary>The number of resident meshes.</summary>
+        public int MeshCount => _meshesByHash.Count;
+
+        /// <summary>The number of mesh slots in <see cref="MeshTable"/>.</summary>
+        internal int MeshSlotCount => _meshSlots.Count;
+
+        /// <summary>The words of mesh data on the GPU, and the size of the pool.</summary>
+        public int MeshWords => _meshAllocator.Used;
+
+        /// <summary>The size of the mesh pool in words.</summary>
+        public int MeshPoolWords => _meshAllocator.Capacity;
+
+        /// <summary>
+        /// The largest mesh data of all meshes (resident and waiting for their upload), in bytes. 0 = no budget (the
+        /// pool grows up to its hard limit). An instance whose new mesh does not fit is refused: <see cref="Add"/>
+        /// throws and the scene does not change.
+        /// </summary>
+        public long MeshPoolBudgetBytes { get; set; }
+
+        /// <summary>The mesh data of all meshes, resident and waiting for their upload, in bytes.</summary>
+        public long MeshBytes => _meshWordsTotal * 4L;
+
+        /// <summary>
+        /// The number of changed instances that wait for <see cref="Flush"/>. An instance whose mesh is not uploaded
+        /// yet waits for the flush that uploads its mesh.
+        /// </summary>
+        public int PendingUploadCount => _pendingUploads.Count;
+
+        /// <summary>The number of new meshes that wait for <see cref="Flush"/>.</summary>
+        public int PendingMeshCount => _pendingMeshes.Count;
+
+        /// <summary>
+        /// The mesh data that the flushes of one rendered frame upload at most, in bytes (default 8 MB). A frame always
+        /// uploads at least one mesh. A large load (a scene with many meshes) spreads over frames: the graphics driver
+        /// copies uploads through a ring buffer of limited size, and a very large upload in a frame can overflow it.
+        /// The editor can flush several times in one frame (one flush for each render context), so the flushes of a
+        /// frame share the budget; other systems upload in the same frame, so the default stays small. When the frame
+        /// count stands still (edit mode), the budget starts again after 50 ms. An instance starts to draw in the
+        /// flush that uploads its mesh.
+        /// </summary>
+        public int MeshUploadBytesPerFrame { get; set; } = 8 << 20;
+
+        // The frame of the upload budget (Time.renderedFrameCount; tests give their own frames).
+        internal Func<int> UploadFrame = () => Time.renderedFrameCount;
+
+        // A frame count that stands still frees the upload budget after this real time (tests make it long).
+        internal double UploadBudgetSeconds = 0.05;
+        private int _uploadFrame = int.MinValue;
+        private double _uploadTime;
+        private long _uploadFrameWords;
+
+        /// <summary>The number of instance records that the last flush uploaded.</summary>
+        public int LastFlushUploads { get; private set; }
+
+        /// <summary>The number of meshes that the last flush uploaded.</summary>
+        public int LastFlushMeshes { get; private set; }
+
+        /// <summary>The number of bounds that the last flush reported to <see cref="ChangeSink"/>.</summary>
+        public int LastFlushReports { get; private set; }
+
+        /// <summary>The material sets of the instances. An instance record holds the index.</summary>
+        public int MaterialSetCount => _materialSets.Count;
+
+        /// <summary>The number of material bins in use (distinct materials of the live instances).</summary>
+        public int MaterialBinCount => _binIndices.Count;
+
+        /// <summary>The number of material bin slots (the highest used bin plus one). Free slots have no material.</summary>
+        public int MaterialBinSlots => _bins.Count;
+
+        /// <summary>The number of material bins of masked materials. The renderers draw each of them separately.</summary>
+        public int MaskedBinCount { get; private set; }
+
+        /// <summary>
+        /// The material property that switches a shader with masked passes between masked (1) and opaque (0). A shader
+        /// without the property is always masked.
+        /// </summary>
+        public const string MaskedPropertyName = "_VgMasked";
+
+        /// <summary>
+        /// True when virtual geometry clips a material in its rasters (as Unreal masked materials): the shader has the
+        /// passes <see cref="MaskedVisibilityPassName"/> and <see cref="MaskedShadowPassName"/>, the material sets
+        /// <see cref="MaskedPropertyName"/> (when the shader has it) and has not disabled the visibility pass
+        /// (<c>Material.SetShaderPassEnabled</c>). The clusters of a masked instance always take the hardware raster.
+        /// The scene reads the state when the material gets its bin.
+        /// </summary>
+        public static bool IsMasked(Material material)
+        {
+            return material != null && material.FindPass(MaskedVisibilityPassName) >= 0 &&
+                (!material.HasFloat(MaskedPropertyName) || material.GetFloat(MaskedPropertyName) > 0.5f) &&
+                material.GetShaderPassEnabled(MaskedVisibilityPassName);
+        }
+
+        /// <summary>True when the material of a bin is masked. False for a free bin.</summary>
+        internal bool IsMaskedBin(int bin)
+        {
+            return bin >= 0 && bin < _binMasked.Count && _bins[bin] != null && _binMasked[bin];
+        }
+
+        /// <summary>The mesh data of all meshes. Null before the first flush.</summary>
+        internal GraphicsBuffer MeshData => _meshData;
+
+        /// <summary>The mesh table. Null before the first flush.</summary>
+        internal GraphicsBuffer MeshTable => _meshTable;
+
+        /// <summary>The instance records. Null before the first flush.</summary>
+        internal GraphicsBuffer Instances => _instances;
+
+        /// <summary>
+        /// The material bin of each material slot: <see cref="MaterialSetWords"/> words for each material set (the
+        /// material set index of an instance record), <see cref="NoBin"/> for an empty slot. Null before the first flush.
+        /// </summary>
+        internal GraphicsBuffer MaterialBins => _materialBins;
+
+        #region Instances
+        /// <summary>Adds an instance and returns its handle. The data reaches the GPU in the next flush.</summary>
+        public int Add(in VgInstance instance)
+        {
+            if (instance.Mesh == null) throw new ArgumentNullException(nameof(instance), "The instance needs a mesh.");
+            if (instance.Materials == null || instance.Materials.Length < instance.Mesh.MaterialCount)
+            {
+                throw new ArgumentException("The instance needs one material for each material slot of its mesh.");
+            }
+            CheckMaterials(instance.Materials, instance.Mesh.MaterialCount);
+            CheckMeshBudget(instance.Mesh);
+
+            int handle = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
+            if (handle >= _instanceCapacity)
+            {
+                GrowInstances(Math.Max(MinimumInstances, _instanceCapacity * 2));
+            }
+            MeshEntry mesh = AcquireMesh(instance.Mesh);
+            _instanceMeshes[handle] = mesh;
+            _instanceMaterialSets[handle] = AcquireMaterialSet(instance.Materials);
+            uint flags = (instance.CastShadows ? CastShadowsFlag : 0u) |
+                (instance.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) |
+                (MaterialSetMasked(_instanceMaterialSets[handle]) ? MaskedFlag : 0u) |
+                (uint)Mathf.Clamp(instance.Layer, 0, 31) << LayerShift;
+            int record = handle * InstanceWords;
+            _records[record + 24] = (uint)mesh.Slot;
+            _records[record + 25] = (uint)_instanceMaterialSets[handle];
+            _records[record + 26] = flags;
+            _records[record + 27] = instance.RenderingLayerMask;
+            WriteCustomData(record, instance.CustomData);
+            WriteTransform(handle, instance.LocalToWorld);
+            InstanceCount++;
+            return handle;
+        }
+
+        /// <summary>Moves an instance. The change marks the shadow pages under its old and new bounds.</summary>
+        public void SetTransform(int handle, Matrix4x4 localToWorld)
+        {
+            CheckLive(handle);
+            WriteTransform(handle, localToWorld);
+        }
+
+        /// <summary>
+        /// Gives an instance other materials, one for each material slot of its mesh. The change marks the shadow pages
+        /// under the instance only when it changes the masked state: the opaque shadow passes do not read the materials.
+        /// </summary>
+        public void SetMaterials(int handle, Material[] materials)
+        {
+            CheckLive(handle);
+            int slots = _instanceMeshes[handle].MaterialCount;
+            if (materials == null || materials.Length < slots)
+            {
+                throw new ArgumentException("The instance needs one material for each material slot of its mesh.");
+            }
+            CheckMaterials(materials, slots);
+
+            int previous = _instanceMaterialSets[handle];
+            _instanceMaterialSets[handle] = AcquireMaterialSet(materials);
+            ReleaseMaterialSet(previous);
+            int record = handle * InstanceWords;
+            _records[record + 25] = (uint)_instanceMaterialSets[handle];
+            uint flags = _records[record + 26] & ~MaskedFlag;
+            flags |= MaterialSetMasked(_instanceMaterialSets[handle]) ? MaskedFlag : 0u;
+            if (flags != _records[record + 26] && (flags & CastShadowsFlag) != 0)
+            {
+                // The shadow shape of the instance changes (clipped or not).
+                _reports.Add(_worldBounds[handle]);
+            }
+            _records[record + 26] = flags;
+            QueueUpload(handle);
+        }
+
+        /// <summary>
+        /// Gives an instance other custom data (<see cref="VgInstance.CustomData"/>). The change does not mark shadow
+        /// pages: the shadow passes do not read the custom data.
+        /// </summary>
+        public void SetCustomData(int handle, Vector4 customData)
+        {
+            CheckLive(handle);
+            WriteCustomData(handle * InstanceWords, customData);
+            QueueUpload(handle);
+        }
+
+        /// <summary>The custom data of a live instance.</summary>
+        public Vector4 GetCustomData(int handle)
+        {
+            CheckLive(handle);
+            int word = handle * InstanceWords + CustomDataWord;
+            return new Vector4(BitsFloat(_records[word]), BitsFloat(_records[word + 1]), BitsFloat(_records[word + 2]),
+                BitsFloat(_records[word + 3]));
+        }
+
+        /// <summary>Removes an instance. Its mesh leaves the pool when no other instance uses it.</summary>
+        public void Remove(int handle)
+        {
+            if (!IsLive(handle)) return;
+
+            ReleaseMesh(_instanceMeshes[handle]);
+            ReleaseMaterialSet(_instanceMaterialSets[handle]);
+            _instanceMeshes[handle] = null;
+            int record = handle * InstanceWords;
+            Array.Clear(_records, record, InstanceWords);
+            _records[record + 24] = DeadMesh;
+            _worldBounds[handle] = default;
+            QueueUpload(handle);
+            _freeInstances.Push(handle);
+            InstanceCount--;
+        }
+
+        /// <summary>True when the handle is a live instance.</summary>
+        public bool IsLive(int handle)
+        {
+            return handle >= 0 && handle < InstanceHighWater && _instanceMeshes[handle] != null;
+        }
+
+        /// <summary>The world bounds of a live instance.</summary>
+        public Bounds GetWorldBounds(int handle)
+        {
+            CheckLive(handle);
+            return _worldBounds[handle];
+        }
+
+        /// <summary>The materials of a material set.</summary>
+        internal Material[] GetMaterialSet(int index)
+        {
+            return _materialSets[index]?.Materials;
+        }
+
+        /// <summary>The material of a bin slot, or null for a free slot.</summary>
+        internal Material GetMaterialBin(int bin)
+        {
+            return _bins[bin];
+        }
+
+        /// <summary>The CPU copy of an instance record (<see cref="InstanceWords"/> words).</summary>
+        internal ReadOnlySpan<uint> GetRecord(int handle)
+        {
+            return new ReadOnlySpan<uint>(_records, handle * InstanceWords, InstanceWords);
+        }
+
+        /// <summary>The mesh slot of the resident copy of a mesh, or -1 when no instance uses the mesh.</summary>
+        internal int GetMeshSlot(VgMeshData data)
+        {
+            return data != null && _meshesByHash.TryGetValue(data.SourceHash, out MeshEntry entry) ? entry.Slot : -1;
+        }
+
+        /// <summary>The first word of the resident copy of a mesh in <see cref="MeshData"/>, or -1.</summary>
+        internal int GetMeshOffset(VgMeshData data)
+        {
+            return data != null && _meshesByHash.TryGetValue(data.SourceHash, out MeshEntry entry) ? entry.Offset : -1;
+        }
+
+        private void CheckLive(int handle)
+        {
+            if (!IsLive(handle)) throw new ArgumentException("The instance handle is not live.", nameof(handle));
+        }
+
+        private void WriteCustomData(int record, Vector4 customData)
+        {
+            for (int component = 0; component < 4; component++)
+            {
+                _records[record + CustomDataWord + component] = FloatBits(customData[component]);
+            }
+        }
+
+        private void WriteTransform(int handle, Matrix4x4 localToWorld)
+        {
+            Matrix4x4 worldToLocal = localToWorld.inverse;
+            int record = handle * InstanceWords;
+            for (int row = 0; row < 3; row++)
+            {
+                for (int column = 0; column < 4; column++)
+                {
+                    _records[record + row * 4 + column] = FloatBits(localToWorld[row, column]);
+                    _records[record + 12 + row * 4 + column] = FloatBits(worldToLocal[row, column]);
+                }
+            }
+            uint flags = _records[record + 26] & ~MirroredFlag;
+            _records[record + 26] = flags | (localToWorld.determinant < 0f ? MirroredFlag : 0u);
+            _worldBounds[handle] = TransformBounds(_instanceMeshes[handle].Bounds, localToWorld);
+            QueueUpload(handle);
+        }
+
+        private void QueueUpload(int handle)
+        {
+            if (_uploadQueued[handle]) return;
+
+            _uploadQueued[handle] = true;
+            _pendingUploads.Add(handle);
+        }
+
+        private void GrowInstances(int capacity)
+        {
+            Array.Resize(ref _records, capacity * InstanceWords);
+            Array.Resize(ref _instanceMeshes, capacity);
+            Array.Resize(ref _instanceMaterialSets, capacity);
+            Array.Resize(ref _worldBounds, capacity);
+            Array.Resize(ref _uploadQueued, capacity);
+            Array.Resize(ref _gpuBounds, capacity);
+            Array.Resize(ref _gpuCasts, capacity);
+            Array.Resize(ref _gpuLive, capacity);
+            for (int slot = _instanceCapacity; slot < capacity; slot++)
+            {
+                _records[slot * InstanceWords + 24] = DeadMesh;
+            }
+            _instanceCapacity = capacity;
+        }
+
+        // The box around a transformed box (Arvo): the extents follow the absolute matrix.
+        private static Bounds TransformBounds(Bounds bounds, Matrix4x4 matrix)
+        {
+            Vector3 center = matrix.MultiplyPoint3x4(bounds.center);
+            Vector3 extents = bounds.extents;
+            var worldExtents = new Vector3(
+                Mathf.Abs(matrix.m00) * extents.x + Mathf.Abs(matrix.m01) * extents.y + Mathf.Abs(matrix.m02) * extents.z,
+                Mathf.Abs(matrix.m10) * extents.x + Mathf.Abs(matrix.m11) * extents.y + Mathf.Abs(matrix.m12) * extents.z,
+                Mathf.Abs(matrix.m20) * extents.x + Mathf.Abs(matrix.m21) * extents.y + Mathf.Abs(matrix.m22) * extents.z);
+            return new Bounds(center, worldExtents * 2f);
+        }
+        #endregion
+
+        #region Meshes
+        // Whole cluster records: every range starts at a multiple of 32 words (the pool sizes are too).
+        private static int MeshWordsOf(VgMeshData data)
+        {
+            int words = data.Clusters.Length * ClusterWords + RowAligned(data.Positions.Length) +
+                RowAligned(data.Attributes.Length) + RowAligned(data.AttributeRanges.Length) +
+                RowAligned(data.Triangles.Length);
+            return Math.Max(ClusterWords, (words + ClusterWords - 1) / ClusterWords * ClusterWords);
+        }
+
+        // A new mesh must fit the pool budget. Checked before any state changes.
+        private void CheckMeshBudget(VgMeshData data)
+        {
+            if (MeshPoolBudgetBytes <= 0 || _meshesByHash.ContainsKey(data.SourceHash)) return;
+
+            long words = MeshWordsOf(data);
+            if ((_meshWordsTotal + words) * 4L <= MeshPoolBudgetBytes) return;
+
+            throw new InvalidOperationException($"The virtual geometry mesh pool budget " +
+                $"({MeshPoolBudgetBytes / 1048576.0:F1} MB) is full: {MeshBytes / 1048576.0:F1} MB of meshes, and the " +
+                $"new mesh needs {words * 4L / 1048576.0:F1} MB. Remove instances or raise MeshPoolBudgetBytes.");
+        }
+
+        private MeshEntry AcquireMesh(VgMeshData data)
+        {
+            if (!_meshesByHash.TryGetValue(data.SourceHash, out MeshEntry entry))
+            {
+                entry = new MeshEntry
+                {
+                    Data = data,
+                    Hash = data.SourceHash,
+                    Bounds = data.Bounds,
+                    MaterialCount = data.MaterialCount,
+                    Words = MeshWordsOf(data)
+                };
+                _meshWordsTotal += entry.Words;
+                entry.Slot = _freeMeshSlots.Count > 0 ? _freeMeshSlots.Pop() : _meshSlots.Count;
+                if (entry.Slot == _meshSlots.Count)
+                {
+                    _meshSlots.Add(entry);
+                }
+                else
+                {
+                    _meshSlots[entry.Slot] = entry;
+                }
+                _meshesByHash.Add(data.SourceHash, entry);
+                _pendingMeshes.Add(entry);
+            }
+            entry.References++;
+            return entry;
+        }
+
+        private void ReleaseMesh(MeshEntry entry)
+        {
+            entry.References--;
+            if (entry.References > 0) return;
+
+            _meshesByHash.Remove(entry.Hash);
+            _pendingMeshes.Remove(entry);
+            _meshWordsTotal -= entry.Words;
+            if (entry.Offset >= 0)
+            {
+                _meshAllocator.Free(entry.Offset, Math.Max(1, entry.Words));
+            }
+            _meshSlots[entry.Slot] = null;
+            _freeMeshSlots.Push(entry.Slot);
+        }
+
+        // Grows the pool once for the meshes of this flush, to their need and 1/64 more, so a scene load with many
+        // meshes copies the pool once and keeps little free space. A free range that is too small for a mesh still
+        // grows the pool in UploadMesh.
+        private void ReserveMeshWords()
+        {
+            long need = _meshAllocator.Used;
+            foreach (MeshEntry entry in _pendingMeshes)
+            {
+                need += Math.Max(1, entry.Words);
+            }
+            if (need <= _meshAllocator.Capacity) return;
+
+            long capacity = Math.Min(need + need / 64, MaximumMeshWords);
+            capacity = (capacity + ClusterWords - 1) / ClusterWords * ClusterWords;
+            if (capacity > _meshAllocator.Capacity) GrowMeshData((int)capacity);
+        }
+
+        // Places a mesh in the pool and writes its words and its table entry.
+        private void UploadMesh(MeshEntry entry)
+        {
+            int words = Math.Max(1, entry.Words);
+            if (!_meshAllocator.TryAllocate(words, out int offset))
+            {
+                // The new space joins the free range at the end, so the allocation fits after the growth.
+                long capacity = Math.Min(Math.Max((long)_meshAllocator.Capacity * 3 / 2,
+                    (long)_meshAllocator.Capacity + words), MaximumMeshWords);
+                if (capacity < (long)_meshAllocator.Capacity + words)
+                {
+                    throw new InvalidOperationException("The virtual geometry mesh pool is full (2 GB).");
+                }
+                GrowMeshData((int)capacity);
+                _meshAllocator.TryAllocate(words, out offset);
+            }
+            entry.Offset = offset;
+
+            VgMeshData data = entry.Data;
+            int clusterWords = data.Clusters.Length * ClusterWords;
+            int cursor = offset + clusterWords;
+            int positionBase = WriteStream(data.Positions, ref cursor);
+            int attributeBase = WriteStream(data.Attributes, ref cursor);
+            int rangeBase = WriteStream(data.AttributeRanges, ref cursor);
+            int triangleBase = WriteStream(data.Triangles, ref cursor);
+            if (clusterWords > 0)
+            {
+                _meshData.SetData(GpuClusterWords(data, positionBase, attributeBase, triangleBase), 0, offset,
+                    clusterWords);
+            }
+
+            if (entry.Slot >= _meshTableSlots)
+            {
+                GrowMeshTable(Math.Max(MinimumMeshSlots, Math.Max(_meshTableSlots * 2, entry.Slot + 1)));
+            }
+            var table = new uint[MeshEntryWords];
+            table[0] = (uint)offset;
+            table[1] = (uint)data.Clusters.Length;
+            table[2] = (uint)positionBase;
+            table[3] = (uint)attributeBase;
+            table[4] = (uint)rangeBase;
+            table[5] = (uint)triangleBase;
+            table[6] = (uint)data.ComponentCount;
+            table[7] = (uint)data.RangeStride;
+            WriteVector(table, 8, data.Bounds.center, data.PositionStep);
+            table[12] = FloatBits(data.Bounds.extents.x);
+            table[13] = FloatBits(data.Bounds.extents.y);
+            table[14] = FloatBits(data.Bounds.extents.z);
+            table[15] = (uint)data.Fields.Length;
+            WriteVector(table, 16, data.Sphere, data.Sphere.w);
+            for (int field = 0; field < data.Fields.Length && field < 8; field++)
+            {
+                VgVertexField item = data.Fields[field];
+                table[20 + field] = (uint)item.Channel | (uint)item.Encoding << 8 | (uint)item.Components << 16 |
+                    (uint)(byte)item.Precision << 24;
+            }
+            _meshTable.SetData(table, 0, entry.Slot * MeshEntryWords, MeshEntryWords);
+            entry.Data = null;
+        }
+
+        // The GPU copy of the cluster records: the stream starts become absolute words in the pool, and the group word
+        // holds the grid step. The rasters then read a cluster with no mesh table entry.
+        private static uint[] GpuClusterWords(VgMeshData data, int positionBase, int attributeBase, int triangleBase)
+        {
+            uint[] words = MemoryMarshal.Cast<VgCluster, uint>(data.Clusters).ToArray();
+            uint step = FloatBits(data.PositionStep);
+            for (int record = 0; record < words.Length; record += ClusterWords)
+            {
+                words[record + PositionStartWord] += (uint)positionBase;
+                words[record + AttributeStartWord] += (uint)attributeBase;
+                words[record + TriangleStartWord] += (uint)triangleBase;
+                words[record + GroupWord] = step;
+            }
+            return words;
+        }
+
+        // Writes a stream from the row at the cursor. A buffer with 16-byte rows takes whole rows only, so the stream ends
+        // with zero padding.
+        private int WriteStream(uint[] stream, ref int cursor)
+        {
+            int start = cursor;
+            int words = RowAligned(stream.Length);
+            if (words > 0)
+            {
+                uint[] rows = stream;
+                if (words != stream.Length)
+                {
+                    rows = new uint[words];
+                    Array.Copy(stream, rows, stream.Length);
+                }
+                _meshData.SetData(rows, 0, cursor, words);
+            }
+            cursor += words;
+            return start;
+        }
+
+        private static int RowAligned(int words)
+        {
+            return (words + RowWords - 1) / RowWords * RowWords;
+        }
+        #endregion
+
+        #region Materials
+        private int AcquireMaterialSet(Material[] materials)
+        {
+            string key = MaterialKey(materials);
+            if (_materialSetIndices.TryGetValue(key, out int index))
+            {
+                _materialSets[index].References++;
+                return index;
+            }
+            index = _freeMaterialSets.Count > 0 ? _freeMaterialSets.Pop() : _materialSets.Count;
+            var set = new MaterialSet
+            {
+                Materials = (Material[])materials.Clone(),
+                Bins = new int[materials.Length],
+                References = 1
+            };
+            for (int slot = 0; slot < materials.Length; slot++)
+            {
+                set.Bins[slot] = materials[slot] != null ? AcquireBin(materials[slot]) : -1;
+            }
+            if (index == _materialSets.Count)
+            {
+                _materialSets.Add(set);
+            }
+            else
+            {
+                _materialSets[index] = set;
+            }
+            _materialSetIndices.Add(key, index);
+            _dirtySets.Add(index);
+            return index;
+        }
+
+        private void ReleaseMaterialSet(int index)
+        {
+            MaterialSet set = _materialSets[index];
+            set.References--;
+            if (set.References > 0) return;
+
+            _materialSetIndices.Remove(MaterialKey(set.Materials));
+            foreach (int bin in set.Bins)
+            {
+                if (bin < 0) continue;
+
+                ReleaseBin(bin);
+            }
+            _materialSets[index] = null;
+            _freeMaterialSets.Push(index);
+        }
+
+        private int AcquireBin(Material material)
+        {
+            if (_binIndices.TryGetValue(material, out int bin))
+            {
+                _binReferences[bin]++;
+                return bin;
+            }
+            bin = _freeBins.Count > 0 ? _freeBins.Pop() : _bins.Count;
+            bool masked = IsMasked(material);
+            if (bin == _bins.Count)
+            {
+                _bins.Add(material);
+                _binReferences.Add(1);
+                _binMasked.Add(masked);
+            }
+            else
+            {
+                _bins[bin] = material;
+                _binReferences[bin] = 1;
+                _binMasked[bin] = masked;
+            }
+            if (masked)
+            {
+                MaskedBinCount++;
+            }
+            _binIndices.Add(material, bin);
+            return bin;
+        }
+
+        private void ReleaseBin(int bin)
+        {
+            _binReferences[bin]--;
+            if (_binReferences[bin] > 0) return;
+
+            if (_binMasked[bin])
+            {
+                MaskedBinCount--;
+                _binMasked[bin] = false;
+            }
+            _binIndices.Remove(_bins[bin]);
+            _bins[bin] = null;
+            _freeBins.Push(bin);
+        }
+
+        // The resolve draws each material with its VgResolve pass, so a material without one cannot show the instance.
+        // Every material of the array becomes a bin, so materials past the mesh slots must have the pass too. The bin
+        // limit is checked before any state changes.
+        private void CheckMaterials(Material[] materials, int slotCount)
+        {
+            _newMaterials.Clear();
+            foreach (Material material in materials)
+            {
+                if (material == null || _binIndices.ContainsKey(material) || _newMaterials.Contains(material)) continue;
+
+                _newMaterials.Add(material);
+            }
+            if (_binIndices.Count + _newMaterials.Count > MaximumMaterialBins)
+            {
+                _newMaterials.Clear();
+                throw new ArgumentException($"Virtual geometry supports at most {MaximumMaterialBins} distinct " +
+                    "materials at the same time. Share materials between instances.");
+            }
+            _newMaterials.Clear();
+            for (int slot = 0; slot < materials.Length; slot++)
+            {
+                Material material = materials[slot];
+                if (material == null && slot < slotCount)
+                {
+                    throw new ArgumentException($"Material slot {slot} of the instance is empty.");
+                }
+                if (material != null && material.FindPass(ResolvePassName) < 0)
+                {
+                    throw new ArgumentException($"Material '{material.name}' (shader '{material.shader.name}') has no " +
+                        $"{ResolvePassName} pass. Virtual geometry can draw only materials whose shader has one.");
+                }
+            }
+            // A masked instance draws all its clusters with the masked passes, so its materials are all masked or none.
+            int masked = 0;
+            int materialCount = 0;
+            foreach (Material material in materials)
+            {
+                if (material == null) continue;
+
+                materialCount++;
+                if (!MaterialMasked(material)) continue;
+
+                masked++;
+                if (material.FindPass(MaskedShadowPassName) < 0)
+                {
+                    throw new ArgumentException($"Masked material '{material.name}' has no {MaskedShadowPassName} " +
+                        "pass. A masked material needs both masked passes.");
+                }
+            }
+            if (masked > 0 && masked < materialCount)
+            {
+                throw new ArgumentException("The materials of an instance must be all masked or all opaque.");
+            }
+        }
+
+        // The masked state of a material: the state of its bin, or of the material when it has no bin yet.
+        private bool MaterialMasked(Material material)
+        {
+            return _binIndices.TryGetValue(material, out int bin) ? _binMasked[bin] : IsMasked(material);
+        }
+
+        private bool MaterialSetMasked(int index)
+        {
+            foreach (int bin in _materialSets[index].Bins)
+            {
+                if (bin >= 0 && _binMasked[bin]) return true;
+            }
+            return false;
+        }
+
+        private static string MaterialKey(Material[] materials)
+        {
+            var key = new System.Text.StringBuilder(materials.Length * 12);
+            foreach (Material material in materials)
+            {
+                key.Append(material != null ? material.GetInstanceID() : 0).Append(',');
+            }
+            return key.ToString();
+        }
+        #endregion
+
+        #region Flush
+        /// <summary>
+        /// Uploads new meshes and changed instance records, and reports the changes of shadow-casting instances. The
+        /// cost follows the number of changes. Call once per frame before the virtual geometry passes.
+        /// </summary>
+        public void Flush()
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(VgScene));
+
+            LastFlushUploads = 0;
+            LastFlushMeshes = 0;
+            LastFlushReports = 0;
+            if (_pendingMeshes.Count == 0 && _pendingUploads.Count == 0 && _dirtySets.Count == 0) return;
+            if (!IsSupported) return;
+
+            EnsureBuffers();
+            UploadMaterialSets();
+            ReserveMeshWords();
+            int frame = UploadFrame();
+            double now = Time.realtimeSinceStartupAsDouble;
+            if (frame != _uploadFrame || now - _uploadTime >= UploadBudgetSeconds)
+            {
+                _uploadFrame = frame;
+                _uploadTime = now;
+                _uploadFrameWords = 0;
+            }
+            long budget = Math.Max(1L, MeshUploadBytesPerFrame / 4L);
+            int uploaded = 0;
+            while (uploaded < _pendingMeshes.Count)
+            {
+                MeshEntry entry = _pendingMeshes[uploaded];
+                int words = Math.Max(1, entry.Words);
+                if (_uploadFrameWords > 0 && _uploadFrameWords + words > budget) break;
+
+                UploadMesh(entry);
+                _uploadFrameWords += words;
+                uploaded++;
+            }
+            LastFlushMeshes = uploaded;
+            _pendingMeshes.RemoveRange(0, uploaded);
+            if (_pendingUploads.Count > 0)
+            {
+                UploadInstances();
+            }
+            ShrinkMeshData();
+            ReportChanges();
+        }
+
+        private void UploadInstances()
+        {
+            // The instances whose mesh waits for a later flush keep their uploads, so the GPU never reads a mesh slot
+            // without data. The ready instances move to the front. A waiting instance whose slot is still live on the
+            // GPU (a removed instance whose handle a new instance took before the flush) gets a dead record now, as its
+            // old mesh range can already hold another mesh.
+            int ready = 0;
+            int dead = 0;
+            for (int index = 0; index < _pendingUploads.Count; index++)
+            {
+                int slot = _pendingUploads[index];
+                MeshEntry mesh = _instanceMeshes[slot];
+                if (mesh != null && mesh.Offset < 0)
+                {
+                    if (_gpuLive[slot]) dead++;
+                    continue;
+                }
+
+                _pendingUploads[index] = _pendingUploads[ready];
+                _pendingUploads[ready] = slot;
+                ready++;
+            }
+            int count = ready + dead;
+            if (count == 0) return;
+
+            int words = count * (InstanceWords + 1);
+            if (_uploadWords.Length < words)
+            {
+                _uploadWords = new uint[Math.Max(words, _uploadWords.Length * 2)];
+            }
+            if (_uploads == null || _uploads.count < words)
+            {
+                _uploads?.Release();
+                _uploads = new GraphicsBuffer(GraphicsBuffer.Target.Raw, _uploadWords.Length, 4)
+                {
+                    name = "Looga VG Instance Uploads"
+                };
+            }
+            if (_instances == null || WordCount(_instances) < _instanceCapacity * InstanceWords)
+            {
+                ResizeInstanceBuffer();
+            }
+
+            int upload = 0;
+            for (int index = 0; index < _pendingUploads.Count && upload < count; index++)
+            {
+                int slot = _pendingUploads[index];
+                bool waiting = index >= ready;
+                if (waiting && !_gpuLive[slot]) continue;
+
+                int target = upload * (InstanceWords + 1);
+                upload++;
+                _uploadWords[target] = (uint)slot;
+                Array.Copy(_records, slot * InstanceWords, _uploadWords, target + 1, InstanceWords);
+                bool live = !waiting && _instanceMeshes[slot] != null;
+                if (waiting)
+                {
+                    _uploadWords[target + 1 + 24] = DeadMesh;
+                }
+                else
+                {
+                    _uploadQueued[slot] = false;
+                }
+                _gpuLive[slot] = live;
+
+                bool casts = live && (_records[slot * InstanceWords + 26] & CastShadowsFlag) != 0;
+                Bounds bounds = live ? _worldBounds[slot] : default;
+                if (_gpuCasts[slot] && (!casts || _gpuBounds[slot] != bounds))
+                {
+                    _reports.Add(_gpuBounds[slot]);
+                }
+                if (casts && (!_gpuCasts[slot] || _gpuBounds[slot] != bounds))
+                {
+                    _reports.Add(bounds);
+                }
+                _gpuBounds[slot] = bounds;
+                _gpuCasts[slot] = casts;
+            }
+            _uploads.SetData(_uploadWords, 0, 0, words);
+
+            _commands.Clear();
+            _commands.SetComputeBufferParam(_shader, _scatterKernel, UploadsId, _uploads);
+            _commands.SetComputeBufferParam(_shader, _scatterKernel, InstancesId, _instances);
+            for (int start = 0; start < count; start += MaximumGroups * GroupSize)
+            {
+                int batch = Math.Min(count - start, MaximumGroups * GroupSize);
+                // Each dispatch reads its uploads from the start of the buffer: move the batch there first.
+                if (start > 0)
+                {
+                    _commands.SetBufferData(_uploads, _uploadWords, start * (InstanceWords + 1), 0,
+                        batch * (InstanceWords + 1));
+                }
+                _commands.SetComputeIntParam(_shader, UploadCountId, batch);
+                _commands.DispatchCompute(_shader, _scatterKernel, (batch + GroupSize - 1) / GroupSize, 1, 1);
+            }
+            Graphics.ExecuteCommandBuffer(_commands);
+            LastFlushUploads = count;
+            _pendingUploads.RemoveRange(0, ready);
+        }
+
+        private void ReportChanges()
+        {
+            Action<Bounds> sink = ChangeSink;
+            if (_reports.Count == 0 || sink == null)
+            {
+                _reports.Clear();
+                return;
+            }
+            if (_reports.Count > MaximumReportsPerFlush)
+            {
+                Bounds union = _reports[0];
+                foreach (Bounds bounds in _reports)
+                {
+                    union.Encapsulate(bounds);
+                }
+                sink(union);
+                LastFlushReports = 1;
+            }
+            else
+            {
+                foreach (Bounds bounds in _reports)
+                {
+                    sink(bounds);
+                }
+                LastFlushReports = _reports.Count;
+            }
+            _reports.Clear();
+        }
+
+        // The Looga Shadows caster scene logs the change for its dirty page trackers and level caches. Without a
+        // caster scene, the level caches get the change directly.
+        private static void ReportToShadows(Bounds bounds)
+        {
+            LoogaShadowCasterScene scene = LoogaShadowCasters.Scene;
+            if (scene != null)
+            {
+                scene.Invalidate(bounds);
+            }
+            else
+            {
+                InstanceShadowSplits.NotifyStaticCastersChanged(bounds);
+            }
+        }
+        #endregion
+
+        #region Buffers
+        private void EnsureBuffers()
+        {
+            if (_meshData == null)
+            {
+                _meshAllocator.Grow(MinimumMeshWords);
+                _meshData = CreateRows(MinimumMeshWords, "Looga VG Mesh Data");
+            }
+            if (_meshTable == null)
+            {
+                _meshTableSlots = MinimumMeshSlots;
+                _meshTable = CreateRows(_meshTableSlots * MeshEntryWords, "Looga VG Mesh Table");
+            }
+        }
+
+        // Writes the bin words of new material sets. A larger buffer gets the words of all live sets.
+        private void UploadMaterialSets()
+        {
+            int capacity = Math.Max(16, _materialSets.Count) * MaterialSetWords;
+            if (_materialBins == null || _materialBins.count < capacity)
+            {
+                _materialBins?.Release();
+                int words = Math.Max(capacity, (_materialBins?.count ?? 0) * 2);
+                _materialBins = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, 4)
+                {
+                    name = "Looga VG Material Bins"
+                };
+                _dirtySets.Clear();
+                for (int set = 0; set < _materialSets.Count; set++)
+                {
+                    _dirtySets.Add(set);
+                }
+            }
+            foreach (int set in _dirtySets)
+            {
+                MaterialSet materialSet = _materialSets[set];
+                if (materialSet == null) continue;
+
+                Array.Fill(_setWords, NoBin);
+                for (int slot = 0; slot < materialSet.Bins.Length && slot < MaterialSetWords; slot++)
+                {
+                    _setWords[slot] = materialSet.Bins[slot] < 0 ? NoBin : (uint)materialSet.Bins[slot];
+                }
+                _materialBins.SetData(_setWords, 0, set * MaterialSetWords, MaterialSetWords);
+            }
+            _dirtySets.Clear();
+        }
+
+        private void GrowMeshData(int capacity)
+        {
+            GraphicsBuffer source = _meshData;
+            _meshData = CreateRows(capacity, "Looga VG Mesh Data");
+            CopyWords(source, _meshData, _meshAllocator.Capacity);
+            source.Release();
+            _meshAllocator.Grow(capacity);
+        }
+
+        // Gives memory back when meshes go. When the end of the last used range is at most a quarter of the pool, the
+        // pool shrinks to that end and 1/64 more (at least MinimumMeshWords). An empty pool keeps only the minimum. The
+        // used ranges keep their offsets, so no mesh moves. A free range between used ranges stays in the pool.
+        private void ShrinkMeshData()
+        {
+            if (_meshData == null || _pendingMeshes.Count > 0) return;
+
+            int capacity = _meshAllocator.Capacity;
+            int end = _meshAllocator.UsedEnd;
+            if (capacity <= MinimumMeshWords || end > capacity / 4) return;
+
+            long target = Math.Max(MinimumMeshWords, end + (long)end / 64);
+            target = (target + ClusterWords - 1) / ClusterWords * ClusterWords;
+            if (target >= capacity) return;
+
+            GraphicsBuffer source = _meshData;
+            _meshData = CreateRows((int)target, "Looga VG Mesh Data");
+            if (end > 0)
+            {
+                CopyWords(source, _meshData, end);
+            }
+            source.Release();
+            _meshAllocator.Shrink((int)target);
+        }
+
+        private void GrowMeshTable(int slots)
+        {
+            GraphicsBuffer source = _meshTable;
+            _meshTable = CreateRows(slots * MeshEntryWords, "Looga VG Mesh Table");
+            CopyWords(source, _meshTable, _meshTableSlots * MeshEntryWords);
+            source.Release();
+            _meshTableSlots = slots;
+        }
+
+        private void ResizeInstanceBuffer()
+        {
+            GraphicsBuffer source = _instances;
+            // Slots that the old buffer did not hold are free until their first upload.
+            int firstNew = source == null ? 0 : WordCount(source) / InstanceWords;
+            _instances = CreateRows(_instanceCapacity * InstanceWords, "Looga VG Instances");
+            if (source != null)
+            {
+                CopyWords(source, _instances, WordCount(source));
+                source.Release();
+            }
+            var dead = new uint[(_instanceCapacity - firstNew) * InstanceWords];
+            for (int slot = 0; slot < _instanceCapacity - firstNew; slot++)
+            {
+                dead[slot * InstanceWords + 24] = DeadMesh;
+            }
+            if (dead.Length > 0)
+            {
+                _instances.SetData(dead, 0, firstNew * InstanceWords, dead.Length);
+            }
+        }
+
+        // Copies words on the GPU now. A later SetData of the target runs after the copy.
+        private void CopyWords(GraphicsBuffer source, GraphicsBuffer target, int words)
+        {
+            _commands.Clear();
+            _commands.SetComputeBufferParam(_shader, _copyKernel, CopySourceId, source);
+            _commands.SetComputeBufferParam(_shader, _copyKernel, CopyTargetId, target);
+            for (int start = 0; start < words; start += MaximumGroups * GroupSize)
+            {
+                int count = Math.Min(words - start, MaximumGroups * GroupSize);
+                _commands.SetComputeIntParam(_shader, CopyStartId, start);
+                _commands.SetComputeIntParam(_shader, CopyCountId, count);
+                _commands.DispatchCompute(_shader, _copyKernel, (count + GroupSize - 1) / GroupSize, 1, 1);
+            }
+            Graphics.ExecuteCommandBuffer(_commands);
+        }
+
+        // A buffer of 32-bit words with a second view of 16-byte rows (see the class remarks). The word count is a
+        // multiple of 4 (all callers pass whole rows).
+        private static GraphicsBuffer CreateRows(int words, string name)
+        {
+            return new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.Structured,
+                Math.Max(1, RowAligned(words) / RowWords), RowWords * 4) { name = name };
+        }
+
+        private static int WordCount(GraphicsBuffer buffer)
+        {
+            return buffer.count * buffer.stride / 4;
+        }
+
+        private static void WriteVector(uint[] words, int start, Vector3 value, float w)
+        {
+            words[start] = FloatBits(value.x);
+            words[start + 1] = FloatBits(value.y);
+            words[start + 2] = FloatBits(value.z);
+            words[start + 3] = FloatBits(w);
+        }
+
+        private static uint FloatBits(float value)
+        {
+            return (uint)BitConverter.SingleToInt32Bits(value);
+        }
+
+        private static float BitsFloat(uint bits)
+        {
+            return BitConverter.Int32BitsToSingle((int)bits);
+        }
+        #endregion
+
+        #region Lifetime
+        /// <summary>Releases the GPU buffers. The default scene lives for the whole session.</summary>
+        public void Dispose()
+        {
+            if (_disposed) return;
+
+            _disposed = true;
+            _meshData?.Release();
+            _meshTable?.Release();
+            _instances?.Release();
+            _materialBins?.Release();
+            _uploads?.Release();
+            _commands.Release();
+            _meshData = null;
+            _meshTable = null;
+            _instances = null;
+            _materialBins = null;
+            _uploads = null;
+        }
+
+        private static void DisposeDefault()
+        {
+            Application.quitting -= DisposeDefault;
+            AppDomain.CurrentDomain.DomainUnload -= OnDomainUnload;
+            s_Default?.Dispose();
+            s_Default = null;
+        }
+
+        private static void OnDomainUnload(object sender, EventArgs arguments)
+        {
+            DisposeDefault();
+        }
+        #endregion
+    }
+}

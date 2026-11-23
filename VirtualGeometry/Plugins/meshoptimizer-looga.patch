@@ -1,0 +1,122 @@
+diff --git a/meshoptimizer-v1.3/src/meshoptimizer.h b/meshoptimizer-v1.3-looga/src/meshoptimizer.h
+index ff69785..90e1385 100644
+--- a/meshoptimizer-v1.3/src/meshoptimizer.h
++++ b/meshoptimizer-v1.3-looga/src/meshoptimizer.h
+@@ -483,6 +483,8 @@ enum
+ 	meshopt_SimplifyPreserveFolds = 1 << 7,
+ 	/* Experimental: Clamp attribute error to match position error scale and avoid extreme error values in areas with high attribute variance. */
+ 	meshopt_SimplifyErrorClamped = 1 << 8,
++	/* Looga patch: reject collapses that break the link condition (a repeated triangle or a non-manifold edge) or that join two locked vertices with a new edge (it can reach across a locked border into the area of a neighboring mesh part). For cluster LOD groups whose borders must stay exact. */
++	meshopt_SimplifyLoogaStrictTopology = 1 << 28,
+ };
+ 
+ /**
+diff --git a/meshoptimizer-v1.3/src/simplifier.cpp b/meshoptimizer-v1.3-looga/src/simplifier.cpp
+index 85c5025..681ff97 100644
+--- a/meshoptimizer-v1.3/src/simplifier.cpp
++++ b/meshoptimizer-v1.3-looga/src/simplifier.cpp
+@@ -1292,6 +1292,70 @@ static bool hasTriangleFlips(const EdgeAdjacency& adjacency, const Vector3* vert
+ 	return false;
+ }
+ 
++// Looga patch (meshopt_SimplifyLoogaStrictTopology): does collapsing r0 onto r1 break the link condition, or join r1 and
++// another locked vertex with a new edge when r1 is locked? r0 and r1 are welded (position) vertices.
++static bool hasTopologyConflict(const EdgeAdjacency& adjacency, const unsigned int* collapse_remap, const unsigned int* remap, const unsigned char* vertex_kind, unsigned int r0, unsigned int r1)
++{
++	const EdgeAdjacency::Edge* edges0 = &adjacency.data[adjacency.offsets[r0]];
++	size_t count0 = adjacency.offsets[r0 + 1] - adjacency.offsets[r0];
++	const EdgeAdjacency::Edge* edges1 = &adjacency.data[adjacency.offsets[r1]];
++	size_t count1 = adjacency.offsets[r1 + 1] - adjacency.offsets[r1];
++
++	// third vertices of the triangles on the collapsed edge; they stay neighbors of r1
++	unsigned int opposite[8];
++	size_t opposite_count = 0;
++
++	for (size_t i = 0; i < count0; ++i)
++	{
++		unsigned int a = remap[collapse_remap[edges0[i].next]];
++		unsigned int b = remap[collapse_remap[edges0[i].prev]];
++
++		if (a != r1 && b != r1)
++			continue;
++
++		// more than 8 triangles on one edge: non-manifold, do not collapse
++		if (opposite_count == 8)
++			return true;
++
++		opposite[opposite_count++] = (a == r1) ? b : a;
++	}
++
++	bool locked = vertex_kind[r1] == Kind_Locked;
++
++	for (size_t i = 0; i < count0; ++i)
++	{
++		unsigned int a = remap[collapse_remap[edges0[i].next]];
++		unsigned int b = remap[collapse_remap[edges0[i].prev]];
++
++		// skip triangles that the collapse removes or that a previous collapse of this pass removed
++		if (a == r1 || b == r1 || a == b)
++			continue;
++
++		for (int k = 0; k < 2; ++k)
++		{
++			unsigned int w = k == 0 ? a : b;
++			bool is_opposite = false;
++
++			for (size_t j = 0; j < opposite_count; ++j)
++				is_opposite |= opposite[j] == w;
++
++			if (w == r0 || is_opposite)
++				continue;
++
++			// a new edge between two locked vertices
++			if (locked && vertex_kind[w] == Kind_Locked)
++				return true;
++
++			// link condition: r1 and w are already joined, so the moved triangle would repeat an edge
++			for (size_t j = 0; j < count1; ++j)
++				if (remap[collapse_remap[edges1[j].next]] == w || remap[collapse_remap[edges1[j].prev]] == w)
++					return true;
++		}
++	}
++
++	return false;
++}
++
+ static float getNeighborhoodRadius(const EdgeAdjacency& adjacency, const Vector3* vertex_positions, unsigned int i0)
+ {
+ 	const Vector3& v0 = vertex_positions[i0];
+@@ -1524,7 +1588,7 @@ static void sortEdgeCollapses(unsigned int* sort_order, const Collapse* collapse
+ 	}
+ }
+ 
+-static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float& result_error)
++static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float& result_error, bool strict_topology)
+ {
+ 	size_t edge_collapses = 0;
+ 	size_t triangle_collapses = 0;
+@@ -1593,6 +1657,15 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char*
+ 			continue;
+ 		}
+ 
++		// Looga patch: meshopt_SimplifyLoogaStrictTopology
++		if (strict_topology && hasTopologyConflict(adjacency, collapse_remap, remap, vertex_kind, r0, r1))
++		{
++			edge_collapse_goal++;
++
++			TRACESTATS(2);
++			continue;
++		}
++
+ 		assert(collapse_remap[r0] == r0);
+ 		assert(collapse_remap[r1] == r1);
+ 
+@@ -2516,7 +2589,7 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
+ 
+ 		memset(collapse_locked, 0, vertex_count);
+ 
+-		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, result_error);
++		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, result_error, (options & meshopt_SimplifyLoogaStrictTopology) != 0);
+ 
+ 		// no edges can be collapsed any more due to hitting the error limit or triangle collapse limit
+ 		if (collapses == 0)

@@ -19,13 +19,17 @@ int _LoogaBentNormalsEnabled;
 
 half3 DecodeGBufferNormal(half3 packedNormalWS)
 {
+    half3 normalWS;
     if (_LoogaGBufferNormalsAreOct != 0)
     {
         float2 octNormalWS = Unpack888ToFloat2(packedNormalWS) * 2.0 - 1.0;
-        return half3(UnpackNormalOctQuadEncode(octNormalWS));
+        normalWS = half3(UnpackNormalOctQuadEncode(octNormalWS));
     }
-
-    return normalize(packedNormalWS);
+    else
+    {
+        normalWS = normalize(packedNormalWS);
+    }
+    return normalWS;
 }
 
 float3 ReconstructViewPos(float2 uv, float depth)
@@ -68,16 +72,17 @@ half3 SampleGBufferNormalVS(float2 uv)
 bool TryReconstructSample(float2 uv, out float3 sampleViewPos)
 {
     sampleViewPos = 0.0;
-
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
-        return false;
-
-    float rawDepth = _LoogaGtaoDepthTexture.SampleLevel(sampler_PointClamp, uv, 0).r;
-    if (IsRawFarDepth(rawDepth))
-        return false;
-
-    sampleViewPos = ReconstructViewPos(uv, NormalizeDeviceDepth(rawDepth));
-    return true;
+    bool valid = false;
+    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+    {
+        float rawDepth = _LoogaGtaoDepthTexture.SampleLevel(sampler_PointClamp, uv, 0).r;
+        if (!IsRawFarDepth(rawDepth))
+        {
+            sampleViewPos = ReconstructViewPos(uv, NormalizeDeviceDepth(rawDepth));
+            valid = true;
+        }
+    }
+    return valid;
 }
 
 float3 ReconstructViewGeometryNormal(float2 uv, float2 texelSize, float3 centerViewPos, float3 referenceNormalVS)
@@ -92,42 +97,44 @@ float3 ReconstructViewGeometryNormal(float2 uv, float2 texelSize, float3 centerV
     bool hasDown = TryReconstructSample(uv - float2(0.0, texelSize.y), downPos);
     bool hasUp = TryReconstructSample(uv + float2(0.0, texelSize.y), upPos);
 
-    if ((!hasLeft && !hasRight) || (!hasDown && !hasUp))
-        return referenceNormalVS;
-
-    float3 dx;
-    if (hasLeft && hasRight)
+    float3 normalVS = referenceNormalVS;
+    if ((hasLeft || hasRight) && (hasDown || hasUp))
     {
-        float3 leftDerivative = centerViewPos - leftPos;
-        float3 rightDerivative = rightPos - centerViewPos;
-        dx = dot(leftDerivative, leftDerivative) < dot(rightDerivative, rightDerivative)
-            ? leftDerivative
-            : rightDerivative;
-    }
-    else
-    {
-        dx = hasRight ? rightPos - centerViewPos : centerViewPos - leftPos;
-    }
+        float3 dx;
+        if (hasLeft && hasRight)
+        {
+            float3 leftDerivative = centerViewPos - leftPos;
+            float3 rightDerivative = rightPos - centerViewPos;
+            dx = dot(leftDerivative, leftDerivative) < dot(rightDerivative, rightDerivative)
+                ? leftDerivative
+                : rightDerivative;
+        }
+        else
+        {
+            dx = hasRight ? rightPos - centerViewPos : centerViewPos - leftPos;
+        }
 
-    float3 dy;
-    if (hasDown && hasUp)
-    {
-        float3 downDerivative = centerViewPos - downPos;
-        float3 upDerivative = upPos - centerViewPos;
-        dy = dot(downDerivative, downDerivative) < dot(upDerivative, upDerivative)
-            ? downDerivative
-            : upDerivative;
-    }
-    else
-    {
-        dy = hasUp ? upPos - centerViewPos : centerViewPos - downPos;
-    }
+        float3 dy;
+        if (hasDown && hasUp)
+        {
+            float3 downDerivative = centerViewPos - downPos;
+            float3 upDerivative = upPos - centerViewPos;
+            dy = dot(downDerivative, downDerivative) < dot(upDerivative, upDerivative)
+                ? downDerivative
+                : upDerivative;
+        }
+        else
+        {
+            dy = hasUp ? upPos - centerViewPos : centerViewPos - downPos;
+        }
 
-    if (dot(dx, dx) <= 0.000001 || dot(dy, dy) <= 0.000001)
-        return referenceNormalVS;
-
-    float3 geometryNormalVS = normalize(cross(dx, dy));
-    return dot(geometryNormalVS, referenceNormalVS) < 0.0 ? -geometryNormalVS : geometryNormalVS;
+        if (dot(dx, dx) > 0.000001 && dot(dy, dy) > 0.000001)
+        {
+            float3 geometryNormalVS = normalize(cross(dx, dy));
+            normalVS = dot(geometryNormalVS, referenceNormalVS) < 0.0 ? -geometryNormalVS : geometryNormalVS;
+        }
+    }
+    return normalVS;
 }
 
 bool TryGetOccludingSample(float3 sampleViewPos, float3 sampleNormalVS, float3 centerViewPos, float3 centerNormalVS, float sampleRadius, float biasRadius, out float occlusionWeight, out float3 sampleDirectionVS)
@@ -137,45 +144,43 @@ bool TryGetOccludingSample(float3 sampleViewPos, float3 sampleNormalVS, float3 c
 
     float3 delta = sampleViewPos - centerViewPos;
     float deltaSq = dot(delta, delta);
+    bool occludes = false;
+    if (deltaSq > 0.000001 && deltaSq < sampleRadius * sampleRadius)
+    {
+        float distance = sqrt(deltaSq);
+        sampleDirectionVS = delta / distance;
 
-    if (deltaSq <= 0.000001 || deltaSq >= sampleRadius * sampleRadius)
-        return false;
+        float normalDistance = dot(delta, centerNormalVS);
+        float3 tangentDelta = delta - centerNormalVS * normalDistance;
+        float tangentDistance = length(tangentDelta);
+        float planeBias = max(biasRadius * 0.02, 0.005);
+        // Crease detection strengthens real blockers, but never promotes geometry
+        // behind the center tangent plane. That distinction separates concave
+        // contacts from viewer-facing convex silhouettes.
+        float creaseWeight = saturate((1.0 - dot(centerNormalVS, sampleNormalVS) - 0.4) / 0.4);
 
-    float distance = sqrt(deltaSq);
-    sampleDirectionVS = delta / distance;
+        if (normalDistance > planeBias)
+        {
+            // Keep vertical furniture/rails from casting a whole-radius halo across flat floors.
+            // Radius still bounds the search, but contact response falls off near the object.
+            float heightAbovePlane = max(normalDistance - planeBias, 0.0);
+            float contactLimit = min(sampleRadius, max(biasRadius * 0.55, 0.10) + heightAbovePlane * 0.25);
+            float contactDistanceWeight = saturate(1.0 - tangentDistance / max(contactLimit, 0.0001));
+            contactDistanceWeight *= contactDistanceWeight;
 
-    float normalDistance = dot(delta, centerNormalVS);
-    float3 tangentDelta = delta - centerNormalVS * normalDistance;
-    float tangentDistance = length(tangentDelta);
-    float planeBias = max(biasRadius * 0.02, 0.005);
-    // Crease detection strengthens real blockers, but never promotes geometry
-    // behind the center tangent plane. That distinction separates concave
-    // contacts from viewer-facing convex silhouettes.
-    float creaseWeight = saturate((1.0 - dot(centerNormalVS, sampleNormalVS) - 0.4) / 0.4);
+            float distanceWeight = saturate(1.0 - (distance / sampleRadius));
+            distanceWeight = lerp(distanceWeight, sqrt(distanceWeight), 0.5);
+            float contactRamp = max(biasRadius * 0.15, 0.02);
+            float heightWeight = saturate((normalDistance - planeBias) / contactRamp);
+            float angleWeight = saturate(normalDistance / max(distance, 0.0001));
+            float contactWeight =
+                max(heightWeight * angleWeight, creaseWeight * heightWeight) * contactDistanceWeight;
 
-    if (normalDistance <= planeBias)
-        return false;
-
-    // Keep vertical furniture/rails from casting a whole-radius halo across flat floors.
-    // Radius still bounds the search, but contact response falls off near the object.
-    float heightAbovePlane = max(normalDistance - planeBias, 0.0);
-    float contactLimit = min(sampleRadius, max(biasRadius * 0.55, 0.10) + heightAbovePlane * 0.25);
-    float contactDistanceWeight = saturate(1.0 - tangentDistance / max(contactLimit, 0.0001));
-    contactDistanceWeight *= contactDistanceWeight;
-
-    float distanceWeight = saturate(1.0 - (distance / sampleRadius));
-    distanceWeight = lerp(distanceWeight, sqrt(distanceWeight), 0.5);
-    float contactRamp = max(biasRadius * 0.15, 0.02);
-    float heightWeight = saturate((normalDistance - planeBias) / contactRamp);
-    float angleWeight = saturate(normalDistance / max(distance, 0.0001));
-    float contactWeight = max(heightWeight * angleWeight, creaseWeight * heightWeight) * contactDistanceWeight;
-
-    occlusionWeight = distanceWeight * contactWeight;
-
-    if (occlusionWeight <= 0.000001)
-        return false;
-
-    return true;
+            occlusionWeight = distanceWeight * contactWeight;
+            occludes = occlusionWeight > 0.000001;
+        }
+    }
+    return occludes;
 }
 
 [numthreads(8, 8, 1)]

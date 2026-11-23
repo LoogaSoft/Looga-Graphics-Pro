@@ -2,13 +2,16 @@
   "name": "LoogaSoft.Shadows.Runtime",
   "rootNamespace": "LoogaSoft.Shadows",
   "references": [
+    "Unity.Burst",
+    "Unity.Collections",
+    "Unity.Mathematics",
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.RenderPipelines.Universal.Runtime",
     "LoogaSoft.Instancing.Runtime"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],
-  "allowUnsafeCode": false,
+  "allowUnsafeCode": true,
   "overrideReferences": false,
   "precompiledReferences": [],
   "autoReferenced": true,

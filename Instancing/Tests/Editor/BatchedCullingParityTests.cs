@@ -53,6 +53,7 @@ namespace LoogaSoft.Instancing.Tests
             // Cached static casters make the shadow renderer cull fewer splits after the first render, so both paths
             // must see the same split sets.
             renderer.StaticShadowCaster = false;
+            renderer.AutomaticStaticShadowCasters = false;
             int multiPart = renderer.Register(InstancePrototype.FromPrefab(CreateMultiPart()));
             int crossFade = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(false)));
             int animated = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(true)));

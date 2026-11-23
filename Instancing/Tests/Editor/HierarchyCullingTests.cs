@@ -34,6 +34,70 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         [Test]
+        public void ViewsMatchOneEvaluationForEachView()
+        {
+            var prototype = new InstancePrototypeId(Hash128.Compute("tree"));
+            var random = new System.Random(7);
+            using (var update = InstanceWorldCells.BeginUpdate("source", InstanceWorldContentKind.Tree))
+            {
+                for (int i = 0; i < 20000; i++)
+                {
+                    update.Add(new Vector3(random.Next(-3000, 3000), random.Next(0, 60), random.Next(-3000, 3000)),
+                        prototype, 1 + i % 3);
+                }
+                update.Commit();
+            }
+            var hierarchy = InstanceWorldHierarchy.Build("source", InstanceHierarchySettings.Default);
+            // Ten boxes of doubling size around one point, as the views of a shadow view cull; view 3 is tilted.
+            const int viewCount = 10;
+            var planes = new Vector4[viewCount * 6];
+            var views = new Vector4[viewCount];
+            var centre = new Vector3(37, 0, -91);
+            for (int view = 0; view < viewCount; view++)
+            {
+                float half = 8 << view;
+                Vector3 x = view == 3 ? new Vector3(0.8f, 0, 0.6f) : Vector3.right;
+                Vector3 z = view == 3 ? new Vector3(-0.6f, 0, 0.8f) : Vector3.forward;
+                planes[view * 6 + 0] = MakePlane(x, centre - x * half);
+                planes[view * 6 + 1] = MakePlane(-x, centre + x * half);
+                planes[view * 6 + 2] = MakePlane(z, centre - z * half);
+                planes[view * 6 + 3] = MakePlane(-z, centre + z * half);
+                planes[view * 6 + 4] = MakePlane(Vector3.up, new Vector3(0, -100, 0));
+                planes[view * 6 + 5] = MakePlane(Vector3.down, new Vector3(0, 500, 0));
+                views[view] = new Vector4(view * 6, 6, 0, 0);
+            }
+            foreach (float distance in new[] { float.PositiveInfinity, 700f })
+            foreach (float padding in new[] { 0f, 3f })
+            {
+                InstanceHierarchyDecision expected = default;
+                var viewPlanes = new Vector4[6];
+                for (int view = 0; view < viewCount; view++)
+                {
+                    System.Array.Copy(planes, view * 6, viewPlanes, 0, 6);
+                    InstanceHierarchyDecision decision = hierarchy.Evaluate(viewPlanes, 6, centre, distance, true,
+                        InstanceVisibilityMode.Direct, padding);
+                    if (view == 0 || decision.CandidateInstances > expected.CandidateInstances) expected = decision;
+                }
+                InstanceHierarchyDecision actual = hierarchy.EvaluateViews(planes, views, viewCount, centre, distance,
+                    true, InstanceVisibilityMode.Direct, padding);
+                Assert.Greater(expected.CandidateInstances, 0);
+                Assert.AreEqual(expected.Visible, actual.Visible);
+                Assert.AreEqual(expected.VisibilityMode, actual.VisibilityMode);
+                Assert.AreEqual(expected.UseOcclusion, actual.UseOcclusion);
+                Assert.AreEqual(expected.RegionsTested, actual.RegionsTested);
+                Assert.AreEqual(expected.RegionsVisible, actual.RegionsVisible);
+                Assert.AreEqual(expected.CellsTested, actual.CellsTested);
+                Assert.AreEqual(expected.CellsVisible, actual.CellsVisible);
+                Assert.AreEqual(expected.CandidateInstances, actual.CandidateInstances);
+            }
+        }
+
+        private static Vector4 MakePlane(Vector3 normal, Vector3 point)
+        {
+            return new Vector4(normal.x, normal.y, normal.z, -Vector3.Dot(normal, point));
+        }
+
+        [Test]
         public void SmallWorkloadBypassesHierarchyAndDistantRegions()
         {
             var prototype = new InstancePrototypeId(Hash128.Compute("rock"));

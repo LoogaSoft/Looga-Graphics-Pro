@@ -1,5 +1,7 @@
-using System.Collections.Generic;
-using UnityEngine;
+using System;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.Mathematics;
 
 namespace LoogaSoft.VirtualGeometry
 {
@@ -7,62 +9,113 @@ namespace LoogaSoft.VirtualGeometry
     /// Splits triangles into clusters and clusters into groups. Both grow regions over shared class edges, so clusters
     /// and groups are compact and connected where the surface is. Seeds follow a Morton order of the centroids.
     /// </summary>
+    /// <remarks>
+    /// Burst code: the methods use unsafe lists with the persistent allocator and dispose them. Ties sort by item
+    /// number, so the result is the same for each run.
+    /// </remarks>
     internal static class ClusterPartitioner
     {
-        /// <summary>Splits triangles into clusters of at most the given triangle count.</summary>
-        /// <returns>Triangle numbers of each cluster.</returns>
-        public static List<List<int>> Clusters(IReadOnlyList<int> indices, ClusterWeld weld, int maxTriangles)
+        // One class edge of one item (a triangle or a cluster). Sorted by key, then item, then slot.
+        private struct EdgeEntry : IComparable<EdgeEntry>
         {
-            int triangleCount = indices.Count / 3;
-            var centroids = new Vector3[triangleCount];
-            for (int triangle = 0; triangle < triangleCount; triangle++)
+            public long Key;
+            public int Item;
+            public int Slot;
+
+            public int CompareTo(EdgeEntry other)
             {
-                centroids[triangle] = weld.Centroid(indices, triangle);
+                if (Key != other.Key) return Key < other.Key ? -1 : 1;
+                if (Item != other.Item) return Item < other.Item ? -1 : 1;
+                return Slot.CompareTo(other.Slot);
             }
-            var edgeTriangles = new Dictionary<long, List<int>>(indices.Count);
+        }
+
+        private struct OrderEntry : IComparable<OrderEntry>
+        {
+            public ulong Key;
+            public int Item;
+
+            public int CompareTo(OrderEntry other)
+            {
+                if (Key != other.Key) return Key < other.Key ? -1 : 1;
+                return Item.CompareTo(other.Item);
+            }
+        }
+
+        #region Clusters
+        /// <summary>Splits triangles into clusters of at most the given triangle count.</summary>
+        /// <param name="indices">Source vertex indices, three for each triangle.</param>
+        /// <param name="weld">The position classes.</param>
+        /// <param name="maxTriangles">Most triangles in one cluster.</param>
+        /// <param name="clusterTriangles">Receives the triangle numbers in cluster order.</param>
+        /// <param name="clusterStart">Receives the first entry of each cluster, and the total count at the end.</param>
+        public static void Clusters(in UnsafeList<int> indices, in ClusterWeldView weld, int maxTriangles,
+            ref UnsafeList<int> clusterTriangles, ref UnsafeList<int> clusterStart)
+        {
+            int triangleCount = indices.Length / 3;
+            var centroids = new UnsafeList<float3>(triangleCount, Allocator.Persistent);
             for (int triangle = 0; triangle < triangleCount; triangle++)
             {
-                foreach (long key in TriangleEdges(indices, weld, triangle))
-                {
-                    if (!edgeTriangles.TryGetValue(key, out List<int> list))
-                    {
-                        edgeTriangles.Add(key, list = new List<int>(2));
-                    }
-                    list.Add(triangle);
-                }
+                centroids.Add(weld.Centroid(indices, triangle));
             }
 
-            int[] order = MortonOrder(centroids);
-            var assigned = new bool[triangleCount];
-            var inFrontier = new bool[triangleCount];
-            var clusters = new List<List<int>>();
-            var frontier = new List<int>();
+            // Edge runs: the triangles on the edge of each triangle slot (3 for each triangle), in triangle order.
+            var entries = new UnsafeList<EdgeEntry>(triangleCount * 3, Allocator.Persistent);
+            for (int triangle = 0; triangle < triangleCount; triangle++)
+            {
+                for (int edge = 0; edge < 3; edge++)
+                {
+                    entries.Add(new EdgeEntry { Key = TriangleEdge(indices, weld, triangle, edge), Item = triangle,
+                        Slot = triangle * 3 + edge });
+                }
+            }
+            entries.Sort();
+            var runs = new UnsafeList<int2>(triangleCount * 3, Allocator.Persistent);
+            runs.Resize(triangleCount * 3);
+            for (int start = 0; start < entries.Length;)
+            {
+                int end = start + 1;
+                while (end < entries.Length && entries[end].Key == entries[start].Key) end++;
+                for (int entry = start; entry < end; entry++)
+                {
+                    runs[entries[entry].Slot] = new int2(start, end - start);
+                }
+                start = end;
+            }
+
+            var order = MortonOrder(centroids);
+            var assigned = new UnsafeList<bool>(triangleCount, Allocator.Persistent);
+            var inFrontier = new UnsafeList<bool>(triangleCount, Allocator.Persistent);
+            assigned.Resize(triangleCount, NativeArrayOptions.ClearMemory);
+            inFrontier.Resize(triangleCount, NativeArrayOptions.ClearMemory);
+            var clusters = new UnsafeList<UnsafeList<int>>(triangleCount / math.max(1, maxTriangles) + 8,
+                Allocator.Persistent);
+            var frontier = new UnsafeList<int>(256, Allocator.Persistent);
             int seedCursor = 0;
             while (true)
             {
                 while (seedCursor < order.Length && assigned[order[seedCursor]]) seedCursor++;
                 if (seedCursor >= order.Length) break;
 
-                var cluster = new List<int>(maxTriangles);
-                Vector3 sum = Vector3.zero;
+                var cluster = new UnsafeList<int>(maxTriangles, Allocator.Persistent);
+                float3 sum = float3.zero;
                 frontier.Clear();
                 frontier.Add(order[seedCursor]);
                 inFrontier[order[seedCursor]] = true;
-                while (cluster.Count < maxTriangles)
+                while (cluster.Length < maxTriangles)
                 {
                     // A connected region that ends early (a small separate piece) continues with the next unassigned
-                    // triangle in Morton order when it is near. Small pieces then share clusters instead of staying
-                    // as tiny clusters, which cannot simplify because all their classes are on a locked border.
-                    if (frontier.Count == 0 && !AddNearSeed(order, ref seedCursor, assigned, inFrontier, frontier,
+                    // triangle in Morton order when that triangle is near. Small pieces then share clusters.
+                    if (frontier.Length == 0 && !AddNearSeed(order, ref seedCursor, assigned, inFrontier, ref frontier,
                         centroids, cluster, sum)) break;
 
                     // The frontier triangle nearest to the cluster centroid keeps the cluster compact.
-                    Vector3 center = cluster.Count == 0 ? centroids[frontier[0]] : sum / cluster.Count;
+                    float3 center = cluster.Length == 0 ? centroids[frontier[0]] : sum / cluster.Length;
                     int best = 0;
                     float bestDistance = float.MaxValue;
-                    for (int index = 0; index < frontier.Count; index++)
+                    for (int index = 0; index < frontier.Length; index++)
                     {
-                        float distance = (centroids[frontier[index]] - center).sqrMagnitude;
+                        float distance = math.lengthsq(centroids[frontier[index]] - center);
                         if (distance < bestDistance)
                         {
                             bestDistance = distance;
@@ -70,16 +123,18 @@ namespace LoogaSoft.VirtualGeometry
                         }
                     }
                     int triangle = frontier[best];
-                    frontier[best] = frontier[frontier.Count - 1];
-                    frontier.RemoveAt(frontier.Count - 1);
+                    frontier[best] = frontier[frontier.Length - 1];
+                    frontier.Length--;
                     inFrontier[triangle] = false;
                     assigned[triangle] = true;
                     cluster.Add(triangle);
                     sum += centroids[triangle];
-                    foreach (long key in TriangleEdges(indices, weld, triangle))
+                    for (int edge = 0; edge < 3; edge++)
                     {
-                        foreach (int neighbor in edgeTriangles[key])
+                        int2 run = runs[triangle * 3 + edge];
+                        for (int entry = run.x; entry < run.x + run.y; entry++)
                         {
+                            int neighbor = entries[entry].Item;
                             if (assigned[neighbor] || inFrontier[neighbor]) continue;
 
                             inFrontier[neighbor] = true;
@@ -87,33 +142,53 @@ namespace LoogaSoft.VirtualGeometry
                         }
                     }
                 }
-                foreach (int triangle in frontier)
+                for (int index = 0; index < frontier.Length; index++)
                 {
-                    inFrontier[triangle] = false;
+                    inFrontier[frontier[index]] = false;
                 }
                 clusters.Add(cluster);
             }
-            MergeSmallClusters(clusters, indices, weld, edgeTriangles, maxTriangles, triangleCount);
-            return clusters;
+            MergeSmallClusters(ref clusters, entries, runs, maxTriangles, triangleCount);
+
+            clusterTriangles.Clear();
+            clusterStart.Clear();
+            for (int cluster = 0; cluster < clusters.Length; cluster++)
+            {
+                if (clusters[cluster].Length == 0) continue;
+
+                clusterStart.Add(clusterTriangles.Length);
+                clusterTriangles.AddRange(clusters[cluster]);
+            }
+            clusterStart.Add(clusterTriangles.Length);
+
+            DisposeAll(ref clusters);
+            frontier.Dispose();
+            inFrontier.Dispose();
+            assigned.Dispose();
+            order.Dispose();
+            runs.Dispose();
+            entries.Dispose();
+            centroids.Dispose();
         }
 
         // Adds the next unassigned triangle in Morton order to the frontier when it is within three cluster radii of the
         // cluster center (or the cluster is still small).
-        private static bool AddNearSeed(int[] order, ref int seedCursor, bool[] assigned, bool[] inFrontier,
-            List<int> frontier, Vector3[] centroids, List<int> cluster, Vector3 sum)
+        private static bool AddNearSeed(in UnsafeList<int> order, ref int seedCursor, in UnsafeList<bool> assigned,
+            UnsafeList<bool> inFrontier, ref UnsafeList<int> frontier, in UnsafeList<float3> centroids,
+            in UnsafeList<int> cluster, float3 sum)
         {
             while (seedCursor < order.Length && assigned[order[seedCursor]]) seedCursor++;
             if (seedCursor >= order.Length) return false;
 
             int candidate = order[seedCursor];
-            Vector3 center = sum / cluster.Count;
+            float3 center = sum / cluster.Length;
             float radius = 0f;
-            foreach (int triangle in cluster)
+            for (int index = 0; index < cluster.Length; index++)
             {
-                radius = Mathf.Max(radius, (centroids[triangle] - center).sqrMagnitude);
+                radius = math.max(radius, math.lengthsq(centroids[cluster[index]] - center));
             }
-            float limit = 9f * Mathf.Max(radius, 1e-8f);
-            if ((centroids[candidate] - center).sqrMagnitude > limit && cluster.Count >= 16) return false;
+            float limit = 9f * math.max(radius, 1e-8f);
+            if (math.lengthsq(centroids[candidate] - center) > limit && cluster.Length >= 16) return false;
 
             inFrontier[candidate] = true;
             frontier.Add(candidate);
@@ -122,202 +197,292 @@ namespace LoogaSoft.VirtualGeometry
 
         // Region growth leaves small remnants between full clusters. A remnant joins the neighbor cluster with the
         // most shared edges that still has room, so fewer tiny clusters stay unsimplified.
-        private static void MergeSmallClusters(List<List<int>> clusters, IReadOnlyList<int> indices, ClusterWeld weld,
-            Dictionary<long, List<int>> edgeTriangles, int maxTriangles, int triangleCount)
+        private static void MergeSmallClusters(ref UnsafeList<UnsafeList<int>> clusters, in UnsafeList<EdgeEntry> entries,
+            in UnsafeList<int2> runs, int maxTriangles, int triangleCount)
         {
-            var clusterOf = new int[triangleCount];
-            for (int cluster = 0; cluster < clusters.Count; cluster++)
+            var clusterOf = new UnsafeList<int>(triangleCount, Allocator.Persistent);
+            clusterOf.Resize(triangleCount);
+            for (int cluster = 0; cluster < clusters.Length; cluster++)
             {
-                foreach (int triangle in clusters[cluster])
+                UnsafeList<int> members = clusters[cluster];
+                for (int index = 0; index < members.Length; index++)
                 {
-                    clusterOf[triangle] = cluster;
+                    clusterOf[members[index]] = cluster;
                 }
             }
-            var weights = new Dictionary<int, int>();
-            for (int cluster = 0; cluster < clusters.Count; cluster++)
+            var weights = new UnsafeList<int2>(16, Allocator.Persistent);
+            for (int cluster = 0; cluster < clusters.Length; cluster++)
             {
-                if (clusters[cluster].Count == 0 || clusters[cluster].Count >= maxTriangles / 4) continue;
+                if (clusters[cluster].Length == 0 || clusters[cluster].Length >= maxTriangles / 4) continue;
 
                 weights.Clear();
-                foreach (int triangle in clusters[cluster])
+                UnsafeList<int> members = clusters[cluster];
+                for (int index = 0; index < members.Length; index++)
                 {
-                    foreach (long key in TriangleEdges(indices, weld, triangle))
+                    for (int edge = 0; edge < 3; edge++)
                     {
-                        foreach (int neighbor in edgeTriangles[key])
+                        int2 run = runs[members[index] * 3 + edge];
+                        for (int entry = run.x; entry < run.x + run.y; entry++)
                         {
-                            int other = clusterOf[neighbor];
+                            int other = clusterOf[entries[entry].Item];
                             if (other == cluster) continue;
 
-                            weights[other] = weights.TryGetValue(other, out int weight) ? weight + 1 : 1;
+                            AddWeight(ref weights, other, 1);
                         }
                     }
                 }
                 int best = -1;
                 int bestWeight = 0;
-                foreach (KeyValuePair<int, int> pair in weights)
+                for (int index = 0; index < weights.Length; index++)
                 {
-                    if (clusters[pair.Key].Count + clusters[cluster].Count > maxTriangles || pair.Value <= bestWeight) continue;
+                    int2 pair = weights[index];
+                    if (clusters[pair.x].Length + clusters[cluster].Length > maxTriangles || pair.y <= bestWeight) continue;
 
-                    best = pair.Key;
-                    bestWeight = pair.Value;
+                    best = pair.x;
+                    bestWeight = pair.y;
                 }
                 if (best < 0) continue;
 
-                foreach (int triangle in clusters[cluster])
+                ref UnsafeList<int> target = ref clusters.ElementAt(best);
+                for (int index = 0; index < members.Length; index++)
                 {
-                    clusters[best].Add(triangle);
-                    clusterOf[triangle] = best;
+                    target.Add(members[index]);
+                    clusterOf[members[index]] = best;
                 }
-                clusters[cluster].Clear();
+                clusters.ElementAt(cluster).Clear();
             }
-            clusters.RemoveAll(cluster => cluster.Count == 0);
+            weights.Dispose();
+            clusterOf.Dispose();
         }
+        #endregion
 
+        #region Groups
         /// <summary>
         /// Groups clusters by shared edges. A group takes the neighbor with the most shared edges until it is full.
         /// </summary>
-        /// <param name="clusterIndices">The source vertex indices of each cluster.</param>
+        /// <param name="indices">Source vertex indices of all clusters.</param>
+        /// <param name="clusterIndexStart">The first entry of each cluster in the indices.</param>
+        /// <param name="clusterTriangleCount">The triangle count of each cluster.</param>
         /// <param name="weld">The position classes.</param>
         /// <param name="groupSize">Most clusters in one group.</param>
-        /// <returns>Cluster numbers of each group.</returns>
-        public static List<List<int>> Groups(IReadOnlyList<List<int>> clusterIndices, ClusterWeld weld, int groupSize)
+        /// <param name="groupMembers">Receives the cluster numbers in group order.</param>
+        /// <param name="groupStart">Receives the first entry of each group, and the total count at the end.</param>
+        public static void Groups(in NativeArray<int> indices, in NativeArray<int> clusterIndexStart,
+            in NativeArray<int> clusterTriangleCount, in ClusterWeldView weld, int groupSize,
+            ref UnsafeList<int> groupMembers, ref UnsafeList<int> groupStart)
         {
-            int clusterCount = clusterIndices.Count;
-            var edgeClusters = new Dictionary<long, List<int>>();
-            var centers = new Vector3[clusterCount];
+            int clusterCount = clusterIndexStart.Length;
+            var centers = new UnsafeList<float3>(clusterCount, Allocator.Persistent);
+            int totalTriangles = 0;
             for (int cluster = 0; cluster < clusterCount; cluster++)
             {
-                List<int> indices = clusterIndices[cluster];
-                Vector3 sum = Vector3.zero;
-                for (int triangle = 0; triangle < indices.Count / 3; triangle++)
+                totalTriangles += clusterTriangleCount[cluster];
+            }
+            var entries = new UnsafeList<EdgeEntry>(math.max(1, totalTriangles * 3), Allocator.Persistent);
+            for (int cluster = 0; cluster < clusterCount; cluster++)
+            {
+                int start = clusterIndexStart[cluster];
+                int triangles = clusterTriangleCount[cluster];
+                float3 sum = float3.zero;
+                for (int triangle = 0; triangle < triangles; triangle++)
                 {
-                    sum += weld.Centroid(indices, triangle);
-                    foreach (long key in TriangleEdges(indices, weld, triangle))
+                    int corner = start + triangle * 3;
+                    float3 a = weld.Position(indices[corner]);
+                    float3 b = weld.Position(indices[corner + 1]);
+                    float3 c = weld.Position(indices[corner + 2]);
+                    sum += (a + b + c) / 3f;
+                    for (int edge = 0; edge < 3; edge++)
                     {
-                        if (!edgeClusters.TryGetValue(key, out List<int> list))
-                        {
-                            edgeClusters.Add(key, list = new List<int>(2));
-                        }
-                        if (!list.Contains(cluster)) list.Add(cluster);
+                        long key = ClusterWeld.EdgeKey(weld.ClassOf[indices[corner + edge]],
+                            weld.ClassOf[indices[corner + (edge + 1) % 3]]);
+                        entries.Add(new EdgeEntry { Key = key, Item = cluster });
                     }
                 }
-                centers[cluster] = sum / Mathf.Max(1, indices.Count / 3);
+                centers.Add(sum / math.max(1, triangles));
             }
-            var shared = new Dictionary<int, int>[clusterCount];
+            entries.Sort();
+
+            // Shared edge counts of each cluster pair: one count for each distinct edge that both clusters use.
+            var pairs = new UnsafeList<long>(clusterCount * 16, Allocator.Persistent);
+            var onEdge = new UnsafeList<int>(8, Allocator.Persistent);
+            for (int start = 0; start < entries.Length;)
+            {
+                int end = start + 1;
+                while (end < entries.Length && entries[end].Key == entries[start].Key) end++;
+                onEdge.Clear();
+                for (int entry = start; entry < end; entry++)
+                {
+                    int cluster = entries[entry].Item;
+                    if (onEdge.Length == 0 || onEdge[onEdge.Length - 1] != cluster)
+                    {
+                        onEdge.Add(cluster);
+                    }
+                }
+                for (int a = 0; a < onEdge.Length; a++)
+                {
+                    for (int b = 0; b < onEdge.Length; b++)
+                    {
+                        if (a == b) continue;
+
+                        pairs.Add((long)onEdge[a] << 32 | (uint)onEdge[b]);
+                    }
+                }
+                start = end;
+            }
+            pairs.Sort();
+            var sharedStart = new UnsafeList<int>(clusterCount + 1, Allocator.Persistent);
+            var shared = new UnsafeList<int2>(pairs.Length, Allocator.Persistent);
+            int pairCursor = 0;
             for (int cluster = 0; cluster < clusterCount; cluster++)
             {
-                shared[cluster] = new Dictionary<int, int>();
-            }
-            foreach (List<int> list in edgeClusters.Values)
-            {
-                for (int a = 0; a < list.Count; a++)
-                for (int b = 0; b < list.Count; b++)
+                sharedStart.Add(shared.Length);
+                while (pairCursor < pairs.Length && (int)(pairs[pairCursor] >> 32) == cluster)
                 {
-                    if (a == b) continue;
-
-                    Dictionary<int, int> weights = shared[list[a]];
-                    weights[list[b]] = weights.TryGetValue(list[b], out int weight) ? weight + 1 : 1;
+                    int other = (int)(pairs[pairCursor] & 0xffffffff);
+                    int weight = 0;
+                    while (pairCursor < pairs.Length && pairs[pairCursor] == ((long)cluster << 32 | (uint)other))
+                    {
+                        weight++;
+                        pairCursor++;
+                    }
+                    shared.Add(new int2(other, weight));
                 }
             }
+            sharedStart.Add(shared.Length);
 
-            int[] order = MortonOrder(centers);
-            var assigned = new bool[clusterCount];
-            var groups = new List<List<int>>();
-            var weightsToGroup = new Dictionary<int, int>();
-            foreach (int seed in order)
+            var order = MortonOrder(centers);
+            var assigned = new UnsafeList<bool>(clusterCount, Allocator.Persistent);
+            assigned.Resize(clusterCount, NativeArrayOptions.ClearMemory);
+            var groups = new UnsafeList<UnsafeList<int>>(clusterCount / math.max(1, groupSize) + 8, Allocator.Persistent);
+            var weightsToGroup = new UnsafeList<int2>(32, Allocator.Persistent);
+            for (int index = 0; index < order.Length; index++)
             {
+                int seed = order[index];
                 if (assigned[seed]) continue;
 
-                var group = new List<int> { seed };
+                var group = new UnsafeList<int>(groupSize + groupSize / 2, Allocator.Persistent);
+                group.Add(seed);
                 assigned[seed] = true;
                 weightsToGroup.Clear();
-                AddWeights(weightsToGroup, shared[seed], assigned);
-                while (group.Count < groupSize)
+                AddWeights(ref weightsToGroup, shared, sharedStart, seed, assigned);
+                while (group.Length < groupSize)
                 {
                     // Clusters of separate pieces share no edges: the group then takes the nearest unassigned cluster.
-                    if (weightsToGroup.Count == 0)
+                    if (weightsToGroup.Length == 0)
                     {
                         int nearest = NearestUnassigned(centers, assigned, centers[seed]);
                         if (nearest < 0) break;
 
-                        weightsToGroup[nearest] = 0;
+                        weightsToGroup.Add(new int2(nearest, 0));
                     }
                     int best = -1;
+                    int bestIndex = -1;
                     int bestWeight = 0;
                     float bestDistance = float.MaxValue;
-                    foreach (KeyValuePair<int, int> pair in weightsToGroup)
+                    for (int candidate = 0; candidate < weightsToGroup.Length; candidate++)
                     {
-                        float distance = (centers[pair.Key] - centers[seed]).sqrMagnitude;
-                        if (pair.Value > bestWeight || (pair.Value == bestWeight && distance < bestDistance))
+                        int2 pair = weightsToGroup[candidate];
+                        float distance = math.lengthsq(centers[pair.x] - centers[seed]);
+                        if (pair.y > bestWeight || (pair.y == bestWeight && distance < bestDistance))
                         {
-                            best = pair.Key;
-                            bestWeight = pair.Value;
+                            best = pair.x;
+                            bestIndex = candidate;
+                            bestWeight = pair.y;
                             bestDistance = distance;
                         }
                     }
-                    weightsToGroup.Remove(best);
+                    weightsToGroup.RemoveAt(bestIndex);
                     assigned[best] = true;
                     group.Add(best);
-                    AddWeights(weightsToGroup, shared[best], assigned);
+                    AddWeights(ref weightsToGroup, shared, sharedStart, best, assigned);
                 }
                 groups.Add(group);
             }
-            MergeSmallGroups(groups, shared, groupSize);
-            return groups;
+            MergeSmallGroups(ref groups, shared, sharedStart, groupSize, clusterCount);
+
+            groupMembers.Clear();
+            groupStart.Clear();
+            for (int group = 0; group < groups.Length; group++)
+            {
+                if (groups[group].Length == 0) continue;
+
+                groupStart.Add(groupMembers.Length);
+                groupMembers.AddRange(groups[group]);
+            }
+            groupStart.Add(groupMembers.Length);
+
+            DisposeAll(ref groups);
+            weightsToGroup.Dispose();
+            assigned.Dispose();
+            order.Dispose();
+            shared.Dispose();
+            sharedStart.Dispose();
+            onEdge.Dispose();
+            pairs.Dispose();
+            entries.Dispose();
+            centers.Dispose();
         }
 
         // A group of one or two clusters has most of its classes on the locked border and hardly simplifies. Such a
         // group joins the neighbor group with the most shared edges, up to one and a half times the group size.
-        private static void MergeSmallGroups(List<List<int>> groups, Dictionary<int, int>[] shared, int groupSize)
+        private static void MergeSmallGroups(ref UnsafeList<UnsafeList<int>> groups, in UnsafeList<int2> shared,
+            in UnsafeList<int> sharedStart, int groupSize, int clusterCount)
         {
-            int smallSize = Mathf.Max(2, groupSize / 2);
+            int smallSize = math.max(2, groupSize / 2);
             int largestSize = groupSize + groupSize / 2;
-            var groupOf = new int[shared.Length];
-            for (int group = 0; group < groups.Count; group++)
+            var groupOf = new UnsafeList<int>(clusterCount, Allocator.Persistent);
+            groupOf.Resize(clusterCount);
+            for (int group = 0; group < groups.Length; group++)
             {
-                foreach (int cluster in groups[group])
+                UnsafeList<int> members = groups[group];
+                for (int index = 0; index < members.Length; index++)
                 {
-                    groupOf[cluster] = group;
+                    groupOf[members[index]] = group;
                 }
             }
-            var weights = new Dictionary<int, int>();
-            for (int group = 0; group < groups.Count; group++)
+            var weights = new UnsafeList<int2>(16, Allocator.Persistent);
+            for (int group = 0; group < groups.Length; group++)
             {
-                if (groups[group].Count == 0 || groups[group].Count >= smallSize) continue;
+                if (groups[group].Length == 0 || groups[group].Length >= smallSize) continue;
 
                 weights.Clear();
-                foreach (int cluster in groups[group])
+                UnsafeList<int> members = groups[group];
+                for (int index = 0; index < members.Length; index++)
                 {
-                    foreach (KeyValuePair<int, int> pair in shared[cluster])
+                    int cluster = members[index];
+                    for (int entry = sharedStart[cluster]; entry < sharedStart[cluster + 1]; entry++)
                     {
-                        int other = groupOf[pair.Key];
+                        int other = groupOf[shared[entry].x];
                         if (other == group) continue;
 
-                        weights[other] = weights.TryGetValue(other, out int weight) ? weight + pair.Value : pair.Value;
+                        AddWeight(ref weights, other, shared[entry].y);
                     }
                 }
                 int best = -1;
                 int bestWeight = 0;
-                foreach (KeyValuePair<int, int> pair in weights)
+                for (int index = 0; index < weights.Length; index++)
                 {
-                    if (groups[pair.Key].Count + groups[group].Count > largestSize || pair.Value <= bestWeight) continue;
+                    int2 pair = weights[index];
+                    if (groups[pair.x].Length + groups[group].Length > largestSize || pair.y <= bestWeight) continue;
 
-                    best = pair.Key;
-                    bestWeight = pair.Value;
+                    best = pair.x;
+                    bestWeight = pair.y;
                 }
                 if (best < 0) continue;
 
-                foreach (int cluster in groups[group])
+                ref UnsafeList<int> target = ref groups.ElementAt(best);
+                for (int index = 0; index < members.Length; index++)
                 {
-                    groups[best].Add(cluster);
-                    groupOf[cluster] = best;
+                    target.Add(members[index]);
+                    groupOf[members[index]] = best;
                 }
-                groups[group].Clear();
+                groups.ElementAt(group).Clear();
             }
-            groups.RemoveAll(group => group.Count == 0);
+            weights.Dispose();
+            groupOf.Dispose();
         }
 
-        private static int NearestUnassigned(Vector3[] centers, bool[] assigned, Vector3 point)
+        private static int NearestUnassigned(in UnsafeList<float3> centers, in UnsafeList<bool> assigned, float3 point)
         {
             int nearest = -1;
             float nearestDistance = float.MaxValue;
@@ -325,7 +490,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 if (assigned[index]) continue;
 
-                float distance = (centers[index] - point).sqrMagnitude;
+                float distance = math.lengthsq(centers[index] - point);
                 if (distance < nearestDistance)
                 {
                     nearestDistance = distance;
@@ -335,47 +500,70 @@ namespace LoogaSoft.VirtualGeometry
             return nearest;
         }
 
-        private static void AddWeights(Dictionary<int, int> target, Dictionary<int, int> source, bool[] assigned)
+        private static void AddWeights(ref UnsafeList<int2> target, in UnsafeList<int2> shared,
+            in UnsafeList<int> sharedStart, int cluster, in UnsafeList<bool> assigned)
         {
-            foreach (KeyValuePair<int, int> pair in source)
+            for (int entry = sharedStart[cluster]; entry < sharedStart[cluster + 1]; entry++)
             {
-                if (assigned[pair.Key]) continue;
+                if (assigned[shared[entry].x]) continue;
 
-                target[pair.Key] = target.TryGetValue(pair.Key, out int weight) ? weight + pair.Value : pair.Value;
+                AddWeight(ref target, shared[entry].x, shared[entry].y);
             }
         }
+        #endregion
 
-        private static IEnumerable<long> TriangleEdges(IReadOnlyList<int> indices, ClusterWeld weld, int triangle)
+        #region Helpers
+        // Adds a weight to an item in a small list of (item, weight). New items go to the end, so the list keeps the
+        // order in which items were found.
+        private static void AddWeight(ref UnsafeList<int2> weights, int item, int weight)
         {
-            int a = weld.ClassOf[indices[triangle * 3]];
-            int b = weld.ClassOf[indices[triangle * 3 + 1]];
-            int c = weld.ClassOf[indices[triangle * 3 + 2]];
-            yield return ClusterWeld.EdgeKey(a, b);
-            yield return ClusterWeld.EdgeKey(b, c);
-            yield return ClusterWeld.EdgeKey(c, a);
+            for (int index = 0; index < weights.Length; index++)
+            {
+                if (weights[index].x != item) continue;
+
+                weights.ElementAt(index).y += weight;
+                return;
+            }
+            weights.Add(new int2(item, weight));
         }
 
-        // Indices sorted by a 30-bit Morton code of the points in their bounding box.
-        private static int[] MortonOrder(Vector3[] points)
+        private static long TriangleEdge(in UnsafeList<int> indices, in ClusterWeldView weld, int triangle, int edge)
         {
-            var order = new int[points.Length];
+            return ClusterWeld.EdgeKey(weld.ClassOf[indices[triangle * 3 + edge]],
+                weld.ClassOf[indices[triangle * 3 + (edge + 1) % 3]]);
+        }
+
+        // Item numbers sorted by a 30-bit Morton code of the points in their bounding box.
+        private static UnsafeList<int> MortonOrder(in UnsafeList<float3> points)
+        {
+            var order = new UnsafeList<int>(points.Length, Allocator.Persistent);
             if (points.Length == 0) return order;
 
-            var box = new Bounds(points[0], Vector3.zero);
-            foreach (Vector3 point in points)
-            {
-                box.Encapsulate(point);
-            }
-            Vector3 size = Vector3.Max(box.size, Vector3.one * 1e-6f);
-            var keys = new ulong[points.Length];
+            float3 minimum = points[0];
+            float3 maximum = points[0];
             for (int index = 0; index < points.Length; index++)
             {
-                Vector3 local = points[index] - box.min;
-                keys[index] = Morton((uint)(1023f * local.x / size.x), (uint)(1023f * local.y / size.y),
-                    (uint)(1023f * local.z / size.z));
-                order[index] = index;
+                minimum = math.min(minimum, points[index]);
+                maximum = math.max(maximum, points[index]);
             }
-            System.Array.Sort(keys, order);
+            float3 size = math.max(maximum - minimum, 1e-6f);
+            var keys = new UnsafeList<OrderEntry>(points.Length, Allocator.Persistent);
+            for (int index = 0; index < points.Length; index++)
+            {
+                float3 local = points[index] - minimum;
+                keys.Add(new OrderEntry
+                {
+                    Key = Morton((uint)(1023f * local.x / size.x), (uint)(1023f * local.y / size.y),
+                        (uint)(1023f * local.z / size.z)),
+                    Item = index
+                });
+            }
+            keys.Sort();
+            for (int index = 0; index < keys.Length; index++)
+            {
+                order.Add(keys[index].Item);
+            }
+            keys.Dispose();
             return order;
         }
 
@@ -389,5 +577,15 @@ namespace LoogaSoft.VirtualGeometry
             }
             return result;
         }
+
+        private static void DisposeAll(ref UnsafeList<UnsafeList<int>> lists)
+        {
+            for (int index = 0; index < lists.Length; index++)
+            {
+                lists.ElementAt(index).Dispose();
+            }
+            lists.Dispose();
+        }
+        #endregion
     }
 }

@@ -148,6 +148,8 @@ namespace LoogaSoft.Instancing
             Append(text, prototype.CrossFade);
             Append(text, prototype.AnimatedCrossFade);
             Append(text, prototype.PercentageLods);
+            ObjectKey(text, prototype.VirtualGeometry?.Asset, exactRuntimeIdentity);
+            Append(text, prototype.VirtualGeometry != null && prototype.VirtualGeometry.ShadowBiasAlongLight);
             ObjectKey(text, prototype.Profile, exactRuntimeIdentity);
             if (prototype.Profile)
             {

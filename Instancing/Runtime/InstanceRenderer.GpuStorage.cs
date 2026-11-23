@@ -94,6 +94,7 @@ namespace LoogaSoft.Instancing
             Bounds world = pivots;
             world.Expand(2 * reach);
             population.IncludeWorldBounds(world);
+            if (population.StaticCaster) IncludeStaticCasterBounds(world);
             if (InstanceCount == 0)
             {
                 _worldBounds = world;
@@ -117,6 +118,7 @@ namespace LoogaSoft.Instancing
             CheckDisposed();
             CheckGpuStorage();
             if (!TryResolve(range, out Population population, out Population.RangeRecord record)) return false;
+            if (population.StaticCaster) IncludeStaticCasterBounds(RangeBounds(population, record));
             population.RemoveRange(record);
             ChangeRangeCells(range.Prototype, record.Pivots, range.Count, -1);
             population.ResidentCount -= range.Count;
@@ -169,6 +171,7 @@ namespace LoogaSoft.Instancing
                     if (write.Range.Prototype != prototype) continue;
                     TryResolve(write.Range, out _, out Population.RangeRecord record);
                     record.Written = true;
+                    if (population.StaticCaster) IncludeStaticCasterBounds(RangeBounds(population, record));
                     EnsureDescriptorCapacity((ranges + 1) * 4);
                     _rangeDescriptorData[ranges * 4] = (uint)write.SourceOffset;
                     _rangeDescriptorData[ranges * 4 + 1] = (uint)record.Start;
@@ -200,6 +203,14 @@ namespace LoogaSoft.Instancing
                 population.ClusterDirty = true;
                 population.SourceRevision++;
             }
+        }
+
+        // The world bounds of a range's instances: the pivots grow by the population's largest pivot-to-bounds reach.
+        private static Bounds RangeBounds(Population population, Population.RangeRecord record)
+        {
+            Bounds bounds = record.Pivots;
+            bounds.Expand(2 * population.HierarchyReach);
+            return bounds;
         }
 
         private static bool HasWrite(IReadOnlyList<InstanceRangeWrite> writes, int prototype)

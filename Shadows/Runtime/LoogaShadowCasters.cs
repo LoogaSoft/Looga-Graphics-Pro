@@ -41,6 +41,124 @@ namespace LoogaSoft.Shadows
         void PrepareShadowPostViews(CommandBuffer cmd, LoogaShadowCasterViews views, RenderTargetIdentifier atlas);
     }
 
+    /// <summary>
+    /// A registered <see cref="ILoogaShadowCaster"/> that can have no casters for a camera, for example an empty scene.
+    /// Looga Shadows then draws no target only for it. A caster without this interface always counts.
+    /// </summary>
+    public interface ILoogaShadowCasterContent
+    {
+        /// <summary>True when the caster can draw casters into the main light's shadows of the camera this frame.</summary>
+        bool HasShadowCasters(Camera camera);
+    }
+
+    /// <summary>
+    /// A GPU-driven caster that draws into the shadow pages of the main light (virtual shadow pages, paged levels)
+    /// directly. Register it with <see cref="LoogaShadowCasters.Register"/> as an <see cref="ILoogaShadowCaster"/> that
+    /// also implements this interface.
+    /// </summary>
+    public interface ILoogaShadowPageCaster
+    {
+        /// <summary>
+        /// Draws the caster's static casters into this frame's static pages: per paged level, the pages that Looga
+        /// Shadows refilled from the level cache this frame (pages that are new in the window and pages under changed
+        /// cache rects). Looga Shadows calls this after the page copies and before the merge of the dynamic casters,
+        /// so the dynamic pages take the result too. The caster writes the pool with
+        /// <c>InterlockedMax</c> of the stored depth bits with a reversed depth buffer (larger is nearer to the light),
+        /// else <c>InterlockedMin</c>, at the texels of the listed pages only. The level views of
+        /// <see cref="LoogaShadowPageTarget.Views"/> give the transforms and the caster bias.
+        /// </summary>
+        void DrawShadowPages(CommandBuffer cmd, LoogaShadowPageTarget target);
+    }
+
+    /// <summary>
+    /// This frame's shadow pages of the main light for <see cref="ILoogaShadowPageCaster"/>: the physical page pool,
+    /// the page table and, per paged level, the static pages to draw. The values are valid only during the call.
+    /// </summary>
+    public sealed class LoogaShadowPageTarget
+    {
+        /// <summary>Texels of a page side.</summary>
+        public const int PageTexels = LoogaShadowPageStatistics.PageTexels;
+
+        /// <summary>
+        /// Texels of a physical page side in the pool: the page and one apron column and row, which Looga Shadows
+        /// fills after the merge. A caster writes only the page texels.
+        /// </summary>
+        public const int PageStride = PageTexels + 1;
+
+        private readonly int[] _firstPage = new int[LoogaShadowPageStatistics.LevelCount];
+        private readonly int[] _pageCount = new int[LoogaShadowPageStatistics.LevelCount];
+        private readonly int[] _views = new int[LoogaShadowPageStatistics.LevelCount];
+
+        /// <summary>The shadow views of the frame. <see cref="View"/> gives the view of each paged level.</summary>
+        public LoogaShadowCasterViews Views { get; private set; }
+
+        /// <summary>
+        /// The physical page pool (R32_UInt): the stored depth of each texel as the bits of a positive float, so
+        /// <c>InterlockedMax</c> keeps the nearer caster with a reversed depth buffer.
+        /// </summary>
+        public RenderTexture Pool { get; private set; }
+
+        /// <summary>Physical pages in one pool row.</summary>
+        public int PoolPagesPerRow { get; private set; }
+
+        /// <summary>
+        /// The page table: per level 32 x 32 entries in toroidal order (LoogaEncodePageEntry in LoogaShadowPages.hlsl).
+        /// </summary>
+        public GraphicsBuffer PageTable { get; private set; }
+
+        /// <summary>
+        /// The pages to draw, four 32-bit values each: x, y = the level tile texel of the page's first texel (signed:
+        /// a window border page starts outside the tile), z = the level, w = the physical page (see
+        /// <see cref="PoolOrigin"/>). Draw only texels inside the level tile.
+        /// </summary>
+        public GraphicsBuffer Pages { get; private set; }
+
+        /// <summary>
+        /// Null, or the counters of a GPU-owned page table (stage D2 step 4). The GPU then decides the pages: the first
+        /// entry of a level in <see cref="Pages"/> is at word 80 + level, and the page count at word 48 + level.
+        /// <see cref="FirstPage"/> and <see cref="PageCount"/> are 0.
+        /// </summary>
+        public GraphicsBuffer GpuCounters { get; private set; }
+
+        /// <summary>The number of clipmap levels.</summary>
+        public int LevelCount { get; private set; }
+
+        /// <summary>The first entry of a level's pages in <see cref="Pages"/>.</summary>
+        public int FirstPage(int level) => _firstPage[level];
+
+        /// <summary>The number of a level's pages to draw this frame (0 for a level without pages).</summary>
+        public int PageCount(int level) => _pageCount[level];
+
+        /// <summary>The index of a level's view in <see cref="Views"/>, or -1.</summary>
+        public int View(int level) => _views[level];
+
+        /// <summary>The pool texel of a physical page's first texel.</summary>
+        public static Vector2Int PoolOrigin(int physicalPage, int poolPagesPerRow)
+        {
+            return new Vector2Int(physicalPage % poolPagesPerRow, physicalPage / poolPagesPerRow) * PageStride;
+        }
+
+        internal void Set(LoogaShadowCasterViews views, RenderTexture pool, int poolPagesPerRow, GraphicsBuffer pageTable,
+            GraphicsBuffer pages, int levelCount, int[] firstPage, int[] pageCount, int[] levelViews,
+            GraphicsBuffer gpuCounters)
+        {
+            GpuCounters = gpuCounters;
+            Views = views;
+            Pool = pool;
+            PoolPagesPerRow = poolPagesPerRow;
+            PageTable = pageTable;
+            Pages = pages;
+            LevelCount = levelCount;
+            for (int level = 0; level < _firstPage.Length; level++)
+            {
+                bool valid = level < levelCount;
+                _firstPage[level] = valid ? firstPage[level] : 0;
+                _pageCount[level] = valid ? pageCount[level] : 0;
+                _views[level] = valid && levelViews != null ? levelViews[level] : -1;
+            }
+        }
+    }
+
     /// <summary>The pass of a caster draw.</summary>
     public enum LoogaShadowCasterPass
     {
@@ -79,12 +197,16 @@ namespace LoogaSoft.Shadows
         public readonly int PlaneCount;
 
         /// <summary>
-        /// Maps a world position to the level's atlas texture coordinates (xy) and stored depth (z), as receivers
-        /// sample the atlas. With a reversed depth buffer, a larger depth is nearer to the light.
+        /// Maps a world position to the texture coordinates (xy) of the view's draw target, in atlas units, and the
+        /// stored depth (z). With a reversed depth buffer, a larger depth is nearer to the light. The draw target is the
+        /// atlas, or, in a frame with all levels paged, a scratch target of one tile at the atlas origin.
         /// </summary>
         public readonly Matrix4x4 WorldToShadow;
 
-        /// <summary>The level's tile in atlas texture coordinates: minimum (xy) and maximum (zw).</summary>
+        /// <summary>
+        /// The level's tile in the draw target's texture coordinates (atlas units, see <see cref="WorldToShadow"/>):
+        /// minimum (xy) and maximum (zw).
+        /// </summary>
         public readonly Vector4 AtlasRect;
 
         /// <summary>
@@ -204,6 +326,14 @@ namespace LoogaSoft.Shadows
 
         internal static List<ILoogaShadowCaster> Casters => s_Casters;
 
+        /// <summary>
+        /// Experimental: the GPU caster scene that Looga Shadows draws for the main light. Its casters go into the
+        /// caches of the cached levels (so they stay cached until they change) and into the uncached levels each frame.
+        /// The owner keeps the scene and disposes it. Null (default): Looga Shadows draws no caster scene.
+        /// The scene's casters must not also cast through the engine for the main light.
+        /// </summary>
+        public static LoogaShadowCasterScene Scene { get; set; }
+
         /// <summary>Adds a caster. Looga Shadows draws it from the next camera frame.</summary>
         public static void Register(ILoogaShadowCaster caster)
         {
@@ -225,6 +355,18 @@ namespace LoogaSoft.Shadows
         public static bool DrawsLight(int lightInstanceId)
         {
             return lightInstanceId != 0 && s_DrawnLight == lightInstanceId;
+        }
+
+        /// <summary>True when a registered caster can have casters for the camera.</summary>
+        internal static bool HasContent(Camera camera)
+        {
+            foreach (ILoogaShadowCaster caster in s_Casters)
+            {
+                if (caster is not ILoogaShadowCasterContent content || content.HasShadowCasters(camera))
+                    return true;
+            }
+
+            return false;
         }
 
         internal static void SetDrawnLight(Light light)

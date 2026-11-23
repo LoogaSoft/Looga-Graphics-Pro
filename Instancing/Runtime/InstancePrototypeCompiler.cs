@@ -285,6 +285,16 @@ namespace LoogaSoft.Instancing
                 if (meshRenderer.receiveShadows) analysis.ShadowReceivers++;
             }
 
+            // The virtual geometry settings of the root (InstanceVirtualGeometry). A reimport of the baked mesh
+            // invalidates the entry.
+            if (source.TryGetComponent(out InstanceVirtualGeometry virtualGeometry))
+            {
+                AddDependency(analysis, virtualGeometry.Mesh);
+                Append(signature, virtualGeometry.enabled ? 1 : 0);
+                Append(signature, virtualGeometry.Mesh ? virtualGeometry.Mesh.GetInstanceID() : 0);
+                Append(signature, virtualGeometry.ShadowBiasAlongLight ? 1 : 0);
+            }
+
             analysis.Meshes = meshes.Count;
             analysis.Materials = materials.Count;
             analysis.HasColliders = source.GetComponentsInChildren<Collider>(true).Length > 0;
@@ -297,6 +307,11 @@ namespace LoogaSoft.Instancing
         private static InstancePrototypeCompilation Result(InstancePrototype prototype, GameObject source,
             Analysis analysis, bool reused)
         {
+            if (prototype != null && prototype.VirtualGeometryIssue != null)
+            {
+                analysis.Diagnostics.Add(new InstancePrototypeDiagnostic("VirtualGeometry",
+                    InstancePrototypeDiagnosticSeverity.Warning, string.Empty, prototype.VirtualGeometryIssue));
+            }
             Bounds bounds = prototype == null ? default : prototype.LocalBounds;
             int partCount = prototype == null ? 0 : prototype.PartCount;
             int lodCount = prototype == null ? analysis.Lods : prototype.LodCount;

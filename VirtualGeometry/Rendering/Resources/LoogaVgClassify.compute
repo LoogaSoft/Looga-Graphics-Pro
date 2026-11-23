@@ -1,0 +1,154 @@
+// Looga virtual geometry: tile classification of the material resolve. Each 8 x 8 pixel tile of the visibility target
+// gets the set of material bins of its pixels. Each bin then draws one quad for each of its tiles (VgCameraRenderer,
+// LoogaVgResolve.hlsl), so a material shades only the tiles where it can be. Order: VgClassifyClear, VgClassifyTiles
+// (bin masks of the tiles, tile count of each bin), VgClassifyPrefix (first tile and draw arguments of each bin),
+// VgClassifyScatter (the tile lists).
+#pragma kernel VgClassifyClear
+#pragma kernel VgClassifyTiles
+#pragma kernel VgClassifyPrefix
+#pragma kernel VgClassifyScatter
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+// The words of _VgBinData (VgView): tile count, first tile and write cursor of each bin, the overflow count and the
+// tile count of all bins (the tile list capacity that the frame needs).
+#define VG_MAX_BINS 256u
+#define VG_MASK_WORDS 8u
+#define VG_BIN_COUNT_WORD 0u
+#define VG_BIN_START_WORD 256u
+#define VG_BIN_CURSOR_WORD 512u
+#define VG_BIN_OVERFLOW_WORD 768u
+#define VG_BIN_TOTAL_WORD 769u
+// The first tile of a bin that does not fit the tile list: the bin draws one full-screen triangle with the per-pixel
+// bin test (LoogaVgResolve.hlsl), so all its pixels resolve in this frame.
+#define VG_BIN_FULL_SCREEN 0xFFFFFFFFu
+
+ByteAddressBuffer _VgVisible;
+RWByteAddressBuffer _VgBinData;
+// For each tile: _VgMaskWords words, bit b of word w = bin w * 32 + b has pixels in the tile.
+RWByteAddressBuffer _VgTileMasks;
+// The tiles of each bin (x | y << 16), from the first tile of the bin.
+RWByteAddressBuffer _VgBinTiles;
+// Four words for each bin: the resolve draw arguments (6 vertices for each tile, tile count, 0, 0).
+RWByteAddressBuffer _VgBinArguments;
+// x = bin slots, y = mask words, z = tiles across, w = tile list capacity.
+uint4 _VgClassifyParameters;
+// xy = visibility target size in pixels, z = tile count.
+uint4 _VgClassifySize;
+
+groupshared uint VgTileMask[VG_MASK_WORDS];
+groupshared uint VgPrefix[VG_MAX_BINS];
+
+[numthreads(64, 1, 1)]
+void VgClassifyClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < VG_MAX_BINS)
+    {
+        _VgBinData.Store((VG_BIN_COUNT_WORD + id.x) * 4u, 0u);
+    }
+    if (id.x == 0u)
+    {
+        _VgBinData.Store(VG_BIN_OVERFLOW_WORD * 4u, 0u);
+    }
+}
+
+// One group for each tile. The material bin of a pixel: visible entry -> instance material set, cluster triangle ->
+// material slot, then the bin table of the scene.
+[numthreads(8, 8, 1)]
+void VgClassifyTiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    uint maskWords = _VgClassifyParameters.y;
+    if (index < VG_MASK_WORDS)
+    {
+        VgTileMask[index] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (all(id.xy < _VgClassifySize.xy))
+    {
+        uint visibility = VgLoadVisibility(id.xy).x;
+        if (visibility != 0u)
+        {
+            uint2 visible = _VgVisible.Load2(((visibility >> 7) - 1u) * 8u);
+            uint bin = VgMaterialBin(VgInstanceMaterialSet(visible.x), VgTriangleMaterialSlot(visible.y, visibility & 127u));
+            if (bin < VG_MAX_BINS)
+            {
+                InterlockedOr(VgTileMask[bin >> 5], 1u << (bin & 31u));
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index >= maskWords) return;
+
+    uint tile = group.y * _VgClassifyParameters.z + group.x;
+    uint mask = VgTileMask[index];
+    _VgTileMasks.Store((tile * maskWords + index) * 4u, mask);
+    while (mask != 0u)
+    {
+        uint bin = index * 32u + firstbitlow(mask);
+        mask &= mask - 1u;
+        _VgBinData.InterlockedAdd((VG_BIN_COUNT_WORD + bin) * 4u, 1u);
+    }
+}
+
+// One group: exclusive prefix sum of the tile counts (Hillis-Steele in group-shared memory). A bin that does not fit the
+// tile list capacity draws one full-screen triangle and counts its tiles in the overflow word.
+[numthreads(256, 1, 1)]
+void VgClassifyPrefix(uint index : SV_GroupIndex)
+{
+    uint count = index < _VgClassifyParameters.x ? _VgBinData.Load((VG_BIN_COUNT_WORD + index) * 4u) : 0u;
+    VgPrefix[index] = count;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint offset = 1u; offset < VG_MAX_BINS; offset <<= 1)
+    {
+        uint add = index >= offset ? VgPrefix[index - offset] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        VgPrefix[index] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (index >= _VgClassifyParameters.x) return;
+
+    uint end = VgPrefix[index];
+    uint start = end - count;
+    bool fits = end <= _VgClassifyParameters.w;
+    _VgBinData.Store((VG_BIN_START_WORD + index) * 4u, fits ? start : VG_BIN_FULL_SCREEN);
+    _VgBinData.Store((VG_BIN_CURSOR_WORD + index) * 4u, 0u);
+    _VgBinArguments.Store4(index * 16u, fits ? uint4(6u, count, 0u, 0u) : uint4(3u, count > 0u ? 1u : 0u, 0u, 0u));
+    if (!fits)
+    {
+        _VgBinData.InterlockedAdd(VG_BIN_OVERFLOW_WORD * 4u, count);
+    }
+    if (index == _VgClassifyParameters.x - 1u)
+    {
+        _VgBinData.Store(VG_BIN_TOTAL_WORD * 4u, end);
+    }
+}
+
+// One thread for each tile: the tile goes into the list of each bin of its mask.
+[numthreads(64, 1, 1)]
+void VgClassifyScatter(uint3 id : SV_DispatchThreadID)
+{
+    uint tile = id.x;
+    if (tile >= _VgClassifySize.z) return;
+
+    uint maskWords = _VgClassifyParameters.y;
+    uint tilesAcross = _VgClassifyParameters.z;
+    uint packed = (tile % tilesAcross) | ((tile / tilesAcross) << 16);
+    for (uint word = 0u; word < maskWords; word++)
+    {
+        uint mask = _VgTileMasks.Load((tile * maskWords + word) * 4u);
+        while (mask != 0u)
+        {
+            uint bin = word * 32u + firstbitlow(mask);
+            mask &= mask - 1u;
+            uint start = _VgBinData.Load((VG_BIN_START_WORD + bin) * 4u);
+            if (start == VG_BIN_FULL_SCREEN) continue;
+
+            uint entry;
+            _VgBinData.InterlockedAdd((VG_BIN_CURSOR_WORD + bin) * 4u, 1u, entry);
+            _VgBinTiles.Store((start + entry) * 4u, packed);
+        }
+    }
+}

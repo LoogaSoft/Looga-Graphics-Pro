@@ -3,6 +3,7 @@
   "rootNamespace": "LoogaSoft.Shadows.Editor",
   "references": [
     "LoogaSoft.Shadows.Runtime",
+    "LoogaSoft.Instancing.Runtime",
     "Unity.RenderPipelines.Core.Editor",
     "Unity.RenderPipelines.Universal.Runtime",
     "Unity.RenderPipelines.Universal.Editor"

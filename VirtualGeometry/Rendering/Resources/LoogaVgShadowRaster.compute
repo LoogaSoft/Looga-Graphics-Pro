@@ -1,0 +1,310 @@
+// Looga virtual geometry: the software shadow raster of the Looga Shadows level views (VgShadowCaster). The selection of
+// a level view puts small clusters into its software list (list 3) and marks the 32 x 32 texel bins that each of them
+// can touch in the view's bin mask (LoogaVgCull.compute). For one camera frame, in this order:
+//   VgShadowReset (once) clears the bin masks, the arguments of all views and the block counter.
+//   The selections of the level views mark their bins.
+//   VgShadowAllocate (once, one thread for each bin of each view) gives each marked bin the next block of the shared
+//   pool (1,024 words) and lists it for the merge of its view. When the pool is full, the bin gets no block and its
+//   software casters do not draw in this frame (the pool grows from the readback of the counter).
+//   VgShadowClear (once) clears the blocks of the frame (blocks 0 to the allocated count).
+//   VgShadowRaster (for each level view) runs one group for each software cluster: the caster vertex (the bias rules of
+//   the VgShadowCaster pass) once for each cluster vertex, then one thread for each triangle with the coverage rules of
+//   the hardware raster and the hardware depth bias. Each covered texel keeps the nearest depth (reversed Z:
+//   InterlockedMax of the depth bits).
+// The VgShadowMerge pass of Hidden/Looga/Virtual Geometry then draws one quad for each listed bin into the atlas tile.
+// The raster uses 32-bit atomics only, so it also runs on GPUs without 64-bit atomics.
+#pragma kernel VgShadowReset
+#pragma kernel VgShadowAllocate
+#pragma kernel VgShadowClear
+#pragma kernel VgShadowRaster
+#pragma use_dxc
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
+
+#define VG_SHADOW_BIN 32u
+#define VG_SHADOW_BLOCK_WORDS 1024u
+#define VG_NO_BLOCK 0xFFFFFFFFu
+// Words of the arguments of one view: merge draw (6 vertices for each bin, bin count, 0, 0) and 4 unused words. After
+// the VG_SHADOW_MAX_VIEWS views: the clear dispatch of the frame (allocated blocks, 1, 1).
+#define VG_SHADOW_ARGUMENT_WORDS 8u
+// The view slots of VgShadowCaster.
+#define VG_SHADOW_MAX_VIEWS 16u
+
+ByteAddressBuffer _VgVisible;
+ByteAddressBuffer _VgDrawArguments;
+// The dispatch arguments of the software list (VgDispatchGrid) at _VgRasterDispatchOffset: x is the row width.
+ByteAddressBuffer _VgSelectArguments;
+uint _VgRasterDispatchOffset;
+uint _VgRasterList;
+
+// Per view: the bin mask (_VgShadowMaskStride words), the block of each bin (_VgShadowBinCount words), the listed bins
+// (two words each: x | y << 16, block) and the arguments. The pool holds the blocks of all views of a frame.
+RWByteAddressBuffer _VgShadowMask;
+RWByteAddressBuffer _VgShadowBinBlocks;
+RWByteAddressBuffer _VgShadowBinList;
+RWByteAddressBuffer _VgShadowArguments;
+RWByteAddressBuffer _VgShadowPool;
+// Word 0: the blocks that the views of this frame asked for.
+RWByteAddressBuffer _VgShadowCounter;
+
+// The view slot of the raster, the bins on each axis of a tile, the bins of a tile, the mask words of a view, the pool
+// blocks, the view slots of the frame (reset and allocate).
+uint _VgShadowView;
+uint _VgShadowBins;
+uint _VgShadowBinCount;
+uint _VgShadowMaskStride;
+uint _VgShadowBlockCapacity;
+uint _VgShadowViewCount;
+// The tile size in texels.
+uint _VgShadowTileSize;
+// World position to tile texel (xy, rows as stored in memory) and stored depth (z): the view's WorldToShadow scaled to
+// atlas texels and moved to the tile origin.
+float4x4 _VgShadowTexelMatrix;
+// xyz = the direction toward the light (_LightDirection).
+float4 _VgShadowLight;
+// The caster bias of the view (_ShadowBias): x = depth bias, y = normal bias (negative lengths).
+float4 _VgShadowBias;
+// The hardware depth bias of the caster draws: x = constant, y = slope-scaled (SetGlobalDepthBias).
+float4 _VgShadowDepthBias;
+// The sign of the texel area of a front face (rows as stored: -1).
+float _VgShadowCullSign;
+
+uint ViewArguments(uint view)
+{
+    return view * VG_SHADOW_ARGUMENT_WORDS * 4u;
+}
+
+uint ClearArguments()
+{
+    return VG_SHADOW_MAX_VIEWS * VG_SHADOW_ARGUMENT_WORDS * 4u;
+}
+
+// The entry of the group in the software list. False for a group past the list.
+bool LoadSoftwareCluster(uint2 group, out uint2 visible)
+{
+    visible = 0u;
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), _VgMaxVisible);
+    uint entry = VgDispatchEntry(group, _VgSelectArguments.Load(_VgRasterDispatchOffset));
+    if (entry >= count) return false;
+
+    visible = _VgVisible.Load2((_VgRasterList * _VgMaxVisible + entry) * 8u);
+    return true;
+}
+
+// One thread for each mask word of each view slot: empty masks, empty arguments, no blocks asked.
+[numthreads(64, 1, 1)]
+void VgShadowReset(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _VgShadowViewCount * _VgShadowMaskStride)
+    {
+        _VgShadowMask.Store(id.x * 4u, 0u);
+    }
+    if (id.x < _VgShadowViewCount)
+    {
+        _VgShadowArguments.Store4(ViewArguments(id.x), uint4(6u, 0u, 0u, 0u));
+    }
+    if (id.x == 0u)
+    {
+        _VgShadowArguments.Store4(ClearArguments(), uint4(0u, 1u, 1u, 0u));
+        _VgShadowCounter.Store(0u, 0u);
+    }
+}
+
+// One thread for each bin of each view slot: a marked bin gets the next block of the pool and goes into the list of
+// its view.
+[numthreads(64, 1, 1)]
+void VgShadowAllocate(uint3 id : SV_DispatchThreadID)
+{
+    uint view = id.x / _VgShadowBinCount;
+    uint bin = id.x % _VgShadowBinCount;
+    if (view >= _VgShadowViewCount) return;
+
+    uint block = VG_NO_BLOCK;
+    uint mask = _VgShadowMask.Load((view * _VgShadowMaskStride + bin / 32u) * 4u);
+    if ((mask & (1u << (bin % 32u))) != 0u)
+    {
+        uint requested;
+        _VgShadowCounter.InterlockedAdd(0u, 1u, requested);
+        if (requested < _VgShadowBlockCapacity)
+        {
+            block = requested;
+            uint entry;
+            _VgShadowArguments.InterlockedAdd(ViewArguments(view) + 4u, 1u, entry);
+            _VgShadowArguments.InterlockedAdd(ClearArguments(), 1u);
+            uint packed = (bin % _VgShadowBins) | ((bin / _VgShadowBins) << 16);
+            _VgShadowBinList.Store2((view * _VgShadowBinCount + entry) * 8u, uint2(packed, block));
+        }
+    }
+    _VgShadowBinBlocks.Store(id.x * 4u, block);
+}
+
+// One group for each block of the frame: 256 threads clear its 1,024 words.
+[numthreads(256, 1, 1)]
+void VgShadowClear(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    _VgShadowPool.Store4((group.x * VG_SHADOW_BLOCK_WORDS + thread * 4u) * 4u, uint4(0u, 0u, 0u, 0u));
+}
+
+// Writes the biased depth of each covered texel center into the block of its bin. The vertices are on the 1/256 texel
+// grid, the depths are stored depths (reversed Z: larger is nearer).
+void RasterShadowTriangle(int2 vertices[3], float depths[3], float cullSign)
+{
+    int2 minimum = min(min(vertices[0], vertices[1]), vertices[2]);
+    int2 maximum = max(max(vertices[0], vertices[1]), vertices[2]);
+    // The selection keeps larger triangles on the hardware raster (one texel more for the snap).
+    if (any(maximum - minimum > (VG_SOFTWARE_MAX_PIXELS + 1) * 256)) return;
+
+    [unroll]
+    for (uint vertex = 0; vertex < 3; vertex++)
+    {
+        vertices[vertex] -= minimum;
+    }
+    int area = EdgeFixed(vertices[0], vertices[1], vertices[2]);
+    if (area == 0 || (float)area * cullSign < 0.0) return;
+
+    // A positive area gives positive edge values inside.
+    if (area < 0)
+    {
+        int2 swapVertex = vertices[1];
+        vertices[1] = vertices[2];
+        vertices[2] = swapVertex;
+        float swapDepth = depths[1];
+        depths[1] = depths[2];
+        depths[2] = swapDepth;
+        area = -area;
+    }
+
+    // The texel centers (x * 256 + 128) inside the triangle box and the tile.
+    int2 first = max((minimum - 128 + 255) >> 8, 0);
+    int2 last = min((maximum - 128) >> 8, (int)_VgShadowTileSize - 1);
+    if (any(first > last)) return;
+
+    // Hardware depth bias (D3D, floating-point depth): constant x 2^(exponent of the largest depth - 23) plus slope x
+    // the largest depth slope in texels. With reversed Z the bias moves the caster away from the light: a smaller depth.
+    float2 edge1 = (float2)vertices[1] / 256.0 - (float2)vertices[0] / 256.0;
+    float2 edge2 = (float2)vertices[2] / 256.0 - (float2)vertices[0] / 256.0;
+    float depth1 = depths[1] - depths[0];
+    float depth2 = depths[2] - depths[0];
+    float determinant = edge1.x * edge2.y - edge2.x * edge1.y;
+    float slopeX = (depth1 * edge2.y - depth2 * edge1.y) / determinant;
+    float slopeY = (depth2 * edge1.x - depth1 * edge2.x) / determinant;
+    float largest = max(max(depths[0], depths[1]), depths[2]);
+    float depthBias = _VgShadowDepthBias.x * exp2(floor(log2(max(largest, 1.0e-30))) - 23.0) +
+        _VgShadowDepthBias.y * max(abs(slopeX), abs(slopeY));
+
+    // Edge i is opposite vertex i, so its value is the barycentric weight of vertex i times the area.
+    int2 edgeStart[3] = { vertices[1], vertices[2], vertices[0] };
+    int2 edgeEnd[3] = { vertices[2], vertices[0], vertices[1] };
+    int2 center = first * 256 + 128 - minimum;
+    int row[3];
+    int stepX[3];
+    int stepY[3];
+    int bias[3];
+    [unroll]
+    for (uint edge = 0; edge < 3; edge++)
+    {
+        row[edge] = EdgeFixed(edgeStart[edge], edgeEnd[edge], center);
+        stepX[edge] = -(edgeEnd[edge].y - edgeStart[edge].y) * 256;
+        stepY[edge] = (edgeEnd[edge].x - edgeStart[edge].x) * 256;
+        bias[edge] = EdgeBias(edgeStart[edge], edgeEnd[edge]);
+    }
+    float inverseArea = 1.0 / (float)area;
+    uint blocks = _VgShadowView * _VgShadowBinCount;
+    for (int y = first.y; y <= last.y; y++)
+    {
+        int value0 = row[0];
+        int value1 = row[1];
+        int value2 = row[2];
+        uint binRow = blocks + (uint)y / VG_SHADOW_BIN * _VgShadowBins;
+        uint wordRow = ((uint)y % VG_SHADOW_BIN) * VG_SHADOW_BIN;
+        // The block of the bin column: a triangle of at most 64 texels crosses at most 3 bin columns in a row.
+        uint block = _VgShadowBinBlocks.Load((binRow + (uint)first.x / VG_SHADOW_BIN) * 4u);
+        for (int x = first.x; x <= last.x; x++)
+        {
+            if (x != first.x && ((uint)x % VG_SHADOW_BIN) == 0u)
+            {
+                block = _VgShadowBinBlocks.Load((binRow + (uint)x / VG_SHADOW_BIN) * 4u);
+            }
+            if (value0 + bias[0] >= 0 && value1 + bias[1] >= 0 && value2 + bias[2] >= 0)
+            {
+                float depth = ((float)value0 * depths[0] + (float)value1 * depths[1] + (float)value2 * depths[2]) *
+                    inverseArea;
+                // The hardware clips depth outside 0 to 1 before the bias.
+                if (depth > 0.0 && depth <= 1.0 && block != VG_NO_BLOCK)
+                {
+                    uint word = block * VG_SHADOW_BLOCK_WORDS + wordRow + (uint)x % VG_SHADOW_BIN;
+                    _VgShadowPool.InterlockedMax(word * 4u, asuint(max(depth - depthBias, 1.0e-30)));
+                }
+            }
+            value0 += stepX[0];
+            value1 += stepX[1];
+            value2 += stepX[2];
+        }
+        row[0] += stepY[0];
+        row[1] += stepY[1];
+        row[2] += stepY[2];
+    }
+}
+
+groupshared int2 VgSharedVertices[VG_CLUSTER_VERTICES];
+groupshared float VgSharedDepths[VG_CLUSTER_VERTICES];
+groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
+
+[numthreads(128, 1, 1)]
+void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint2 visible;
+    // The same for the whole group, so no thread misses the barrier.
+    if (!LoadSoftwareCluster(group.xy, visible)) return;
+
+    VgInstanceRecord instance = VgLoadInstance(visible.x);
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    bool alongLight = (instance.flags & VG_SHADOW_ALONG_LIGHT) != 0u;
+    // The normal layout once for the cluster (the hardware pass finds it for each vertex).
+    VgAttributeLayout layout = (VgAttributeLayout)0;
+    [branch]
+    if (!alongLight)
+    {
+        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+        layout = VgFindAttribute(instance.mesh, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS,
+            VG_CHANNEL_NORMAL);
+    }
+    float3 light = _VgShadowLight.xyz;
+    for (uint local = thread; local < cluster.vertexCount; local += 128u)
+    {
+        float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
+        float3 biased;
+        [branch]
+        if (alongLight)
+        {
+            biased = positionWS + light * (_VgShadowBias.x + 0.5 * _VgShadowBias.y);
+        }
+        else
+        {
+            // The world normal as the VgShadowCaster pass gives it (SafeNormalize of the inverse transpose).
+            float3 normalWS = mul(VgReadAttribute(cluster, layout, local).xyz, (float3x3)instance.worldToObject);
+            normalWS *= rsqrt(max(1.175494351e-38, dot(normalWS, normalWS)));
+            float facing = dot(light, normalWS);
+            float inset = facing > 0.0 ? (1.0 - facing) * _VgShadowBias.y : 0.0;
+            biased = positionWS + light * _VgShadowBias.x + normalWS * inset;
+        }
+        float3 texel = mul(_VgShadowTexelMatrix, float4(biased, 1.0)).xyz;
+        // ApplyShadowClamping: casters in front of the near plane flatten onto it (reversed Z: near = 1).
+        texel.z = min(texel.z, 1.0);
+        VgSharedValid[local] = any(abs(texel.xy) > 1.0e6) ? 0u : 1u;
+        VgSharedVertices[local] = (int2)round(texel.xy * 256.0);
+        VgSharedDepths[local] = texel.z;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread >= cluster.triangleCount) return;
+
+    uint3 locals = VgClusterTriangle(cluster, thread);
+    if ((VgSharedValid[locals.x] & VgSharedValid[locals.y] & VgSharedValid[locals.z]) == 0u) return;
+
+    int2 vertices[3] = { VgSharedVertices[locals.x], VgSharedVertices[locals.y], VgSharedVertices[locals.z] };
+    float depths[3] = { VgSharedDepths[locals.x], VgSharedDepths[locals.y], VgSharedDepths[locals.z] };
+    // A mirrored instance turns its triangles over.
+    float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgShadowCullSign : _VgShadowCullSign;
+    RasterShadowTriangle(vertices, depths, cullSign);
+}

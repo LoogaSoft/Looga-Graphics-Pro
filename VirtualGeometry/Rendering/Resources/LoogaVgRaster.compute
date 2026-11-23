@@ -1,0 +1,182 @@
+// Looga virtual geometry: the software raster of small clusters. VgSelectClusters puts clusters with small triangles in
+// the software list of the pass (3 or 7). VgRasterClusters runs one group for each cluster of that list: the group transforms each
+// cluster vertex once into group-shared memory, then each thread rasterizes one triangle. The coverage rules are the
+// D3D rules of the hardware raster: vertices snap to 8 subpixel bits, integer edge functions at pixel centers, the
+// top-left rule. For each covered pixel center, the thread writes InterlockedMax64(depth << 32 | id) into a 64-bit
+// buffer (reversed Z: a larger depth is nearer). The id is the id of the hardware visibility raster. The VgMerge pass
+// copies the buffer into the visibility target and the depth, with the depth test against the hardware raster.
+#pragma kernel VgRasterClear
+#pragma kernel VgRasterClusters
+#pragma use_dxc
+#pragma require int64
+#pragma require int64bufferatomics
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
+
+ByteAddressBuffer _VgVisible;
+ByteAddressBuffer _VgDrawArguments;
+// The dispatch arguments of this raster (VgDispatchGrid) at _VgRasterDispatchOffset: x is the row width.
+ByteAddressBuffer _VgSelectArguments;
+uint _VgRasterDispatchOffset;
+// One 64-bit value for each pixel: low word = id, high word = device depth bits. Zero = empty. A structured buffer: DXC
+// makes invalid SPIR-V for InterlockedMax64 on a byte address buffer.
+RWStructuredBuffer<uint64_t> _VgRasterTarget;
+
+// The jittered GPU view projection of the camera, the same matrix as the hardware raster.
+float4x4 _VgRasterViewProj;
+// xy = target size in pixels.
+float4 _VgRasterSize;
+// The sign of the screen area of a front face (-1 for a flipped render target projection).
+float _VgRasterCullSign;
+// The pixel pairs of the target (VgRasterClear).
+uint _VgRasterPairs;
+// The software list of the pass: 3 (main pass) or 7 (post pass).
+uint _VgRasterList;
+
+[numthreads(256, 1, 1)]
+void VgRasterClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgRasterPairs) return;
+
+    _VgRasterTarget[id.x * 2u] = 0u;
+    _VgRasterTarget[id.x * 2u + 1u] = 0u;
+}
+
+// Writes depth and id of each pixel center that the triangle covers. The vertices are on the 1/256 pixel grid.
+void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id)
+{
+    int2 minimum = min(min(vertices[0], vertices[1]), vertices[2]);
+    int2 maximum = max(max(vertices[0], vertices[1]), vertices[2]);
+    // The selection keeps larger triangles on the hardware raster (one pixel more for the jitter and the snap).
+    if (any(maximum - minimum > (VG_SOFTWARE_MAX_PIXELS + 1) * 256)) return;
+
+    [unroll]
+    for (uint vertex = 0; vertex < 3; vertex++)
+    {
+        vertices[vertex] -= minimum;
+    }
+    int area = EdgeFixed(vertices[0], vertices[1], vertices[2]);
+    if (area == 0 || (float)area * cullSign < 0.0) return;
+
+    // A positive area gives positive edge values inside.
+    if (area < 0)
+    {
+        int2 swapVertex = vertices[1];
+        vertices[1] = vertices[2];
+        vertices[2] = swapVertex;
+        float swapDepth = depths[1];
+        depths[1] = depths[2];
+        depths[2] = swapDepth;
+        area = -area;
+    }
+
+    // The pixel centers (x * 256 + 128) inside the triangle box and the target.
+    int2 size = (int2)_VgRasterSize.xy;
+    int2 first = max((minimum - 128 + 255) >> 8, 0);
+    int2 last = min((maximum - 128) >> 8, size - 1);
+    if (any(first > last)) return;
+
+    // Edge i is opposite vertex i, so its value is the barycentric weight of vertex i times the area.
+    int2 edgeStart[3] = { vertices[1], vertices[2], vertices[0] };
+    int2 edgeEnd[3] = { vertices[2], vertices[0], vertices[1] };
+    int2 center = first * 256 + 128 - minimum;
+    int row[3];
+    int stepX[3];
+    int stepY[3];
+    int bias[3];
+    [unroll]
+    for (uint edge = 0; edge < 3; edge++)
+    {
+        row[edge] = EdgeFixed(edgeStart[edge], edgeEnd[edge], center);
+        stepX[edge] = -(edgeEnd[edge].y - edgeStart[edge].y) * 256;
+        stepY[edge] = (edgeEnd[edge].x - edgeStart[edge].x) * 256;
+        bias[edge] = EdgeBias(edgeStart[edge], edgeEnd[edge]);
+    }
+    float inverseArea = 1.0 / (float)area;
+    uint width = (uint)_VgRasterSize.x;
+    for (int y = first.y; y <= last.y; y++)
+    {
+        int value0 = row[0];
+        int value1 = row[1];
+        int value2 = row[2];
+        for (int x = first.x; x <= last.x; x++)
+        {
+            if (value0 + bias[0] >= 0 && value1 + bias[1] >= 0 && value2 + bias[2] >= 0)
+            {
+                // Device depth is linear in screen space.
+                float depth = ((float)value0 * depths[0] + (float)value1 * depths[1] + (float)value2 * depths[2]) *
+                    inverseArea;
+                if (depth > 0.0 && depth <= 1.0)
+                {
+                    uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
+                    InterlockedMax(_VgRasterTarget[y * width + x], packed);
+                }
+            }
+            value0 += stepX[0];
+            value1 += stepX[1];
+            value2 += stepX[2];
+        }
+        row[0] += stepY[0];
+        row[1] += stepY[1];
+        row[2] += stepY[2];
+    }
+}
+
+// A vertex on the 1/256 pixel grid of the hardware raster and its device depth. False behind the camera plane (the
+// selection sends only clusters in front of the near plane).
+bool CameraVertex(float3 positionWS, out int2 vertex, out float depth)
+{
+    vertex = 0;
+    depth = 0.0;
+    float4 clip = mul(_VgRasterViewProj, float4(positionWS, 1.0));
+    if (clip.w <= 1e-5) return false;
+
+    float3 ndc = clip.xyz / clip.w;
+    // The D3D viewport: row 0 at the top.
+    float2 screen = float2((ndc.x * 0.5 + 0.5) * _VgRasterSize.x, (0.5 - ndc.y * 0.5) * _VgRasterSize.y);
+    if (any(abs(screen) > 1.0e6)) return false;
+
+    vertex = (int2)round(screen * 256.0);
+    depth = ndc.z;
+    return true;
+}
+
+groupshared int2 VgSharedVertices[VG_CLUSTER_VERTICES];
+groupshared float VgSharedDepths[VG_CLUSTER_VERTICES];
+groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
+
+[numthreads(128, 1, 1)]
+void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), _VgMaxVisible);
+    uint clusterEntry = VgDispatchEntry(group.xy, _VgSelectArguments.Load(_VgRasterDispatchOffset));
+    // The same for the whole group, so no thread misses the barrier.
+    if (clusterEntry >= count) return;
+
+    uint visibleEntry = _VgRasterList * _VgMaxVisible + clusterEntry;
+    uint2 visible = _VgVisible.Load2(visibleEntry * 8u);
+    // The instance and the cluster record load in parallel: the record needs no mesh table entry.
+    VgInstanceRecord instance = VgLoadInstance(visible.x);
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    for (uint local = thread; local < cluster.vertexCount; local += 128u)
+    {
+        int2 vertex;
+        float depth;
+        float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
+        VgSharedValid[local] = CameraVertex(positionWS, vertex, depth) ? 1u : 0u;
+        VgSharedVertices[local] = vertex;
+        VgSharedDepths[local] = depth;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread >= cluster.triangleCount) return;
+
+    uint3 locals = VgClusterTriangle(cluster, thread);
+    if ((VgSharedValid[locals.x] & VgSharedValid[locals.y] & VgSharedValid[locals.z]) == 0u) return;
+
+    int2 vertices[3] = { VgSharedVertices[locals.x], VgSharedVertices[locals.y], VgSharedVertices[locals.z] };
+    float depths[3] = { VgSharedDepths[locals.x], VgSharedDepths[locals.y], VgSharedDepths[locals.z] };
+    // A mirrored instance turns its triangles over.
+    float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgRasterCullSign : _VgRasterCullSign;
+    RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread);
+}

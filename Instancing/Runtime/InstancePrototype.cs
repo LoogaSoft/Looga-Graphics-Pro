@@ -7,7 +7,7 @@ namespace LoogaSoft.Instancing
 {
     /// <summary>Immutable static-mesh draw data. Source assets remain unchanged.</summary>
     [UnityEngine.Scripting.APIUpdating.MovedFrom(true, "LoogaSoft.Terrain.Instances", "LoogaSoft.Terrain.Instances", "InstancePrototype")]
-    public sealed class InstancePrototype
+    public sealed partial class InstancePrototype
     {
         internal readonly Part[] Parts;
         internal readonly bool HasColliders;
@@ -26,6 +26,21 @@ namespace LoogaSoft.Instancing
         public float LodBias { get; private set; } = 1;
         internal bool LegacyProbes { get; private set; }
         internal bool HasLightmaps { get; private set; }
+        private int _deforms = -1;
+
+        /// <summary>
+        /// True when a part's shader can move the vertices over time (see
+        /// <see cref="InstanceShaderInspection.CanDeform"/>), or the material profile pads the bounds. Cached shadows of
+        /// such instances do not follow the motion.
+        /// </summary>
+        internal bool Deforms
+        {
+            get
+            {
+                if (_deforms < 0) _deforms = FindDeformation() ? 1 : 0;
+                return _deforms == 1;
+            }
+        }
 
         internal readonly struct Part
         {
@@ -37,6 +52,8 @@ namespace LoogaSoft.Instancing
             internal readonly ShadowCastingMode Shadows;
             internal readonly bool ReceiveShadows;
             internal readonly bool HasMotion;
+            // The material writes Looga Shadows pages (a LoogaShadowPages pass).
+            internal readonly bool HasShadowPages;
             internal readonly uint RenderingLayers;
             internal readonly Color MaterialColor;
             internal readonly int MeshLevel;
@@ -72,6 +89,8 @@ namespace LoogaSoft.Instancing
                 Shadows = (InstanceShaderInspection.Inspect(material) & InstanceShaderCapabilities.Shadow) != 0 ? renderer.shadowCastingMode : ShadowCastingMode.Off;
                 ReceiveShadows = renderer.receiveShadows;
                 HasMotion = (InstanceShaderInspection.Inspect(material) & InstanceShaderCapabilities.Motion) != 0;
+                HasShadowPages =
+                    (InstanceShaderInspection.Inspect(material) & InstanceShaderCapabilities.ShadowPages) != 0;
                 RenderingLayers = renderer.renderingLayerMask;
                 MaterialColor = material.HasProperty("_BaseColor") ? material.GetColor("_BaseColor") : Color.white;
             }
@@ -120,7 +139,9 @@ namespace LoogaSoft.Instancing
             if (other == null || HasColliders != other.HasColliders || LodBias != other.LodBias || LegacyProbes != other.LegacyProbes ||
                 NativeLodDistance != other.NativeLodDistance || Profile || other.Profile || Parts.Length != other.Parts.Length || Thresholds.Length != other.Thresholds.Length ||
                 Bounds != other.Bounds || LodCenter != other.LodCenter || LodSize != other.LodSize || CrossFade != other.CrossFade ||
-                AnimatedCrossFade != other.AnimatedCrossFade || PercentageLods != other.PercentageLods) return false;
+                AnimatedCrossFade != other.AnimatedCrossFade || PercentageLods != other.PercentageLods ||
+                VirtualGeometry?.Asset != other.VirtualGeometry?.Asset ||
+                VirtualGeometry?.ShadowBiasAlongLight != other.VirtualGeometry?.ShadowBiasAlongLight) return false;
             for (int i = 0; i < Thresholds.Length; i++)
             {
                 if (Thresholds[i] != other.Thresholds[i] || FadeWidths[i] != other.FadeWidths[i]) return false;
@@ -291,11 +312,13 @@ namespace LoogaSoft.Instancing
             {
                 throw new ArgumentException("The prototype has no enabled mesh parts.");
             }
-            return new InstancePrototype(parts.ToArray(), thresholds, bounds,
+            var prototype = new InstancePrototype(parts.ToArray(), thresholds, bounds,
                 group == null ? bounds.center : group.localReferencePoint,
                 group == null ? Mathf.Max(bounds.size.x, bounds.size.y, bounds.size.z) : group.size,
                 fadeWidths, group != null && group.fadeMode != LODFadeMode.None,
                 group != null && group.fadeMode == LODFadeMode.SpeedTree ? thresholds.Length - 1 : 0, profile, prefab);
+            prototype.ApplySourceVirtualGeometry(prefab);
+            return prototype;
         }
 
         /// <summary>Return a prototype with an independent quality multiplier. Source assets remain unchanged.</summary>
@@ -306,6 +329,7 @@ namespace LoogaSoft.Instancing
                 PercentageLods, Profile, Source, NativeLodDistance);
             result.LodBias = bias;
             result.LegacyProbes = LegacyProbes;
+            CopyVirtualGeometry(result);
             return result;
         }
 
@@ -319,8 +343,10 @@ namespace LoogaSoft.Instancing
 
         internal InstancePrototype WithLodCenter(Vector3 center)
         {
-            return new InstancePrototype(Parts, Thresholds, Bounds, center, LodSize, FadeWidths, CrossFade,
+            var result = new InstancePrototype(Parts, Thresholds, Bounds, center, LodSize, FadeWidths, CrossFade,
                 PercentageLods, Profile, Source, Source && Source.GetComponent<LODGroup>() != null);
+            CopyVirtualGeometry(result);
+            return result;
         }
 
         internal InstancePrototype WithSource(GameObject source)
@@ -329,6 +355,7 @@ namespace LoogaSoft.Instancing
                 PercentageLods, Profile, source, NativeLodDistance);
             result.LodBias = LodBias;
             result.LegacyProbes = LegacyProbes;
+            CopyVirtualGeometry(result);
             return result;
         }
 
@@ -338,7 +365,18 @@ namespace LoogaSoft.Instancing
                 PercentageLods, Profile, null, NativeLodDistance, HasColliders, AnimatedCrossFade);
             result.LodBias = LodBias;
             result.LegacyProbes = LegacyProbes;
+            CopyVirtualGeometry(result);
             return result;
+        }
+
+        private bool FindDeformation()
+        {
+            if (Profile && Profile.BoundsPadding > 0) return true;
+            foreach (Part part in Parts)
+            {
+                if (InstanceShaderInspection.CanDeform(part.Material)) return true;
+            }
+            return false;
         }
 
         private static bool Finite(Vector4 value)

@@ -20,6 +20,12 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Vertex indices of all clusters. Three for each triangle.</summary>
         public int[] Indices;
 
+        /// <summary>
+        /// The material slot of each triangle in <see cref="Indices"/> (index / 3). Null when the build had no materials.
+        /// A simplified triangle keeps the material of the source triangle that it came from.
+        /// </summary>
+        public int[] TriangleMaterials;
+
         /// <summary>All clusters, level 0 first.</summary>
         public Cluster[] Clusters;
 
@@ -45,6 +51,9 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>Bounding sphere of the cluster triangles (xyz center, w radius), for culling.</summary>
         public Vector4 Bounds;
+
+        /// <summary>Tight object-space box of the cluster triangles, for occlusion tests.</summary>
+        public Bounds Box;
 
         /// <summary>
         /// Sphere of the geometric error of this cluster. Equal for all clusters made from the same group. Level 0
@@ -107,23 +116,14 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Share of the group triangles that the simplification keeps.</summary>
         public float GroupReduction;
 
-        /// <summary>A group whose simplified copy keeps more than this share of its triangles stays a root.</summary>
+        /// <summary>
+        /// A group whose simplified copy keeps more than this share of its triangles does not simplify: its clusters go to
+        /// the next level unchanged.
+        /// </summary>
         public float MinimumProgress;
 
         /// <summary>Most levels, level 0 included.</summary>
         public int MaximumLevels;
-
-        /// <summary>Weight of the normal change in the collapse cost, against the squared edge length.</summary>
-        public float NormalWeight;
-
-        /// <summary>Weight of the attribute change (for example the color) in the collapse cost.</summary>
-        public float AttributeWeight;
-
-        /// <summary>
-        /// A collapse must not make a triangle with a lower shape quality than this (1 equilateral, 0 needle), unless
-        /// the triangle was already worse.
-        /// </summary>
-        public float SliverQuality;
 
         /// <summary>The default settings.</summary>
         public static ClusterDagSettings Default => new()
@@ -132,10 +132,7 @@ namespace LoogaSoft.VirtualGeometry
             GroupClusters = 4,
             GroupReduction = 0.5f,
             MinimumProgress = 0.9f,
-            MaximumLevels = 24,
-            NormalWeight = 1f,
-            AttributeWeight = 1f,
-            SliverQuality = 0.1f
+            MaximumLevels = 24
         };
     }
 }

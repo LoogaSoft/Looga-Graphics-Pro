@@ -1,0 +1,585 @@
+// Looga virtual geometry: the cluster selection of one view, with two-pass occlusion.
+// Main pass (_VgPhase 0, lists 0 to 3):
+//   VgClear resets the arguments and the statistics. VgCullInstances tests each instance sphere against the view planes
+//   and its box against the Hi-Z pyramid of the previous frame: a hidden instance goes to the post instance list.
+//   VgPrepareSelect writes the selection dispatch. VgSelectClusters runs one group for each visible instance: a cluster
+//   draws when its own error projects to at most the pixel limit and its parent error projects to more
+//   (ClusterDagSelection is the CPU reference) and its sphere is in the view. A cluster hidden behind the old pyramid
+//   goes to the deferred cluster list. A cluster with a small screen box and small triangles goes to the software list
+//   (LoogaVgRaster.compute), else to the hardware bin of its size. VgFinish clamps the lists and writes the software
+//   raster dispatch and the merge draw.
+// Post pass (_VgPhase 1, lists 4 to 7), after VgBuildHzb* built this frame's pyramid from the main pass depth:
+//   VgPreparePost writes the dispatches of the post instances and the deferred clusters. VgSelectClusters selects the
+//   clusters of the post instances, VgPostClusters tests the deferred clusters, both against the new pyramid. VgFinish
+//   finishes the post lists.
+#pragma kernel VgClear
+#pragma kernel VgCullInstances
+#pragma kernel VgPrepareSelect
+#pragma kernel VgSelectClusters
+#pragma kernel VgPreparePost
+#pragma kernel VgPostClusters
+#pragma kernel VgFinish
+#pragma kernel VgBuildHzbFromDepth
+#pragma kernel VgBuildHzbMip
+// DXC (as LoogaVgRaster.compute): the cluster selection is about 10 % faster than with FXC, with the same code.
+// DXC applies only where Unity supports it (Direct3D 12); Direct3D 11 uses FXC. The kernels use no shader model 6
+// feature, so both compilers accept them.
+#pragma use_dxc
+// Wave appends for the hardware-only raster (VgView enables VG_WAVE_APPEND when the software limit is 0). Then the
+// clusters of one wave go to several hardware bins, and one atomic for each bin and wave is much faster than one for
+// each thread. With the software raster almost all clusters go to one list: the GPU joins those atomics itself, and the
+// default code is faster. Unity enables UNITY_DEVICE_SUPPORTS_WAVE_ANY when the device supports wave operations (shader
+// model 6 with DXC). Without it (for example Direct3D 11 with FXC) the default code runs. No code assumes a wave size.
+#pragma multi_compile_local _ VG_WAVE_APPEND
+#pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+#if defined(VG_WAVE_APPEND) && defined(UNITY_DEVICE_SUPPORTS_WAVE_ANY)
+#define VG_USE_WAVE_APPEND
+#endif
+
+#define VG_GROUP 64u
+// Lists of one pass: 0 to 2 = hardware bins of up to 32, 64 and 128 triangles, 3 = software raster. Lists 8 and 9 are
+// the masked lists of a camera view (main, post); a shadow view uses list 4 (_VgMaskedLists). Their draws take up to
+// 128 triangles for each cluster.
+#define VG_PASS_LISTS 4u
+#define VG_LISTS 10u
+#define VG_SOFTWARE_LIST 3u
+#define VG_MASKED_VERTICES 384u
+// The largest group count on one dispatch axis.
+#define VG_ROW 65535u
+
+// Four words for each list (8 lists): the DrawProceduralIndirect arguments (vertices of one cluster, cluster count, 0,
+// 0). Then four words for each pass: the merge draw (3 vertices, 1 instance when the software list has clusters).
+RWByteAddressBuffer _VgDrawArguments;
+// Dispatches, three words each: 0 main selection, 1 main software raster, 2 post selection, 3 deferred clusters,
+// 4 post software raster.
+RWByteAddressBuffer _VgSelectArguments;
+RWByteAddressBuffer _VgVisibleInstances;
+RWByteAddressBuffer _VgPostInstances;
+// Two words for each deferred cluster: instance slot, VgClusterId.
+RWByteAddressBuffer _VgDeferredClusters;
+RWByteAddressBuffer _VgVisible;
+// Words: 0 visible instances, 1 selected clusters, 2 selected triangles, 3 largest list count (overflow when larger
+// than _VgMaxVisible), 4 post instances, 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters drawn
+// by the post pass, 7 clusters of the software lists of both passes. The counts are not clamped, so the renderer reads
+// the capacity that a view needs (VgCameraRenderer grows the lists from an asynchronous readback).
+RWByteAddressBuffer _VgStatistics;
+
+uint _VgInstanceCount;
+uint _VgPhase;
+// The masked list of the main pass (x) and of the post pass (y).
+uint2 _VgMaskedLists;
+// The culling planes of the view (6 for a camera, up to 10 for a shadow view). A point is in the view when it is on the
+// positive side of each plane.
+float4 _VgPlanes[10];
+uint _VgPlaneCount;
+// 1 for a shadow view: only the instances that cast shadows.
+uint _VgShadowView;
+// xyz = LOD camera position, w = pixels of one world unit at a distance of one unit (perspective) or at any distance
+// (orthographic, _VgOrthographic = 1).
+float4 _VgLodCamera;
+uint _VgOrthographic;
+float _VgErrorPixels;
+// Software raster: a cluster whose screen box is at most this many pixels on its longer side goes to the software list.
+// 0 = hardware raster only.
+float _VgSoftwarePixels;
+// Also the largest estimated screen area of one triangle (box area / triangle count), in pixels. 0 = no area limit.
+float _VgSoftwareTriangleArea;
+// The non-jittered GPU view projection of the camera and the target size in pixels (xy).
+float4x4 _VgCameraViewProj;
+float4 _VgScreenSize;
+
+// Occlusion: the Hi-Z pyramid (farthest device depth of each texel, reversed Z) and the view projection it was built
+// with. xy = mip 0 size, z = mip count, w = 1 when the pyramid is valid and occlusion is on.
+Texture2D<float> _VgHzb;
+float4x4 _VgHzbViewProj;
+float4 _VgHzbSize;
+// The largest number of deferred clusters.
+uint _VgMaxDeferred;
+
+// Shadow views with the software raster (LoogaVgShadowRaster.compute): a software cluster marks the 32 x 32 texel bins
+// of its texel rectangle in the view's bin mask. x = the first mask word of the view, y = the bins on each axis of the
+// tile, z = 1 when the view marks bins. The selection measures the rectangle in atlas texels (_VgCameraViewProj is the
+// view's WorldToShadow, _VgScreenSize twice the atlas size).
+RWByteAddressBuffer _VgShadowMask;
+uint4 _VgShadowMarkParameters;
+// xy = the tile origin in atlas texels, z = the margin in texels (normal inset and snap), w = the tile size - 1.
+float4 _VgShadowMarkTile;
+
+bool SphereVisible(float3 center, float radius)
+{
+    [unroll]
+    for (uint plane = 0; plane < 10; plane++)
+    {
+        if (plane < _VgPlaneCount && dot(_VgPlanes[plane].xyz, center) + _VgPlanes[plane].w < -radius) return false;
+    }
+    return true;
+}
+
+// True when the object-space box is behind the pyramid depth everywhere it covers. The screen rectangle comes from the
+// 8 box corners. Uses the D3D viewport (row 0 at the top) and reversed Z (near = 1).
+bool BoxOccluded(float4x4 objectToWorld, float3 center, float3 extent)
+{
+    if (_VgHzbSize.w < 0.5) return false;
+
+    float4x4 objectToClip = mul(_VgHzbViewProj, objectToWorld);
+    float2 minimumUv = 1.0;
+    float2 maximumUv = 0.0;
+    float nearest = 0.0;
+    [unroll]
+    for (uint corner = 0; corner < 8; corner++)
+    {
+        float3 offset = float3(corner & 1u ? 1.0 : -1.0, corner & 2u ? 1.0 : -1.0, corner & 4u ? 1.0 : -1.0);
+        float4 clip = mul(objectToClip, float4(center + offset * extent, 1.0));
+        // A corner at or behind the camera plane: the box is too near to test.
+        if (clip.w <= 1e-3) return false;
+
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        minimumUv = min(minimumUv, uv);
+        maximumUv = max(maximumUv, uv);
+        nearest = max(nearest, ndc.z);
+    }
+    // A box outside the screen: the frustum test keeps the visible part.
+    if (any(minimumUv > 1.0) || any(maximumUv < 0.0)) return false;
+
+    minimumUv = saturate(minimumUv);
+    maximumUv = saturate(maximumUv);
+    // Half a texel more on each side: the pyramid is built without jitter and mip 0 is half the screen size.
+    float2 texelMinimum = max(minimumUv * _VgHzbSize.xy - 0.5, 0.0);
+    float2 texelMaximum = min(maximumUv * _VgHzbSize.xy + 0.5, _VgHzbSize.xy - 1.0);
+    float size = max(texelMaximum.x - texelMinimum.x, texelMaximum.y - texelMinimum.y);
+    uint mip = (uint)clamp(ceil(log2(max(size, 1.0))), 0.0, _VgHzbSize.z - 1.0);
+    uint2 mipSize = max(uint2(_VgHzbSize.xy) >> mip, 1u);
+    uint2 first = min(uint2(texelMinimum) >> mip, mipSize - 1u);
+    uint2 last = min(uint2(texelMaximum) >> mip, mipSize - 1u);
+    float farthest = 1.0;
+    // At this mip the rectangle covers at most 2 x 2 texels.
+    for (uint y = first.y; y <= last.y; y++)
+    {
+        for (uint x = first.x; x <= last.x; x++)
+        {
+            farthest = min(farthest, _VgHzb.Load(int3(x, y, mip)));
+        }
+    }
+    return nearest < farthest;
+}
+
+// The screen size of an error, as ClusterDagSelection.ProjectedError: the distance to the nearest point of the sphere.
+float ProjectedError(float error, float4 sphere, float4x4 objectToWorld, float scale)
+{
+    if (error <= 0.0) return 0.0;
+    if (_VgOrthographic != 0u) return error * scale * _VgLodCamera.w;
+
+    float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
+    float distance = length(center - _VgLodCamera.xyz) - sphere.w * scale;
+    return distance <= 1e-4 ? 3.0e38 : error * scale * _VgLodCamera.w / distance;
+}
+
+// True when the cluster box is small on the screen, its triangles are small and it is fully in front of the near plane
+// (the hardware raster clips). minimum and maximum give the screen rectangle of the box (centered pixels for a camera,
+// atlas texels for a shadow view).
+bool UseSoftwareRaster(float4x4 objectToWorld, float3 center, float3 extent, uint triangleCount, out float2 minimum,
+    out float2 maximum)
+{
+    minimum = 3.0e38;
+    maximum = -3.0e38;
+    if (_VgSoftwarePixels <= 0.0) return false;
+
+    float4x4 objectToClip = mul(_VgCameraViewProj, objectToWorld);
+    [unroll]
+    for (uint corner = 0; corner < 8; corner++)
+    {
+        float3 offset = float3(corner & 1u ? 1.0 : -1.0, corner & 2u ? 1.0 : -1.0, corner & 4u ? 1.0 : -1.0);
+        float4 clip = mul(objectToClip, float4(center + offset * extent, 1.0));
+        // Reversed Z: z > w is nearer than the near plane.
+        if (clip.w <= 1e-3 || clip.z > clip.w) return false;
+
+        float2 pixel = clip.xy / clip.w * 0.5 * _VgScreenSize.xy;
+        minimum = min(minimum, pixel);
+        maximum = max(maximum, pixel);
+    }
+    float2 size = maximum - minimum;
+    // LoogaVgRaster.compute handles triangles of up to 64 pixels on each axis.
+    if (max(size.x, size.y) > min(_VgSoftwarePixels, 64.0)) return false;
+
+    return _VgSoftwareTriangleArea <= 0.0 || size.x * size.y <= _VgSoftwareTriangleArea * triangleCount;
+}
+
+uint BinOf(uint triangleCount)
+{
+    return triangleCount <= 32u ? 0u : triangleCount <= 64u ? 1u : 2u;
+}
+
+// Marks the bins of a software cluster of a shadow view: the texel rectangle of its box plus the margin.
+void MarkShadowBins(float2 minimum, float2 maximum)
+{
+    float2 first = minimum - _VgShadowMarkTile.xy - _VgShadowMarkTile.z;
+    float2 last = maximum - _VgShadowMarkTile.xy + _VgShadowMarkTile.z;
+    if (any(last < 0.0) || any(first > _VgShadowMarkTile.w)) return;
+
+    uint2 firstBin = (uint2)clamp(first, 0.0, _VgShadowMarkTile.w) / 32u;
+    uint2 lastBin = (uint2)clamp(last, 0.0, _VgShadowMarkTile.w) / 32u;
+    for (uint y = firstBin.y; y <= lastBin.y; y++)
+    {
+        for (uint x = firstBin.x; x <= lastBin.x; x++)
+        {
+            uint bin = y * _VgShadowMarkParameters.y + x;
+            _VgShadowMask.InterlockedOr((_VgShadowMarkParameters.x + bin / 32u) * 4u, 1u << (bin % 32u));
+        }
+    }
+}
+
+// The list of a selected cluster in the current pass: its raster path and size. A software cluster of a shadow view
+// marks its bins. A cluster of a masked instance goes to the masked list (hardware raster with its material).
+uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags)
+{
+    if ((flags & VG_MASKED) != 0u) return _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
+
+    float2 minimum, maximum;
+    bool software = UseSoftwareRaster(objectToWorld, cluster.boxCenter, cluster.boxExtent, cluster.triangleCount,
+        minimum, maximum);
+    if (software && _VgShadowMarkParameters.z != 0u)
+    {
+        MarkShadowBins(minimum, maximum);
+    }
+    return _VgPhase * VG_PASS_LISTS + (software ? VG_SOFTWARE_LIST : BinOf(cluster.triangleCount));
+}
+
+// Stores a selected cluster at its list entry and adds it to the statistics.
+void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRecord cluster)
+{
+    if (entry < _VgMaxVisible)
+    {
+        _VgVisible.Store2((list * _VgMaxVisible + entry) * 8u, uint2(slot, clusterId));
+    }
+    _VgStatistics.InterlockedAdd(4, 1u);
+    _VgStatistics.InterlockedAdd(8, cluster.triangleCount);
+    if (_VgPhase == 1u)
+    {
+        _VgStatistics.InterlockedAdd(24, 1u);
+    }
+}
+
+// Appends a selected cluster to the list of its raster path and size in the current pass.
+void AppendCluster(uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld, uint flags)
+{
+    uint list = ClusterList(cluster, objectToWorld, flags);
+    uint entry;
+    _VgDrawArguments.InterlockedAdd(list * 16u + 4u, 1u, entry);
+    StoreCluster(list, entry, slot, clusterId, cluster);
+}
+
+#if defined(VG_USE_WAVE_APPEND)
+// AppendCluster with one atomic for each list and wave, for the clusters with take = true. Every thread of the wave that
+// still runs must call it at the same point (not inside a branch that some threads skip). The list mask is the same for
+// the whole wave, so all threads run the same iterations. The count of a list is taken before the branch of the first
+// thread, because only that thread runs inside it.
+void AppendClusterWave(bool take, uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld,
+    uint flags)
+{
+    uint list = 0u;
+    if (take)
+    {
+        list = ClusterList(cluster, objectToWorld, flags);
+    }
+    uint lists = WaveActiveBitOr(take ? 1u << list : 0u);
+    uint entry = 0u;
+    [loop]
+    while (lists != 0u)
+    {
+        uint target = firstbitlow(lists);
+        lists &= lists - 1u;
+        bool mine = take && list == target;
+        uint count = WaveActiveCountBits(mine);
+        uint prefix = WavePrefixCountBits(mine);
+        uint first = 0u;
+        if (WaveIsFirstLane())
+        {
+            _VgDrawArguments.InterlockedAdd(target * 16u + 4u, count, first);
+        }
+        first = WaveReadLaneFirst(first);
+        entry = mine ? first + prefix : entry;
+    }
+    if (take)
+    {
+        StoreCluster(list, entry, slot, clusterId, cluster);
+    }
+}
+#endif
+
+[numthreads(1, 1, 1)]
+void VgClear(uint3 id : SV_DispatchThreadID)
+{
+    [unroll]
+    for (uint list = 0; list < VG_LISTS; list++)
+    {
+        uint passList = list % VG_PASS_LISTS;
+        uint vertices = list == _VgMaskedLists.x || list == _VgMaskedLists.y ? VG_MASKED_VERTICES :
+            passList == VG_SOFTWARE_LIST ? 0u : (32u << passList) * 3u;
+        _VgDrawArguments.Store4(list * 16u, uint4(vertices, 0u, 0u, 0u));
+    }
+    _VgDrawArguments.Store4(VG_LISTS * 16u, uint4(3u, 0u, 0u, 0u));
+    _VgDrawArguments.Store4(VG_LISTS * 16u + 16u, uint4(3u, 0u, 0u, 0u));
+    [unroll]
+    for (uint dispatch = 0; dispatch < 5; dispatch++)
+    {
+        _VgSelectArguments.Store3(dispatch * 12u, uint3(0u, 1u, 1u));
+    }
+    _VgStatistics.Store4(0, uint4(0u, 0u, 0u, 0u));
+    _VgStatistics.Store4(16, uint4(0u, 0u, 0u, 0u));
+}
+
+[numthreads(VG_GROUP, 1, 1)]
+void VgCullInstances(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = id.x;
+    if (slot >= _VgInstanceCount) return;
+
+    uint meshSlot = VgInstanceMesh(slot);
+    if (meshSlot == VG_DEAD_MESH) return;
+
+    VgInstanceRecord instance = VgLoadInstance(slot);
+    if (_VgShadowView != 0u && (instance.flags & VG_CAST_SHADOWS) == 0u) return;
+
+    VgMeshEntry mesh = VgLoadMesh(meshSlot);
+    float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
+    if (!SphereVisible(center, mesh.sphere.w * VgMaximumScale(instance.objectToWorld))) return;
+
+    uint entry;
+    // An instance hidden behind last frame's pyramid waits for the post pass.
+    if (BoxOccluded(instance.objectToWorld, mesh.boxCenter, mesh.boxExtent))
+    {
+        _VgStatistics.InterlockedAdd(16, 1u, entry);
+        _VgPostInstances.Store(entry * 4u, slot);
+        return;
+    }
+    _VgStatistics.InterlockedAdd(0, 1u, entry);
+    _VgVisibleInstances.Store(entry * 4u, slot);
+}
+
+#define VG_SKIP 0u
+#define VG_DRAW 1u
+#define VG_OCCLUDED 2u
+
+[numthreads(1, 1, 1)]
+void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _VgStatistics.Load(0);
+    _VgSelectArguments.Store3(0, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// VG_DRAW when a cluster of the mesh is in the cut and in the view, VG_OCCLUDED when it is also hidden behind the
+// pyramid, else VG_SKIP. Each test reads only its own fields: most clusters fail the first test.
+uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, out uint clusterId,
+    out VgClusterRecord cluster)
+{
+    clusterId = 0u;
+    cluster = (VgClusterRecord)0;
+    uint row = VgClusterRow(mesh, index);
+    float lodError = ProjectedError(VgClusterLodError(row), VgClusterLodSphere(row), objectToWorld, scale);
+    if (lodError > _VgErrorPixels) return VG_SKIP;
+
+    float parentError = ProjectedError(VgClusterParentError(row), VgClusterParentSphere(row), objectToWorld, scale);
+    if (parentError <= _VgErrorPixels) return VG_SKIP;
+
+    float4 sphere = VgClusterSphere(row);
+    float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
+    if (!SphereVisible(center, sphere.w * scale)) return VG_SKIP;
+
+    clusterId = VgClusterId(mesh, index);
+    cluster = VgLoadCluster(clusterId);
+    return BoxOccluded(objectToWorld, cluster.boxCenter, cluster.boxExtent) ? VG_OCCLUDED : VG_DRAW;
+}
+
+// An occluded cluster: in the main pass it waits for the post pass, in the post pass it stays hidden.
+void DeferCluster(uint slot, uint clusterId)
+{
+    if (_VgPhase != 0u) return;
+
+    uint deferred;
+    _VgStatistics.InterlockedAdd(20, 1u, deferred);
+    if (deferred < _VgMaxDeferred)
+    {
+        _VgDeferredClusters.Store2(deferred * 8u, uint2(slot, clusterId));
+    }
+}
+
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint visible = group.y * VG_ROW + group.x;
+    if (visible >= _VgStatistics.Load(_VgPhase == 0u ? 0 : 16)) return;
+
+    uint slot = _VgPhase == 0u ? _VgVisibleInstances.Load(visible * 4u) : _VgPostInstances.Load(visible * 4u);
+    VgInstanceRecord instance = VgLoadInstance(slot);
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    float scale = VgMaximumScale(instance.objectToWorld);
+    // The mesh sphere holds every parent error sphere, so no parent error projects larger than at this distance.
+    float3 objectCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
+    float nearest = max(length(objectCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
+    for (uint first = 0; first < mesh.clusterCount; first += VG_GROUP)
+    {
+        // The clusters are sorted by parent error, largest first: when the first cluster of the chunk cannot be in
+        // the cut, no later cluster can (the same branch for the whole group).
+        float firstParent = VgClusterParentError(VgClusterRow(mesh, first)) * scale * _VgLodCamera.w;
+        if ((_VgOrthographic != 0u ? firstParent : firstParent / nearest) <= _VgErrorPixels) break;
+
+        uint index = first + thread;
+#if defined(VG_USE_WAVE_APPEND)
+        // Every thread reaches the append (wave operations), with no early continue.
+        uint clusterId = 0u;
+        VgClusterRecord cluster = (VgClusterRecord)0;
+        uint result = VG_SKIP;
+        if (index < mesh.clusterCount)
+        {
+            result = SelectCluster(instance.objectToWorld, mesh, index, scale, clusterId, cluster);
+        }
+        if (result == VG_OCCLUDED)
+        {
+            DeferCluster(slot, clusterId);
+        }
+        AppendClusterWave(result == VG_DRAW, slot, clusterId, cluster, instance.objectToWorld, instance.flags);
+#else
+        if (index >= mesh.clusterCount) continue;
+
+        uint clusterId;
+        VgClusterRecord cluster;
+        uint result = SelectCluster(instance.objectToWorld, mesh, index, scale, clusterId, cluster);
+        if (result == VG_SKIP) continue;
+
+        if (result == VG_OCCLUDED)
+        {
+            DeferCluster(slot, clusterId);
+            continue;
+        }
+        AppendCluster(slot, clusterId, cluster, instance.objectToWorld, instance.flags);
+#endif
+    }
+}
+
+[numthreads(1, 1, 1)]
+void VgPreparePost(uint3 id : SV_DispatchThreadID)
+{
+    uint instances = _VgStatistics.Load(16);
+    uint clusters = min(_VgStatistics.Load(20), _VgMaxDeferred);
+    _VgSelectArguments.Store3(24, uint3(min(instances, VG_ROW), (instances + VG_ROW - 1u) / VG_ROW, 1u));
+    uint groups = (clusters + VG_GROUP - 1u) / VG_GROUP;
+    _VgSelectArguments.Store3(36, uint3(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// Post pass: each cluster that the main pass deferred is tested against this frame's pyramid.
+[numthreads(VG_GROUP, 1, 1)]
+void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint deferred = (group.y * VG_ROW + group.x) * VG_GROUP + thread;
+#if defined(VG_USE_WAVE_APPEND)
+    // Every thread reaches the append (wave operations), with no early return.
+    uint2 entry = 0u;
+    VgInstanceRecord instance = (VgInstanceRecord)0;
+    VgClusterRecord cluster = (VgClusterRecord)0;
+    bool visible = false;
+    if (deferred < min(_VgStatistics.Load(20), _VgMaxDeferred))
+    {
+        entry = _VgDeferredClusters.Load2(deferred * 8u);
+        instance = VgLoadInstance(entry.x);
+        cluster = VgLoadCluster(entry.y);
+        visible = !BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent);
+    }
+    AppendClusterWave(visible, entry.x, entry.y, cluster, instance.objectToWorld, instance.flags);
+#else
+    if (deferred >= min(_VgStatistics.Load(20), _VgMaxDeferred)) return;
+
+    uint2 entry = _VgDeferredClusters.Load2(deferred * 8u);
+    VgInstanceRecord instance = VgLoadInstance(entry.x);
+    VgClusterRecord cluster = VgLoadCluster(entry.y);
+    if (BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent)) return;
+
+    AppendCluster(entry.x, entry.y, cluster, instance.objectToWorld, instance.flags);
+#endif
+}
+
+[numthreads(1, 1, 1)]
+void VgFinish(uint3 id : SV_DispatchThreadID)
+{
+    uint largest = _VgStatistics.Load(12);
+    uint firstList = _VgPhase * VG_PASS_LISTS;
+    [unroll]
+    for (uint passList = 0; passList < VG_PASS_LISTS; passList++)
+    {
+        uint list = firstList + passList;
+        uint count = _VgDrawArguments.Load(list * 16u + 4u);
+        largest = max(largest, count);
+        _VgDrawArguments.Store(list * 16u + 4u, min(count, _VgMaxVisible));
+    }
+    uint maskedList = _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
+    uint masked = _VgDrawArguments.Load(maskedList * 16u + 4u);
+    largest = max(largest, masked);
+    _VgDrawArguments.Store(maskedList * 16u + 4u, min(masked, _VgMaxVisible));
+    _VgStatistics.Store(12, largest);
+    uint software = min(_VgDrawArguments.Load((firstList + VG_SOFTWARE_LIST) * 16u + 4u), _VgMaxVisible);
+    _VgStatistics.Store(28, (_VgPhase == 0u ? 0u : _VgStatistics.Load(28)) + software);
+    _VgSelectArguments.Store3(_VgPhase == 0u ? 12 : 48, VgDispatchGrid(software));
+    _VgDrawArguments.Store4(VG_LISTS * 16u + _VgPhase * 16u, uint4(3u, software > 0u ? 1u : 0u, 0u, 0u));
+}
+
+// Hi-Z mip 0 (half the screen size) from the camera depth: the farthest (smallest, reversed Z) depth of each 2 x 2
+// block. The last row and column also read the odd remainder of the source, so no source texel is left out.
+Texture2D<float> _VgDepthSource;
+RWTexture2D<float> _VgHzbSource;
+RWTexture2D<float> _VgHzbTarget;
+// xy = source size, zw = target size.
+uint4 _VgHzbSizes;
+
+// The first and last source texel of a target texel. The last row and column also take the odd remainder.
+void SourceRange(uint2 target, out uint2 first, out uint2 last)
+{
+    first = target * 2u;
+    last = min(first + 1u, _VgHzbSizes.xy - 1u);
+    if (target.x == _VgHzbSizes.z - 1u)
+    {
+        last.x = _VgHzbSizes.x - 1u;
+    }
+    if (target.y == _VgHzbSizes.w - 1u)
+    {
+        last.y = _VgHzbSizes.y - 1u;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void VgBuildHzbFromDepth(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= _VgHzbSizes.zw)) return;
+
+    uint2 first, last;
+    SourceRange(id.xy, first, last);
+    float farthest = 1.0;
+    for (uint y = first.y; y <= last.y; y++)
+    {
+        for (uint x = first.x; x <= last.x; x++)
+        {
+            farthest = min(farthest, _VgDepthSource.Load(int3(x, y, 0)));
+        }
+    }
+    _VgHzbTarget[id.xy] = farthest;
+}
+
+[numthreads(8, 8, 1)]
+void VgBuildHzbMip(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= _VgHzbSizes.zw)) return;
+
+    uint2 first, last;
+    SourceRange(id.xy, first, last);
+    float farthest = 1.0;
+    for (uint y = first.y; y <= last.y; y++)
+    {
+        for (uint x = first.x; x <= last.x; x++)
+        {
+            farthest = min(farthest, _VgHzbSource[uint2(x, y)]);
+        }
+    }
+    _VgHzbTarget[id.xy] = farthest;
+}

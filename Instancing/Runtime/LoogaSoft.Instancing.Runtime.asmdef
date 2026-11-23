@@ -5,7 +5,8 @@
     "Unity.Collections",
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.Burst",
-    "Unity.Mathematics"
+    "Unity.Mathematics",
+    "LoogaSoft.VirtualGeometry.Runtime"
   ],
   "allowUnsafeCode": true,
   "autoReferenced": true

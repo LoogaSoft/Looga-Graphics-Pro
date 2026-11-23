@@ -258,6 +258,23 @@ namespace LoogaSoft.Shadows
                 depth < state.FitStartDistance;
         }
 
+        /// <summary>
+        /// Frees the state of a camera (an idle camera). Returns false while its readback is pending; the caller tries
+        /// again later.
+        /// </summary>
+        public bool ReleaseCamera(Camera camera)
+        {
+            if (!_states.TryGetValue(camera, out CameraState state))
+                return true;
+
+            if (state.ReadbackPending)
+                return false;
+
+            state.Buffer?.Release();
+            _states.Remove(camera);
+            return true;
+        }
+
         private void RemoveDestroyedCameras()
         {
             foreach (KeyValuePair<Camera, CameraState> entry in _states)

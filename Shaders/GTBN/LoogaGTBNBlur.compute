@@ -19,13 +19,17 @@ int _LoogaGBufferNormalsAreOct;
 
 half3 DecodeGBufferNormal(half3 packedNormalWS)
 {
+    half3 normalWS;
     if (_LoogaGBufferNormalsAreOct != 0)
     {
         float2 octNormalWS = Unpack888ToFloat2(packedNormalWS) * 2.0 - 1.0;
-        return half3(UnpackNormalOctQuadEncode(octNormalWS));
+        normalWS = half3(UnpackNormalOctQuadEncode(octNormalWS));
     }
-
-    return normalize(packedNormalWS);
+    else
+    {
+        normalWS = normalize(packedNormalWS);
+    }
+    return normalWS;
 }
 
 float3 DecodeBentNormal(float3 packedNormalWS)

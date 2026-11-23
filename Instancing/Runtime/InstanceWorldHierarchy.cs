@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using Unity.Burst;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace LoogaSoft.Instancing
@@ -173,6 +175,46 @@ namespace LoogaSoft.Instancing
                 visibleRegions, testedCells, visibleCells, candidates);
         }
 
+        /// <summary>
+        /// Evaluates the views of one cull (for example one view for each shadow split) in one pass. Returns the
+        /// decision of the view with the most candidates, the first such view on a tie. The result is equal to one
+        /// Evaluate call for each view: each region and cell gets one distance test, then the plane test of each view.
+        /// </summary>
+        /// <param name="views">For each view: x = the first plane, y = the plane count.</param>
+        internal unsafe InstanceHierarchyDecision EvaluateViews(Vector4[] planes, Vector4[] views, int viewCount,
+            Vector3 camera, float maximumDistance, bool occlusionAvailable, InstanceVisibilityMode requested,
+            float boundsPadding)
+        {
+            if (viewCount < 1 || viewCount > ViewsKernel.MaximumViews)
+            {
+                throw new ArgumentOutOfRangeException(nameof(viewCount));
+            }
+            // For each view: visible regions, tested cells, visible cells, candidates.
+            int* counts = stackalloc int[viewCount * 4];
+            for (int index = 0; index < viewCount * 4; index++) counts[index] = 0;
+            float maximumDistanceSquared = float.IsPositiveInfinity(maximumDistance) ? float.PositiveInfinity :
+                maximumDistance * maximumDistance;
+            float3 eye = camera;
+            fixed (Region* regions = _regions)
+            fixed (Cell* cells = _cells)
+            fixed (Vector4* planeData = planes)
+            fixed (Vector4* viewData = views)
+            {
+                ViewsKernel.Execute(regions, _regions.Length, cells, (float4*)planeData, (float4*)viewData, viewCount,
+                    &eye, maximumDistanceSquared, Mathf.Max(0, boundsPadding), counts);
+            }
+            int chosen = 0;
+            for (int view = 1; view < viewCount; view++)
+            {
+                if (counts[view * 4 + 3] > counts[chosen * 4 + 3]) chosen = view;
+            }
+            int candidates = counts[chosen * 4 + 3];
+            InstanceVisibilityMode mode = ChooseVisibility(candidates, requested);
+            bool occlusion = occlusionAvailable && ShouldUseOcclusion(candidates);
+            return new InstanceHierarchyDecision(candidates > 0, mode, occlusion, _regions.Length,
+                counts[chosen * 4], counts[chosen * 4 + 1], counts[chosen * 4 + 2], candidates);
+        }
+
         /// <summary>Select fine visibility work for one prototype population.</summary>
         public InstanceVisibilityMode ChooseVisibility(int candidates, InstanceVisibilityMode requested)
         {
@@ -200,6 +242,70 @@ namespace LoogaSoft.Instancing
                 if (plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w + radius < 0) return false;
             }
             return true;
+        }
+
+        // The region and cell walk of EvaluateViews. The tests repeat Visible in the same order of operations.
+        [BurstCompile]
+        private static class ViewsKernel
+        {
+            internal const int MaximumViews = 64;
+
+            [BurstCompile(FloatMode = FloatMode.Strict, FloatPrecision = FloatPrecision.Standard)]
+            internal static unsafe void Execute(Region* regions, int regionCount, Cell* cells, float4* planes,
+                float4* views, int viewCount, float3* camera, float maximumDistanceSquared, float padding, int* counts)
+            {
+                for (int regionIndex = 0; regionIndex < regionCount; regionIndex++)
+                {
+                    Region region = regions[regionIndex];
+                    if (!InRange(region.Bounds, *camera, maximumDistanceSquared, padding, out float3 center,
+                        out float3 extents)) continue;
+                    ulong visible = 0;
+                    for (int view = 0; view < viewCount; view++)
+                    {
+                        if (!InsidePlanes(center, extents, planes + (int)views[view].x, (int)views[view].y)) continue;
+                        visible |= 1ul << view;
+                        counts[view * 4]++;
+                    }
+                    if (visible == 0) continue;
+                    for (int index = region.Begin; index < region.Begin + region.Count; index++)
+                    {
+                        Cell cell = cells[index];
+                        bool inRange = InRange(cell.Bounds, *camera, maximumDistanceSquared, padding, out center,
+                            out extents);
+                        for (int view = 0; view < viewCount; view++)
+                        {
+                            if ((visible >> view & 1ul) == 0) continue;
+                            counts[view * 4 + 1]++;
+                            if (!inRange ||
+                                !InsidePlanes(center, extents, planes + (int)views[view].x, (int)views[view].y)) continue;
+                            counts[view * 4 + 2]++;
+                            counts[view * 4 + 3] += cell.Count;
+                        }
+                    }
+                }
+            }
+
+            // Bounds.Expand(2 x padding) and the distance of Bounds.ClosestPoint.
+            private static bool InRange(Bounds bounds, float3 camera, float maximumDistanceSquared, float padding,
+                out float3 center, out float3 extents)
+            {
+                center = bounds.center;
+                extents = (float3)bounds.extents + 2 * padding * 0.5f;
+                float3 offset = math.clamp(camera, center - extents, center + extents) - camera;
+                return !(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z > maximumDistanceSquared);
+            }
+
+            private static unsafe bool InsidePlanes(float3 center, float3 extents, float4* planes, int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    float4 plane = planes[i];
+                    float radius = math.abs(plane.x) * extents.x + math.abs(plane.y) * extents.y +
+                        math.abs(plane.z) * extents.z;
+                    if (plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w + radius < 0) return false;
+                }
+                return true;
+            }
         }
 
         private static int FloorDiv(int value, int divisor)

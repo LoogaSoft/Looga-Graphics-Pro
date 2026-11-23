@@ -1,5 +1,9 @@
-using System.Collections.Generic;
-using UnityEngine;
+using System;
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.Jobs;
+using Unity.Mathematics;
 
 namespace LoogaSoft.VirtualGeometry
 {
@@ -7,35 +11,39 @@ namespace LoogaSoft.VirtualGeometry
     /// Position classes of the source vertices. Vertices at the same position (split for normals or other attributes)
     /// share one class. Topology, borders and simplification work on classes, so attribute seams do not open.
     /// </summary>
-    internal sealed class ClusterWeld
+    internal struct ClusterWeld : IDisposable
     {
-        public readonly int[] ClassOf;
-        public readonly Vector3[] Positions;
-        public readonly int[][] Vertices;
+        /// <summary>The class of each source vertex.</summary>
+        public NativeArray<int> ClassOf;
 
-        public ClusterWeld(Vector3[] positions)
+        /// <summary>The position of each class (the position of its first vertex).</summary>
+        public NativeList<float3> Positions;
+
+        /// <summary>The first entry of each class in <see cref="Members"/>. One more entry than classes.</summary>
+        public NativeList<int> MemberStart;
+
+        /// <summary>The source vertices of each class, in vertex order.</summary>
+        public NativeArray<int> Members;
+
+        /// <summary>Makes the classes of the given positions.</summary>
+        public static ClusterWeld Create(NativeArray<float3> positions)
         {
-            ClassOf = new int[positions.Length];
-            var classes = new Dictionary<Vector3, int>(positions.Length);
-            var members = new List<List<int>>();
-            for (int vertex = 0; vertex < positions.Length; vertex++)
+            var weld = new ClusterWeld
             {
-                if (!classes.TryGetValue(positions[vertex], out int positionClass))
-                {
-                    positionClass = members.Count;
-                    classes.Add(positions[vertex], positionClass);
-                    members.Add(new List<int>(2));
-                }
-                ClassOf[vertex] = positionClass;
-                members[positionClass].Add(vertex);
-            }
-            Positions = new Vector3[members.Count];
-            Vertices = new int[members.Count][];
-            for (int positionClass = 0; positionClass < members.Count; positionClass++)
+                ClassOf = new NativeArray<int>(positions.Length, Allocator.Persistent),
+                Positions = new NativeList<float3>(positions.Length, Allocator.Persistent),
+                MemberStart = new NativeList<int>(positions.Length + 1, Allocator.Persistent),
+                Members = new NativeArray<int>(positions.Length, Allocator.Persistent)
+            };
+            new WeldJob
             {
-                Vertices[positionClass] = members[positionClass].ToArray();
-                Positions[positionClass] = positions[Vertices[positionClass][0]];
-            }
+                Source = positions,
+                ClassOf = weld.ClassOf,
+                Positions = weld.Positions,
+                MemberStart = weld.MemberStart,
+                Members = weld.Members
+            }.Run();
+            return weld;
         }
 
         /// <summary>A key of the undirected edge between two classes.</summary>
@@ -44,25 +52,126 @@ namespace LoogaSoft.VirtualGeometry
             return a < b ? (long)a << 32 | (uint)b : (long)b << 32 | (uint)a;
         }
 
-        /// <summary>The number of triangles on each class edge of the given triangles.</summary>
-        public Dictionary<long, int> EdgeCounts(IReadOnlyList<int> indices)
+        public void Dispose()
         {
-            var counts = new Dictionary<long, int>(indices.Count);
-            for (int corner = 0; corner < indices.Count; corner += 3)
+            if (ClassOf.IsCreated)
             {
-                for (int edge = 0; edge < 3; edge++)
-                {
-                    long key = EdgeKey(ClassOf[indices[corner + edge]], ClassOf[indices[corner + (edge + 1) % 3]]);
-                    counts[key] = counts.TryGetValue(key, out int count) ? count + 1 : 1;
-                }
+                ClassOf.Dispose();
             }
-            return counts;
+            if (Positions.IsCreated)
+            {
+                Positions.Dispose();
+            }
+            if (MemberStart.IsCreated)
+            {
+                MemberStart.Dispose();
+            }
+            if (Members.IsCreated)
+            {
+                Members.Dispose();
+            }
         }
 
-        public Vector3 Centroid(IReadOnlyList<int> indices, int triangle)
+        #region Weld Job
+        [BurstCompile(CompileSynchronously = true)]
+        private struct WeldJob : IJob
         {
-            return (Positions[ClassOf[indices[triangle * 3]]] + Positions[ClassOf[indices[triangle * 3 + 1]]] +
-                Positions[ClassOf[indices[triangle * 3 + 2]]]) / 3f;
+            [ReadOnly] public NativeArray<float3> Source;
+            public NativeArray<int> ClassOf;
+            public NativeList<float3> Positions;
+            public NativeList<int> MemberStart;
+            public NativeArray<int> Members;
+
+            public void Execute()
+            {
+                var classes = new UnsafeHashMap<PositionKey, int>(Source.Length, Allocator.Persistent);
+                var counts = new UnsafeList<int>(Source.Length, Allocator.Persistent);
+                for (int vertex = 0; vertex < Source.Length; vertex++)
+                {
+                    var key = new PositionKey(Source[vertex]);
+                    if (!classes.TryGetValue(key, out int positionClass))
+                    {
+                        positionClass = Positions.Length;
+                        classes.Add(key, positionClass);
+                        Positions.Add(Source[vertex]);
+                        counts.Add(0);
+                    }
+                    ClassOf[vertex] = positionClass;
+                    counts[positionClass]++;
+                }
+
+                MemberStart.ResizeUninitialized(counts.Length + 1);
+                int start = 0;
+                for (int positionClass = 0; positionClass < counts.Length; positionClass++)
+                {
+                    MemberStart[positionClass] = start;
+                    start += counts[positionClass];
+                    counts[positionClass] = MemberStart[positionClass];
+                }
+                MemberStart[counts.Length] = start;
+                for (int vertex = 0; vertex < Source.Length; vertex++)
+                {
+                    int positionClass = ClassOf[vertex];
+                    Members[counts[positionClass]] = vertex;
+                    counts[positionClass]++;
+                }
+                classes.Dispose();
+                counts.Dispose();
+            }
+        }
+
+        // The exact position bits. Positive and negative zero are one position.
+        private readonly struct PositionKey : IEquatable<PositionKey>
+        {
+            private readonly uint3 _bits;
+
+            public PositionKey(float3 position)
+            {
+                _bits = math.select(math.asuint(position), 0u, position == 0f);
+            }
+
+            public bool Equals(PositionKey other)
+            {
+                return math.all(_bits == other._bits);
+            }
+
+            public override int GetHashCode()
+            {
+                return (int)math.hash(_bits);
+            }
+        }
+        #endregion
+    }
+
+    /// <summary>
+    /// A read-only view of a <see cref="ClusterWeld"/> for Burst jobs. A job keeps the arrays as read-only fields and
+    /// makes the view in its Execute method.
+    /// </summary>
+    internal readonly struct ClusterWeldView
+    {
+        public readonly NativeArray<int> ClassOf;
+        public readonly NativeArray<float3> Positions;
+        public readonly NativeArray<int> MemberStart;
+        public readonly NativeArray<int> Members;
+
+        public ClusterWeldView(NativeArray<int> classOf, NativeArray<float3> positions, NativeArray<int> memberStart,
+            NativeArray<int> members)
+        {
+            ClassOf = classOf;
+            Positions = positions;
+            MemberStart = memberStart;
+            Members = members;
+        }
+
+        public float3 Position(int vertex)
+        {
+            return Positions[ClassOf[vertex]];
+        }
+
+        public float3 Centroid(in UnsafeList<int> indices, int triangle)
+        {
+            return (Position(indices[triangle * 3]) + Position(indices[triangle * 3 + 1]) +
+                Position(indices[triangle * 3 + 2])) / 3f;
         }
     }
 }

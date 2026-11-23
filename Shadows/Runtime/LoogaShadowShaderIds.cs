@@ -13,6 +13,8 @@ namespace LoogaSoft.Shadows
         public static readonly int CameraNormalsTexture = Shader.PropertyToID("_CameraNormalsTexture");
         public static readonly int VirtualShadowAtlas = Shader.PropertyToID("_LoogaVirtualShadowAtlas");
         public static readonly int VirtualShadowDepthAtlas = Shader.PropertyToID("_LoogaVirtualShadowDepthAtlas");
+        // The UV y scale of the atlas that the resolve reads (the page check reference can be taller than the atlas).
+        public static readonly int AtlasUvScaleY = Shader.PropertyToID("_LoogaAtlasUvScaleY");
         public static readonly int[] VirtualShadowClipmaps =
         {
             Shader.PropertyToID("_LoogaVirtualShadowClipmap0"),
@@ -38,6 +40,7 @@ namespace LoogaSoft.Shadows
         public static readonly int LightDirection = Shader.PropertyToID("_LoogaShadowLightDirection");
         public static readonly int SampleCounts = Shader.PropertyToID("_LoogaShadowSampleCounts");
         public static readonly int SoftShadowData = Shader.PropertyToID("_LoogaSoftShadowData");
+        public static readonly int ShadowLevelOptions = Shader.PropertyToID("_LoogaShadowLevelOptions");
         public static readonly int BiasData = Shader.PropertyToID("_LoogaShadowBiasData");
         public static readonly int DistanceData = Shader.PropertyToID("_LoogaShadowDistanceData");
         public static readonly int DenoiseDirection = Shader.PropertyToID("_LoogaDenoiseDirection");
@@ -64,5 +67,7 @@ namespace LoogaSoft.Shadows
         public static readonly GlobalKeyword MainLightShadowScreen = GlobalKeyword.Create("_MAIN_LIGHT_SHADOWS_SCREEN");
         public static readonly GlobalKeyword CastingPunctualLightShadow = GlobalKeyword.Create("_CASTING_PUNCTUAL_LIGHT_SHADOW");
         public static readonly GlobalKeyword SoftShadows = GlobalKeyword.Create("_SHADOWS_SOFT");
+        // Transparent receivers that include LoogaTransparentShadowPages.hlsl read the shadow pages.
+        public static readonly GlobalKeyword TransparentShadowPages = GlobalKeyword.Create("_LOOGA_TRANSPARENT_SHADOW_PAGES");
     }
 }

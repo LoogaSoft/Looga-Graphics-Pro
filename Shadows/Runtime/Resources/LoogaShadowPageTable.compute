@@ -1,0 +1,607 @@
+// GPU-owned page table of the virtual shadow pages (stage D2 step 4, doubling levels). The kernels run in this order in
+// each frame, after the page marks and before the casters draw:
+// Wanted: the pages that the frame wants, from the marks. Classify: the slots keep or release their pages. Budget and
+// Evict: the pages that the pool does not hold. Free: the list of the free physical pages. Assign: physical pages for the
+// new pages. Offsets: the list ranges and the indirect arguments. Lists: the pages to fill, and the pages that can take
+// dynamic casters. Tables: the page entries, the write lookups, the page masks and the feedback. Feedback: the counters.
+// The rules are in LoogaShadowGpuPages.cs.
+#pragma kernel LoogaPagesWanted
+#pragma kernel LoogaPagesClassify
+#pragma kernel LoogaPagesBudget
+#pragma kernel LoogaPagesEvict
+#pragma kernel LoogaPagesFree
+#pragma kernel LoogaPagesAssign
+#pragma kernel LoogaPagesOffsets
+#pragma kernel LoogaPagesLists
+#pragma kernel LoogaPagesTables
+#pragma kernel LoogaPagesFeedback
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPages.hlsl"
+
+#define LEVELS LOOGA_PAGE_LEVEL_COUNT
+#define TABLE LOOGA_PAGE_TABLE_SIZE
+#define TABLE_MASK (TABLE - 1)
+#define LEVEL_SLOTS (TABLE * TABLE)
+#define SLOTS (LEVELS * LEVEL_SLOTS)
+#define MASK_WORDS (LEVELS * TABLE)
+#define NO_PAGE 0xFFFFFFFFu
+
+// Sections of the page masks (toroidal words as the marks). The Instancing and terrain culls read the first two.
+#define MASK_DYNAMIC 0
+#define MASK_FILL MASK_WORDS
+#define MASK_WANTED (2 * MASK_WORDS)
+// The wanted pages without the pages that only an always resident level wants.
+#define MASK_READ (3 * MASK_WORDS)
+#define MASK_TOTAL (4 * MASK_WORDS)
+
+// Slot flags. Dirty stays between frames: the page's static casters must draw again.
+#define SLOT_DIRTY 1u
+#define SLOT_ACTIVE 2u
+#define SLOT_REQUEST 4u
+#define SLOT_FILL 8u
+#define SLOT_LISTED 16u
+#define SLOT_VISIBLE 32u
+#define SLOT_DENIED 64u
+
+// Counters (LoogaShadowGpuPages.cs reads the same layout).
+#define COUNT_FREE 0
+#define COUNT_CURSOR 1
+#define COUNT_DENIED 2
+#define COUNT_LATE 3
+#define COUNT_EVICTED 4
+#define COUNT_AGE_LIMIT 5
+#define COUNT_DYNAMIC_BASE 6
+#define COUNT_NEW 7
+#define COUNT_FILLS 8
+#define COUNT_LISTED 9
+#define COUNT_RESIDENT 10
+#define COUNT_WANTED 11
+#define COUNT_ACTIVE_LEVEL 16
+#define COUNT_LIMIT_LEVEL 32
+#define COUNT_FILL_LEVEL 48
+#define COUNT_PAGE_LEVEL 64
+#define COUNT_FILL_OFFSET 80
+#define COUNT_PAGE_OFFSET 96
+#define COUNT_AGES 112
+#define AGE_BINS 64
+#define COUNT_FILL_CURSOR 176
+#define COUNT_PAGE_CURSOR 192
+#define COUNT_TOTAL 256
+
+// Indirect arguments: per level the fill copies (16 x 16 groups of 8 x 8 texels per page), per pair of levels (first,
+// last) the merges, and the aprons of all listed pages.
+#define ARGS_MERGE (LEVELS * 3)
+#define ARGS_APRON (ARGS_MERGE + LEVELS * LEVELS * 3)
+
+// Feedback words: wanted pages, clean pages, the counters, the merge counters.
+#define FEEDBACK_CLEAN MASK_WORDS
+#define FEEDBACK_COUNTERS (2 * MASK_WORDS)
+#define FEEDBACK_MERGE (FEEDBACK_COUNTERS + COUNT_TOTAL)
+// The frames that a feedback takes to arrive, with a reserve.
+#define FEEDBACK_FRAMES 8u
+
+// Per level: xy = the first global window page, z = window pages per row and column (0: no pages), w = flags.
+#define WINDOW_FREE 1u
+#define WINDOW_REFILL 2u
+float4 _LoogaGpuPageWindows[LEVELS];
+// Per level: xy = the camera in global pages.
+float4 _LoogaGpuPageCamera[LEVELS];
+// x: frame, y: frames that an unwanted page stays, z: the most frames since a clean page was wanted, w: level count.
+float4 _LoogaGpuPageFrame;
+// x: pages per pool row, y: physical pages, z: 1 when the last frame's merge counters are valid, w: the first always
+// resident level.
+float4 _LoogaGpuPagePool;
+// x: pages around each mark.
+float4 _LoogaGpuPageRules;
+
+StructuredBuffer<uint> _LoogaGpuPageMarks;
+// Words 0 to MASK_WORDS - 1: changed pages. Then: pages whose static draws the CPU recorded (planned).
+StructuredBuffer<uint> _LoogaGpuPageCpu;
+StructuredBuffer<uint> _LoogaGpuPageMerged;
+// Per table slot: x = physical page + 1 (0: none), y = the upper bits of the global page, z = frame that last wanted the
+// page, w = flags.
+RWStructuredBuffer<uint4> _LoogaGpuPageSlots;
+RWStructuredBuffer<uint> _LoogaGpuPageMasks;
+RWStructuredBuffer<uint> _LoogaGpuPageCounters;
+RWStructuredBuffer<uint> _LoogaGpuPageUsed;
+RWStructuredBuffer<uint> _LoogaGpuPageFree;
+RWStructuredBuffer<uint4> _LoogaGpuPageFills;
+RWStructuredBuffer<uint4> _LoogaGpuPageList;
+RWStructuredBuffer<uint> _LoogaGpuPageArgs;
+RWStructuredBuffer<uint> _LoogaGpuPageEntries;
+RWStructuredBuffer<uint> _LoogaGpuPageStaticLookup;
+RWStructuredBuffer<uint> _LoogaGpuPageDynamicLookup;
+RWStructuredBuffer<uint> _LoogaGpuPageFeedback;
+
+struct Slot
+{
+    uint index;
+    uint level;
+    int2 page;
+    bool inWindow;
+    uint key;
+    uint word;
+    uint bit;
+};
+
+// The slot and the global page that it can hold in this frame's window.
+Slot GetSlot(uint index)
+{
+    Slot slot;
+    slot.index = index;
+    slot.level = index / LEVEL_SLOTS;
+    int2 cell = int2(index % TABLE, (index / TABLE) % TABLE);
+    float4 window = _LoogaGpuPageWindows[slot.level];
+    int2 first = (int2)window.xy;
+    slot.page = first + ((cell - first) & TABLE_MASK);
+    slot.inWindow = all(slot.page - first < (int)window.z);
+    slot.key = ((uint)(slot.page.x >> 5) & 0xFFFFu) | ((uint)(slot.page.y >> 5) << 16);
+    slot.word = slot.level * TABLE + (uint)cell.y;
+    slot.bit = 1u << (uint)cell.x;
+    return slot;
+}
+
+uint WindowFlags(uint level)
+{
+    return (uint)_LoogaGpuPageWindows[level].w;
+}
+
+uint PageFrame()
+{
+    return (uint)_LoogaGpuPageFrame.x;
+}
+
+// The row of a toroidal word that the level window holds (0: the row is outside).
+uint WindowRowMask(uint level, uint row)
+{
+    float4 window = _LoogaGpuPageWindows[level];
+    int2 first = (int2)window.xy;
+    int pages = (int)window.z;
+    if ((int)(((int)row - first.y) & TABLE_MASK) >= pages) return 0u;
+    return LoogaPageRowMask(first.x, pages);
+}
+
+uint RotateLeft(uint value)
+{
+    return (value << 1) | (value >> 31);
+}
+
+uint RotateRight(uint value)
+{
+    return (value >> 1) | (value << 31);
+}
+
+groupshared uint gs_Wanted[MASK_WORDS];
+groupshared uint gs_Read[MASK_WORDS];
+
+// Each thread is one toroidal row of all levels.
+[numthreads(TABLE, 1, 1)]
+void LoogaPagesWanted(uint row : SV_GroupIndex)
+{
+    uint level;
+    int margin = (int)_LoogaGpuPageRules.x;
+    uint levelCount = (uint)_LoogaGpuPageFrame.w;
+    [loop]
+    for (level = 0u; level < LEVELS; level++)
+    {
+        uint word = level * TABLE;
+        uint marks = 0u;
+        uint windowMask = level < levelCount ? WindowRowMask(level, row) : 0u;
+        [loop]
+        for (int offset = -margin; offset <= margin; offset++)
+            marks |= _LoogaGpuPageMarks[word + (uint)(((int)row + offset) & TABLE_MASK)];
+        uint wide = marks;
+        [loop]
+        for (int step = 0; step < margin; step++)
+            wide |= RotateLeft(wide) | RotateRight(wide);
+        // The last level keeps its whole window and takes dynamic casters there (it has no coarser level).
+        uint read = level + 1u == levelCount ? windowMask : wide & windowMask;
+        gs_Read[word + row] = read;
+        gs_Wanted[word + row] = level >= (uint)_LoogaGpuPagePool.w ? windowMask : read;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // The parents of the wanted pages: a page without a physical page reads a coarser level.
+    [unroll]
+    for (int parentLevel = 1; parentLevel < LEVELS; parentLevel++)
+    {
+        uint childLevel = (uint)parentLevel - 1u;
+        uint child = (uint)parentLevel < levelCount ? gs_Read[childLevel * TABLE + row] : 0u;
+        if (child != 0u)
+        {
+            float4 window = _LoogaGpuPageWindows[childLevel];
+            int2 first = (int2)window.xy;
+            int parentRow = (first.y + (((int)row - first.y) & TABLE_MASK)) >> 1;
+            uint parents = 0u;
+            [loop]
+            for (int column = 0; column < (int)window.z; column++)
+            {
+                int x = first.x + column;
+                if ((child >> ((uint)x & TABLE_MASK) & 1u) != 0u)
+                    parents |= 1u << ((uint)(x >> 1) & TABLE_MASK);
+            }
+
+            uint targetRow = (uint)parentRow & TABLE_MASK;
+            parents &= WindowRowMask((uint)parentLevel, targetRow);
+            InterlockedOr(gs_Read[parentLevel * TABLE + targetRow], parents);
+            InterlockedOr(gs_Wanted[parentLevel * TABLE + targetRow], parents);
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    [loop]
+    for (level = 0u; level < LEVELS; level++)
+    {
+        uint word = level * TABLE + row;
+        _LoogaGpuPageMasks[MASK_DYNAMIC + word] = 0u;
+        _LoogaGpuPageMasks[MASK_FILL + word] = 0u;
+        _LoogaGpuPageMasks[MASK_WANTED + word] = gs_Wanted[word];
+        _LoogaGpuPageMasks[MASK_READ + word] = gs_Read[word];
+        _LoogaGpuPageFeedback[word] = gs_Wanted[word];
+        _LoogaGpuPageFeedback[FEEDBACK_CLEAN + word] = 0u;
+    }
+
+    [loop]
+    for (uint counter = row; counter < COUNT_TOTAL; counter += TABLE)
+        _LoogaGpuPageCounters[counter] = 0u;
+}
+
+// Each slot keeps its page (in the window, not freed, wanted in the last frames) or releases it, and finds whether the
+// frame wants a page there.
+[numthreads(64, 1, 1)]
+void LoogaPagesClassify(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= SLOTS) return;
+
+    Slot slot = GetSlot(id.x);
+    uint4 state = _LoogaGpuPageSlots[id.x];
+    uint flags = WindowFlags(slot.level);
+    uint frame = PageFrame();
+    bool wanted = slot.inWindow && (_LoogaGpuPageMasks[MASK_WANTED + slot.word] & slot.bit) != 0u;
+    bool planned = (_LoogaGpuPageCpu[MASK_WORDS + slot.word] & slot.bit) != 0u;
+    bool resident = state.x != 0u && slot.inWindow && state.y == slot.key && (flags & WINDOW_FREE) == 0u;
+    if (wanted) state.z = frame;
+    resident = resident && frame - state.z <= (uint)_LoogaGpuPageFrame.y;
+    uint dirty = 0u;
+    if (resident)
+    {
+        dirty = state.w & SLOT_DIRTY;
+        if ((flags & WINDOW_REFILL) != 0u || (_LoogaGpuPageCpu[slot.word] & slot.bit) != 0u)
+            dirty = SLOT_DIRTY;
+    }
+
+    uint unused;
+    if (wanted) InterlockedAdd(_LoogaGpuPageCounters[COUNT_WANTED], 1u, unused);
+    if (wanted && (resident || planned))
+    {
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_ACTIVE_LEVEL + slot.level], 1u, unused);
+        dirty |= SLOT_ACTIVE;
+    }
+    else if (wanted)
+    {
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_LATE], 1u, unused);
+    }
+
+    if (wanted && !resident && planned) dirty |= SLOT_REQUEST;
+    if (resident && !wanted)
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_AGES + min(frame - state.z, AGE_BINS - 1u)], 1u, unused);
+    _LoogaGpuPageSlots[id.x] = uint4(resident ? state.x : 0u, slot.key, state.z, dirty);
+}
+
+// The budget: the levels keep their active pages from the coarsest, each with room for its dynamic pages (from the last
+// frame's merges, or all its pages without counters). The room has headroom for new merges; when the levels do not fit with
+// it, the room is tight. The first level that does not fit keeps a part of its pages (Evict keeps those nearest the camera);
+// finer levels keep what remains. Unwanted pages get the rest, the youngest first. The last level needs no more room than
+// the others: it merges first.
+[numthreads(1, 1, 1)]
+void LoogaPagesBudget()
+{
+    uint remaining = 0u;
+    int levelCount = (int)_LoogaGpuPageFrame.w;
+    uint denied = 1u;
+    [loop]
+    for (uint attempt = 0u; attempt < 2u && denied != 0u; attempt++)
+    {
+        remaining = (uint)_LoogaGpuPagePool.y;
+        denied = 0u;
+        [loop]
+        for (int level = levelCount - 1; level >= 0; level--)
+        {
+            uint active = _LoogaGpuPageCounters[COUNT_ACTIVE_LEVEL + level];
+            bool last = level == levelCount - 1;
+            uint dynamicPages = active;
+            if (_LoogaGpuPagePool.z > 0.5)
+            {
+                uint merged = _LoogaGpuPageMerged[1 + level];
+                dynamicPages = min(active, attempt == 0u ? (merged * 5u + 3u) / 4u + 16u : merged + 4u);
+            }
+
+            uint kept = active;
+            if (!last && active + dynamicPages > remaining)
+            {
+                kept = active > 0u ? min(remaining * active / (active + dynamicPages), active) : 0u;
+                dynamicPages = min(dynamicPages, remaining - kept);
+                denied += active - kept;
+            }
+
+            uint used = kept + dynamicPages;
+            remaining = remaining > used ? remaining - used : 0u;
+            _LoogaGpuPageCounters[COUNT_LIMIT_LEVEL + level] = kept;
+        }
+    }
+
+    uint ageLimit = 0u;
+    uint unwanted = 0u;
+    [loop]
+    for (uint age = 1u; age < AGE_BINS; age++)
+    {
+        unwanted += _LoogaGpuPageCounters[COUNT_AGES + age];
+        if (unwanted > remaining) break;
+        ageLimit = age;
+    }
+
+    _LoogaGpuPageCounters[COUNT_AGE_LIMIT] = ageLimit;
+    _LoogaGpuPageCounters[COUNT_DENIED] = denied;
+}
+
+// The squared distance of a page to the camera in quarter pages, then the slot: equal poses give equal orders.
+uint PageOrder(uint level, int2 page)
+{
+    float2 offset = page + 0.5 - _LoogaGpuPageCamera[level].xy;
+    return min((uint)round(dot(offset, offset) * 16.0), 0x1FFFFFu);
+}
+
+[numthreads(64, 1, 1)]
+void LoogaPagesEvict(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= SLOTS) return;
+
+    Slot slot = GetSlot(id.x);
+    uint4 state = _LoogaGpuPageSlots[id.x];
+    bool active = (state.w & SLOT_ACTIVE) != 0u;
+    uint unused;
+    if (active)
+    {
+        uint limit = _LoogaGpuPageCounters[COUNT_LIMIT_LEVEL + slot.level];
+        if (limit < _LoogaGpuPageCounters[COUNT_ACTIVE_LEVEL + slot.level])
+        {
+            // The rank of the page by its distance. Only the release below changes slots here, and not their active bit.
+            uint order = PageOrder(slot.level, slot.page);
+            uint rank = 0u;
+            [loop]
+            for (uint other = slot.level * LEVEL_SLOTS; other < (slot.level + 1u) * LEVEL_SLOTS; other++)
+            {
+                if (other == id.x || (_LoogaGpuPageSlots[other].w & SLOT_ACTIVE) == 0u) continue;
+                uint otherOrder = PageOrder(slot.level, GetSlot(other).page);
+                rank += otherOrder < order || (otherOrder == order && other < id.x) ? 1u : 0u;
+            }
+
+            if (rank >= limit)
+            {
+                state.x = 0u;
+                state.w = (state.w & SLOT_ACTIVE) | SLOT_DENIED;
+            }
+        }
+    }
+    else if (state.x != 0u && PageFrame() - state.z > _LoogaGpuPageCounters[COUNT_AGE_LIMIT])
+    {
+        state.x = 0u;
+        state.w = 0u;
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_EVICTED], 1u, unused);
+    }
+
+    if (state.x != 0u)
+    {
+        uint page = state.x - 1u;
+        InterlockedOr(_LoogaGpuPageUsed[page / 32u], 1u << (page % 32u));
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_RESIDENT], 1u, unused);
+    }
+
+    _LoogaGpuPageSlots[id.x] = state;
+}
+
+// One thread per 32 physical pages: lists the free pages, then clears the used bits for the next frame.
+[numthreads(64, 1, 1)]
+void LoogaPagesFree(uint3 id : SV_DispatchThreadID)
+{
+    uint pages = (uint)_LoogaGpuPagePool.y;
+    if (id.x * 32u >= pages) return;
+
+    uint free = ~_LoogaGpuPageUsed[id.x];
+    uint end = min(pages - id.x * 32u, 32u);
+    if (end < 32u) free &= (1u << end) - 1u;
+    _LoogaGpuPageUsed[id.x] = 0u;
+    uint count = countbits(free);
+    if (count == 0u) return;
+
+    uint first;
+    InterlockedAdd(_LoogaGpuPageCounters[COUNT_FREE], count, first);
+    [loop]
+    for (uint index = 0u; index < count; index++)
+    {
+        uint bit = firstbitlow(free);
+        free &= free - 1u;
+        _LoogaGpuPageFree[first + index] = id.x * 32u + bit;
+    }
+}
+
+// A physical page for each new page, and what the frame does with each page.
+[numthreads(64, 1, 1)]
+void LoogaPagesAssign(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= SLOTS) return;
+
+    Slot slot = GetSlot(id.x);
+    uint4 state = _LoogaGpuPageSlots[id.x];
+    uint unused;
+    if ((state.w & SLOT_REQUEST) != 0u && (state.w & SLOT_DENIED) == 0u)
+    {
+        uint index;
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_CURSOR], 1u, index);
+        if (index < _LoogaGpuPageCounters[COUNT_FREE])
+        {
+            state.x = _LoogaGpuPageFree[index] + 1u;
+            state.w |= SLOT_DIRTY;
+            InterlockedAdd(_LoogaGpuPageCounters[COUNT_NEW], 1u, unused);
+        }
+        else
+        {
+            state.w |= SLOT_DENIED;
+            InterlockedAdd(_LoogaGpuPageCounters[COUNT_DENIED], 1u, unused);
+        }
+    }
+
+    uint flags = state.w & (SLOT_DIRTY | SLOT_DENIED);
+    bool wanted = slot.inWindow && (_LoogaGpuPageMasks[MASK_WANTED + slot.word] & slot.bit) != 0u;
+    bool planned = (_LoogaGpuPageCpu[MASK_WORDS + slot.word] & slot.bit) != 0u;
+    if (state.x != 0u)
+    {
+        bool dirty = (flags & SLOT_DIRTY) != 0u;
+        bool fill = dirty && wanted && planned;
+        bool visible = !dirty || fill;
+        if (fill)
+        {
+            flags |= SLOT_FILL;
+            InterlockedAdd(_LoogaGpuPageCounters[COUNT_FILL_LEVEL + slot.level], 1u, unused);
+        }
+        else if (dirty && wanted)
+        {
+            InterlockedAdd(_LoogaGpuPageCounters[COUNT_LATE], 1u, unused);
+        }
+
+        if (visible) flags |= SLOT_VISIBLE;
+        if (visible && wanted)
+        {
+            flags |= SLOT_LISTED;
+            InterlockedAdd(_LoogaGpuPageCounters[COUNT_PAGE_LEVEL + slot.level], 1u, unused);
+        }
+    }
+
+    state.w = flags;
+    _LoogaGpuPageSlots[id.x] = state;
+}
+
+[numthreads(1, 1, 1)]
+void LoogaPagesOffsets()
+{
+    uint fills = 0u;
+    uint pages = 0u;
+    uint level;
+    uint pageOffsets[LEVELS + 1];
+    [loop]
+    for (level = 0u; level < LEVELS; level++)
+    {
+        uint fillCount = _LoogaGpuPageCounters[COUNT_FILL_LEVEL + level];
+        _LoogaGpuPageCounters[COUNT_FILL_OFFSET + level] = fills;
+        _LoogaGpuPageCounters[COUNT_PAGE_OFFSET + level] = pages;
+        pageOffsets[level] = pages;
+        _LoogaGpuPageArgs[level * 3u] = LOOGA_PAGE_TEXELS / 8;
+        _LoogaGpuPageArgs[level * 3u + 1u] = LOOGA_PAGE_TEXELS / 8;
+        _LoogaGpuPageArgs[level * 3u + 2u] = fillCount;
+        fills += fillCount;
+        pages += _LoogaGpuPageCounters[COUNT_PAGE_LEVEL + level];
+    }
+
+    pageOffsets[LEVELS] = pages;
+    [loop]
+    for (uint pair = 0u; pair < LEVELS * LEVELS; pair++)
+    {
+        uint first = pair / LEVELS;
+        uint last = pair % LEVELS;
+        _LoogaGpuPageArgs[ARGS_MERGE + pair * 3u] = 1u;
+        _LoogaGpuPageArgs[ARGS_MERGE + pair * 3u + 1u] = 1u;
+        _LoogaGpuPageArgs[ARGS_MERGE + pair * 3u + 2u] = last >= first ? pageOffsets[last + 1u] - pageOffsets[first] : 0u;
+    }
+
+    _LoogaGpuPageArgs[ARGS_APRON] = 1u;
+    _LoogaGpuPageArgs[ARGS_APRON + 1] = 1u;
+    _LoogaGpuPageArgs[ARGS_APRON + 2] = pages;
+    _LoogaGpuPageCounters[COUNT_FILLS] = fills;
+    _LoogaGpuPageCounters[COUNT_LISTED] = pages;
+    // The dynamic pages of the frame come after the new static pages in the free list.
+    _LoogaGpuPageCounters[COUNT_DYNAMIC_BASE] = min(_LoogaGpuPageCounters[COUNT_CURSOR],
+        _LoogaGpuPageCounters[COUNT_FREE]);
+}
+
+// The level texel of a page's first texel. The windows of doubling levels start on a page.
+uint2 LevelTexel(Slot slot)
+{
+    return (uint2)((slot.page - (int2)_LoogaGpuPageWindows[slot.level].xy) * LOOGA_PAGE_TEXELS);
+}
+
+[numthreads(64, 1, 1)]
+void LoogaPagesLists(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= SLOTS) return;
+
+    uint4 state = _LoogaGpuPageSlots[id.x];
+    if ((state.w & (SLOT_FILL | SLOT_LISTED)) == 0u) return;
+
+    Slot slot = GetSlot(id.x);
+    uint index;
+    if ((state.w & SLOT_FILL) != 0u)
+    {
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_FILL_CURSOR + slot.level], 1u, index);
+        _LoogaGpuPageFills[_LoogaGpuPageCounters[COUNT_FILL_OFFSET + slot.level] + index] =
+            uint4(LevelTexel(slot), slot.level, state.x - 1u);
+    }
+
+    if ((state.w & SLOT_LISTED) != 0u)
+    {
+        InterlockedAdd(_LoogaGpuPageCounters[COUNT_PAGE_CURSOR + slot.level], 1u, index);
+        _LoogaGpuPageList[_LoogaGpuPageCounters[COUNT_PAGE_OFFSET + slot.level] + index] =
+            uint4(LevelTexel(slot), id.x, state.x - 1u);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void LoogaPagesTables(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= SLOTS) return;
+
+    Slot slot = GetSlot(id.x);
+    uint4 state = _LoogaGpuPageSlots[id.x];
+    uint entry = 0u;
+    uint lookup = NO_PAGE;
+    if (state.x != 0u)
+    {
+        uint page = state.x - 1u;
+        uint poolPages = (uint)_LoogaGpuPagePool.x;
+        uint2 origin = uint2(page % poolPages, page / poolPages) * LOOGA_PAGE_STRIDE;
+        if ((state.w & SLOT_VISIBLE) != 0u) entry = LoogaEncodePageEntry(origin);
+        if ((state.w & SLOT_FILL) != 0u)
+        {
+            lookup = origin.x | (origin.y << 16);
+            InterlockedOr(_LoogaGpuPageMasks[MASK_FILL + slot.word], slot.bit);
+            // The casters draw into the page in this frame.
+            state.w &= ~SLOT_DIRTY;
+        }
+
+        if ((state.w & SLOT_LISTED) != 0u && (_LoogaGpuPageMasks[MASK_READ + slot.word] & slot.bit) != 0u)
+            InterlockedOr(_LoogaGpuPageMasks[MASK_DYNAMIC + slot.word], slot.bit);
+        // Under pool pressure an unwanted page can go before the feedback arrives: it is not called clean.
+        uint age = PageFrame() - state.z;
+        if ((state.w & SLOT_DIRTY) == 0u && age <= (uint)_LoogaGpuPageFrame.z &&
+            (age == 0u || age + FEEDBACK_FRAMES <= _LoogaGpuPageCounters[COUNT_AGE_LIMIT]))
+            InterlockedOr(_LoogaGpuPageFeedback[FEEDBACK_CLEAN + slot.word], slot.bit);
+    }
+
+    _LoogaGpuPageEntries[id.x] = entry;
+    _LoogaGpuPageStaticLookup[id.x] = lookup;
+    _LoogaGpuPageDynamicLookup[id.x] = NO_PAGE;
+    state.w &= SLOT_DIRTY;
+    _LoogaGpuPageSlots[id.x] = state;
+}
+
+// After the merges: the counters of the frame into the feedback.
+[numthreads(64, 1, 1)]
+void LoogaPagesFeedback(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < COUNT_TOTAL)
+        _LoogaGpuPageFeedback[FEEDBACK_COUNTERS + id.x] = _LoogaGpuPageCounters[id.x];
+    if (id.x < LEVELS + 3u)
+        _LoogaGpuPageFeedback[FEEDBACK_MERGE + id.x] = _LoogaGpuPageMerged[id.x];
+}

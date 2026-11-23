@@ -1,0 +1,129 @@
+#ifndef LOOGA_VG_VISIBILITY_INCLUDED
+#define LOOGA_VG_VISIBILITY_INCLUDED
+
+// Looga virtual geometry: the vertex function of the hardware visibility raster. One draw instance for each visible
+// cluster of the list _VgList. The pixel id is ((list entry + 1) << 7 | triangle). Include the URP Core.hlsl and
+// LoogaVgData.hlsl first, and declare ByteAddressBuffer _VgVisible.
+
+uint _VgList;
+
+struct VgVisibilityVaryings
+{
+    float4 positionCS : SV_POSITION;
+    nointerpolation uint id : TEXCOORD0;
+};
+
+VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    uint entry = _VgList * _VgMaxVisible + instanceId;
+    uint2 visible = _VgVisible.Load2(entry * 8u);
+    VgInstanceRecord instance = VgLoadInstance(visible.x);
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    uint clusterTriangle = vertexId / 3u;
+    uint corner = vertexId % 3u;
+    // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
+    if ((instance.flags & VG_MIRRORED) != 0u && corner != 0u)
+    {
+        corner = 3u - corner;
+    }
+    // Corners past the triangle count collapse onto one point (no area, nothing drawn).
+    if (clusterTriangle >= cluster.triangleCount)
+    {
+        clusterTriangle = 0u;
+        corner = 0u;
+    }
+    uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
+    uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+    float3 positionOS = VgClusterPosition(cluster, local);
+
+    VgVisibilityVaryings output;
+    output.positionCS = TransformWorldToHClip(mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz);
+    output.id = ((entry + 1u) << 7) | clusterTriangle;
+    return output;
+}
+
+// Masked materials (VgScene.IsMasked). The renderer draws the masked list once for each masked material bin, with the
+// pass "VgVisibilityMasked" of the material (and "VgShadowCasterMasked" in the shadow views, LoogaVgShadowCaster.hlsl).
+// Rules for these passes:
+// - Include the URP Core.hlsl and LoogaVgData.hlsl, declare ByteAddressBuffer _VgVisible, then include this file.
+//   Render state: ZWrite On, ZTest LEqual, Cull Back.
+// - Vertex: call VgLoadMaskedCorner (or VgLoadMaskedShadowCorner) and pass on what the clip needs, for example the world
+//   position and a vertex input from VgMaskedVertexInput. Output positionCS and, for the visibility, the id
+//   (nointerpolation).
+// - Fragment: clip() the pixels that the material cuts away, then return VgMaskedVisibilityOutput (visibility) or
+//   nothing (shadow). Use the same clip as the mesh passes of the material, so both paths cut the same pixels.
+// - The clusters of a masked instance always take the hardware raster.
+// The bin of this draw (a property of the draw).
+uint _VgMaskedBin;
+
+struct VgMaskedCorner
+{
+    float4 positionCS;
+    float3 positionWS;
+    // The visibility pixel id, for VgMaskedVisibilityOutput.
+    uint id;
+    uint instanceSlot;
+    uint clusterId;
+    // The cluster vertex of the corner.
+    uint local;
+    VgInstanceRecord instance;
+    VgClusterRecord cluster;
+};
+
+// The corner of a masked draw, as VgVisibilityVertex gives it, without positionCS. The corners of a triangle of
+// another material bin collapse onto one point (no area, nothing drawn).
+VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId)
+{
+    uint entry = _VgList * _VgMaxVisible + instanceId;
+    uint2 visible = _VgVisible.Load2(entry * 8u);
+    VgMaskedCorner c;
+    c.instanceSlot = visible.x;
+    c.clusterId = visible.y;
+    c.instance = VgLoadInstance(visible.x);
+    c.cluster = VgLoadCluster(visible.y);
+    uint clusterTriangle = vertexId / 3u;
+    uint corner = vertexId % 3u;
+    if ((c.instance.flags & VG_MIRRORED) != 0u && corner != 0u)
+    {
+        corner = 3u - corner;
+    }
+    if (clusterTriangle >= c.cluster.triangleCount ||
+        VgMaterialBin(c.instance.materialSet, VgTriangleMaterialSlot(visible.y, clusterTriangle)) != _VgMaskedBin)
+    {
+        clusterTriangle = 0u;
+        corner = 0u;
+    }
+    uint3 locals = VgClusterTriangle(c.cluster, clusterTriangle);
+    c.local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+    c.positionWS = mul(c.instance.objectToWorld, float4(VgClusterPosition(c.cluster, c.local), 1.0)).xyz;
+    c.positionCS = 0.0;
+    c.id = ((entry + 1u) << 7) | clusterTriangle;
+    return c;
+}
+
+// The corner of a masked visibility draw (camera view).
+VgMaskedCorner VgLoadMaskedCorner(uint vertexId, uint instanceId)
+{
+    VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId);
+    c.positionCS = TransformWorldToHClip(c.positionWS);
+    return c;
+}
+
+// A vertex input of the corner in object space, with the rules of VgResolveAttribute (what a mesh draw gives the
+// vertex input; a missing channel gets its default).
+float4 VgMaskedVertexInput(VgMaskedCorner c, uint channel)
+{
+    VgMeshEntry mesh = VgLoadMesh(c.instance.mesh);
+    uint clusterIndex = c.clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
+    VgAttributeLayout layout = VgFindVertexInput(c.instance.mesh, mesh, clusterIndex, channel);
+    return layout.found ? VgReadAttribute(c.cluster, layout, c.local) :
+        VgMissingVertexInput(c.instance.mesh, mesh, clusterIndex, channel);
+}
+
+// The render target value of a masked visibility pixel that the material keeps.
+uint2 VgMaskedVisibilityOutput(uint id, float4 positionCS)
+{
+    return uint2(id, asuint(positionCS.z));
+}
+
+#endif

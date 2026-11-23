@@ -1,0 +1,168 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using UnityEngine;
+
+namespace LoogaSoft.VirtualGeometry
+{
+    /// <summary>
+    /// Writes and reads <see cref="VgMeshData"/> as bytes: a header with a magic word and the format version, then the
+    /// fields and streams in little-endian order. <see cref="VgMeshAsset"/> and generator cache files use this format.
+    /// </summary>
+    public static class VgMeshSerializer
+    {
+        // "LVGM" in little-endian order.
+        private const uint Magic = 0x4D47564C;
+
+        /// <summary>Writes the data to bytes.</summary>
+        public static byte[] Write(VgMeshData data)
+        {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+
+            using var stream = new MemoryStream((int)Math.Min(int.MaxValue, data.ByteSize + 1024));
+            using (var writer = new BinaryWriter(stream))
+            {
+                Write(writer, data);
+            }
+            return stream.ToArray();
+        }
+
+        /// <summary>Writes the data to a writer, for example inside a larger cache file.</summary>
+        public static void Write(BinaryWriter writer, VgMeshData data)
+        {
+            writer.Write(Magic);
+            writer.Write(VgMeshData.FormatVersion);
+            writer.Write(data.SourceHash.ToString());
+            writer.Write(data.SourceTriangles);
+            writer.Write(data.LevelCount);
+            writer.Write(data.MaterialCount);
+            writer.Write(data.PositionStep);
+            WriteVector(writer, data.Bounds.center);
+            WriteVector(writer, data.Bounds.extents);
+            WriteVector(writer, data.Sphere);
+            writer.Write(data.ComponentCount);
+            writer.Write(data.RangeStride);
+            writer.Write(data.Fields.Length);
+            foreach (VgVertexField field in data.Fields)
+            {
+                writer.Write((byte)field.Channel);
+                writer.Write((byte)field.Encoding);
+                writer.Write(field.Components);
+                writer.Write(field.Precision);
+            }
+            WriteArray(writer, data.Clusters);
+            WriteArray(writer, data.Positions);
+            WriteArray(writer, data.Attributes);
+            WriteArray(writer, data.AttributeRanges);
+            WriteArray(writer, data.Triangles);
+        }
+
+        /// <summary>Reads data that <see cref="Write(VgMeshData)"/> wrote.</summary>
+        /// <exception cref="InvalidDataException">The bytes are not virtual geometry data of this format version.</exception>
+        public static VgMeshData Read(byte[] bytes)
+        {
+            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
+
+            using var reader = new BinaryReader(new MemoryStream(bytes, false));
+            return Read(reader);
+        }
+
+        /// <summary>Reads data from a reader, for example inside a larger cache file.</summary>
+        /// <exception cref="InvalidDataException">The bytes are not virtual geometry data of this format version.</exception>
+        public static VgMeshData Read(BinaryReader reader)
+        {
+            try
+            {
+                if (reader.ReadUInt32() != Magic) throw new InvalidDataException("The data is not virtual geometry.");
+
+                int version = reader.ReadInt32();
+                if (version != VgMeshData.FormatVersion)
+                {
+                    throw new InvalidDataException(
+                        $"Virtual geometry format {version} is not supported (expected {VgMeshData.FormatVersion}).");
+                }
+                var data = new VgMeshData
+                {
+                    SourceHash = Hash128.Parse(reader.ReadString()),
+                    SourceTriangles = reader.ReadInt32(),
+                    LevelCount = reader.ReadInt32(),
+                    MaterialCount = reader.ReadInt32(),
+                    PositionStep = reader.ReadSingle()
+                };
+                Vector3 center = ReadVector(reader);
+                Vector3 extents = ReadVector(reader);
+                data.Bounds = new Bounds(center, extents * 2f);
+                data.Sphere = ReadVector(reader);
+                data.ComponentCount = reader.ReadInt32();
+                data.RangeStride = reader.ReadInt32();
+                data.Fields = new VgVertexField[ReadCount(reader, 64)];
+                for (int index = 0; index < data.Fields.Length; index++)
+                {
+                    data.Fields[index] = new VgVertexField
+                    {
+                        Channel = (VgVertexChannel)reader.ReadByte(),
+                        Encoding = (VgAttributeEncoding)reader.ReadByte(),
+                        Components = reader.ReadByte(),
+                        Precision = reader.ReadSByte()
+                    };
+                }
+                data.Clusters = ReadArray<VgCluster>(reader);
+                data.Positions = ReadArray<uint>(reader);
+                data.Attributes = ReadArray<uint>(reader);
+                data.AttributeRanges = ReadArray<uint>(reader);
+                data.Triangles = ReadArray<uint>(reader);
+                if (data.RangeStride != VgMeshData.RangeStrideOf(data.ComponentCount) ||
+                    data.AttributeRanges.Length != data.Clusters.Length * data.RangeStride)
+                {
+                    throw new InvalidDataException("The virtual geometry data is damaged.");
+                }
+                return data;
+            }
+            catch (EndOfStreamException exception)
+            {
+                throw new InvalidDataException("The virtual geometry data is truncated.", exception);
+            }
+        }
+
+        #region Helpers
+        private static void WriteVector(BinaryWriter writer, Vector4 value)
+        {
+            writer.Write(value.x);
+            writer.Write(value.y);
+            writer.Write(value.z);
+            writer.Write(value.w);
+        }
+
+        private static Vector4 ReadVector(BinaryReader reader)
+        {
+            return new Vector4(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+        }
+
+        private static void WriteArray<T>(BinaryWriter writer, T[] array) where T : unmanaged
+        {
+            writer.Write(array.Length);
+            writer.Write(MemoryMarshal.AsBytes(array.AsSpan()));
+        }
+
+        private static T[] ReadArray<T>(BinaryReader reader) where T : unmanaged
+        {
+            int size = Marshal.SizeOf<T>();
+            long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
+            var array = new T[ReadCount(reader, remaining / size)];
+            Span<byte> bytes = MemoryMarshal.AsBytes(array.AsSpan());
+            if (reader.Read(bytes) != bytes.Length) throw new InvalidDataException("The virtual geometry data is truncated.");
+
+            return array;
+        }
+
+        // A count that cannot be larger than the data that is left, so damaged bytes do not allocate huge arrays.
+        private static int ReadCount(BinaryReader reader, long largest)
+        {
+            int count = reader.ReadInt32();
+            if (count < 0 || count > largest) throw new InvalidDataException("The virtual geometry data is damaged.");
+
+            return count;
+        }
+        #endregion
+    }
+}
