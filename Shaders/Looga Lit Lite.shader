@@ -60,7 +60,7 @@ Shader "LoogaSoft/Lit Lite"
 
     SubShader
     {
-        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "Queue" = "Geometry" }
+        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "Queue" = "Geometry" }
 
         // =========================================================
         // 1. GBUFFER PASS
@@ -293,6 +293,7 @@ Shader "LoogaSoft/Lit Lite"
             #pragma multi_compile_fragment _ _LIGHT_COOKIES
             #pragma multi_compile_fragment _ _DBUFFER_MRT1 _DBUFFER_MRT2 _DBUFFER_MRT3
             #pragma multi_compile_fragment _ _LIGHT_LAYERS
+            #include_with_pragmas "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingModelKeywords.hlsl"
             #pragma multi_compile _ LIGHTMAP_SHADOW_MIXING
             #pragma multi_compile _ SHADOWS_SHADOWMASK
             #pragma multi_compile _ _SHADOWS_SOFT

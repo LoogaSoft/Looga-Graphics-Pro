@@ -70,7 +70,7 @@ Shader "LoogaSoft/Foliage/SpeedTree8"
 
     SubShader
     {
-        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "AlwaysRenderMotionVectors"="true" "Queue" = "AlphaTest" }
+        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "Queue" = "AlphaTest" }
         Cull [_Cull]
 
         HLSLINCLUDE

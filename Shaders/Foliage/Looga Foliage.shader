@@ -80,7 +80,7 @@ Shader "LoogaSoft/Foliage"
 
     SubShader
     {
-        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "Queue" = "AlphaTest" }
+        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "Queue" = "AlphaTest" }
         Cull [_Cull]
 
         HLSLINCLUDE

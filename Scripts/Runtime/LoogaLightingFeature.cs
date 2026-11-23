@@ -276,6 +276,7 @@ namespace LoogaSoft.Lighting
             // 1. Core Lighting Initialization
             int lightingModel = (int)activeLightingModel;
             Shader.SetGlobalInteger(GlobalLightingModelID, lightingModel == 2 ? 0 : lightingModel);
+            SetForwardModelKeywords((LightingModel)lightingModel);
             Shader.SetGlobalInteger(AdvancedMaterialDataEnabledID, DrawsMaterialExtras ? 1 : 0);
             Shader.SetGlobalInteger(SubsurfaceScatteringEnabledID, enableSubsurfaceScattering ? 1 : 0);
             Shader.SetGlobalInteger(BacklightingEnabledID, enableBacklighting ? 1 : 0);
@@ -364,6 +365,41 @@ namespace LoogaSoft.Lighting
             }
 
             _activeLightingMaterialModel = lightingModel;
+        }
+
+        /// <summary>
+        /// The models with a keyword in the forward passes (LoogaLightingModelKeywords.hlsl). Disney Burley has none.
+        /// </summary>
+        public static IReadOnlyList<LightingModel> KeywordModels { get; } = new[]
+        {
+            LightingModel.Source2, LightingModel.Minnaert, LightingModel.Overwatch, LightingModel.OrenNayar,
+            LightingModel.Arkane, LightingModel.Custom
+        };
+
+        /// <summary>The keyword of a model in the forward passes, or an empty string for Disney Burley.</summary>
+        public static string GetLightingModelKeyword(LightingModel model)
+        {
+            return model switch
+            {
+                LightingModel.Source2 => "_LOOGA_MODEL_SOURCE2",
+                LightingModel.Minnaert => "_LOOGA_MODEL_MINNAERT",
+                LightingModel.Overwatch => "_LOOGA_MODEL_OVERWATCH",
+                LightingModel.OrenNayar => "_LOOGA_MODEL_OREN_NAYAR",
+                LightingModel.Arkane => "_LOOGA_MODEL_ARKANE",
+                LightingModel.Custom => "_LOOGA_MODEL_CUSTOM",
+                _ => string.Empty
+            };
+        }
+
+        private static void SetForwardModelKeywords(LightingModel active)
+        {
+            foreach (LightingModel model in KeywordModels)
+            {
+                if (model == active)
+                    Shader.EnableKeyword(GetLightingModelKeyword(model));
+                else
+                    Shader.DisableKeyword(GetLightingModelKeyword(model));
+            }
         }
 
         private static Shader FindProjectMasterDeferredShader(LightingModel model)

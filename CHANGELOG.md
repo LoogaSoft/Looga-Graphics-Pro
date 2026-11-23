@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Forward passes compile one lighting model instead of all seven: `LoogaLightingModelKeywords.hlsl` (#include_with_pragmas before
+  `LoogaMasterLighting.hlsl`), global keywords that `LoogaLightingFeature` sets with `_LoogaLightingModel` (none: Disney Burley), and
+  `LoogaLightingModelStripper`, which keeps the models of the build's renderers. A grass forward variant: 21.8 s -> 2.9 s. Foliage family,
+  Lit, Lit Detail, Lit Lite, Skin, Crystal, Glass and the Custom Lit template. Shaders without the include, and Shader Graph, keep the
+  run time switch over all models.
+
+- Player builds: `LoogaForwardPassStripper` removes the UniversalForward passes that a deferred build never draws (URP keeps them, and
+  each Looga forward variant takes 80 to 100 s to compile; Kubera World: 79 % of the compile time of a full build). A shader takes part
+  with the SubShader tag "LoogaForwardPass" = "TransparentOnly" (Lit, Lit Detail, Lit Lite, Skin, the foliage family, Vegetation Lit).
+  The pass stays when a renderer of the build is not Deferred or Deferred+, or when a material asset with the shader has a transparent
+  queue. A material that becomes transparent only at run time needs the setting "Strip Opaque Forward Passes" off (Project Settings >
+  LoogaSoft > Lighting).
+
 - Looga Shadows (stage D2 step 4, PagedResolve with PagedScratchTarget and PagedDoublingLevels): the GPU owns the page table.
   - A scratch frame draws its pages after the GBuffer (in forward after the depth prepass), directly before the resolve:
     `LoogaShadowRendererFeature.PagesAfterGBuffer` (default on). The page passes restore `unity_MatrixInvV`.

@@ -27,7 +27,7 @@ Shader "Looga/Terrain/Vegetation Lit"
     }
     SubShader
     {
-        Tags { "RenderPipeline"="UniversalPipeline" "LoogaInstanceAppearance"="Vegetation" "LoogaInstanceDeformation"="Vegetation" "RenderType"="TransparentCutout" "Queue"="AlphaTest" "UniversalMaterialType"="Lit" "AlwaysRenderMotionVectors"="true" }
+        Tags { "RenderPipeline"="UniversalPipeline" "LoogaInstanceAppearance"="Vegetation" "LoogaInstanceDeformation"="Vegetation" "RenderType"="TransparentCutout" "Queue"="AlphaTest" "UniversalMaterialType"="Lit" "LoogaForwardPass"="TransparentOnly" "AlwaysRenderMotionVectors"="true" }
         Cull [_Cull]
         ZWrite On
         Pass

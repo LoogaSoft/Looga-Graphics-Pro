@@ -84,6 +84,12 @@ namespace LoogaSoft.Lighting.Editor
 
         internal static int ReferencedModelCount => CollectLightingUsage().Models.Count;
 
+        /// <summary>The lighting models of the active Looga Lighting features of the project's renderers.</summary>
+        internal static HashSet<LoogaLightingFeature.LightingModel> GetReferencedModels()
+        {
+            return CollectLightingUsage().Models;
+        }
+
         internal static void ScheduleRefresh()
         {
             EditorApplication.delayCall -= RefreshAfterReload;

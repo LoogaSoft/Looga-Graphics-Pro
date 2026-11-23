@@ -76,6 +76,7 @@ namespace LoogaSoft.Lighting.Editor
             EditorGUILayout.Space(8f);
             EditorGUILayout.LabelField("Build", EditorStyles.boldLabel);
             DrawProperty(serializedProfile, "_stripMasterDeferredShader", "Strip Master Deferred Shader");
+            DrawProperty(serializedProfile, "_stripOpaqueForwardPasses", "Strip Opaque Forward Passes");
             DrawProperty(serializedProfile, "_detectBeforeBuild", "Detect Before Build");
             DrawProperty(serializedProfile, "_validateBeforeBuild", "Validate Before Build");
             DrawProperty(serializedProfile, "_logBuildReport", "Log Build Report");

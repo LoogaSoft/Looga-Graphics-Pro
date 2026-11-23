@@ -44,6 +44,7 @@ namespace LoogaSoft.Lighting.Editor
         [SerializeField] private bool _useEditorCompileProfile = true;
         [SerializeField] private bool _autoDetectEditorCompileProfile = true;
         [SerializeField] private bool _stripMasterDeferredShader = true;
+        [SerializeField] private bool _stripOpaqueForwardPasses = true;
         [SerializeField] private bool _detectBeforeBuild = true;
         [SerializeField] private bool _validateBeforeBuild = true;
         [SerializeField] private bool _logBuildReport = true;
@@ -66,6 +67,7 @@ namespace LoogaSoft.Lighting.Editor
         internal bool UseEditorCompileProfile => _useEditorCompileProfile;
         internal bool AutoDetectEditorCompileProfile => _autoDetectEditorCompileProfile;
         internal bool StripMasterDeferredShader => _stripMasterDeferredShader;
+        internal bool StripOpaqueForwardPasses => _stripOpaqueForwardPasses;
         internal bool DetectBeforeBuild => _detectBeforeBuild;
         internal bool ValidateBeforeBuild => _validateBeforeBuild;
         internal bool LogBuildReport => _logBuildReport;

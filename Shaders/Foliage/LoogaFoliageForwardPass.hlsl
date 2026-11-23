@@ -31,6 +31,7 @@
 #pragma multi_compile _ USE_LEGACY_LIGHTMAPS
 #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ProbeVolumeVariants.hlsl"
 #pragma require cubearray
+#include_with_pragmas "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingModelKeywords.hlsl"
 #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMasterLighting.hlsl"

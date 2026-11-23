@@ -66,7 +66,7 @@ namespace LoogaSoft.Lighting.Editor
             RetainedVariants += data.Count;
         }
 
-        private static bool IsMasterDeferredShader(string shaderName)
+        internal static bool IsMasterDeferredShader(string shaderName)
         {
             return shaderName == MasterShaderName ||
                    shaderName.StartsWith(GeneratedMasterShaderPrefix, System.StringComparison.Ordinal);

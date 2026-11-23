@@ -63,6 +63,7 @@ Shader "LoogaSoft/Crystal"
             #pragma multi_compile_fragment _ _ADDITIONAL_LIGHT_SHADOWS
             #pragma multi_compile_fragment _ _LIGHT_COOKIES
             #pragma multi_compile_fragment _ _LIGHT_LAYERS
+            #include_with_pragmas "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingModelKeywords.hlsl"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
 
             #pragma dynamic_branch_local_fragment _ _SPECULARHIGHLIGHTS_OFF
