@@ -101,7 +101,8 @@ namespace LoogaSoft.Instancing
             internal uint OutputSplits;
             internal uint SplitCount;
             internal uint SplitRuleBase;
-            internal uint Unused;
+            // The first caster box header of the population + 1 (0: none).
+            internal uint CasterBoxes;
         }
 
         private const int BatchPopulationStride = 160;

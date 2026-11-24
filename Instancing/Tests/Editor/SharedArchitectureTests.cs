@@ -126,7 +126,7 @@ namespace LoogaSoft.Instancing.Tests
                 mesh.SetLod(1, 0, new MeshLodRange { indexStart = 0, indexCount = 6 });
                 mesh.SetLod(1, 1, new MeshLodRange { indexStart = 3, indexCount = 3 });
                 var renderer = root.AddComponent<MeshRenderer>();
-                var part = new InstancePrototype.Part(mesh, material, Matrix4x4.identity, 1, 0, renderer, level);
+                var part = new InstancePrototype.Part(mesh, material, Matrix4x4.identity, 1, 0, renderer, level, 0f);
                 Assert.AreEqual(level == 0 ? 3u : 6u, part.IndexStart);
                 Assert.AreEqual(level == 0 ? 6u : 3u, part.IndexCount);
             }

@@ -116,28 +116,18 @@ int _PageMarksEnabled;
 // Texels around the bounds: the caster bias moves the vertices, and a triangle can cover a texel at the bounds.
 #define PAGE_MARK_MARGIN 2.0
 
-// Marks the resident pages under the bounds. False when the view marks pages and none is there (the instance draws
-// nothing into it).
-bool MarkPages(float4 sphere, int split)
+// Marks the resident pages from firstPage to lastPage. False when none is there. mark: false only tests.
+bool MarkPageRect(float4 info, int2 firstPage, int2 lastPage, bool mark)
 {
-    float4 info = _PageMarkViews[split * 3 + 2];
-    if (info.w == 0) return true;
     bool fill = info.w < 0;
-    float4 rowX = _PageMarkViews[split * 3];
-    float4 rowY = _PageMarkViews[split * 3 + 1];
-    float2 center = float2(dot(rowX, float4(sphere.xyz, 1)), dot(rowY, float4(sphere.xyz, 1)));
-    float2 reach = float2(length(rowX.xyz), length(rowY.xyz)) * sphere.w + PAGE_MARK_MARGIN;
-    float2 last = info.z - 1;
-    if (any(center + reach < 0) || any(center - reach > last)) return false;
-    int2 firstPage = ((int2)floor(max(center - reach, 0)) + (int2)info.xy) >> 7;
-    int2 lastPage = ((int2)floor(min(center + reach, last)) + (int2)info.xy) >> 7;
-    uint width = (uint)min(lastPage.x - firstPage.x + 1, PAGE_MARK_ROWS);
+    // An empty rectangle has no rows: a negative count as uint would loop over 4 billion rows and hang the GPU.
+    uint width = (uint)clamp(lastPage.x - firstPage.x + 1, 0, PAGE_MARK_ROWS);
     uint bits = width >= 32u ? 0xFFFFFFFFu : (1u << width) - 1u;
     uint shift = (uint)firstPage.x & 31u;
     bits = shift == 0u ? bits : (bits << shift) | (bits >> (32u - shift));
     uint level = (uint)abs(info.w) - 1u;
     uint pageBase = fill ? PAGE_MARK_LEVELS * PAGE_MARK_ROWS : 0u;
-    uint rows = (uint)min(lastPage.y - firstPage.y + 1, PAGE_MARK_ROWS);
+    uint rows = (uint)clamp(lastPage.y - firstPage.y + 1, 0, PAGE_MARK_ROWS);
     bool resident = false;
     for (uint row = 0; row < rows; row++)
     {
@@ -145,7 +135,98 @@ bool MarkPages(float4 sphere, int split)
         uint pages = _ResidentPages[pageBase + word] & bits;
         resident = resident || pages != 0;
         // Most instances touch pages that other instances marked.
-        if (!fill && pages != 0 && (_PageMarks[word] & pages) != pages) InterlockedOr(_PageMarks[word], pages);
+        if (mark && !fill && pages != 0 && (_PageMarks[word] & pages) != pages) InterlockedOr(_PageMarks[word], pages);
+    }
+    return resident;
+}
+
+// The pages that a rectangle of level texels touches. False when it lies outside the level window.
+bool PageRect(float4 info, float2 center, float2 reach, out int2 firstPage, out int2 lastPage)
+{
+    float2 last = info.z - 1;
+    firstPage = ((int2)floor(max(center - reach, 0)) + (int2)info.xy) >> 7;
+    lastPage = ((int2)floor(min(center + reach, last)) + (int2)info.xy) >> 7;
+    return !(any(center + reach < 0) || any(center - reach > last));
+}
+
+// The caster boxes (InstanceCasterBoxes.cs). Per part of a population a header (x: first vector of its boxes, y: boxes),
+// and two vectors per box: the centre from the sphere centre and the extents, in prototype space.
+StructuredBuffer<float4> _CasterBoxes;
+// The packed orientation has 10 bits per rotation component and 14 bits for the scale.
+#define CASTER_BOX_TOLERANCE 1.005
+// The most boxes of a part (InstanceCasterBoxes.LargeCells cubed).
+#define CASTER_BOX_LIMIT 27u
+
+// The uniform scale and the rotation of an instance, packed in the state of its bounds. 0: no orientation.
+float UnpackOrientation(float4 state, out float4 rotation)
+{
+    uint low = (uint)state.x - 1u;
+    uint high = (uint)state.y >> 1;
+    uint scale = low & 0x3FFFu;
+    uint3 codes = uint3((low >> 14) | ((high & 1u) << 9), high >> 1, high >> 11) & 1023u;
+    uint largest = (high >> 21) & 3u;
+    float3 smaller = (codes / 1023.0 - 0.5) * 1.41421356;
+    float missing = sqrt(saturate(1 - dot(smaller, smaller)));
+    rotation = largest == 0 ? float4(missing, smaller) :
+        largest == 1 ? float4(smaller.x, missing, smaller.yz) :
+        largest == 2 ? float4(smaller.xy, missing, smaller.z) : float4(smaller, missing);
+    return scale == 0 ? 0 : exp2(scale / 16383.0 * 16.0 - 8.0);
+}
+
+// The vector v rotated by the inverse of the rotation.
+float3 InverseRotate(float4 rotation, float3 v)
+{
+    float3 t = 2 * cross(v, rotation.xyz);
+    return v + rotation.w * t + cross(t, rotation.xyz);
+}
+
+// Marks the resident pages under the bounds. False when the view marks pages and none is there (the instance draws
+// nothing into it). A sphere on several pages of a part with caster boxes marks the pages of the boxes.
+bool MarkPages(InstanceBounds item, int casterBoxes, uint part, int split)
+{
+    float4 info = _PageMarkViews[split * 3 + 2];
+    if (info.w == 0) return true;
+    float4 rowX = _PageMarkViews[split * 3];
+    float4 rowY = _PageMarkViews[split * 3 + 1];
+    float4 sphere = item.sphere;
+    float2 center = float2(dot(rowX, float4(sphere.xyz, 1)), dot(rowY, float4(sphere.xyz, 1)));
+    float2 reach = float2(length(rowX.xyz), length(rowY.xyz)) * sphere.w + PAGE_MARK_MARGIN;
+    int2 firstPage;
+    int2 lastPage;
+    if (!PageRect(info, center, reach, firstPage, lastPage)) return false;
+
+    uint2 boxes = 0;
+    float4 rotation = 0;
+    float scale = 0;
+    if (casterBoxes >= 0 && any(firstPage != lastPage))
+    {
+        boxes = (uint2)_CasterBoxes[(uint)casterBoxes + part].xy;
+        scale = UnpackOrientation(item.state, rotation);
+    }
+    bool testsBoxes = boxes.y != 0 && scale != 0;
+    bool resident = MarkPageRect(info, firstPage, lastPage, !testsBoxes);
+    if (!testsBoxes || !resident) return resident;
+
+    // The level rows for vectors in prototype space.
+    float3 axisX = InverseRotate(rotation, rowX.xyz) * scale;
+    float3 axisY = InverseRotate(rotation, rowY.xyz) * scale;
+    resident = false;
+    [loop]
+    for (uint box = 0; box < min(boxes.y, CASTER_BOX_LIMIT); box++)
+    {
+        float3 offset = _CasterBoxes[boxes.x + box * 2].xyz;
+        float3 extents = _CasterBoxes[boxes.x + box * 2 + 1].xyz;
+        float2 boxCenter = center + float2(dot(axisX, offset), dot(axisY, offset));
+        // The tolerance also covers the rotation error of the centre.
+        float2 boxReach = float2(dot(abs(axisX), extents), dot(abs(axisY), extents)) +
+            (CASTER_BOX_TOLERANCE - 1) * reach + PAGE_MARK_MARGIN;
+        int2 firstBoxPage;
+        int2 lastBoxPage;
+        // Nested tests: && evaluates both sides in HLSL.
+        if (PageRect(info, boxCenter, boxReach, firstBoxPage, lastBoxPage))
+        {
+            if (MarkPageRect(info, firstBoxPage, lastBoxPage, true)) resident = true;
+        }
     }
     return resident;
 }
@@ -210,11 +291,15 @@ struct CullContext
     int selectionMode;
     // First entry in _BatchSplitRules, or -1 for _SplitRules.
     int splitRuleBase;
+    // First caster box header of the population, or -1.
+    int casterBoxes;
     uint boundsBase;
     uint selectionBase;
     uint historyBase;
     uint argumentBase;
 };
+
+int _CasterBoxHeader;
 
 CullContext GlobalContext()
 {
@@ -236,6 +321,7 @@ CullContext GlobalContext()
     c.splitCount = _SplitCount;
     c.selectionMode = _SelectionMode;
     c.splitRuleBase = -1;
+    c.casterBoxes = _CasterBoxHeader;
     c.boundsBase = 0;
     c.selectionBase = 0;
     c.historyBase = 0;
@@ -918,7 +1004,7 @@ bool CullSplitPart(CullContext c, CullInput input, uint index, uint part, int pa
         }
         bool packedFade = percentage || signedFade < 1;
         uint stride = max(2, c.bucketStride);
-        bucket = part * stride + ((uint)item.state.y ^ (uint)partFlip);
+        bucket = part * stride + (((uint)item.state.y & 1) ^ (uint)partFlip);
         if (stride > 2 && packedFade) bucket += 2;
         packed = index;
         if ((c.crossFade != 0 || meshFadeEnabled) && (stride == 2 || packedFade))
@@ -930,7 +1016,7 @@ bool CullSplitPart(CullContext c, CullInput input, uint index, uint part, int pa
         visible = true;
     }
     while (false);
-    if (visible && split >= 0 && _PageMarksEnabled != 0) visible = MarkPages(input.item.sphere, split);
+    if (visible && split >= 0 && _PageMarksEnabled != 0) visible = MarkPages(input.item, c.casterBoxes, part, split);
     return visible;
 }
 
@@ -1166,7 +1252,7 @@ struct BatchPopulation
     uint4 layout;
     // x: LOD count, y: percentage LODs, z: buckets per part, w: buckets per split.
     uint4 levels;
-    // x: output splits, y: culling splits of the population, z: first split rule.
+    // x: output splits, y: culling splits of the population, z: first split rule, w: first caster box header + 1.
     uint4 splits;
 };
 StructuredBuffer<BatchPopulation> _BatchPopulations;
@@ -1201,6 +1287,7 @@ CullContext BatchContext(BatchPopulation population)
     c.splitCount = (int)population.splits.y;
     c.selectionMode = 1;
     c.splitRuleBase = (int)population.splits.z;
+    c.casterBoxes = (int)population.splits.w - 1;
     c.boundsBase = population.layout.x;
     c.selectionBase = population.layout.x;
     c.historyBase = population.layout.x;

@@ -63,10 +63,14 @@ namespace LoogaSoft.Instancing
             internal readonly Vector4 MeshSelection;
             internal readonly ushort LightmapIndex;
             internal readonly Vector4 LightmapST;
+            // The most that the vertex shader moves a vertex, in mesh space.
+            internal readonly float Deformation;
 
-            internal Part(Mesh mesh, Material material, Matrix4x4 local, int submesh, int lod, MeshRenderer renderer, int meshLevel = 0)
+            internal Part(Mesh mesh, Material material, Matrix4x4 local, int submesh, int lod, MeshRenderer renderer,
+                int meshLevel, float deformation)
             {
                 Mesh = mesh;
+                Deformation = deformation;
                 MeshLevel = meshLevel;
                 LightmapIndex = renderer.lightmapIndex >= 0 && renderer.lightmapIndex < 65534 ? (ushort)renderer.lightmapIndex : ushort.MaxValue;
                 LightmapST = renderer.lightmapScaleOffset;
@@ -282,9 +286,13 @@ namespace LoogaSoft.Instancing
                         {
                             throw new NotSupportedException("Only triangle meshes are supported.");
                         }
+                    }
+                    for (int submesh = 0; submesh < materials.Length; submesh++)
+                    {
                         for (int meshLevel = 0; meshLevel < Mathf.Max(1, mesh.lodCount); meshLevel++)
                         {
-                            parts.Add(new Part(mesh, material, local, submesh, lod, renderer, meshLevel));
+                            parts.Add(new Part(mesh, materials[submesh], local, submesh, lod, renderer, meshLevel,
+                                windPadding));
                         }
                     }
                     Bounds deformed = mesh.bounds;

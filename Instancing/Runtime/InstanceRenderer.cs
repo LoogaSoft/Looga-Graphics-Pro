@@ -242,6 +242,11 @@ namespace LoogaSoft.Instancing
         // Bound as the shadow page marks and their views in culls that mark no pages.
         private readonly GraphicsBuffer _noPageMarks;
         private readonly GraphicsBuffer _noPageMarkViews;
+        // The caster boxes of the populations (InstanceCasterBoxes): per part of a population a header (first vector and
+        // count of its boxes), and two vectors per box (the centre from the sphere centre of an instance, and the extents).
+        private readonly List<Vector4> _casterBoxData = new();
+        private GraphicsBuffer _casterBoxes;
+        private bool _casterBoxesDirty = true;
         // The page marks of the cull that is recorded.
         private GraphicsBuffer _pageMarks;
         private GraphicsBuffer _pageMarkViews;
@@ -631,6 +636,7 @@ namespace LoogaSoft.Instancing
             }
             // The first cull classifies automatic static casters. Explicit static casters are static from the start.
             population.StaticCaster = _staticShadowCaster;
+            AddCasterBoxes(population);
             _populations.Add(population);
             _prototypeRegistrations.Add(registration);
             _registry.Add(registration.Id, index);
@@ -1149,6 +1155,8 @@ namespace LoogaSoft.Instancing
             _noSplitOverflow.Dispose();
             _noPageMarks.Dispose();
             _noPageMarkViews.Dispose();
+            _casterBoxes?.Dispose();
+            _casterBoxes = null;
             _bucketDemand?.Dispose();
             _bucketDemand = null;
             DisposeBatch();
@@ -1416,6 +1424,8 @@ namespace LoogaSoft.Instancing
             internal static readonly int PageMarks = Shader.PropertyToID("_PageMarks");
             internal static readonly int PageMarkViews = Shader.PropertyToID("_PageMarkViews");
             internal static readonly int PageMarksEnabled = Shader.PropertyToID("_PageMarksEnabled");
+            internal static readonly int CasterBoxes = Shader.PropertyToID("_CasterBoxes");
+            internal static readonly int CasterBoxHeader = Shader.PropertyToID("_CasterBoxHeader");
             internal static readonly int ResidentPages = Shader.PropertyToID("_ResidentPages");
             internal static readonly int BucketDemandBase = Shader.PropertyToID("_BucketDemandBase");
             internal static readonly int BucketRegions = Shader.PropertyToID("_BucketRegions");
@@ -1937,7 +1947,8 @@ namespace LoogaSoft.Instancing
                             BucketsPerPart = (uint)population.BucketsPerPart,
                             SplitBuckets = (uint)(population.Prototype.PartCount * population.BucketsPerPart),
                             OutputSplits = (uint)outputSplits,
-                            SplitCount = (uint)admittedSplits
+                            SplitCount = (uint)admittedSplits,
+                            CasterBoxes = (uint)(population.CasterBoxHeader + 1)
                         };
                         CullBatchAddMarker.Begin();
                         AddBatchPopulation(batch, populationIndex, population, data, outputSplits, mergePages, cmd, context,
@@ -1952,6 +1963,7 @@ namespace LoogaSoft.Instancing
                         cmd.SetComputeIntParam(_shader, CullIds.SplitCount, admittedSplits);
                         cmd.SetComputeIntParam(_shader, CullIds.OutputSplits, outputSplits);
                         cmd.SetComputeIntParam(_shader, CullIds.MergePages, mergePages ? 1 : 0);
+                        cmd.SetComputeIntParam(_shader, CullIds.CasterBoxHeader, population.CasterBoxHeader);
                         cmd.SetComputeIntParam(_shader, CullIds.SplitBucketStride, population.Prototype.PartCount * population.BucketsPerPart);
                         if (outputSplits > 0)
                         {
@@ -2395,9 +2407,60 @@ namespace LoogaSoft.Instancing
             return default;
         }
 
+        // GPU-written instances have no packed orientation, so their page marks use the spheres.
+        private void AddCasterBoxes(Population population)
+        {
+            population.CasterBoxHeader = -1;
+            if (_gpuResident) return;
+
+            InstancePrototype prototype = population.Prototype;
+            population.CasterBoxHeader = _casterBoxData.Count;
+            for (int part = 0; part < prototype.PartCount; part++)
+            {
+                _casterBoxData.Add(Vector4.zero);
+            }
+
+            var boxes = new List<Bounds>();
+            for (int index = 0; index < prototype.PartCount; index++)
+            {
+                InstancePrototype.Part part = prototype.Parts[index];
+                if (part.Shadows == ShadowCastingMode.Off || !part.HasShadowPages) continue;
+
+                boxes.Clear();
+                InstanceCasterBoxes.Add(part, boxes);
+                _casterBoxData[population.CasterBoxHeader + index] = new Vector4(_casterBoxData.Count, boxes.Count);
+                foreach (Bounds box in boxes)
+                {
+                    _casterBoxData.Add(box.center - prototype.Bounds.center);
+                    _casterBoxData.Add(box.extents);
+                }
+            }
+
+            _casterBoxesDirty = true;
+        }
+
+        private GraphicsBuffer GetCasterBoxes()
+        {
+            if (!_casterBoxesDirty) return _casterBoxes;
+
+            _casterBoxesDirty = false;
+            if (_casterBoxes == null || _casterBoxes.count < _casterBoxData.Count)
+            {
+                _casterBoxes?.Dispose();
+                _casterBoxes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, _casterBoxData.Count), 16)
+                {
+                    name = "Looga Instances Caster Boxes"
+                };
+            }
+
+            if (_casterBoxData.Count > 0) _casterBoxes.SetData(_casterBoxData);
+            return _casterBoxes;
+        }
+
         // Binds the page marks of the recorded cull. The cull kernels use them with _PageMarksEnabled.
         private void SetPageMarks(CommandBuffer cmd, int kernel)
         {
+            cmd.SetComputeBufferParam(_shader, kernel, CullIds.CasterBoxes, GetCasterBoxes());
             cmd.SetComputeBufferParam(_shader, kernel, CullIds.PageMarks, _pageMarks);
             cmd.SetComputeBufferParam(_shader, kernel, CullIds.PageMarkViews, _pageMarkViews);
             cmd.SetComputeBufferParam(_shader, kernel, CullIds.ResidentPages, _residentPages);
@@ -2896,6 +2959,8 @@ namespace LoogaSoft.Instancing
             internal InstanceQualitySettings Quality = InstanceQualitySettings.Default;
             internal int ResidentCount;
             internal float HierarchyReach;
+            // The first header of the population in the caster boxes of the renderer, or -1 for none.
+            internal int CasterBoxHeader = -1;
             // World bounds of the instances, for the culling of the whole population per view and split. They only
             // grow until the population is empty.
             internal Bounds WorldBounds;
@@ -3769,11 +3834,15 @@ namespace LoogaSoft.Instancing
                     Vector3 lodCenter = transform.MultiplyPoint3x4(Prototype.LodCenter);
                     // Two-argument calls avoid the params array overload, which allocates for each slot.
                     float scale = Mathf.Max(transform.GetColumn(0).magnitude, Mathf.Max(transform.GetColumn(1).magnitude, transform.GetColumn(2).magnitude));
+                    // The state also carries the orientation, for the page marks of the shadow culls.
+                    InstanceCasterBoxes.PackOrientation(transform, out int orientationLow, out int orientationHigh);
                     _bounds[slot] = new GpuBounds
                     {
                         Sphere = new Vector4(bounds.center.x, bounds.center.y, bounds.center.z, bounds.extents.magnitude),
                         Lod = new Vector4(lodCenter.x, lodCenter.y, lodCenter.z, Prototype.LodSize * scale),
-                        State = new Vector4(Active[slot] && Visible[slot] ? 1 : 0, transform.determinant < 0 ? 1 : 0, Generations[slot], StableFraction(VisibilityKeys[slot]))
+                        State = new Vector4(Active[slot] && Visible[slot] ? 1 + orientationLow : 0,
+                            (transform.determinant < 0 ? 1 : 0) + 2 * orientationHigh, Generations[slot],
+                            StableFraction(VisibilityKeys[slot]))
                     };
                     for (int data = 0; data < DataParts; data++)
                     {
