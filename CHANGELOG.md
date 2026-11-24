@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Looga Shadows resolve, cheaper filter: each PCSS tap of a level handoff reads one of the two levels (no second filter), and the filter ends after
+  8 taps that agree (`AdaptiveFilter`, diagnostics, on). The denoise ends early on equal samples, the blocker pass has no visibility tap, and
+  pages with propagated entries have no fallback loop (`_LOOGA_SHADOW_PAGES_PROPAGATED`). GPU, resolve: virtual pages -0.35 to -0.77 ms, clipmaps
+  up to -0.49 ms.
+
 - Forward passes compile one lighting model instead of all seven: `LoogaLightingModelKeywords.hlsl` (#include_with_pragmas before
   `LoogaMasterLighting.hlsl`), global keywords that `LoogaLightingFeature` sets with `_LoogaLightingModel` (none: Disney Burley), and
   `LoogaLightingModelStripper`, which keeps the models of the build's renderers. A grass forward variant: 21.8 s -> 2.9 s. Foliage family,

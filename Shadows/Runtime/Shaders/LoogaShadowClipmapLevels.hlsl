@@ -131,6 +131,7 @@ float LoogaClipmapFootprintBlend(
 }
 
 // x: 1 when the filter starts at the kernel level (LoogaKernelLevel), 0 when it starts at the receiver's level.
+// z: 1 when the filter ends after its first taps when they agree (adaptive filter).
 // y: diagnostics, 1 when transparent receivers take URP's cascade instead of LoogaFindClipmap (stage C2 step 6e).
 float4 _LoogaShadowLevelOptions;
 

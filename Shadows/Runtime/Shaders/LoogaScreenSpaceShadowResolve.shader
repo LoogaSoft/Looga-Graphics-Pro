@@ -43,6 +43,8 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
 
         #define LOOGA_MAX_BLOCKER_SAMPLES 16
         #define LOOGA_MAX_FILTER_SAMPLES 48
+        #define LOOGA_FIRST_FILTER_TAPS 8
+        #define LOOGA_FIRST_FILTER_TAPS_SHIFT 3
         #define LOOGA_MIN_FILTER_TEXELS 1.0
         #define LOOGA_GOLDEN_ANGLE 2.39996323
         #define LOOGA_PI 3.14159265
@@ -169,22 +171,27 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 float3(LoogaAtlasSampleUv(uv), comparisonDepth));
         }
 
+        // The receiver depth, moved toward the light by the bias.
+        float LoogaGetComparisonDepth(float receiverDepth, float receiverBiasWorld)
+        {
+            float normalizedBias =
+                receiverBiasWorld / max(_LoogaShadowBiasData.z, 0.00001);
+        #if UNITY_REVERSED_Z
+            return receiverDepth + normalizedBias;
+        #else
+            return receiverDepth - normalizedBias;
+        #endif
+        }
+
         float LoogaSampleComparison(
             float2 uv,
             float receiverDepth,
             float receiverBiasWorld,
             int level)
         {
-            float normalizedBias =
-                receiverBiasWorld / max(_LoogaShadowBiasData.z, 0.00001);
-        #if UNITY_REVERSED_Z
-            float comparisonDepth = receiverDepth + normalizedBias;
-        #else
-            float comparisonDepth = receiverDepth - normalizedBias;
-        #endif
             return LoogaSampleComparisonDepth(
                 uv,
-                comparisonDepth,
+                LoogaGetComparisonDepth(receiverDepth, receiverBiasWorld),
                 level);
         }
 
@@ -536,73 +543,121 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             return averageBlockerDistance;
         }
 
-        float LoogaFilterPCSS(
-            float4 shadowCoord,
+        // The level data of a filter tap.
+        struct LoogaFilterPlane
+        {
+            float4 shadowCoord;
+            float2 depthGradient;
+            float receiverBiasWorld;
+            // The depth of the receiver with its bias.
+            float comparisonDepth;
+            float atlasUvPerWorldUnit;
+            int level;
+        };
+
+        LoogaFilterPlane LoogaGetFilterPlane(
+            float3 positionWS,
             int level,
+            float3 positionDerivativeX,
+            float3 positionDerivativeY)
+        {
+            LoogaFilterPlane plane;
+            float worldTexel = _LoogaClipmapRadii[level].y;
+            plane.shadowCoord = LoogaGetShadowCoordinate(positionWS, level);
+            plane.depthGradient = LoogaReceiverDepthGradient(
+                positionDerivativeX,
+                positionDerivativeY,
+                level);
+            plane.receiverBiasWorld = max(
+                _LoogaShadowBiasData.x,
+                worldTexel * 0.0625);
+            plane.comparisonDepth = LoogaGetComparisonDepth(plane.shadowCoord.z, plane.receiverBiasWorld);
+            plane.atlasUvPerWorldUnit = _LoogaVirtualShadowAtlasSize.w * 0.5 /
+                max(worldTexel, 0.00001);
+            plane.level = level;
+            return plane;
+        }
+
+        // The disk sample of filter tap number tap. The first LOOGA_FIRST_FILTER_TAPS taps spread over the whole disk, rim
+        // included, so they can end the filter when they agree.
+        int LoogaFilterTapSample(int tap, int filterSampleCount)
+        {
+            int stride = filterSampleCount >> LOOGA_FIRST_FILTER_TAPS_SHIFT;
+            return (stride << LOOGA_FIRST_FILTER_TAPS_SHIFT) == filterSampleCount
+                ? (tap & (LOOGA_FIRST_FILTER_TAPS - 1)) * stride + stride - 1 - (tap >> LOOGA_FIRST_FILTER_TAPS_SHIFT)
+                : tap;
+        }
+
+        // PCSS of a level and its handoff to the next level (nextWeight, 0 for none). Each tap reads one of the two levels,
+        // in the ratio of the weight: a handoff costs no second filter. The filter ends after the first taps when all of
+        // them are lit or all are in shadow (_LoogaShadowLevelOptions.z).
+        float LoogaFilterPCSS(
+            LoogaFilterPlane plane,
+            LoogaFilterPlane nextPlane,
+            float nextWeight,
             float penumbraWorld,
             float blockerDistanceWorld,
-            float sampleRotation,
-            float2 receiverDepthGradient,
-            float receiverBiasWorld)
+            float sampleRotation)
         {
-            float worldTexel = _LoogaClipmapRadii[level].y;
-            float filterRadiusWorld = penumbraWorld;
-            float filteredVisibility = LoogaRawVisibility(
-                shadowCoord,
-                receiverBiasWorld,
-                level);
-            if (filterRadiusWorld <= worldTexel * 0.5)
-                return filteredVisibility;
-
             int filterSampleCount = clamp(
                 (int)_LoogaShadowSampleCounts.y,
                 1,
                 LOOGA_MAX_FILTER_SAMPLES);
-            float atlasUvPerWorldUnit = _LoogaVirtualShadowAtlasSize.w * 0.5 /
-                max(worldTexel, 0.00001);
+            int firstTaps = _LoogaShadowLevelOptions.z > 0.5 && (filterSampleCount & (LOOGA_FIRST_FILTER_TAPS - 1)) == 0
+                ? LOOGA_FIRST_FILTER_TAPS
+                : LOOGA_MAX_FILTER_SAMPLES + 1;
+            float maximumDepthOffset =
+                blockerDistanceWorld * 0.25 /
+                max(_LoogaShadowBiasData.z, 0.00001);
+            float guard = _LoogaVirtualShadowAtlasSize.w * 1.5;
+            float inverseSampleCount = rcp((float)filterSampleCount);
             float visibility = 0.0;
             float weightSum = 0.0;
             [loop]
-            for (int sampleIndex = 0; sampleIndex < LOOGA_MAX_FILTER_SAMPLES; sampleIndex++)
+            for (int tap = 0; tap < LOOGA_MAX_FILTER_SAMPLES; tap++)
             {
-                if (sampleIndex >= filterSampleCount)
+                if (tap >= filterSampleCount ||
+                    (tap == firstTaps && (visibility <= 0.0 || visibility >= weightSum)))
                     break;
 
-                float2 diskPosition = LoogaDiskSample(
-                    sampleIndex,
-                    filterSampleCount);
-                diskPosition = LoogaRotateSample(diskPosition, sampleRotation);
-                float2 sampleUv = shadowCoord.xy +
-                    diskPosition * filterRadiusWorld * atlasUvPerWorldUnit;
-                float2 localUv = LoogaAtlasToLocalUv(sampleUv, level);
-                float guard = _LoogaVirtualShadowAtlasSize.w * 1.5;
+                int sampleIndex = LoogaFilterTapSample(tap, filterSampleCount);
+                float2 diskPosition;
+                sincos(sampleIndex * LOOGA_GOLDEN_ANGLE + sampleRotation, diskPosition.y, diskPosition.x);
+                diskPosition *= sqrt((sampleIndex + 0.5) * inverseSampleCount);
+                // A low-discrepancy sequence over the tap numbers, so each weight takes its share of any run of taps.
+                bool useNext = frac((tap + 0.5) * 0.6180340) < nextWeight;
+                int level = useNext ? nextPlane.level : plane.level;
+                float2 centerUv = useNext ? nextPlane.shadowCoord.xy : plane.shadowCoord.xy;
+                float centerDepth = useNext ? nextPlane.comparisonDepth : plane.comparisonDepth;
+                float2 depthGradient = useNext ? nextPlane.depthGradient : plane.depthGradient;
+                float2 sampleOffset = diskPosition * penumbraWorld *
+                    (useNext ? nextPlane.atlasUvPerWorldUnit : plane.atlasUvPerWorldUnit);
+                float2 localUv = LoogaAtlasToLocalUv(centerUv + sampleOffset, level);
                 if (any(localUv < guard) || any(localUv > 1.0 - guard))
                     continue;
 
-                float receiverDepthOffset = dot(
-                    receiverDepthGradient,
-                    sampleUv - shadowCoord.xy);
-                float maximumDepthOffset =
-                    blockerDistanceWorld * 0.25 /
-                    max(_LoogaShadowBiasData.z, 0.00001);
-                receiverDepthOffset = clamp(
-                    receiverDepthOffset,
+                float receiverDepthOffset = clamp(
+                    dot(depthGradient, sampleOffset),
                     -maximumDepthOffset,
                     maximumDepthOffset);
-                float receiverDepth =
-                    shadowCoord.z + receiverDepthOffset;
-                visibility += LoogaSampleComparison(
-                    sampleUv,
-                    receiverDepth,
-                    receiverBiasWorld,
+                visibility += LoogaSampleComparisonDepth(
+                    centerUv + sampleOffset,
+                    centerDepth + receiverDepthOffset,
                     level);
                 weightSum += 1.0;
             }
 
-            if (weightSum > 0.0)
-                filteredVisibility = visibility / weightSum;
+            // All taps outside the level tiles: one tap at the receiver.
+            if (weightSum <= 0.0)
+            {
+                visibility = LoogaRawVisibility(
+                    plane.shadowCoord,
+                    plane.receiverBiasWorld,
+                    plane.level);
+                weightSum = 1.0;
+            }
 
-            return filteredVisibility;
+            return visibility / weightSum;
         }
 
         LoogaShadowEvaluation LoogaEvaluateLevel(
@@ -625,17 +680,15 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             float receiverBiasWorld = max(
                 _LoogaShadowBiasData.x,
                 worldTexel * 0.0625);
-            result.rawVisibility = LoogaRawVisibility(
-                shadowCoord,
-                receiverBiasWorld,
-                level);
+            // The blocker pass estimates penumbrae only. The filter pass computes the visibility.
+            result.rawVisibility = 1.0;
+            result.visibility = 1.0;
             result.clipmap = level;
             float sourceSlope = tan(radians(_LoogaSoftShadowData.x) * 0.5) *
                 _LoogaSoftShadowData.y;
             if (sourceSlope <= 0.000001)
             {
                 result.penumbra = 0.0;
-                result.visibility = result.rawVisibility;
                 return result;
             }
 
@@ -658,14 +711,12 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             if (blockerConfidence <= 0.0)
             {
                 result.penumbra = 0.0;
-                result.visibility = 1.0;
                 return result;
             }
 
             result.penumbra = min(
                 blockerDistance * sourceSlope,
                 _LoogaSoftShadowData.z);
-            result.visibility = result.rawVisibility;
             return result;
         }
 
@@ -746,117 +797,95 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             return result;
         }
 
-        LoogaShadowEvaluation LoogaFilterLevel(
-            float3 positionWS,
-            int level,
-            float penumbraWorld,
-            float3 positionDerivativeX,
-            float3 positionDerivativeY)
+        // True when a level filters the penumbra with PCSS taps. A kernel narrower than one texel of the level samples the
+        // shadow map below its Nyquist rate, so a physical penumbra smaller than a texel would show the texel staircase.
+        // The texel tent filters it instead.
+        bool LoogaUsesPenumbraFilter(int level, float penumbraWorld, float sourceSlope)
         {
-            LoogaShadowEvaluation result = (LoogaShadowEvaluation)0;
-            float4 shadowCoord = LoogaGetShadowCoordinate(positionWS, level);
-            float2 receiverDepthGradient =
-                LoogaReceiverDepthGradient(
-                    positionDerivativeX,
-                    positionDerivativeY,
-                    level);
-            float worldTexel = _LoogaClipmapRadii[level].y;
-            float receiverBiasWorld = max(
-                _LoogaShadowBiasData.x,
-                worldTexel * 0.0625);
-            result.rawVisibility = LoogaRawVisibility(
-                shadowCoord,
-                receiverBiasWorld,
-                level);
-            result.clipmap = level;
-            result.penumbra = penumbraWorld;
-            float sourceSlope = tan(radians(_LoogaSoftShadowData.x) * 0.5) *
-                _LoogaSoftShadowData.y;
-            // A kernel narrower than one texel of this level samples the shadow
-            // map below its Nyquist rate, so physical penumbrae smaller than a
-            // texel would show the texel staircase. Filter at least one texel.
-            if (sourceSlope <= 0.000001 ||
-                penumbraWorld <= worldTexel * LOOGA_MIN_FILTER_TEXELS)
-            {
-                result.visibility = LoogaFilterTexelTent(
-                    shadowCoord,
-                    receiverBiasWorld,
-                    level);
-            }
-            else
-            {
-                float blockerDistance = penumbraWorld / sourceSlope;
-                float sampleRotation = LoogaShadowTexelNoise(positionWS, level) * (2.0 * LOOGA_PI);
-                result.visibility = LoogaFilterPCSS(
-                    shadowCoord,
-                    level,
-                    penumbraWorld,
-                    blockerDistance,
-                    sampleRotation,
-                    receiverDepthGradient,
-                    receiverBiasWorld);
-            }
-            return result;
+            return sourceSlope > 0.000001 &&
+                penumbraWorld > _LoogaClipmapRadii[level].y * LOOGA_MIN_FILTER_TEXELS;
         }
 
-        LoogaShadowEvaluation LoogaFilterShadow(
+        float LoogaFilterShadow(
             float3 positionWS,
-            float3 biasNormalWS,
             float penumbraWorld,
             float3 positionDerivativeX,
             float3 positionDerivativeY)
         {
-            LoogaShadowEvaluation lit = (LoogaShadowEvaluation)0;
-            lit.visibility = 1.0;
-            lit.rawVisibility = 1.0;
-            lit.clipmap = -1.0;
-
-            float3 biasedPosition = positionWS;
-            int level = LoogaFindClipmap(biasedPosition);
+            int level = LoogaFindClipmap(positionWS);
             if (level < 0)
-                return lit;
+                return 1.0;
 
             // The finer levels would hand this kernel to the kernel level in full (stage C2 step 6d2).
             level = LoogaKernelLevel(level, penumbraWorld);
-            LoogaShadowEvaluation result = LoogaFilterLevel(
-                biasedPosition,
-                level,
-                penumbraWorld,
-                positionDerivativeX,
-                positionDerivativeY);
-            [unroll]
+            float nextWeight = 0.0;
+            [loop]
             for (int transition = 0; transition < 3; transition++)
             {
                 if (level + 1 >= _LoogaClipmapCount)
                     break;
 
-                float edgeBlend = LoogaClipmapEdgeBlend(
-                    LoogaGetShadowCoordinate(biasedPosition, level),
-                    level,
-                    penumbraWorld);
-                edgeBlend = max(
-                    edgeBlend,
+                float edgeBlend = max(
+                    LoogaClipmapEdgeBlend(
+                        LoogaGetShadowCoordinate(positionWS, level),
+                        level,
+                        penumbraWorld),
                     LoogaClipmapFootprintBlend(level, penumbraWorld));
-                if (edgeBlend <= 0.0)
-                    break;
-
-                LoogaShadowEvaluation next = LoogaFilterLevel(
-                    biasedPosition,
-                    level + 1,
-                    penumbraWorld,
-                    positionDerivativeX,
-                    positionDerivativeY);
-                result.visibility = lerp(
-                    result.visibility,
-                    next.visibility,
-                    edgeBlend);
-                result.rawVisibility = lerp(
-                    result.rawVisibility,
-                    next.rawVisibility,
-                    edgeBlend);
-                level++;
                 if (edgeBlend < LOOGA_FULL_HANDOFF)
+                {
+                    nextWeight = edgeBlend;
                     break;
+                }
+
+                level++;
+            }
+
+            float sourceSlope = tan(radians(_LoogaSoftShadowData.x) * 0.5) *
+                _LoogaSoftShadowData.y;
+            int nextLevel = nextWeight > 0.0 ? level + 1 : level;
+            bool filters = LoogaUsesPenumbraFilter(level, penumbraWorld, sourceSlope);
+            bool nextFilters = LoogaUsesPenumbraFilter(nextLevel, penumbraWorld, sourceSlope);
+            LoogaFilterPlane plane = LoogaGetFilterPlane(
+                positionWS,
+                level,
+                positionDerivativeX,
+                positionDerivativeY);
+            LoogaFilterPlane nextPlane = LoogaGetFilterPlane(
+                positionWS,
+                nextLevel,
+                positionDerivativeX,
+                positionDerivativeY);
+            // The next level has larger texels: when it filters the penumbra, this level does too.
+            bool sharesTaps = filters && nextFilters;
+            float visibility = 1.0;
+            [branch]
+            if (filters)
+            {
+                float sampleRotation = LoogaShadowTexelNoise(positionWS, level) * (2.0 * LOOGA_PI);
+                visibility = LoogaFilterPCSS(
+                    plane,
+                    nextPlane,
+                    sharesTaps ? nextWeight : 0.0,
+                    penumbraWorld,
+                    penumbraWorld / max(sourceSlope, 0.000001),
+                    sampleRotation);
+            }
+            else
+            {
+                visibility = LoogaFilterTexelTent(
+                    plane.shadowCoord,
+                    plane.receiverBiasWorld,
+                    level);
+            }
+
+            [branch]
+            if (nextWeight > 0.0 && !sharesTaps)
+            {
+                float nextVisibility = LoogaFilterTexelTent(
+                    nextPlane.shadowCoord,
+                    nextPlane.receiverBiasWorld,
+                    nextLevel);
+                visibility = lerp(visibility, nextVisibility, nextWeight);
             }
 
             float cameraDistance = distance(positionWS, _WorldSpaceCameraPos);
@@ -864,16 +893,11 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 _LoogaShadowDistanceData.y,
                 _LoogaShadowDistanceData.x,
                 cameraDistance);
-            distanceFade = max(distanceFade, LoogaOuterEdgeFade(biasedPosition, level));
-            result.visibility = lerp(
-                result.visibility,
+            distanceFade = max(distanceFade, LoogaOuterEdgeFade(positionWS, nextLevel));
+            return lerp(
+                visibility,
                 1.0,
                 distanceFade);
-            result.rawVisibility = lerp(
-                result.rawVisibility,
-                1.0,
-                distanceFade);
-            return result;
         }
 
         LoogaShadowEvaluation LoogaEvaluateScreen(float2 uv, out float3 positionWS, out float3 normalWS, out float deviceDepth)
@@ -984,15 +1008,14 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             float penumbraWorld = LoogaUpsamplePenumbra(
                 uv,
                 eyeDepth);
-            LoogaShadowEvaluation shadow = LoogaFilterShadow(
+            float visibility = LoogaFilterShadow(
                 positionWS,
-                biasNormalWS,
                 penumbraWorld,
                 positionDerivativeX,
                 positionDerivativeY);
             // B keeps the eye depth for the half resolution upsample. Full resolution targets drop it.
             return half4(
-                shadow.visibility,
+                visibility,
                 penumbraWorld,
                 eyeDepth,
                 1.0);
@@ -1052,10 +1075,27 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             if (LoogaIsSky(centerDeviceDepth))
                 return half4(centerData, 1.0);
 
+            float2 direction = _LoogaDenoiseDirection.xy * _BlitTexture_TexelSize.xy;
+            float2 sampleShadows[5];
+            float highestPenumbra = centerShadow.y;
+            bool uniformShadow = true;
+            [unroll]
+            for (int tap = 0; tap < 5; tap++)
+            {
+                sampleShadows[tap] = tap == 2 ? centerShadow : SAMPLE_TEXTURE2D_X(
+                    _BlitTexture,
+                    sampler_PointClamp,
+                    saturate(centerUv + direction * (tap - 2))).rg;
+                highestPenumbra = max(highestPenumbra, sampleShadows[tap].y);
+                uniformShadow = uniformShadow && all(sampleShadows[tap] == centerShadow);
+            }
+
+            // Equal samples give the center again: most pixels are fully lit or far from a penumbra.
+            [branch]
+            if (uniformShadow)
+                return half4(centerData, 1.0);
+
             float3 centerPosition = LoogaReconstructWorldPosition(centerUv, centerDeviceDepth);
-            float3 centerNormal = LoogaResolveSurfaceNormal(
-                centerUv,
-                centerPosition);
             // Reconstruct the pixel footprint at the center depth. Screen-space
             // derivatives span both surfaces at silhouettes and would otherwise
             // relax the bilateral depth rejection exactly where it must be strict.
@@ -1069,7 +1109,14 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             float receiverFootprint = max(
                 length(footprintPositionX - centerPosition),
                 length(footprintPositionY - centerPosition));
-            float2 direction = _LoogaDenoiseDirection.xy * _BlitTexture_TexelSize.xy;
+            // A penumbra below the footprint has no denoise strength.
+            [branch]
+            if (highestPenumbra <= receiverFootprint * 1.5)
+                return half4(centerData, 1.0);
+
+            float3 centerNormal = LoogaResolveSurfaceNormal(
+                centerUv,
+                centerPosition);
             float denoiseStridePixels = max(
                 abs(_LoogaDenoiseDirection.x) +
                 abs(_LoogaDenoiseDirection.y),
@@ -1109,10 +1156,7 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 float spatialWeight = exp2(
                     -0.5 * sampleIndex * sampleIndex);
                 float sampleWeight = spatialWeight * planeWeight * normalWeight;
-                float2 sampleShadow = SAMPLE_TEXTURE2D_X(
-                    _BlitTexture,
-                    sampler_PointClamp,
-                    sampleUv).rg;
+                float2 sampleShadow = sampleShadows[sampleIndex + 2];
                 maximumPenumbra = max(maximumPenumbra, sampleShadow.y);
                 visibility += sampleShadow.x * sampleWeight;
                 penumbra += sampleShadow.y * sampleWeight;
@@ -1286,7 +1330,7 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             #pragma vertex Vert
             #pragma fragment FragResolve
             #pragma shader_feature_local_fragment _ _LOOGA_PAGE_CHECK
-            #pragma multi_compile_local_fragment _ _LOOGA_SHADOW_PAGES
+            #pragma multi_compile_local_fragment _ _LOOGA_SHADOW_PAGES _LOOGA_SHADOW_PAGES_PROPAGATED
             ENDHLSL
         }
 
@@ -1387,7 +1431,7 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             #pragma vertex Vert
             #pragma fragment FragRefilter
             #pragma shader_feature_local_fragment _ _LOOGA_PAGE_CHECK
-            #pragma multi_compile_local_fragment _ _LOOGA_SHADOW_PAGES
+            #pragma multi_compile_local_fragment _ _LOOGA_SHADOW_PAGES _LOOGA_SHADOW_PAGES_PROPAGATED
             ENDHLSL
         }
 

@@ -228,6 +228,8 @@ namespace LoogaSoft.Shadows
         private bool _propagatedPageEntries = true;
         // Diagnostics: the PCSS filter starts at the kernel level (KernelTexelLevels).
         private bool _kernelTexelLevels = true;
+        // Diagnostics: the PCSS filter ends after its first taps when they agree (AdaptiveFilter).
+        private bool _adaptiveFilter = true;
         // Diagnostics: transparent receivers that read pages take the opaque resolve's level (PagedTransparentLevels).
         private bool _pagedTransparentLevels = true;
         // Diagnostics: the target of the page check's reference atlas copy (PageReferenceCapture).
@@ -721,6 +723,16 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>
+        /// Diagnostics: the PCSS filter reads 8 taps over the whole disk first, and ends when all of them are lit or all
+        /// are in shadow. Off: each penumbra filter reads all taps of the quality (default on).
+        /// </summary>
+        public bool AdaptiveFilter
+        {
+            get => _adaptiveFilter;
+            set => _adaptiveFilter = value;
+        }
+
+        /// <summary>
         /// Diagnostics: transparent receivers that read pages (LoogaTransparentMainLightShadow) take the level of the
         /// opaque resolve from all levels (stage C2 step 6e). Off: they take URP's cascade, which holds only levels 0
         /// to 3 (default on).
@@ -1048,6 +1060,7 @@ namespace LoogaSoft.Shadows
                 usesDeferredLighting && _deferredDepthPrepass != LoogaShadowDepthPrepass.Full,
                 _halfResolutionResolve,
                 _kernelTexelLevels,
+                _adaptiveFilter,
                 _pagedTransparentLevels);
             _transparentShadowReceiverPass.Setup(
                 settings,
@@ -5324,6 +5337,7 @@ namespace LoogaSoft.Shadows
             private const int UpsampleShaderPass = 10;
             private const string PageCheckKeyword = "_LOOGA_PAGE_CHECK";
             private const string PagesKeyword = "_LOOGA_SHADOW_PAGES";
+            private const string PropagatedPagesKeyword = "_LOOGA_SHADOW_PAGES_PROPAGATED";
             private readonly ProfilingSampler _profilingSampler = new("Looga Shadows Resolve Virtual Clipmaps");
             private Material _material;
             private LoogaShadowReceiverBounds _receiverBounds;
@@ -5334,8 +5348,10 @@ namespace LoogaSoft.Shadows
             private LoogaShadowPageTable _pageTable;
             private LoogaShadowPageTable.LevelKey[] _pageKeys;
             private LocalKeyword _pagesKeyword;
+            private LocalKeyword _propagatedPagesKeyword;
             private LoogaShadowResolvedSettings _settings;
             private bool _kernelTexelLevels;
+            private bool _adaptiveFilter;
             private bool _pagedTransparentLevels;
             private Matrix4x4[] _worldToShadow;
             private Vector4[] _clipmapCenters;
@@ -5386,10 +5402,12 @@ namespace LoogaSoft.Shadows
                 public LoogaShadowPageTable PageTable;
                 public LoogaShadowPageTable.CameraState PageTableFrame;
                 public LocalKeyword PagesKeyword;
+                public LocalKeyword PropagatedPagesKeyword;
                 public TextureHandle PageReferenceAtlas;
                 public float PageReferenceUvScale;
                 public bool ScratchFrame;
                 public bool KernelTexelLevels;
+                public bool AdaptiveFilter;
                 public bool PagedTransparentLevels;
             }
 
@@ -5434,10 +5452,12 @@ namespace LoogaSoft.Shadows
                 bool readsDepthAttachment,
                 bool halfResolution,
                 bool kernelTexelLevels,
+                bool adaptiveFilter,
                 bool pagedTransparentLevels)
             {
                 _material = material;
                 _kernelTexelLevels = kernelTexelLevels;
+                _adaptiveFilter = adaptiveFilter;
                 _pagedTransparentLevels = pagedTransparentLevels;
                 _receiverBounds = receiverBounds;
                 _pageMarking = pageMarking;
@@ -5447,6 +5467,7 @@ namespace LoogaSoft.Shadows
                 _pageTable = pageTable;
                 _pageKeys = pageKeys;
                 _pagesKeyword = new LocalKeyword(material.shader, PagesKeyword);
+                _propagatedPagesKeyword = new LocalKeyword(material.shader, PropagatedPagesKeyword);
                 _halfResolution = halfResolution;
                 _settings = settings;
                 _worldToShadow = worldToShadow;
@@ -5631,10 +5652,13 @@ namespace LoogaSoft.Shadows
                 if (_pageTable != null && _pageTable.TryGetPrepared(cameraData.camera, out LoogaShadowPageTable.CameraState prepared))
                     passData.PageTableFrame = prepared;
                 passData.PagesKeyword = _pagesKeyword;
+                passData.PropagatedPagesKeyword = _propagatedPagesKeyword;
                 passData.PageReferenceAtlas = shadowFrameData.PageReferenceAtlas;
                 passData.PageReferenceUvScale = shadowFrameData.PageReferenceUvScale;
                 passData.ScratchFrame = shadowFrameData.ScratchFrame;
                 passData.KernelTexelLevels = _kernelTexelLevels;
+                // The early end of the filter would amplify the rounding differences that a page check accepts.
+                passData.AdaptiveFilter = _adaptiveFilter && _pageCheck == LoogaShadowPageCheck.Off;
                 passData.PagedTransparentLevels = _pagedTransparentLevels;
                 passData.PageCheck = pageFrame != null ? _pageCheck : LoogaShadowPageCheck.Off;
                 // Comparing pages with clipmaps needs the page table and the reference atlas.
@@ -5735,7 +5759,9 @@ namespace LoogaSoft.Shadows
                 RTHandle atlasOverride = null)
             {
                 CommandBuffer nativeCommand = CommandBufferHelpers.GetNativeCommandBuffer(command);
-                nativeCommand.SetKeyword(data.Material, data.PagesKeyword, paged);
+                bool propagated = paged && data.PageTableFrame.PropagatesEntries;
+                nativeCommand.SetKeyword(data.Material, data.PagesKeyword, paged && !propagated);
+                nativeCommand.SetKeyword(data.Material, data.PropagatedPagesKeyword, propagated);
                 RTHandle clipmap0 = data.Clipmap0;
                 RTHandle clipmap1 = data.Clipmap1;
                 RTHandle clipmap2 = data.Clipmap2;
@@ -5970,7 +5996,11 @@ namespace LoogaSoft.Shadows
                         settings.ClipmapBlend));
                 command.SetGlobalVector(
                     LoogaShadowShaderIds.ShadowLevelOptions,
-                    new Vector4(data.KernelTexelLevels ? 1f : 0f, data.PagedTransparentLevels ? 0f : 1f, 0f, 0f));
+                    new Vector4(
+                        data.KernelTexelLevels ? 1f : 0f,
+                        data.PagedTransparentLevels ? 0f : 1f,
+                        data.AdaptiveFilter ? 1f : 0f,
+                        0f));
                 command.SetGlobalVector(
                     LoogaShadowShaderIds.BiasData,
                     new Vector4(settings.DepthBias, settings.NormalBias, settings.DepthRange, 0f));

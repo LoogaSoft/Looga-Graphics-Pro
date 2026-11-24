@@ -100,6 +100,12 @@ int _LoogaPageCheckMode;
 #define LOOGA_PAGE_CHECK_HOLES 6
 #endif
 
+// _LOOGA_SHADOW_PAGES_PROPAGATED: pages whose empty entries mean that no level has a page there (propagated entries,
+// doubling levels). Those taps have no fallback loop, which would hold registers in every tap.
+#if defined(_LOOGA_SHADOW_PAGES_PROPAGATED) && !defined(_LOOGA_SHADOW_PAGES)
+#define _LOOGA_SHADOW_PAGES
+#endif
+
 #if defined(_LOOGA_SHADOW_PAGES)
 // Page table: per level 32 x 32 entries in toroidal order (row-major), see LoogaEncodePageEntry.
 StructuredBuffer<uint> _LoogaPageTable;
@@ -172,6 +178,13 @@ float2 LoogaNextLevelTexelPosition(float2 texelPosition, int level)
 #define LOOGA_PAGE_CHECK_SHOWS_HOLES(level) false
 #endif
 
+#if defined(_LOOGA_SHADOW_PAGES_PROPAGATED)
+// No level has a page: no blocker (the hole check: a blocker at the near plane).
+float LoogaLoadFallbackDepth(int2 atlasTexel, int level)
+{
+    return LOOGA_PAGE_CHECK_SHOWS_HOLES(level) ? 1.0 - UNITY_RAW_FAR_CLIP_VALUE : UNITY_RAW_FAR_CLIP_VALUE;
+}
+#else
 // Stored depth of a texel whose page has no physical page: the next coarser level with a page, as a depth of the
 // first level. A level without a fallback reads the atlas tile. No page at all gives the far plane (no blocker).
 float LoogaLoadFallbackDepth(int2 atlasTexel, int level)
@@ -222,6 +235,7 @@ float LoogaLoadFallbackDepth(int2 atlasTexel, int level)
 
     return depth;
 }
+#endif
 
 // Stored depth of an atlas texel, read through the page table: the page holds all casters (a static page, or the
 // dynamic page that merged it with the level's other casters). A page without a physical page reads the next coarser
@@ -373,6 +387,12 @@ bool LoogaTryPagedComparison(float2 atlasUv, float comparisonDepth, int level, o
     return entry != 0u;
 }
 
+#if defined(_LOOGA_SHADOW_PAGES_PROPAGATED)
+float LoogaSampleFallbackComparison(float2 atlasUv, float comparisonDepth, int level)
+{
+    return LOOGA_PAGE_CHECK_SHOWS_HOLES(level) ? 0.0 : 1.0;
+}
+#else
 // The comparison of a tap whose page has no physical page: the next coarser level with a page. A level without a
 // fallback uses the hardware comparison of the atlas (lit in a scratch frame). No page at all is lit.
 float LoogaSampleFallbackComparison(float2 atlasUv, float comparisonDepth, int level)
@@ -408,6 +428,7 @@ float LoogaSampleFallbackComparison(float2 atlasUv, float comparisonDepth, int l
 
     return attenuation;
 }
+#endif
 
 // Bilinear depth comparison at an atlas UV: one table lookup and one Gather of the pool give the atlas result. The
 // second texel of a tap at a page border is in the apron of the page. A page without a physical page reads the next
