@@ -4,6 +4,7 @@ using Unity.Collections;
 using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace LoogaSoft.Instancing
 {
@@ -19,13 +20,29 @@ namespace LoogaSoft.Instancing
         private const int SmallCells = 2;
         private const int LargeCells = 3;
 
-        private static readonly Dictionary<(Mesh Mesh, int Submesh, int Cells), Bounds[]> Cache = new();
+        // The sections of the path on which a SpeedTree LOD transition moves a triangle to its place in the next LOD.
+        private const int MorphSections = 8;
 
-        /// <summary>Adds the boxes of the part, with its deformation padding.</summary>
-        internal static void Add(in InstancePrototype.Part part, List<Bounds> boxes)
+        private static readonly Dictionary<(Mesh Mesh, int Submesh, int Cells, int Morph), Bounds[]> Cache = new();
+
+        /// <summary>Adds the boxes of the part, with its deformation padding and its LOD transition.</summary>
+        internal static void Add(InstancePrototype prototype, in InstancePrototype.Part part, List<Bounds> boxes)
         {
+            int morph = -1;
+            if (part.Lod < prototype.PercentageLods)
+            {
+                morph = prototype.Profile ? prototype.Profile.LodMorphChannel(part.Material) : -1;
+                if (morph < 0 || !part.Mesh.isReadable ||
+                    part.Mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord0 + morph) != 4)
+                {
+                    // The places of the triangles in the transition are not known: somewhere in the prototype.
+                    boxes.Add(prototype.Bounds);
+                    return;
+                }
+            }
+
             var padding = new Vector3(part.Deformation, part.Deformation, part.Deformation);
-            foreach (Bounds box in GetMeshBoxes(part.Mesh, part.Submesh))
+            foreach (Bounds box in GetMeshBoxes(part.Mesh, part.Submesh, morph))
             {
                 Bounds padded = box;
                 padded.extents += padding;
@@ -33,37 +50,42 @@ namespace LoogaSoft.Instancing
             }
         }
 
-        private static Bounds[] GetMeshBoxes(Mesh mesh, int submesh)
+        internal static Bounds[] GetMeshBoxes(Mesh mesh, int submesh, int morph)
         {
             float extents = mesh.bounds.extents.magnitude;
             int cells = extents <= SmallExtents || !mesh.isReadable ? 1 : extents <= LargeExtents ? SmallCells : LargeCells;
-            if (cells == 1) return new[] { mesh.bounds };
+            if (cells == 1 && morph < 0) return new[] { mesh.bounds };
 
             // A destroyed mesh leaves its entry behind: an equal key is the same object.
-            if (!Cache.TryGetValue((mesh, submesh, cells), out Bounds[] boxes))
+            if (!Cache.TryGetValue((mesh, submesh, cells, morph), out Bounds[] boxes))
             {
-                boxes = Build(mesh, submesh, cells);
-                Cache.Add((mesh, submesh, cells), boxes);
+                boxes = Build(mesh, submesh, cells, morph);
+                Cache.Add((mesh, submesh, cells, morph), boxes);
             }
 
             return boxes;
         }
 
-        private static Bounds[] Build(Mesh mesh, int submesh, int cells)
+        private static Bounds[] Build(Mesh mesh, int submesh, int cells, int morph)
         {
             using Mesh.MeshDataArray data = Mesh.AcquireReadOnlyMeshData(mesh);
             using var vertices = new NativeArray<Vector3>(data[0].vertexCount, Allocator.TempJob,
                 NativeArrayOptions.UninitializedMemory);
             using var indices = new NativeArray<int>(data[0].GetSubMesh(submesh).indexCount, Allocator.TempJob,
                 NativeArrayOptions.UninitializedMemory);
+            using var targets = new NativeArray<Vector4>(morph < 0 ? 0 : data[0].vertexCount, Allocator.TempJob,
+                NativeArrayOptions.UninitializedMemory);
             data[0].GetVertices(vertices);
             data[0].GetIndices(indices, submesh);
+            if (morph >= 0) data[0].GetUVs(morph, targets);
             using var minimums = new NativeArray<float3>(cells * cells * cells, Allocator.TempJob);
             using var maximums = new NativeArray<float3>(cells * cells * cells, Allocator.TempJob);
             new CellBoundsJob
             {
                 Vertices = vertices.Reinterpret<float3>(),
                 Indices = indices,
+                Targets = targets.Reinterpret<float4>(),
+                Sections = morph < 0 ? 1 : MorphSections,
                 First = mesh.bounds.min,
                 CellsPerMetre = cells / math.max((float3)mesh.bounds.size, 1e-5f),
                 Cells = cells,
@@ -82,12 +104,15 @@ namespace LoogaSoft.Instancing
             return boxes.Count > 0 ? boxes.ToArray() : new[] { mesh.bounds };
         }
 
-        // The bounds of the triangles of each cell. A triangle belongs to the cell of its centre.
+        // The bounds of the triangles of each cell. A triangle, or each section of its path in an LOD transition, belongs
+        // to the cell of its centre.
         [BurstCompile]
         private struct CellBoundsJob : IJob
         {
             [ReadOnly] public NativeArray<float3> Vertices;
             [ReadOnly] public NativeArray<int> Indices;
+            [ReadOnly] public NativeArray<float4> Targets;
+            public int Sections;
             public float3 First;
             public float3 CellsPerMetre;
             public int Cells;
@@ -104,14 +129,41 @@ namespace LoogaSoft.Instancing
 
                 for (int index = 0; index + 2 < Indices.Length; index += 3)
                 {
-                    float3 a = Vertices[Indices[index]];
-                    float3 b = Vertices[Indices[index + 1]];
-                    float3 c = Vertices[Indices[index + 2]];
-                    int3 position = math.clamp((int3)(((a + b + c) / 3f - First) * CellsPerMetre), 0, Cells - 1);
-                    int cell = position.x + Cells * (position.y + Cells * position.z);
-                    Minimums[cell] = math.min(Minimums[cell], math.min(a, math.min(b, c)));
-                    Maximums[cell] = math.max(Maximums[cell], math.max(a, math.max(b, c)));
+                    var corners = new int3(Indices[index], Indices[index + 1], Indices[index + 2]);
+                    for (int section = 0; section < Sections; section++)
+                    {
+                        GetBounds(corners, section, out float3 minimum, out float3 maximum, out float3 centre);
+                        if (Targets.Length > 0)
+                        {
+                            GetBounds(corners, section + 1, out float3 nextMinimum, out float3 nextMaximum,
+                                out float3 nextCentre);
+                            minimum = math.min(minimum, nextMinimum);
+                            maximum = math.max(maximum, nextMaximum);
+                            centre = 0.5f * (centre + nextCentre);
+                        }
+
+                        int3 position = math.clamp((int3)((centre - First) * CellsPerMetre), 0, Cells - 1);
+                        int cell = position.x + Cells * (position.y + Cells * position.z);
+                        Minimums[cell] = math.min(Minimums[cell], minimum);
+                        Maximums[cell] = math.max(Maximums[cell], maximum);
+                    }
                 }
+            }
+
+            private void GetBounds(int3 corners, int section, out float3 minimum, out float3 maximum, out float3 centre)
+            {
+                float3 a = GetPosition(corners.x, section);
+                float3 b = GetPosition(corners.y, section);
+                float3 c = GetPosition(corners.z, section);
+                minimum = math.min(a, math.min(b, c));
+                maximum = math.max(a, math.max(b, c));
+                centre = (a + b + c) / 3f;
+            }
+
+            private float3 GetPosition(int vertex, int section)
+            {
+                float3 position = Vertices[vertex];
+                return Targets.Length > 0 ? math.lerp(position, Targets[vertex].xyz, (float)section / Sections) : position;
             }
         }
 

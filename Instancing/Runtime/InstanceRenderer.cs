@@ -2427,7 +2427,7 @@ namespace LoogaSoft.Instancing
                 if (part.Shadows == ShadowCastingMode.Off || !part.HasShadowPages) continue;
 
                 boxes.Clear();
-                InstanceCasterBoxes.Add(part, boxes);
+                InstanceCasterBoxes.Add(prototype, part, boxes);
                 _casterBoxData[population.CasterBoxHeader + index] = new Vector4(_casterBoxData.Count, boxes.Count);
                 foreach (Bounds box in boxes)
                 {

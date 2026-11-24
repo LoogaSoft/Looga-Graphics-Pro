@@ -14,6 +14,11 @@ namespace LoogaSoft.Instancing
         public abstract float BoundsPadding { get; }
         /// <summary>True when the shader implements SpeedTree percentage LOD deformation.</summary>
         public virtual bool SpeedTreeLod => false;
+        /// <summary>
+        /// The float4 UV channel with the vertex position in the next LOD, to which a SpeedTree LOD transition moves the
+        /// vertex, or -1 when it is not known.
+        /// </summary>
+        public virtual int LodMorphChannel(Material material) => -1;
         /// <summary>Create one owned wind source per registered prototype, or null for global shader wind.</summary>
         public virtual InstanceWindSource CreateWind(GameObject source) => null;
         /// <summary>Create an owned material binding, or null to use the original material.</summary>

@@ -4,7 +4,7 @@
 
 - Looga Instancing: the shadow page marks of an instance use the boxes of its draw parts (`InstanceCasterBoxes`, up to 27 per part, with the
   deformation padding) instead of its cull sphere. A large wind tree no longer makes every fine shadow page dynamic. Needs a uniform scale
-  and, for more than one box, a readable mesh.
+  and, for more than one box, a readable mesh. The boxes follow the SpeedTree LOD transition (`InstanceMaterialProfile.LodMorphChannel`).
 
 - Looga Shadows resolve, cheaper filter: each PCSS tap of a level handoff reads one of the two levels (no second filter), and the filter ends after
   8 taps that agree (`AdaptiveFilter`, diagnostics, on). The denoise ends early on equal samples, the blocker pass has no visibility tap, and

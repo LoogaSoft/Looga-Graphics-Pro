@@ -18,6 +18,8 @@ namespace LoogaSoft.Instancing.SpeedTree
         [SerializeField] private Shader[] _compatibleShaders = Array.Empty<Shader>();
         public override float BoundsPadding => _boundsPadding;
         public override bool SpeedTreeLod => true;
+        // SpeedTree 9 meshes have another layout.
+        public override int LodMorphChannel(Material material) => material.shader.name.Contains("SpeedTree8") ? 2 : -1;
         public override bool Supports(Material material)
         {
             return material && (material.shader.name == "Universal Render Pipeline/Nature/SpeedTree8_PBRLit" ||
