@@ -179,6 +179,7 @@ namespace LoogaSoft.Instancing
             Append(signature, profile ? profile.GetInstanceID() : 0);
             Append(signature, profile ? profile.BoundsPadding.GetHashCode() : 0);
             Append(signature, profile && profile.SpeedTreeLod ? 1 : 0);
+            Append(signature, profile && profile.IsStill(source) ? 1 : 0);
             Append(signature, profile ? JsonUtility.ToJson(profile) : string.Empty);
 
             LODGroup[] groups = source.GetComponentsInChildren<LODGroup>(true);
@@ -298,7 +299,7 @@ namespace LoogaSoft.Instancing
             analysis.Meshes = meshes.Count;
             analysis.Materials = materials.Count;
             analysis.HasColliders = source.GetComponentsInChildren<Collider>(true).Length > 0;
-            analysis.HasWind |= profile && profile.BoundsPadding > 0;
+            analysis.HasWind |= profile && profile.BoundsPadding > 0 && !profile.IsStill(source);
             Append(signature, analysis.HasColliders ? 1 : 0);
             analysis.Revision = Hash128.Compute(signature.ToString());
             return analysis;

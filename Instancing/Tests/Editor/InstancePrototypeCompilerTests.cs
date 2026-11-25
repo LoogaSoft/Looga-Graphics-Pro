@@ -167,8 +167,36 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        [Test]
+        public void StillSourceDoesNotDeformUntilItsProfileMovesIt()
+        {
+            GameObject root = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            var profile = ScriptableObject.CreateInstance<TestSpeedTreeProfile>();
+            profile.Still = true;
+            try
+            {
+                InstancePrototypeCompilation still = InstancePrototypeCompiler.Compile(root, profile);
+                Assert.IsTrue(still.Succeeded, still.Summary);
+                Assert.IsFalse(still.Prototype.Deforms);
+                Assert.IsFalse(still.Descriptor.HasWind);
+
+                profile.Still = false;
+                InstancePrototypeCompilation moving = InstancePrototypeCompiler.Compile(root, profile);
+                Assert.IsTrue(moving.Prototype.Deforms);
+                Assert.IsTrue(moving.Descriptor.HasWind);
+            }
+            finally
+            {
+                Object.DestroyImmediate(profile);
+                Object.DestroyImmediate(root);
+            }
+        }
+
         private sealed class TestSpeedTreeProfile : InstanceMaterialProfile
         {
+            // Not serialized: the signature must hold the answer of the profile.
+            [System.NonSerialized] public bool Still;
+            public override bool IsStill(GameObject source) => Still;
             public override bool Supports(Material material) => true;
             public override float BoundsPadding => 1;
             public override bool SpeedTreeLod => true;

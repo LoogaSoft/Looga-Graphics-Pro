@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Looga Instancing: a material profile can say that a source never moves (`InstanceMaterialProfile.IsStill`). The SpeedTree profile says it for trees without
+  wind data, so cached shadows hold them and they are not drawn into the shadow pages each frame.
+
 - Looga Instancing: the shadow page marks of an instance use the boxes of its draw parts (`InstanceCasterBoxes`, up to 27 per part, with the
   deformation padding) instead of its cull sphere. A large wind tree no longer makes every fine shadow page dynamic. Needs a uniform scale
   and, for more than one box, a readable mesh. The boxes follow the SpeedTree LOD transition (`InstanceMaterialProfile.LodMorphChannel`).

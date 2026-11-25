@@ -12,6 +12,11 @@ namespace LoogaSoft.Instancing
         public abstract bool Supports(Material material);
         /// <summary>Maximum mesh-local vertex displacement used to expand culling bounds.</summary>
         public abstract float BoundsPadding { get; }
+        /// <summary>
+        /// True when the vertices of the source never move over time, although its shaders can move them (no wind data).
+        /// Cached shadows then hold its instances. An LOD transition does not count as movement.
+        /// </summary>
+        public virtual bool IsStill(GameObject source) => false;
         /// <summary>True when the shader implements SpeedTree percentage LOD deformation.</summary>
         public virtual bool SpeedTreeLod => false;
         /// <summary>

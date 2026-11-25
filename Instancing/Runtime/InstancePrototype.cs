@@ -30,8 +30,9 @@ namespace LoogaSoft.Instancing
 
         /// <summary>
         /// True when a part's shader can move the vertices over time (see
-        /// <see cref="InstanceShaderInspection.CanDeform"/>), or the material profile pads the bounds. Cached shadows of
-        /// such instances do not follow the motion.
+        /// <see cref="InstanceShaderInspection.CanDeform"/>), or the material profile pads the bounds, and the profile does
+        /// not know the source as still (<see cref="InstanceMaterialProfile.IsStill"/>). Cached shadows of such instances do
+        /// not follow the motion.
         /// </summary>
         internal bool Deforms
         {
@@ -379,6 +380,7 @@ namespace LoogaSoft.Instancing
 
         private bool FindDeformation()
         {
+            if (Profile && Profile.IsStill(Source)) return false;
             if (Profile && Profile.BoundsPadding > 0) return true;
             foreach (Part part in Parts)
             {
