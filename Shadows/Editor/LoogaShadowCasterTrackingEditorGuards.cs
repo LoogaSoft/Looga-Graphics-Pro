@@ -13,7 +13,9 @@ namespace LoogaSoft.Shadows.Editor
     /// - Scene saves and asset saves: the marks are removed before the save and set again after it.
     /// - Script reloads, the Play mode start and the editor quit: the tracking stops and restores the renderers first.
     /// - Player builds: the tracking stops, and it does not start while a player builds.
-    /// - An inspector change on a marked prefab instance records the mark as an override: the guard reverts it.
+    /// - An inspector change on a marked prefab instance records the mark as an override: the guard reverts it. Other
+    ///   changes record it too (forceRenderingOff, when Looga Instancing takes the piece), and the override stays after
+    ///   the mark went: saves and script reloads remove it from every renderer that had a mark.
     /// - A duplicate or a paste of a marked renderer copies the mark: the guard clears it on the copy.
     /// New and changed renderers also join the tracking here, because Edit mode has no scene load.
     /// </summary>
@@ -29,7 +31,7 @@ namespace LoogaSoft.Shadows.Editor
             EditorSceneManager.sceneSaving += OnSceneSaving;
             EditorSceneManager.sceneSaved += OnSceneSaved;
             EditorSceneManager.sceneOpened += OnSceneOpened;
-            AssemblyReloadEvents.beforeAssemblyReload += LoogaShadowCasterTracking.Release;
+            AssemblyReloadEvents.beforeAssemblyReload += OnBeforeReload;
             EditorApplication.quitting += LoogaShadowCasterTracking.Release;
             ObjectChangeEvents.changesPublished += OnChangesPublished;
             LoogaShadowCasterTracking.EditModeSaveGuards = true;
@@ -39,18 +41,27 @@ namespace LoogaSoft.Shadows.Editor
         internal static void SuspendForSave()
         {
             LoogaShadowRendererSource source = LoogaShadowCasterTracking.Source;
-            if (source == null)
-                return;
+            RevertAllMarkOverrides(source);
+            source?.SuspendStaticMarks();
+        }
 
+        private static void RevertAllMarkOverrides(LoogaShadowRendererSource source)
+        {
             s_Renderers.Clear();
-            source.GetStaticMarked(s_Renderers);
+            LoogaShadowRendererSource.GetEverMarked(s_Renderers);
             foreach (MeshRenderer renderer in s_Renderers)
             {
                 RevertMarkOverride(renderer);
             }
 
             s_Renderers.Clear();
-            source.SuspendStaticMarks();
+            LoogaShadowRendererSource.ClearEverMarked(source);
+        }
+
+        private static void OnBeforeReload()
+        {
+            RevertAllMarkOverrides(LoogaShadowCasterTracking.Source);
+            LoogaShadowCasterTracking.Release();
         }
 
         private static void OnSceneSaving(UnityEngine.SceneManagement.Scene scene, string path)
@@ -162,7 +173,7 @@ namespace LoogaSoft.Shadows.Editor
 
             int index = System.Array.FindIndex(modifications, modification =>
                 modification.target == source && modification.propertyPath == StaticShadowCasterProperty);
-            if (index < 0 || modifications[index].value == "0")
+            if (index < 0 || source.staticShadowCaster && modifications[index].value == "0")
                 return false;
 
             if (source.staticShadowCaster)
@@ -184,9 +195,9 @@ namespace LoogaSoft.Shadows.Editor
         {
             private static string[] OnWillSaveAssets(string[] paths)
             {
+                SuspendForSave();
                 if (LoogaShadowCasterTracking.Source != null)
                 {
-                    SuspendForSave();
                     EditorApplication.delayCall += LoogaShadowCasterTracking.ResumeStaticMarks;
                 }
 

@@ -247,6 +247,32 @@ namespace LoogaSoft.Shadows
             }
         }
 
+#if UNITY_EDITOR
+        // The renderers that any source marked in this domain, until the save guard cleaned them while they had no mark.
+        private static readonly HashSet<MeshRenderer> s_EverMarked = new();
+
+        /// <summary>
+        /// Adds the renderers that a source marked since the script load to <paramref name="renderers"/>, also the ones
+        /// without a mark now. Unity can have recorded the mark as a prefab override before it went.
+        /// </summary>
+        public static void GetEverMarked(List<MeshRenderer> renderers)
+        {
+            s_EverMarked.RemoveWhere(renderer => renderer == null);
+            renderers.AddRange(s_EverMarked);
+        }
+
+        /// <summary>Forgets the renderers of <see cref="GetEverMarked"/> that have no mark of the source now.</summary>
+        public static void ClearEverMarked(LoogaShadowRendererSource source)
+        {
+            s_EverMarked.Clear();
+            source?.GetStaticMarked(s_MarkedNow);
+            s_EverMarked.UnionWith(s_MarkedNow);
+            s_MarkedNow.Clear();
+        }
+
+        private static readonly List<MeshRenderer> s_MarkedNow = new();
+#endif
+
         /// <summary>True from <see cref="SuspendStaticMarks"/> to the next <see cref="ResumeStaticMarks"/> or update.</summary>
         public bool StaticMarksSuspended => _marksSuspended;
 
@@ -820,6 +846,9 @@ namespace LoogaSoft.Shadows
 
             entry.Renderer.staticShadowCaster = true;
             entry.StaticMarked = true;
+#if UNITY_EDITOR
+            s_EverMarked.Add(entry.Renderer);
+#endif
             entry.StaticBounds = entry.Renderer.bounds;
             StaticCount++;
             // The caches did not hold the renderer before. They must draw it.

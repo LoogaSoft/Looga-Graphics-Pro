@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: a scene save after a barrier build (or another change that Looga Instancing takes over) wrote the Edit mode shadow marks of prefab
+  instances into the scene (`m_StaticShadowCaster` overrides). The save guards now clean every renderer that had a mark.
+
 - Removed, with HTrace: `LoogaLightingFeature.externalIndirectDiffuse`, `SetExternalIndirectDiffuseSource`, the passes "Looga Hold Deferred
   Stencil" and "Looga External Indirect Stencil", `_LoogaExternalIndirectDiffuse`, `EvaluateLoogaGBufferAmbient` (use `EvaluateLoogaBakedDiffuse`),
   `LoogaGBufferAmbientWeight`, `InstanceSet.Revision` and `InstanceSet.GetWorldPlacements`. The image does not change.
