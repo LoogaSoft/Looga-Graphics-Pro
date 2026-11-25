@@ -474,6 +474,15 @@ namespace LoogaSoft.Shadows
                 : default;
         }
 
+        /// <summary>
+        /// Takes the planned pages of a level out of the frame (<see cref="LoogaShadowGpuPages.TryDeferLevel"/>). Call after
+        /// PlanGpuLevel of all levels.
+        /// </summary>
+        public bool TryDeferGpuLevel(Camera camera, int level)
+        {
+            return _states.TryGetValue(camera, out CameraState state) && state.Gpu != null && state.Gpu.TryDeferLevel(level);
+        }
+
         /// <summary>The GPU-owned table of a camera, or null.</summary>
         public LoogaShadowGpuPages GetGpuPages(Camera camera)
         {

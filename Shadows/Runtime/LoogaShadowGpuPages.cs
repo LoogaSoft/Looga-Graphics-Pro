@@ -157,6 +157,8 @@ namespace LoogaSoft.Shadows
         private int _requestedFrame;
         private bool _hasMerged;
         private bool _moving;
+        // The frame in which the plan of a level was deferred (TryDeferLevel).
+        private readonly int[] _deferredFrames = CreateDeferredFrames();
         private bool _recorded;
         private bool _carries;
         private int _previousFrame;
@@ -480,6 +482,46 @@ namespace LoogaSoft.Shadows
                 ? default
                 : new RectInt(minX * PageTexels, minY * PageTexels, (maxX - minX + 1) * PageTexels,
                     (maxY - minY + 1) * PageTexels);
+        }
+
+        /// <summary>
+        /// Takes the planned pages of a level out of the frame: its wanted pages without content wait and read a coarser
+        /// level, so the level needs no fill view. Call after PlanLevel. False when the level cannot wait: an always
+        /// resident level, a level with changed pages or without feedback, or one that waited in the last frame.
+        /// </summary>
+        public bool TryDeferLevel(int level)
+        {
+            if (level >= _levelCount - AlwaysResidentLevels || _deferredFrames[level] == _previousFrame ||
+                _feedbackFrame < 0 || _frame - _feedbackFrame > MaximumFeedbackAge)
+                return false;
+
+            int word = level * TableSize;
+            for (int row = 0; row < TableSize; row++)
+            {
+                if (_cpuWords[word + row] != 0u)
+                    return false;
+            }
+
+            for (int row = 0; row < TableSize; row++)
+                PlannedPages -= CountBits(_cpuWords[MaskWords + word + row]);
+            Array.Clear(_cpuWords, MaskWords + word, TableSize);
+            _deferredFrames[level] = _frame;
+            return true;
+        }
+
+        private static int CountBits(uint bits)
+        {
+            int count = 0;
+            for (; bits != 0u; bits &= bits - 1u)
+                count++;
+            return count;
+        }
+
+        private static int[] CreateDeferredFrames()
+        {
+            var frames = new int[LevelCount];
+            Array.Fill(frames, -1);
+            return frames;
         }
 
         /// <summary>The planned pages of a level as window rows (bit = window column).</summary>

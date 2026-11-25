@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Looga Shadows: with the GPU page table, the fill views of a moving camera stay in the first cull. When they do not fit next to the level
+  views, the pages of one level wait one frame and read a coarser level (`DefersFillViews`, diagnostics, on).
+
 - Looga Shadows: a scene load in the editor no longer destroys the pool of the virtual shadow pages.
 
 - Looga Instancing: a material profile can say that a source never moves (`InstanceMaterialProfile.IsStill`). The SpeedTree profile says it for trees without

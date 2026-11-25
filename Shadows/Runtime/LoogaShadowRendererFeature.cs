@@ -289,6 +289,8 @@ namespace LoogaSoft.Shadows
         private readonly bool[] _pagedRefillAll = new bool[MaximumClipmapCount];
         private readonly RectInt[] _pagedChanged = new RectInt[MaximumClipmapCount];
         private readonly RectInt[] _fillRects = new RectInt[LoogaShadowCasterCache.MaximumExposedRects];
+        private readonly RectInt[] _plannedRects = new RectInt[MaximumClipmapCount];
+        private bool _defersFillViews = true;
         private readonly int[] _staticSplitLevels = new int[MaximumStaticSplits];
         private readonly RectInt[] _staticSplitRects = new RectInt[MaximumStaticSplits];
         private int _staticSplitCount;
@@ -755,6 +757,20 @@ namespace LoogaSoft.Shadows
             get => _sceneCullViewLimit;
             set => _sceneCullViewLimit = Mathf.Clamp(value, 1, LoogaShadowCasterScene.ViewsPerCull);
         }
+
+        /// <summary>
+        /// Diagnostics (default true): when the fill views of a frame with the GPU-owned page table do not fit into one cull
+        /// with the level views (LoogaShadowCasterScene.ViewsPerCull), the pages of one level wait for the next frame and
+        /// read a coarser level. False: the frame takes a second cull.
+        /// </summary>
+        public bool DefersFillViews
+        {
+            get => _defersFillViews;
+            set => _defersFillViews = value;
+        }
+
+        /// <summary>The levels that waited in the last frame with the GPU-owned page table (bit = level).</summary>
+        public int LastDeferredLevels { get; private set; }
 
         /// <summary>
         /// Diagnostics: the most levels with an engine split in paged frames, 1 to 4 (default 4). Coarser levels get no
@@ -2587,6 +2603,27 @@ namespace LoogaSoft.Shadows
                 _cachedLevels[level] = _casterCache.GetLevel(camera, level);
         }
 
+        // One cull takes ViewsPerCull views: the level views (one for each level) and the fill views. When they do not fit, the
+        // coarsest level that can wait reads a coarser level for this frame.
+        private void DeferFillViews(Camera camera, LoogaShadowResolvedSettings settings, LoogaShadowPageTable pageTable,
+            int fills)
+        {
+            LastDeferredLevels = 0;
+            if (!_defersFillViews || !_pagedInstancingViews || _buildsPageReference)
+                return;
+
+            int limit = LoogaShadowCasterScene.ViewsPerCull - settings.ClipmapCount;
+            for (int level = settings.ClipmapCount - 1; level >= 0 && fills > limit; level--)
+            {
+                if (!_pagedLevels[level] || _plannedRects[level].width <= 0 || !pageTable.TryDeferGpuLevel(camera, level))
+                    continue;
+
+                _plannedRects[level] = default;
+                LastDeferredLevels |= 1 << level;
+                fills--;
+            }
+        }
+
         // Receiver-driven pages (stage C1 step 3): the page table allocates the pages that the resolve can read (from
         // the late marks), then each paged level draws the rects of its pages that need static casters, coarsest
         // level first for the engine splits.
@@ -2606,14 +2643,25 @@ namespace LoogaSoft.Shadows
             {
                 pageTable.BeginGpuFrame(camera, settings.ClipmapCount, settings.TileResolution, _pageOrigins, _pageKeys,
                     _pagedLevels, LoogaShadowPageTable.GetBudgetPages(budget), _cameraPages, settings.MaximumPenumbra);
+                int fills = 0;
+                for (int level = settings.ClipmapCount - 1; level >= 0; level--)
+                {
+                    if (!_pagedLevels[level])
+                        continue;
+
+                    _plannedRects[level] = pageTable.PlanGpuLevel(camera, level, _pagedRefillAll[level], _pagedChanged[level],
+                        _buildsPageReference);
+                    fills += _plannedRects[level].width > 0 ? 1 : 0;
+                }
+
+                DeferFillViews(camera, settings, pageTable, fills);
                 for (int level = settings.ClipmapCount - 1; level >= 0; level--)
                 {
                     if (!_pagedLevels[level])
                         continue;
 
                     // One fill view per level: the GPU masks the pages inside it.
-                    RectInt planned = pageTable.PlanGpuLevel(camera, level, _pagedRefillAll[level], _pagedChanged[level],
-                        _buildsPageReference);
+                    RectInt planned = _plannedRects[level];
                     int count = planned.width > 0 ? 1 : 0;
                     _fillRects[0] = planned;
                     _pageCopyRectCounts[level] = 0;
