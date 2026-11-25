@@ -2055,6 +2055,8 @@ namespace LoogaSoft.Shadows
             })
             {
                 name = "Looga Shadow Page Pool",
+                // A scene load in the editor destroys the textures without this, and the page state keeps the pool.
+                hideFlags = HideFlags.HideAndDontSave,
                 filterMode = FilterMode.Point,
                 wrapMode = TextureWrapMode.Clamp
             };

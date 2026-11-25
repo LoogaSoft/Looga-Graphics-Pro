@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Looga Shadows: a scene load in the editor no longer destroys the pool of the virtual shadow pages.
+
 - Looga Instancing: a material profile can say that a source never moves (`InstanceMaterialProfile.IsStill`). The SpeedTree profile says it for trees without
   wind data, so cached shadows hold them and they are not drawn into the shadow pages each frame.
 
