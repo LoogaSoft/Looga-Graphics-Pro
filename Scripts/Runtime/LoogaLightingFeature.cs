@@ -125,13 +125,6 @@ namespace LoogaSoft.Lighting
         [InspectorName("Threshold"), Range(0.0f, 1.0f)]
         [Tooltip("The most roughness the filter may add.")]
         public float specularAntiAliasingThreshold = 0.2f;
-        [InspectorName("External Indirect Diffuse")]
-        [Tooltip("Another renderer feature adds the indirect diffuse light after the opaques, for example ray-traced " +
-                 "global illumination. The G-buffer passes then store no ambient diffuse light, and the Looga pixels " +
-                 "get the URP Lit stencil mark after the deferred lights, so that feature finds them. Forward and " +
-                 "transparent surfaces keep their ambient light. It applies only while a source is active " +
-                 "(SetExternalIndirectDiffuseSource), so the Looga ambient returns when the source is off.")]
-        public bool externalIndirectDiffuse;
         [HideInInspector] public Shader masterDeferredShader;
 
         private Material _activeLightingMaterial;
@@ -139,14 +132,9 @@ namespace LoogaSoft.Lighting
         private Material _ssssMaterial;
 
         private CustomLightingPass _customLightingPass;
-        private ExternalIndirectGlobalPass _externalIndirectGlobalPass;
-        private ExternalIndirectStencilPass _externalIndirectStencilPass;
 
-        // Passes of the Master Deferred shader that clear or change the deferred stencil material bits.
+        // Pass of the Master Deferred shader that clears the deferred stencil material bits.
         private const int ClearDeferredStencilPass = 1;
-        private const int HoldDeferredStencilPass = 2;
-        private const int ExternalIndirectStencilPassIndex = 3;
-        private static readonly int ExternalIndirectDiffuseID = Shader.PropertyToID("_LoogaExternalIndirectDiffuse");
 
         private static readonly int GlobalLightingModelID = Shader.PropertyToID("_LoogaLightingModel");
         private static readonly int SpecularEnergyLutID = Shader.PropertyToID("_LoogaSpecularEnergyLut");
@@ -499,42 +487,7 @@ namespace LoogaSoft.Lighting
             {
                 _customLightingPass.SetRenderer(renderer);
                 renderer.EnqueuePass(_customLightingPass);
-
-                bool external = UsesExternalIndirectDiffuse;
-                _externalIndirectGlobalPass ??= new ExternalIndirectGlobalPass();
-                _externalIndirectGlobalPass.Setup(external);
-                renderer.EnqueuePass(_externalIndirectGlobalPass);
-                if (external)
-                {
-                    _externalIndirectStencilPass ??= new ExternalIndirectStencilPass(this);
-                    renderer.EnqueuePass(_externalIndirectStencilPass);
-                }
             }
-        }
-
-        // An older generated Master Deferred shader has no external indirect stencil passes.
-        private bool UsesExternalIndirectDiffuse => externalIndirectDiffuse && HasExternalIndirectDiffuseSource() &&
-            _activeLightingMaterial != null && _activeLightingMaterial.passCount > ExternalIndirectStencilPassIndex;
-
-        // Objects that supply the external indirect diffuse light now, for example an enabled ray-traced GI component.
-        private static readonly HashSet<Object> ExternalIndirectDiffuseSources = new();
-
-        /// <summary>
-        /// Mark a source of external indirect diffuse light as active or inactive. External Indirect Diffuse applies
-        /// only while at least one source is active, so the scene keeps its Looga ambient light without one.
-        /// </summary>
-        public static void SetExternalIndirectDiffuseSource(Object source, bool active)
-        {
-            if (source == null) return;
-            if (active) ExternalIndirectDiffuseSources.Add(source);
-            else ExternalIndirectDiffuseSources.Remove(source);
-        }
-
-        // A destroyed source does not count.
-        private static bool HasExternalIndirectDiffuseSource()
-        {
-            ExternalIndirectDiffuseSources.RemoveWhere(source => source == null);
-            return ExternalIndirectDiffuseSources.Count > 0;
         }
 
         protected override void Dispose(bool disposing)
@@ -918,10 +871,7 @@ namespace LoogaSoft.Lighting
                     using (var builder = renderGraph.AddRasterRenderPass<StencilClearPassData>("Looga Clear Deferred Stencil", out var passData))
                     {
                         passData.material = _feature._activeLightingMaterial;
-                        // External indirect diffuse: the material bits move to bit 128 until the URP lights are done.
-                        passData.passIndex = _feature.UsesExternalIndirectDiffuse
-                            ? HoldDeferredStencilPass
-                            : ClearDeferredStencilPass;
+                        passData.passIndex = ClearDeferredStencilPass;
 
                         // The fullscreen pass only clears deferred stencil bits. Preserve the
                         // existing hardware depth so later forward/transparent draws still test
@@ -1095,82 +1045,6 @@ namespace LoogaSoft.Lighting
                 }
 
                 lightColor = visibleLight.finalColor;
-            }
-        }
-
-        // =======================================================================
-        // EXTERNAL INDIRECT DIFFUSE
-        // =======================================================================
-
-        // Sets the G-buffer ambient switch (_LoogaExternalIndirectDiffuse) for each camera before the G-buffer passes.
-        private class ExternalIndirectGlobalPass : ScriptableRenderPass
-        {
-            private float _value;
-
-            private class PassData
-            {
-                public float value;
-            }
-
-            public ExternalIndirectGlobalPass()
-            {
-                renderPassEvent = RenderPassEvent.BeforeRenderingGbuffer;
-            }
-
-            public void Setup(bool external) => _value = external ? 1f : 0f;
-
-            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
-            {
-                using var builder = renderGraph.AddUnsafePass<PassData>("Looga External Indirect Diffuse",
-                    out PassData passData);
-                passData.value = _value;
-                builder.AllowPassCulling(false);
-                builder.AllowGlobalStateModification(true);
-                builder.SetRenderFunc((PassData data, UnsafeGraphContext context) =>
-                    context.cmd.SetGlobalFloat(ExternalIndirectDiffuseID, data.value));
-            }
-        }
-
-        // After the URP deferred lights: gives the Looga pixels the URP Lit stencil mark, so a feature that composes
-        // indirect light onto Lit pixels after the opaques finds them. Then clears the G-buffer ambient switch, so
-        // the G-buffer passes of other renderers keep their ambient light.
-        private class ExternalIndirectStencilPass : ScriptableRenderPass
-        {
-            private readonly LoogaLightingFeature _feature;
-
-            private class PassData
-            {
-                public Material material;
-            }
-
-            public ExternalIndirectStencilPass(LoogaLightingFeature feature)
-            {
-                _feature = feature;
-                renderPassEvent = RenderPassEvent.AfterRenderingDeferredLights;
-            }
-
-            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
-            {
-                UniversalResourceData resourceData = frameData.Get<UniversalResourceData>();
-                TextureHandle color = resourceData.activeColorTexture;
-                TextureHandle depth = resourceData.activeDepthTexture;
-                if (_feature._activeLightingMaterial == null || !color.IsValid() || !depth.IsValid())
-                    return;
-
-                using var builder = renderGraph.AddRasterRenderPass<PassData>("Looga External Indirect Stencil",
-                    out PassData passData);
-                passData.material = _feature._activeLightingMaterial;
-                // The shader writes no color (ColorMask 0). The read-only color attachment continues the native
-                // render pass, as in the deferred stencil clear.
-                builder.SetRenderAttachment(color, 0, AccessFlags.Read);
-                builder.SetRenderAttachmentDepth(depth, AccessFlags.ReadWrite);
-                builder.AllowGlobalStateModification(true);
-                builder.SetRenderFunc((PassData data, RasterGraphContext context) =>
-                {
-                    Blitter.BlitTexture(context.cmd, new Vector4(1, 1, 0, 0), data.material,
-                        ExternalIndirectStencilPassIndex);
-                    context.cmd.SetGlobalFloat(ExternalIndirectDiffuseID, 0f);
-                });
             }
         }
     }

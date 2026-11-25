@@ -140,7 +140,7 @@ Masked clusters always take the hardware raster. The renderer draws the masked l
 - No lightmaps, no light probes per instance.
 - Masked clusters always take the hardware raster.
 - Shadows: the main light of Looga Shadows only.
-- HTrace WSGI and other systems that find renderer components do not see virtual geometry instances.
+- Systems that find renderer components do not see virtual geometry instances.
 
 ## Build
 

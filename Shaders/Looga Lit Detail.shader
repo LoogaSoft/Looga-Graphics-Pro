@@ -316,7 +316,7 @@ Shader "LoogaSoft/Lit Detail"
                 half3 bakedGI;
                 half4 shadowMask;
                 LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-                half3 ambientDiffuse = EvaluateLoogaGBufferAmbient(diffuseColor, bakedGI, occlusion);
+                half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
 
                 uint loogaFlags = GetLoogaCommonMaterialFlags();
 

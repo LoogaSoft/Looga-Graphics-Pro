@@ -565,22 +565,6 @@ float3 EvaluateLoogaBakedDiffuse(float3 diffuseColor, half3 bakedGI, float occlu
     return diffuseColor * bakedGI * occlusion;
 }
 
-// 1 while another renderer feature adds the indirect diffuse light after the opaques, for example ray-traced global
-// illumination (Looga Lighting, External Indirect Diffuse). Looga Lighting sets it for each camera before the G-buffer.
-half _LoogaExternalIndirectDiffuse;
-
-// The share of the ambient diffuse light that a G-buffer pass stores with the emission. Zero while another feature
-// adds the indirect diffuse light, so the light is not added twice. Forward passes keep their ambient light.
-half LoogaGBufferAmbientWeight()
-{
-    return 1.0h - _LoogaExternalIndirectDiffuse;
-}
-
-float3 EvaluateLoogaGBufferAmbient(float3 diffuseColor, half3 bakedGI, float occlusion)
-{
-    return EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion) * LoogaGBufferAmbientWeight();
-}
-
 float GetLoogaSafePerceptualRoughness(float perceptualRoughness)
 {
     return max(perceptualRoughness, 0.08);

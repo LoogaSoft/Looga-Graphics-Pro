@@ -78,11 +78,6 @@ namespace LoogaSoft.Lighting.Editor
                 }
             });
 
-            DrawSection("Indirect Light", "LoogaLightingFeature.IndirectLight", false, () =>
-            {
-                DrawProperty(serializedObject, "externalIndirectDiffuse", "External Indirect Diffuse");
-            });
-
             serializedObject.ApplyModifiedProperties();
         }
 

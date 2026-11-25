@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Removed, with HTrace: `LoogaLightingFeature.externalIndirectDiffuse`, `SetExternalIndirectDiffuseSource`, the passes "Looga Hold Deferred
+  Stencil" and "Looga External Indirect Stencil", `_LoogaExternalIndirectDiffuse`, `EvaluateLoogaGBufferAmbient` (use `EvaluateLoogaBakedDiffuse`),
+  `LoogaGBufferAmbientWeight`, `InstanceSet.Revision` and `InstanceSet.GetWorldPlacements`. The image does not change.
+
 - Looga Shadows: new saved setting "Virtual Shadow Pages" on the renderer feature (`PagedResolve`, default off). A platform or camera without
   support (no compute, asynchronous readback, random write targets or raw shadow depth, or a stereo camera) draws with Cached Levels.
 

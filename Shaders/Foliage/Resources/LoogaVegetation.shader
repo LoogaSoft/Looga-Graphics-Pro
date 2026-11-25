@@ -167,7 +167,7 @@ Shader "Looga/Terrain/Vegetation Lit"
 
                 Light mainLight = GetMainLight(inputData.shadowCoord, inputData.positionWS, inputData.shadowMask);
                 MixRealtimeAndBakedGI(mainLight, inputData.normalWS, inputData.bakedGI, inputData.shadowMask);
-                half3 color = EvaluateLoogaGBufferAmbient(brdfData.diffuse, inputData.bakedGI, surfaceData.occlusion);
+                half3 color = EvaluateLoogaBakedDiffuse(brdfData.diffuse, inputData.bakedGI, surfaceData.occlusion);
 
                 GBufferFragOutput output = PackGBuffersBRDFData(brdfData, inputData, surfaceData.smoothness,
                     surfaceData.emission + color, surfaceData.occlusion);

@@ -91,7 +91,7 @@ GBufferFragOutput frag(PackedVaryings packedInput)
     output.gBuffer1 = half4(PackLoogaGBufferSpecular(metallic, specularF0), occlusion);
     output.gBuffer2 = half4(PackGBufferNormal(inputData.normalWS), smoothness);
     output.color = half4(
-        surfaceDescription.Emission + EvaluateLoogaGBufferAmbient(diffuseColor, bakedGI, occlusion),
+        surfaceDescription.Emission + EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion),
         saturate(LOOGA_GRAPH_TRANSMISSION(surfaceDescription)));
 
     #if defined(GBUFFER_FEATURE_DEPTH)

@@ -114,11 +114,6 @@ namespace LoogaSoft.Instancing
         public ScriptableObject QualitySource => _qualitySource;
         /// <summary>Last configuration, rendering, quality or collider failure, or null.</summary>
         public string Diagnostic => _renderDiagnostic ?? _qualityDiagnostic ?? _colliderDiagnostic;
-        /// <summary>
-        /// Changes when the entries, the placements or the world matrix change. A reader of GetWorldPlacements, such as
-        /// a ray tracing scene, reads them again when this value changes.
-        /// </summary>
-        public int Revision { get; private set; }
         /// <summary>Each entry is one source population.</summary>
         public InstanceSourceAdapterStatus SourceStatus
         {
@@ -209,7 +204,6 @@ namespace LoogaSoft.Instancing
             if (copy.Length == 0)
             {
                 if (index < 0) return;
-                Revision++;
                 RemoveHandles(_entries[index]);
                 _colliders.Remove(_entries[index]);
                 _entries.RemoveAt(index);
@@ -229,7 +223,6 @@ namespace LoogaSoft.Instancing
                 _entries.Add(entry);
             }
             RemoveHandles(entry);
-            Revision++;
             entry.Placements = copy;
             entry.Colliders = colliders;
             entry.Group = group;
@@ -262,7 +255,6 @@ namespace LoogaSoft.Instancing
             }
             if (removed > 0)
             {
-                Revision++;
                 _renderer?.Flush();
             }
             return removed;
@@ -285,7 +277,6 @@ namespace LoogaSoft.Instancing
             }
             if (removed > 0)
             {
-                Revision++;
                 _renderer?.Flush();
             }
             return removed;
@@ -345,7 +336,6 @@ namespace LoogaSoft.Instancing
             entry.EffectorProperties = columns == 0 ? Array.Empty<string>() : ToArray(properties);
             entry.EffectorOperations = columns == 0 ? Array.Empty<InstanceEffectorOperation>() : ToArray(operations);
             entry.EffectorValues = columns == 0 ? Array.Empty<Vector4>() : ToArray(values);
-            Revision++;
             if (_renderer != null && !_rebuildRequested && _handles.TryGetValue(entry, out List<InstanceHandle> handles))
             {
                 ApplyEffectors(entry, handles);
@@ -395,23 +385,6 @@ namespace LoogaSoft.Instancing
         {
             int index = FindEntry(owner, prototype);
             return index < 0 ? Array.Empty<Placement>() : (Placement[])_entries[index].Placements.Clone();
-        }
-
-        /// <summary>
-        /// Add the world matrix of each placement of one prototype, in the entries of all owners, to the list. Uses the
-        /// current transform of the set.
-        /// </summary>
-        public void GetWorldPlacements(GameObject prototype, List<Matrix4x4> result)
-        {
-            Matrix4x4 world = transform.localToWorldMatrix;
-            foreach (Entry entry in _entries)
-            {
-                if (entry.Prototype != prototype) continue;
-                foreach (Placement placement in entry.Placements)
-                {
-                    result.Add(world * LocalMatrix(placement));
-                }
-            }
         }
 
         private int FindEntry(Object owner, GameObject prototype)
@@ -491,7 +464,6 @@ namespace LoogaSoft.Instancing
         private void Rebuild()
         {
             Release();
-            Revision++;
             _rebuildRequested = false;
             _worldMatrix = transform.localToWorldMatrix;
             _layer = gameObject.layer;
