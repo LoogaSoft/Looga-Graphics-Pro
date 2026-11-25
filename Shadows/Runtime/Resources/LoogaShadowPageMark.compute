@@ -307,6 +307,7 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
 // casters). Per window page: x, y = level texel of the page's first texel, z = table index (level * 1024 + toroidal
 // row * 32 + column), w = static physical page.
 Texture2D<float> _LoogaPageMergeTile;
+SamplerState sampler_PointClamp;
 StructuredBuffer<uint4> _LoogaPageMergePages;
 RWStructuredBuffer<uint> _LoogaPageMergeCounter;
 RWStructuredBuffer<uint> _LoogaPageTableOutput;
@@ -334,6 +335,7 @@ RWStructuredBuffer<uint> _LoogaPageDynamicLookup;
 // time of its slowest page.
 #define LOOGA_MERGE_GROUP_SIZE 32
 #define LOOGA_MERGE_STEPS (LOOGA_PAGE_TEXELS / LOOGA_MERGE_GROUP_SIZE)
+#define LOOGA_MERGE_SCAN_STEPS (LOOGA_MERGE_STEPS / 2)
 
 groupshared uint gs_HasCasters;
 groupshared uint gs_DynamicPage;
@@ -373,15 +375,23 @@ void LoogaMergeDynamicPages(uint3 groupId : SV_GroupID, uint3 threadId : SV_Grou
         hasCasters = (_LoogaPageDynamicMarks[level * LOOGA_PAGE_TABLE_SIZE + row] >> column) & 1u;
     }
 
-    for (uint stepY = 0; stepY < LOOGA_MERGE_STEPS; stepY++)
+    // A marked page needs no scan. The scan reads the tile in blocks of 2 x 2 texels.
+    if (hasTile && hasCasters == 0u)
     {
-        for (uint stepX = 0; stepX < LOOGA_MERGE_STEPS; stepX++)
+        float2 tileSize;
+        _LoogaPageMergeTile.GetDimensions(tileSize.x, tileSize.y);
+        for (uint stepY = 0; stepY < LOOGA_MERGE_SCAN_STEPS; stepY++)
         {
-            int2 levelTexel = int2(page.xy) + int2(threadId.xy + uint2(stepX, stepY) * LOOGA_MERGE_GROUP_SIZE);
-            if (hasTile && all(levelTexel >= 0) && all(levelTexel < tileResolution))
+            for (uint stepX = 0; stepX < LOOGA_MERGE_SCAN_STEPS; stepX++)
             {
-                float tileDepth = _LoogaPageMergeTile.Load(int3(tileOrigin + levelTexel, 0));
-                hasCasters |= tileDepth != UNITY_RAW_FAR_CLIP_VALUE ? 1u : 0u;
+                int2 levelTexel = int2(page.xy) + 2 * int2(threadId.xy + uint2(stepX, stepY) * LOOGA_MERGE_GROUP_SIZE);
+                float4 depths = _LoogaPageMergeTile.GatherRed(sampler_PointClamp,
+                    float2(tileOrigin + levelTexel + 1) / tileSize);
+                // The texels of a gather: (0, 1), (1, 1), (1, 0), (0, 0). The texels outside the level do not count.
+                bool2 first = levelTexel >= 0 && levelTexel < tileResolution;
+                bool2 second = levelTexel >= -1 && levelTexel < tileResolution - 1;
+                bool4 inside = bool4(first.x, second.x, second.x, first.x) && bool4(second.y, second.y, first.y, first.y);
+                hasCasters |= any(inside && depths != UNITY_RAW_FAR_CLIP_VALUE) ? 1u : 0u;
             }
         }
     }
