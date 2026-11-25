@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Looga Shadows: new saved setting "Virtual Shadow Pages" on the renderer feature (`PagedResolve`, default off). A platform or camera without
+  support (no compute, asynchronous readback, random write targets or raw shadow depth, or a stereo camera) draws with Cached Levels.
+
 - Looga Shadows: with the GPU page table, the fill views of a moving camera stay in the first cull. When they do not fit next to the level
   views, the pages of one level wait one frame and read a coarser level (`DefersFillViews`, diagnostics, on).
 

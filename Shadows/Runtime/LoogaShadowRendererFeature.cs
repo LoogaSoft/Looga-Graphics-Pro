@@ -161,6 +161,12 @@ namespace LoogaSoft.Shadows
                  "(FreezeBeyond, Static, Animated) replaces this value for its casters.")]
         private float _windCasterCacheDistance = 60f;
 
+        [SerializeField]
+        [Tooltip("Virtual shadow pages: 10 levels of doubling radius with a page pool on the GPU. Replaces Cached " +
+                 "Levels. A platform or camera without support uses Cached Levels. Transparent shaders see the " +
+                 "shadows only when they include LoogaTransparentShadowPages.hlsl, as Looga Water does.")]
+        private bool _virtualShadowPages;
+
         private readonly Matrix4x4[] _worldToShadow = new Matrix4x4[MaximumClipmapCount];
         private readonly Matrix4x4[] _viewMatrices = new Matrix4x4[MaximumClipmapCount];
         private readonly Matrix4x4[] _projectionMatrices = new Matrix4x4[MaximumClipmapCount];
@@ -186,7 +192,6 @@ namespace LoogaSoft.Shadows
 
         // Experimental virtual shadow pages (phase 1b): page table, physical pages and the resolve through them.
         private LoogaShadowPageTable _pageTable;
-        private bool _pagedResolve;
         private bool _pagedTransparentFallback = true;
         // Stage D2 step 2: in scratch frames, GPU caster scene batches with a LoogaShadowPages pass write the pages of
         // the paged levels' fill rects directly (ScenePageWrites).
@@ -454,7 +459,7 @@ namespace LoogaSoft.Shadows
                     return;
 
                 _automaticCasterTracking = value;
-                if (!value && !_pagedResolve && LoogaShadowCasterTracking.IsActive)
+                if (!value && !_virtualShadowPages && LoogaShadowCasterTracking.IsActive)
                     LoogaShadowCasterTracking.Release();
             }
         }
@@ -507,16 +512,23 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>
-        /// Experimental (virtual shadow pages, stage C1): every clipmap level keeps its static casters in 128 x 128
-        /// texel pages of a physical pool per camera; only the pages that the resolve reads get a physical page. A
-        /// level's atlas tile takes the other casters, which merge into dynamic pages. Cached Levels then has no
-        /// effect. The result must equal the clipmap resolve (PageCheck PagesVersusClipmaps).
+        /// The Virtual Shadow Pages setting: every clipmap level keeps its casters in 128 x 128 texel pages of a physical
+        /// pool per camera; only the pages that the resolve reads get a physical page. Cached Levels then has no effect.
+        /// A platform or camera that cannot use pages draws with Cached Levels.
         /// </summary>
         public bool PagedResolve
         {
-            get => _pagedResolve;
-            set => _pagedResolve = value;
+            get => _virtualShadowPages;
+            set => _virtualShadowPages = value;
         }
+
+        /// <summary>
+        /// Diagnostics: Virtual Shadow Pages draws with Cached Levels, as a platform without support (default off).
+        /// </summary>
+        public bool SimulateNoPageSupport { get; set; }
+
+        /// <summary>True when the last planned frame used shadow pages.</summary>
+        public bool LastPagedFrame { get; private set; }
 
         /// <summary>
         /// Experimental: with PagedResolve, the pages of the paged levels are written into the atlas after the opaque
@@ -961,7 +973,7 @@ namespace LoogaSoft.Shadows
                 return;
 
             // Paged levels beyond the engine splits need the plain renderers in the GPU caster scene (U-C21).
-            if (_automaticCasterTracking || _pagedResolve)
+            if (_automaticCasterTracking || _virtualShadowPages)
                 LoogaShadowCasterTracking.Request(_casterCullLayer);
 
             Camera camera = renderingData.cameraData.camera;
@@ -981,7 +993,8 @@ namespace LoogaSoft.Shadows
 
             ReleaseIdleCameras(camera);
             // The page table allocates the pages before the cache rects are planned (BuildClipmaps).
-            LoogaShadowPageTable pageTable = GetPageTable();
+            LoogaShadowPageTable pageTable = GetPageTable(camera);
+            LastPagedFrame = pageTable != null;
             if (pageTable != null && CanUseDoublingLevels())
                 settings = ResolveSettings(camera, shadowLight, _doublingLevelLimit);
             BuildClipmaps(camera, mainLight, settings, pageTable);
@@ -1053,7 +1066,7 @@ namespace LoogaSoft.Shadows
                 ? depthEvent
                 : (RenderPassEvent)((int)RenderPassEvent.BeforeRenderingShadows + 1);
             _resolvePass.renderPassEvent = pagesAfterGBuffer ? (RenderPassEvent)((int)depthEvent + 1) : depthEvent;
-            LoogaShadowPageMarking pageMarking = GetPageMarking();
+            LoogaShadowPageMarking pageMarking = pageTable != null || _pageMarkingEnabled ? GetPageMarking() : null;
             pageTable?.SetCasterViews(_casterViews, _levelViews);
             _resolvePass.Setup(
                 _resolveMaterial,
@@ -1330,7 +1343,7 @@ namespace LoogaSoft.Shadows
         // The paged resolve allocates its pages from the marks, so it marks also without PageMarking.
         private LoogaShadowPageMarking GetPageMarking()
         {
-            if ((!_pageMarkingEnabled && !_pagedResolve) || _pageMarking == null)
+            if ((!_pageMarkingEnabled && !_virtualShadowPages) || _pageMarking == null)
                 return null;
 
             if (!_pageMarking.IsSupported)
@@ -1504,13 +1517,14 @@ namespace LoogaSoft.Shadows
             }
         }
 
-        private LoogaShadowPageTable GetPageTable()
+        // The page table of the frame, or null when the frame draws with Cached Levels.
+        private LoogaShadowPageTable GetPageTable(Camera camera)
         {
             if (_pageTable == null)
                 return null;
 
-            // The pools are large (about 100 MB per camera for 4 levels), so they live only while pages are used.
-            if (!_pagedResolve)
+            // The pools are large (160 MB per camera), so they live only while pages are used.
+            if (!_virtualShadowPages || SimulateNoPageSupport)
             {
                 _pageTable.Dispose();
                 return null;
@@ -1520,7 +1534,15 @@ namespace LoogaSoft.Shadows
                 _pageTable.SetShader(Resources.Load<ComputeShader>(PageShaderResource));
             if (!_pageTable.SupportsGpuTable)
                 _pageTable.SetGpuShader(Resources.Load<ComputeShader>(PageTableShaderResource));
-            return _pageTable.IsSupported ? _pageTable : null;
+            return SupportsPages(camera) ? _pageTable : null;
+        }
+
+        // Pages without one of these parts have missing or wrong shadows. The caches have none of these needs.
+        private bool SupportsPages(Camera camera)
+        {
+            return _pageTable.IsSupported && _pageTable.SupportsGpuTable && GetPageMarking() != null &&
+                !camera.stereoEnabled && ClipmapAtlasPass.SupportsRawShadowDepthSampling() &&
+                SystemInfo.supportedRandomWriteTargetCount > 0;
         }
 
         private void EnsureBlueNoiseTexture()
