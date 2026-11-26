@@ -68,6 +68,24 @@ namespace LoogaSoft.VirtualGeometry
         public static ClusterDag Build(Vector3[] positions, Vector3[] normals, Vector4[] attributes, int[] indices,
             int[] triangleMaterials, ClusterDagSettings settings)
         {
+            return Build(positions, normals, attributes, indices, triangleMaterials, settings, null);
+        }
+
+        /// <summary>
+        /// Builds the cluster hierarchy with area-preserving card levels: a group of whole cards keeps the half of its
+        /// cards with the lower ranks, drawn with the scaled copies of the next level (<see cref="ClusterCards"/>).
+        /// </summary>
+        /// <param name="positions">Vertex positions with the card copies (<see cref="ClusterCards.Find"/>).</param>
+        /// <param name="normals">Vertex normals for the same vertices. Can be null. Not used by the simplification.</param>
+        /// <param name="attributes">Vertex attributes for the same vertices, for example the color. Can be null.</param>
+        /// <param name="indices">Triangle indices into the source vertices (not the copies).</param>
+        /// <param name="triangleMaterials">The material slot of each triangle. Can be null.</param>
+        /// <param name="settings">Cluster and group sizes.</param>
+        /// <param name="cards">The cards of the mesh, or null for the build without card levels.</param>
+        /// <exception cref="PlatformNotSupportedException">Not a Windows x64 editor or player.</exception>
+        public static ClusterDag Build(Vector3[] positions, Vector3[] normals, Vector4[] attributes, int[] indices,
+            int[] triangleMaterials, ClusterDagSettings settings, ClusterCards cards)
+        {
             if (!IsSupported) throw new PlatformNotSupportedException(UnsupportedMessage);
             if (positions == null) throw new ArgumentNullException(nameof(positions));
             if (indices == null || indices.Length % 3 != 0) throw new ArgumentException("Indices must be triangles.");
@@ -91,20 +109,26 @@ namespace LoogaSoft.VirtualGeometry
             {
                 throw new ArgumentException("Cluster and group sizes must be at least 1.");
             }
+            if (cards != null && cards.VertexSource.Length != positions.Length)
+            {
+                throw new ArgumentException("The cards must belong to these positions (ClusterCards.Find).");
+            }
 
             var source = new SourceData(positions, attributes, indices, triangleMaterials);
+            var cardData = new CardData(cards);
             try
             {
-                return Build(source, settings);
+                return Build(source, cardData, settings);
             }
             finally
             {
+                cardData.Dispose();
                 source.Dispose();
             }
         }
 
         #region Build
-        private static ClusterDag Build(in SourceData source, in ClusterDagSettings settings)
+        private static ClusterDag Build(in SourceData source, in CardData cards, in ClusterDagSettings settings)
         {
             int sourceTriangles = source.Indices.Length / 3;
             var clusters = new List<Cluster>();
@@ -142,7 +166,7 @@ namespace LoogaSoft.VirtualGeometry
                 while (current.Count > 1 && level + 1 < settings.MaximumLevels)
                 {
                     var next = new List<int>();
-                    if (!BuildLevel(current, level, weld, source, settings, locked, groupOfClass, dagIndices,
+                    if (!BuildLevel(current, level, weld, source, cards, settings, locked, groupOfClass, dagIndices,
                         dagMaterials, clusters, groups, next))
                     {
                         break;
@@ -185,7 +209,7 @@ namespace LoogaSoft.VirtualGeometry
         // Groups the clusters of one level, simplifies the groups in parallel and adds the clusters of the next level. The
         // clusters of a group that does not simplify go to the next level unchanged. False when no group simplified.
         private static bool BuildLevel(List<int> current, int level, in ClusterWeld weld, in SourceData source,
-            in ClusterDagSettings settings, NativeArray<byte> locked, NativeArray<int> groupOfClass,
+            in CardData cards, in ClusterDagSettings settings, NativeArray<byte> locked, NativeArray<int> groupOfClass,
             NativeList<int> dagIndices, NativeList<int> dagMaterials, List<Cluster> clusters, List<ClusterGroup> groups,
             List<int> next)
         {
@@ -260,6 +284,15 @@ namespace LoogaSoft.VirtualGeometry
                 Locked = locked,
                 LevelEdges = levelEdges.AsArray(),
                 Settings = settings,
+                Level = level,
+                CardSource = cards.VertexSource,
+                CardOfVertex = cards.CardOfVertex,
+                CardLevelVertices = cards.LevelVertices,
+                CardTriangleCount = cards.TriangleCount,
+                CardCenters = cards.Centers,
+                CardRanks = cards.Ranks,
+                CardLevels = cards.Levels,
+                CardSourceVertices = cards.SourceVertexCount,
                 Output = output,
                 GroupClusterCount = groupClusterCount,
                 GroupError = groupError
@@ -408,6 +441,44 @@ namespace LoogaSoft.VirtualGeometry
                 Attributes.Dispose();
                 Indices.Dispose();
                 Materials.Dispose();
+            }
+        }
+
+        // Native copies of the card arrays (ClusterCards). Empty arrays and 0 levels when the build has no cards.
+        private readonly struct CardData : IDisposable
+        {
+            public readonly NativeArray<int> VertexSource;
+            public readonly NativeArray<int> CardOfVertex;
+            public readonly NativeArray<int> LevelVertices;
+            public readonly NativeArray<int> TriangleCount;
+            public readonly NativeArray<float3> Centers;
+            public readonly NativeArray<float> Ranks;
+            public readonly int Levels;
+            public readonly int SourceVertexCount;
+
+            public CardData(ClusterCards cards)
+            {
+                bool has = cards != null && cards.Count > 0;
+                VertexSource = new NativeArray<int>(has ? cards.VertexSource : Array.Empty<int>(), Allocator.Persistent);
+                CardOfVertex = new NativeArray<int>(has ? cards.CardOfVertex : Array.Empty<int>(), Allocator.Persistent);
+                LevelVertices = new NativeArray<int>(has ? cards.LevelVertices : Array.Empty<int>(), Allocator.Persistent);
+                TriangleCount = new NativeArray<int>(has ? cards.CardTriangleCount : Array.Empty<int>(),
+                    Allocator.Persistent);
+                Centers = new NativeArray<float3>(has ? cards.Count : 0, Allocator.Persistent);
+                if (has) Centers.Reinterpret<Vector3>().CopyFrom(cards.CardCenters);
+                Ranks = new NativeArray<float>(has ? cards.CardRanks : Array.Empty<float>(), Allocator.Persistent);
+                Levels = has ? cards.Levels : 0;
+                SourceVertexCount = has ? cards.SourceVertexCount : 0;
+            }
+
+            public void Dispose()
+            {
+                VertexSource.Dispose();
+                CardOfVertex.Dispose();
+                LevelVertices.Dispose();
+                TriangleCount.Dispose();
+                Centers.Dispose();
+                Ranks.Dispose();
             }
         }
 
@@ -663,6 +734,16 @@ namespace LoogaSoft.VirtualGeometry
             [ReadOnly] public NativeArray<byte> Locked;
             [ReadOnly] public NativeArray<long> LevelEdges;
             public ClusterDagSettings Settings;
+            // The level of the groups, and the cards (ClusterCards; empty arrays and 0 levels without cards).
+            public int Level;
+            [ReadOnly] public NativeArray<int> CardSource;
+            [ReadOnly] public NativeArray<int> CardOfVertex;
+            [ReadOnly] public NativeArray<int> CardLevelVertices;
+            [ReadOnly] public NativeArray<int> CardTriangleCount;
+            [ReadOnly] public NativeArray<float3> CardCenters;
+            [ReadOnly] public NativeArray<float> CardRanks;
+            public int CardLevels;
+            public int CardSourceVertices;
             public ClusterOutput Output;
             public NativeArray<int> GroupClusterCount;
             public NativeArray<float> GroupError;
@@ -691,6 +772,23 @@ namespace LoogaSoft.VirtualGeometry
                 int sourceTriangles = merged.Length / 3;
                 var original = new UnsafeList<int>(merged.Length + 1, Allocator.Persistent);
                 original.AddRange(merged);
+                if (Level < CardLevels && ReduceCards(ref merged, ref mergedMaterials, weld, out float cardError))
+                {
+                    if (merged.Length / 3 > sourceTriangles * Settings.MinimumProgress)
+                    {
+                        GroupClusterCount[group] = -1;
+                    }
+                    else
+                    {
+                        GroupError[group] = cardError;
+                        GroupClusterCount[group] = Output.Write(merged, mergedMaterials, weld, Settings.ClusterTriangles,
+                            GroupTriangleOffset[group]);
+                    }
+                    mergedMaterials.Dispose();
+                    original.Dispose();
+                    merged.Dispose();
+                    return;
+                }
                 int target = math.max(1, (int)math.round(sourceTriangles * Settings.GroupReduction));
                 bool kept = ClusterSimplifier.Simplify(ref merged, target, weld, Attributes, Locked, LevelEdges,
                     ref mergedMaterials);
@@ -707,6 +805,158 @@ namespace LoogaSoft.VirtualGeometry
                 mergedMaterials.Dispose();
                 original.Dispose();
                 merged.Dispose();
+            }
+
+            // A group that is mostly whole cards: keeps the half of its whole cards with the lower ranks, written with
+            // the scaled copies of the next level, and simplifies the other triangles as usual. The error is the mean
+            // distance from a removed card to the nearest kept card (how far the leaf pattern moves), at least the
+            // error of the other triangles. False when the group is not mostly whole cards (merged is unchanged).
+            private bool ReduceCards(ref UnsafeList<int> merged, ref UnsafeList<int> materials, in ClusterWeldView weld,
+                out float error)
+            {
+                error = 0f;
+                int triangles = merged.Length / 3;
+                var cards = new UnsafeList<int>(64, Allocator.Persistent);
+                var counts = new UnsafeList<int>(64, Allocator.Persistent);
+                var triangleCard = new UnsafeList<int>(triangles + 1, Allocator.Persistent);
+                for (int triangle = 0; triangle < triangles; triangle++)
+                {
+                    int card = TriangleCard(merged, triangle);
+                    triangleCard.Add(card);
+                    if (card < 0) continue;
+
+                    int slot = IndexOf(cards, card);
+                    if (slot < 0)
+                    {
+                        cards.Add(card);
+                        counts.Add(0);
+                        slot = cards.Length - 1;
+                    }
+                    counts[slot] = counts[slot] + 1;
+                }
+                // Whole cards: all their triangles are in this group (a card on a group border stays as it is).
+                var whole = new UnsafeList<int>(cards.Length + 1, Allocator.Persistent);
+                int wholeTriangles = 0;
+                for (int slot = 0; slot < cards.Length; slot++)
+                {
+                    if (counts[slot] != CardTriangleCount[cards[slot]]) continue;
+
+                    whole.Add(cards[slot]);
+                    wholeTriangles += counts[slot];
+                }
+                bool reduce = whole.Length >= 2 && wholeTriangles * 2 >= triangles;
+                if (reduce)
+                {
+                    // Rank order (insertion sort: a group holds a few hundred cards at most).
+                    for (int index = 1; index < whole.Length; index++)
+                    {
+                        int card = whole[index];
+                        int other = index - 1;
+                        while (other >= 0 && CardRanks[whole[other]] > CardRanks[card])
+                        {
+                            whole[other + 1] = whole[other];
+                            other--;
+                        }
+                        whole[other + 1] = card;
+                    }
+                    int keep = (whole.Length + 1) / 2;
+                    double distanceSum = 0.0;
+                    for (int index = keep; index < whole.Length; index++)
+                    {
+                        float nearest = float.MaxValue;
+                        for (int kept = 0; kept < keep; kept++)
+                        {
+                            nearest = math.min(nearest, math.distance(CardCenters[whole[index]], CardCenters[whole[kept]]));
+                        }
+                        distanceSum += nearest;
+                    }
+                    error = (float)(distanceSum / math.max(1, whole.Length - keep));
+
+                    var output = new UnsafeList<int>(merged.Length + 1, Allocator.Persistent);
+                    var outputMaterials = new UnsafeList<int>(triangles + 1, Allocator.Persistent);
+                    var rest = new UnsafeList<int>(merged.Length + 1, Allocator.Persistent);
+                    var restMaterials = new UnsafeList<int>(triangles + 1, Allocator.Persistent);
+                    for (int triangle = 0; triangle < triangles; triangle++)
+                    {
+                        int card = triangleCard[triangle];
+                        int position = card >= 0 ? IndexOf(whole, card) : -1;
+                        if (position < 0)
+                        {
+                            for (int corner = 0; corner < 3; corner++)
+                            {
+                                rest.Add(merged[triangle * 3 + corner]);
+                            }
+                            restMaterials.Add(materials[triangle]);
+                        }
+                        else if (position < keep)
+                        {
+                            for (int corner = 0; corner < 3; corner++)
+                            {
+                                int source = CardSource[merged[triangle * 3 + corner]];
+                                output.Add(CardLevelVertices[(Level + 1) * CardSourceVertices + source]);
+                            }
+                            outputMaterials.Add(materials[triangle]);
+                        }
+                    }
+                    if (rest.Length > 0)
+                    {
+                        int restTriangles = rest.Length / 3;
+                        var restOriginal = new UnsafeList<int>(rest.Length + 1, Allocator.Persistent);
+                        restOriginal.AddRange(rest);
+                        var restMaterialsOriginal = new UnsafeList<int>(restMaterials.Length + 1, Allocator.Persistent);
+                        restMaterialsOriginal.AddRange(restMaterials);
+                        int target = math.max(1, (int)math.round(restTriangles * Settings.GroupReduction));
+                        bool simplified = ClusterSimplifier.Simplify(ref rest, target, weld, Attributes, Locked, LevelEdges,
+                            ref restMaterials);
+                        if (simplified && rest.Length / 3 < restTriangles)
+                        {
+                            error = math.max(error, ClusterSimplifier.Deviation(restOriginal, rest, weld));
+                        }
+                        else
+                        {
+                            rest.Clear();
+                            rest.AddRange(restOriginal);
+                            restMaterials.Clear();
+                            restMaterials.AddRange(restMaterialsOriginal);
+                        }
+                        restMaterialsOriginal.Dispose();
+                        restOriginal.Dispose();
+                    }
+                    output.AddRange(rest);
+                    outputMaterials.AddRange(restMaterials);
+                    merged.Clear();
+                    merged.AddRange(output);
+                    materials.Clear();
+                    materials.AddRange(outputMaterials);
+                    restMaterials.Dispose();
+                    rest.Dispose();
+                    outputMaterials.Dispose();
+                    output.Dispose();
+                }
+                whole.Dispose();
+                triangleCard.Dispose();
+                counts.Dispose();
+                cards.Dispose();
+                return reduce;
+            }
+
+            // The card of a triangle whose three vertices are on one card, or -1.
+            private int TriangleCard(in UnsafeList<int> indices, int triangle)
+            {
+                int card = CardOfVertex[indices[triangle * 3]];
+                if (card < 0) return -1;
+
+                return CardOfVertex[indices[triangle * 3 + 1]] == card && CardOfVertex[indices[triangle * 3 + 2]] == card ?
+                    card : -1;
+            }
+
+            private static int IndexOf(in UnsafeList<int> list, int value)
+            {
+                for (int index = 0; index < list.Length; index++)
+                {
+                    if (list[index] == value) return index;
+                }
+                return -1;
             }
         }
         #endregion

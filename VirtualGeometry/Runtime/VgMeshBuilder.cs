@@ -52,6 +52,18 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The largest step of UV channel 3 for the Fixed encoding. The build uses a power of two.</summary>
         public float Uv3Step;
 
+        /// <summary>
+        /// Leaf-area preserving levels for foliage (as Unreal Nanite "Preserve Area"): coarser levels keep about half of
+        /// the cards (separate small pieces) and enlarge them, so far crowns keep their density (<see cref="ClusterCards"/>).
+        /// </summary>
+        public bool PreserveArea;
+
+        /// <summary>The largest card in triangles, with <see cref="PreserveArea"/>. 0 uses 32.</summary>
+        public int CardTriangles;
+
+        /// <summary>The number of card levels (scaled copies), with <see cref="PreserveArea"/>. 0 uses 4.</summary>
+        public int CardLevels;
+
         /// <summary>The default settings.</summary>
         public static VgMeshSettings Default => new()
         {
@@ -117,6 +129,8 @@ namespace LoogaSoft.VirtualGeometry
         public static VgMeshData Build(VgMeshSource source, VgMeshSettings settings)
         {
             Validate(source, settings);
+            Hash128 sourceHash = ComputeSourceHash(source, settings);
+            ClusterCards cards = settings.PreserveArea ? AddCardCopies(ref source, settings) : null;
             float step = PositionStep(settings.PositionPrecision);
             int vertexCount = source.Positions.Length;
             Vector3[] normals = null;
@@ -138,7 +152,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
             }
             ClusterDag dag = ClusterDagBuilder.Build(source.Positions, normals, colors, source.Indices,
-                source.TriangleMaterials, settings.Clusters);
+                source.TriangleMaterials, settings.Clusters, cards);
 
             VgVertexField[] fields = LayoutFields(source, settings);
             int componentCount = 0;
@@ -148,7 +162,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             var data = new VgMeshData
             {
-                SourceHash = ComputeSourceHash(source, settings),
+                SourceHash = sourceHash,
                 SourceTriangles = dag.SourceTriangles,
                 LevelCount = dag.LevelCount,
                 MaterialCount = source.MaterialCount,
@@ -159,6 +173,48 @@ namespace LoogaSoft.VirtualGeometry
             };
             Encode(source, dag, data);
             return data;
+        }
+
+        // With PreserveArea: finds the cards and gives the source the scaled card copies (ClusterCards), with each vertex
+        // channel copied from the vertex that the copy scales. Null and the source unchanged when the mesh has no card.
+        private static ClusterCards AddCardCopies(ref VgMeshSource source, VgMeshSettings settings)
+        {
+            int maxTriangles = settings.CardTriangles > 0 ? settings.CardTriangles : 32;
+            int levels = settings.CardLevels > 0 ? settings.CardLevels : 4;
+            ClusterCards cards = ClusterCards.Find(source.Positions, source.Indices, source.TriangleMaterials, maxTriangles,
+                levels, out Vector3[] positions);
+            if (cards == null) return null;
+
+            int[] from = cards.VertexSource;
+            var expanded = new VgMeshSource
+            {
+                Positions = positions,
+                Normals = CopyVertices(source.Normals, from),
+                HasNormalW = source.HasNormalW,
+                Colors = CopyVertices(source.Colors, from),
+                Indices = source.Indices,
+                TriangleMaterials = source.TriangleMaterials,
+                MaterialCount = source.MaterialCount
+            };
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                expanded.Uvs[channel] = CopyVertices(source.Uvs[channel], from);
+                expanded.UvComponents[channel] = source.UvComponents[channel];
+            }
+            source = expanded;
+            return cards;
+        }
+
+        private static T[] CopyVertices<T>(T[] values, int[] from)
+        {
+            if (values == null) return null;
+
+            var copy = new T[from.Length];
+            for (int index = 0; index < from.Length; index++)
+            {
+                copy[index] = values[from[index]];
+            }
+            return copy;
         }
 
         /// <summary>

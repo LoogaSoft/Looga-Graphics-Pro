@@ -6,7 +6,8 @@ namespace LoogaSoft.VirtualGeometry
     /// <summary>
     /// A cluster hierarchy (directed acyclic graph) of one mesh. Level 0 holds the source triangles in clusters of at most
     /// <see cref="ClusterDagSettings.ClusterTriangles"/>. Each higher level holds simplified copies of groups of the
-    /// clusters below. All levels index the source vertices: simplification removes vertices and adds none.
+    /// clusters below. All levels index the source vertices: simplification removes vertices and adds none (with
+    /// <see cref="ClusterCards"/>, card levels index the scaled card copies that the source holds after its vertices).
     /// </summary>
     /// <remarks>
     /// A view draws a cluster when its own error is small enough on screen and the error of its parent group is not

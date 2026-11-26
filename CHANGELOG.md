@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Virtual geometry: new build option "Preserve Area" for foliage (`VgMeshSettings.PreserveArea`, `CardTriangles` (32), `CardLevels` (4),
+  default off), as the Unreal Nanite option. The leaf cards (separate pieces of up to 32 triangles) get a fixed rank and scaled copies;
+  a coarser level keeps the half of the whole cards of a group with the lower ranks and draws them sqrt(2) larger, so the leaf area holds
+  (`ClusterCards`, `ClusterDagBuilder.Build` with cards). Before, groups of leaf cards did not simplify (a test oak: 96 / 54 / 3 / 4 clusters
+  per level; with the option 96 / 62 / 34 / 17 / 9 / 7). The error of a card level is the mean distance to the nearest kept card, so at
+  1 pixel the levels start far away (about 830 m for an oak with 1.2 m cards). Without the option the build output is the same, except
+  `VgMeshData.SourceHash` (the settings are larger).
+
 - Fixed: a scene save after a barrier build (or another change that Looga Instancing takes over) wrote the Edit mode shadow marks of prefab
   instances into the scene (`m_StaticShadowCaster` overrides). The save guards now clean every renderer that had a mark.
 
