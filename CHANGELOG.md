@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Fixed: Looga Instancing impostor bakes were empty (alpha 0 in every atlas), so impostor LODs drew nothing. The baker used
+  `Camera.RenderWithShader`, which URP does not run. It now draws the first LOD of the source with a command buffer. The bake also fills
+  the empty texels of each tile with the nearest colour and normal (no dark outline in the mips), stores the normal of the visible side of
+  double-sided leaves, and sets the impostor cut to the lowest cut of the clipping source materials. Leaf normals get the Looga foliage
+  crown normal blend of their material (`_CrownNormals`, same crown fit and direction as `LoogaFoliageCrownNormalWS`; baked crown normals
+  are not read). The alpha of each lower mip keeps the leaf coverage of the first mip, so far
+  impostors do not get thin and small. An octahedral view now holds the
+  bounding sphere, and the card has the same size as the view (before, the card was smaller than the view, so the impostor was too small).
+  New `InstanceImpostorBaker.RebakeAtlases(compiledPrefab)` captures the atlases of a baked impostor again and keeps its asset GUIDs.
+
+- Fixed: the "Relightable Impostor" shader was black in deferred renderers with Looga lighting. It has a GBuffer pass on the Looga "Lite"
+  contract now. Its colour pass is `UniversalForward` (forward renderers only; stripped from deferred builds). The default cut is 0.2.
+
 - Virtual geometry: new build option "Preserve Area" for foliage (`VgMeshSettings.PreserveArea`, `CardTriangles` (32), `CardLevels` (4),
   default off), as the Unreal Nanite option. The leaf cards (separate pieces of up to 32 triangles) get a fixed rank and scaled copies;
   a coarser level keeps the half of the whole cards of a group with the lower ranks and draws them sqrt(2) larger, so the leaf area holds

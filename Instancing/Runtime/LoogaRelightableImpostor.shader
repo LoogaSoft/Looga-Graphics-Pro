@@ -6,7 +6,7 @@ Shader "Looga/Instancing/Relightable Impostor"
         _NormalAtlas("Object normals", 2D) = "bump" {}
         _MaterialAtlas("Metallic, roughness, occlusion, emission", 2D) = "black" {}
         _BaseColor("Tint", Color) = (1,1,1,1)
-        _Cutoff("Alpha cutoff", Range(0,1)) = 0.45
+        _Cutoff("Alpha cutoff", Range(0,1)) = 0.2
         _ViewGrid("View grid", Vector) = (1,1,0,0)
         _ImpostorMode("Mode", Float) = 0
         _BoundsMin("Bounds minimum", Vector) = (0,0,0,0)
@@ -33,6 +33,7 @@ Shader "Looga/Instancing/Relightable Impostor"
             "RenderType"="TransparentCutout"
             "Queue"="AlphaTest"
             "UniversalMaterialType"="Lit"
+            "LoogaForwardPass"="TransparentOnly"
             "LoogaInstanceDeformation"="Vegetation"
             "AlwaysRenderMotionVectors"="true"
         }
@@ -220,10 +221,100 @@ Shader "Looga/Instancing/Relightable Impostor"
         }
         ENDHLSL
 
+        // Deferred renderers: the Looga "Lite" G-buffer contract (LoogaLightingHelpers.hlsl). The Looga lighting pass
+        // lights the pixel with the default model parameters, so no material extras pass is necessary.
+        Pass
+        {
+            Name "GBuffer"
+            Tags { "LightMode"="UniversalGBuffer" }
+            Stencil
+            {
+                Ref 96
+                Comp Always
+                Pass Replace
+                WriteMask 96
+            }
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex ImpostorVertex
+            #pragma fragment GBufferFragment
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #pragma dynamic_branch_local_fragment _ _RECEIVE_SHADOWS_OFF
+            #pragma dynamic_branch_local_fragment _ _SPECULARHIGHLIGHTS_OFF
+            #pragma dynamic_branch_local_fragment _ _ENVIRONMENTREFLECTIONS_OFF
+            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile_fragment _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
+            #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
+            #pragma multi_compile_fragment _ SHADOWS_SHADOWMASK
+            #pragma multi_compile_fragment _ _RENDER_PASS_ENABLED
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #pragma multi_compile_fragment _ _DBUFFER_MRT1 _DBUFFER_MRT2 _DBUFFER_MRT3
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/RenderingLayers.hlsl"
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ProbeVolumeVariants.hlsl"
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #pragma require cubearray
+            #define LOOGA_DISABLE_MODEL_REFLECTIONS 1
+            #define LOOGA_LITE_MATERIAL 1
+            #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaModelParameters.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
+
+            // The fields that LOOGA_SAMPLE_BAKED_LIGHTING reads. Impostors have no lightmap UVs.
+            struct ImpostorLightingInput
+            {
+                float4 positionCS;
+                float3 positionWS;
+                float3 normalWS;
+                float2 staticLightmapUV;
+                float2 dynamicLightmapUV;
+                half3 vertexSH;
+                float4 probeOcclusion;
+            };
+
+            LoogaGBufferOutput GBufferFragment(ImpostorVaryings input)
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                half4 albedo = (half4)SampleAlbedo(input);
+                half4 mask = (half4)SAMPLE_TEXTURE2D(_MaterialAtlas, sampler_MaterialAtlas, input.uv);
+                half3 normalWS = (half3)SampleNormalWS(input.uv);
+                half3 surfaceAlbedo = albedo.rgb;
+                half metallic = mask.r;
+                half smoothness = 1.0h - mask.g;
+                half occlusion = mask.b;
+                half3 specularF0 = kDielectricSpec.rgb;
+                ApplyLoogaDBuffer(input.positionCS, surfaceAlbedo, normalWS, metallic, specularF0, occlusion, smoothness);
+
+                // The atlas normal changes per pixel, so the probe lighting is sampled per pixel.
+                ImpostorLightingInput lighting = (ImpostorLightingInput)0;
+                lighting.positionCS = input.positionCS;
+                lighting.positionWS = input.positionWS;
+                lighting.normalWS = normalWS;
+                OUTPUT_SH4(input.positionWS, normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), lighting.vertexSH,
+                    lighting.probeOcclusion);
+                half3 diffuseColor = GetLoogaDiffuseColor(surfaceAlbedo, metallic, specularF0);
+                half perceptualRoughness = 1.0h - smoothness;
+                half4 modelParameters = GetDefaultLoogaModelParameters();
+                half3 bakedGI;
+                half4 shadowMask;
+                LOOGA_SAMPLE_BAKED_LIGHTING(lighting, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+                half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
+
+                LoogaGBufferOutput output;
+                output.GBuffer0 = half4(surfaceAlbedo, PackLoogaMaterialFlags(GetLoogaCommonMaterialFlags()));
+                output.GBuffer1 = half4(PackLoogaGBufferSpecular(metallic, specularF0), occlusion);
+                output.GBuffer2 = half4(PackGBufferNormal(normalWS), smoothness);
+                output.GBuffer3 = half4(surfaceAlbedo * mask.a + ambientDiffuse, 0.0h);
+                FillLoogaGBufferExtraOutputs(output, input.positionCS.z, shadowMask);
+                return output;
+            }
+            ENDHLSL
+        }
+        // Forward renderers only. A deferred renderer draws the GBuffer pass.
         Pass
         {
             Name "ForwardLit"
-            Tags { "LightMode"="UniversalForwardOnly" }
+            Tags { "LightMode"="UniversalForward" }
             HLSLPROGRAM
             #pragma target 4.5
             #pragma vertex ImpostorVertex
