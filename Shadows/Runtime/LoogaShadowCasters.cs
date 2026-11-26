@@ -54,18 +54,23 @@ namespace LoogaSoft.Shadows
     /// <summary>
     /// A GPU-driven caster that draws into the shadow pages of the main light (virtual shadow pages, paged levels)
     /// directly. Register it with <see cref="LoogaShadowCasters.Register"/> as an <see cref="ILoogaShadowCaster"/> that
-    /// also implements this interface.
+    /// also implements this interface. In a frame with <see cref="LoogaShadowCasterViews.PageWrites"/>, the caster draws
+    /// its static casters of the paged levels only through <see cref="DrawShadowPages"/>, and nothing into the fill
+    /// views (persistent views) or level views of those levels. It selects its casters for the fill views in
+    /// <see cref="ILoogaShadowCaster.PrepareShadowViews"/> as before.
     /// </summary>
     public interface ILoogaShadowPageCaster
     {
         /// <summary>
         /// Draws the caster's static casters into this frame's static pages: per paged level, the pages that Looga
-        /// Shadows refilled from the level cache this frame (pages that are new in the window and pages under changed
-        /// cache rects). Looga Shadows calls this after the page copies and before the merge of the dynamic casters,
-        /// so the dynamic pages take the result too. The caster writes the pool with
-        /// <c>InterlockedMax</c> of the stored depth bits with a reversed depth buffer (larger is nearer to the light),
-        /// else <c>InterlockedMin</c>, at the texels of the listed pages only. The level views of
-        /// <see cref="LoogaShadowPageTarget.Views"/> give the transforms and the caster bias.
+        /// Shadows refilled this frame (pages that are new in the window and pages under changed casters). Looga Shadows
+        /// calls this only in frames with <see cref="LoogaShadowCasterViews.PageWrites"/>, after the page copies and
+        /// before the merge of the dynamic casters, so the dynamic pages take the result too. Looga Shadows binds the
+        /// page write state of LoogaShadowPageWrite.hlsl as for the scene page writes: the pool as random write target
+        /// 1, the lookup of this frame's static pages, the view projection, caster bias and window of each level, the
+        /// hardware depth bias to add, a render target and viewport of one level tile, and no hardware depth bias. A
+        /// draw sets <c>_LoogaPageWriteLevel</c> to the level of its casters and <c>_LoogaPageWriteLevelBits</c> to 0.
+        /// A pass that writes with <c>LoogaShadowPageWrite</c> then gives the raster of the scene casters' page writes.
         /// </summary>
         void DrawShadowPages(CommandBuffer cmd, LoogaShadowPageTarget target);
     }
@@ -264,19 +269,27 @@ namespace LoogaSoft.Shadows
         /// </summary>
         public Vector2 DepthBias { get; private set; }
 
+        /// <summary>
+        /// True when the paged levels of this frame take the static casters of each <see cref="ILoogaShadowPageCaster"/>
+        /// from <see cref="ILoogaShadowPageCaster.DrawShadowPages"/> (a frame with all levels paged that is not a page
+        /// check). Such a caster then draws nothing into the views of those levels.
+        /// </summary>
+        public bool PageWrites { get; private set; }
+
         /// <summary>The culling planes of all views.</summary>
         public ReadOnlySpan<Plane> Planes => _planes.AsSpan(0, _planeCount);
 
         /// <summary>Gets a view.</summary>
         public LoogaShadowCasterView this[int view] => _views[view];
 
-        internal void Reset(Camera camera, Light light, int atlasResolution, Vector2 depthBias)
+        internal void Reset(Camera camera, Light light, int atlasResolution, Vector2 depthBias, bool pageWrites)
         {
             Camera = camera;
             Light = light;
             AtlasResolution = atlasResolution;
             LightDirection = light != null ? -light.transform.forward.normalized : Vector3.up;
             DepthBias = depthBias;
+            PageWrites = pageWrites;
             Count = 0;
             _planeCount = 0;
         }
@@ -357,11 +370,17 @@ namespace LoogaSoft.Shadows
             return lightInstanceId != 0 && s_DrawnLight == lightInstanceId;
         }
 
-        /// <summary>True when a registered caster can have casters for the camera.</summary>
-        internal static bool HasContent(Camera camera)
+        /// <summary>
+        /// True when a registered caster can have casters for the camera. pageCasters: true counts only the page casters
+        /// (<see cref="ILoogaShadowPageCaster"/>), false only the other casters, null all casters.
+        /// </summary>
+        internal static bool HasContent(Camera camera, bool? pageCasters = null)
         {
             foreach (ILoogaShadowCaster caster in s_Casters)
             {
+                if (pageCasters.HasValue && (caster is ILoogaShadowPageCaster) != pageCasters.Value)
+                    continue;
+
                 if (caster is not ILoogaShadowCasterContent content || content.HasShadowCasters(camera))
                     return true;
             }

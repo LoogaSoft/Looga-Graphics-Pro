@@ -2486,42 +2486,53 @@ namespace LoogaSoft.Shadows
                 Vector2Int.zero, windowPages, lodWindow, _sceneRows, pageWrites);
         }
 
-        // The views of the registered GPU-driven casters: each exposed rect of a cached level, and each level.
+        // The views of the registered GPU-driven casters: each exposed rect of a cached level, and each level. The exposed
+        // rects of all levels come first: they hold the static casters, and doubling levels (10) with a fill rect each
+        // and a level view each would pass the view limit (16).
         private void BuildCasterViews(Camera camera, Light light, LoogaShadowResolvedSettings settings)
         {
-            _casterViews.Reset(camera, light, settings.AtlasResolution, new Vector2(1f, CasterSlopeBias));
+            _casterViews.Reset(camera, light, settings.AtlasResolution, new Vector2(1f, CasterSlopeBias),
+                _scratchFrame && !_buildsPageReference);
             System.Array.Fill(_exposedViews, -1);
             System.Array.Fill(_levelViews, -1);
             if (LoogaShadowCasters.Casters.Count == 0)
                 return;
 
-            for (int level = 0; level < settings.ClipmapCount; level++)
+            for (int pass = 0; pass < 2; pass++)
             {
-                LoogaShadowCasterCache.Level entry = _cachedLevels[level];
-                float texelSize = _clipmapRadii[level].y;
-                Vector4 casterBias = ClipmapAtlasPass.GetCasterShadowBias(texelSize, settings);
-                // The packed atlas has the levels in a 2 x 2 grid (GetAtlasShadowTransform). A scratch frame draws each
-                // level into the scratch target, which has the first tile's coordinates.
-                Vector4 atlasRect = new((level & 1) * 0.5f, (level >> 1) * 0.5f, 0f, 0f);
-                Matrix4x4 worldToTarget = _worldToShadow[level];
-                if (_scratchFrame)
+                for (int level = 0; level < settings.ClipmapCount; level++)
                 {
-                    worldToTarget = Matrix4x4.Translate(new Vector3(-atlasRect.x, -atlasRect.y, 0f)) * worldToTarget;
-                    atlasRect = Vector4.zero;
-                }
+                    LoogaShadowCasterCache.Level entry = _cachedLevels[level];
+                    float texelSize = _clipmapRadii[level].y;
+                    Vector4 casterBias = ClipmapAtlasPass.GetCasterShadowBias(texelSize, settings);
+                    // The packed atlas has the levels in a 2 x 2 grid (GetAtlasShadowTransform). A scratch frame draws
+                    // each level into the scratch target, which has the first tile's coordinates.
+                    Vector4 atlasRect = new((level & 1) * 0.5f, (level >> 1) * 0.5f, 0f, 0f);
+                    Matrix4x4 worldToTarget = _worldToShadow[level];
+                    if (_scratchFrame)
+                    {
+                        worldToTarget = Matrix4x4.Translate(new Vector3(-atlasRect.x, -atlasRect.y, 0f)) * worldToTarget;
+                        atlasRect = Vector4.zero;
+                    }
 
-                atlasRect.z = atlasRect.x + 0.5f;
-                atlasRect.w = atlasRect.y + 0.5f;
-                for (int rect = 0; entry != null && rect < entry.ExposedCount; rect++)
-                {
-                    int slot = level * LoogaShadowCasterCache.MaximumExposedRects + rect;
-                    _exposedViews[slot] = _casterViews.Add(level, true, true, false, texelSize, _exposedSplits[slot],
-                        worldToTarget, atlasRect, casterBias);
-                }
+                    atlasRect.z = atlasRect.x + 0.5f;
+                    atlasRect.w = atlasRect.y + 0.5f;
+                    if (pass == 0)
+                    {
+                        for (int rect = 0; entry != null && rect < entry.ExposedCount; rect++)
+                        {
+                            int slot = level * LoogaShadowCasterCache.MaximumExposedRects + rect;
+                            _exposedViews[slot] = _casterViews.Add(level, true, true, false, texelSize,
+                                _exposedSplits[slot], worldToTarget, atlasRect, casterBias);
+                        }
 
-                // A level that uses its cache takes its static casters from the cache.
-                _levelViews[level] = _casterViews.Add(level, false, entry == null, true, texelSize,
-                    _clipmapSplits[level], worldToTarget, atlasRect, casterBias);
+                        continue;
+                    }
+
+                    // A level that uses its cache takes its static casters from the cache.
+                    _levelViews[level] = _casterViews.Add(level, false, entry == null, true, texelSize,
+                        _clipmapSplits[level], worldToTarget, atlasRect, casterBias);
+                }
             }
         }
 
@@ -3952,7 +3963,11 @@ namespace LoogaSoft.Shadows
                 LoogaShadowFrameData shadowFrameData,
                 LoogaShadowPageTable.CameraState pageFrame)
             {
-                _hasCasterContent = HasCasterViews && LoogaShadowCasters.HasContent(cameraData.camera);
+                // Page casters of a page write frame draw no views of the paged levels (DrawShadowPages instead).
+                _hasCasterContent = HasCasterViews &&
+                    LoogaShadowCasters.HasContent(cameraData.camera, _casterViews.PageWrites ? false : null);
+                _hasPageCasterContent = HasCasterViews && _casterViews.PageWrites &&
+                    LoogaShadowCasters.HasContent(cameraData.camera, true);
                 int tileResolution = _settings.TileResolution;
                 RenderTextureDescriptor descriptor = new(
                     tileResolution,
@@ -4194,8 +4209,10 @@ namespace LoogaSoft.Shadows
             private int _scratchFillLevels;
             private GraphicsBuffer _dynamicPageMarks;
             private bool _writesDynamicPages;
-            // A registered GPU caster can have casters for the camera of this frame.
+            // A registered GPU caster that draws into the views can have casters for the camera of this frame.
             private bool _hasCasterContent;
+            // A page caster draws into this frame's static pages (ILoogaShadowPageCaster.DrawShadowPages).
+            private bool _hasPageCasterContent;
 
             public int ScratchLevels => _scratchLevels;
             public int ScratchFillLevels => _scratchFillLevels;
@@ -4313,6 +4330,8 @@ namespace LoogaSoft.Shadows
                 public readonly Vector4[] LevelValues = new Vector4[MaximumClipmapCount];
                 public int ListCount;
                 public int FirstLevel;
+                // The static pass also lets the page casters draw (ILoogaShadowPageCaster).
+                public bool PageCasters;
                 public LoogaShadowPageTable PageTable;
                 public LoogaShadowPageTable.CameraState PageFrame;
                 public bool Dynamic;
@@ -4362,7 +4381,10 @@ namespace LoogaSoft.Shadows
                 LoogaShadowPageTable.CameraState pageFrame,
                 bool dynamic)
             {
-                if (_scene == null || _sceneExposedViews == null || dynamic && !_writesDynamicPages)
+                // The page casters (ILoogaShadowPageCaster) draw their static casters in the static pass.
+                bool pageCasters = !dynamic && _hasPageCasterContent;
+                bool sceneViews = _scene != null && _sceneExposedViews != null;
+                if (!sceneViews && !pageCasters || dynamic && !_writesDynamicPages)
                     return;
 
                 using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
@@ -4370,6 +4392,7 @@ namespace LoogaSoft.Shadows
                     out ScenePagePassData passData,
                     dynamic ? DynamicPageWriteSampler : ScenePageWriteSampler);
                 passData.ListCount = 0;
+                passData.PageCasters = pageCasters;
                 passData.Dynamic = dynamic;
                 passData.FirstLevel = -1;
                 System.Array.Clear(_mergedPageLists, 0, _mergedPageLists.Length);
@@ -4384,6 +4407,9 @@ namespace LoogaSoft.Shadows
                     passData.ViewMatrices[level] = _viewMatrices[level];
                     passData.ProjectionMatrices[level] = _projectionMatrices[level];
                     passData.ShadowBiases[level] = GetCasterShadowBias(_clipmapRadii[level].y, _settings);
+                    if (!sceneViews)
+                        continue;
+
                     System.Array.Clear(_scenePageLayers, 0, _scenePageLayers.Length);
                     int views = dynamic ? 1 : entry.ExposedCount;
                     for (int rect = 0; rect < views; rect++)
@@ -4449,7 +4475,7 @@ namespace LoogaSoft.Shadows
                 builder.AllowGlobalStateModification(true);
                 builder.SetRenderFunc(static (ScenePagePassData data, UnsafeGraphContext context) =>
                 {
-                    if (data.ListCount == 0)
+                    if (data.ListCount == 0 && !data.PageCasters)
                         return;
 
                     CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
@@ -4495,6 +4521,12 @@ namespace LoogaSoft.Shadows
                         }
 
                         cmd.DrawRendererList(data.Lists[index]);
+                    }
+
+                    if (data.PageCasters)
+                    {
+                        cmd.SetGlobalInteger(PageWriteLevelBitsId, 0);
+                        data.PageTable.DrawPageCasters(cmd, data.PageFrame);
                     }
 
                     LoogaShadowPageTable.EndPageWrites(cmd);

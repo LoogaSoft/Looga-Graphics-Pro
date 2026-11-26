@@ -16,8 +16,12 @@ namespace LoogaSoft.VirtualGeometry
     /// (LoogaVgShadowRaster.compute) into blocks of a sparse bin pool: the selection marks their bins,
     /// one allocation and one clear serve all views of the frame, and the VgShadowMerge pass copies the blocks into the
     /// atlas. Each view slot has its own lists, because Looga Shadows selects all views before it draws the first one.
+    /// In a frame with virtual shadow page writes (<see cref="LoogaShadowCasterViews.PageWrites"/>), the fill views of the
+    /// paged levels draw no target: <see cref="DrawShadowPages"/> draws their clusters with the VgShadowPages pass straight
+    /// into the static pages, as the scene casters' page writes do.
     /// </summary>
-    internal sealed class VgShadowCaster : ILoogaShadowCaster, ILoogaShadowCasterContent, IDisposable
+    internal sealed class VgShadowCaster : ILoogaShadowCaster, ILoogaShadowPageCaster, ILoogaShadowCasterContent,
+        IDisposable
     {
         // The most views of one frame (LoogaShadowCasterViews.MaximumViews).
         private const int MaximumViews = 16;
@@ -63,6 +67,11 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int ViewCountId = Shader.PropertyToID("_VgShadowViewCount");
         private static readonly int CullSignId = Shader.PropertyToID("_VgShadowCullSign");
         private static readonly int MergeTileId = Shader.PropertyToID("_VgShadowMergeTile");
+        private static readonly int PageWriteLevelId = Shader.PropertyToID("_LoogaPageWriteLevel");
+        private static readonly int PageWriteLevelBitsId = Shader.PropertyToID("_LoogaPageWriteLevelBits");
+
+        // The masked page pass of a masked material bin (as VgScene.MaskedShadowPassName for the views).
+        private const string MaskedPagesPassName = "VgShadowPagesMasked";
 
         // A view of the last frame, for RecordLastViews (tools and benchmarks).
         private struct ReplayView
@@ -86,12 +95,17 @@ namespace LoogaSoft.VirtualGeometry
         private readonly Material _material;
         private readonly int _shadowPass;
         private readonly int _mergePass;
+        private readonly int _pagesPass;
         private readonly VgView[] _slots = new VgView[MaximumViews];
         private readonly VgFrameBuffers[] _slotBuffers = new VgFrameBuffers[MaximumViews];
         private readonly int[] _slotFrames = new int[MaximumViews];
         // The slot of each view of this frame, -1 = the view draws nothing.
         private readonly int[] _viewSlots = new int[MaximumViews];
         private readonly bool[] _viewSoftware = new bool[MaximumViews];
+        // The view's clusters go into the static pages (DrawShadowPages), not into the view's target.
+        private readonly bool[] _viewPages = new bool[MaximumViews];
+        private readonly MaterialPropertyBlock _pageProperties = new();
+        private bool _warnedMaskedPages;
         private readonly Plane[] _planes = new Plane[MaximumViews * VgView.MaximumPlanes];
         private readonly MaterialPropertyBlock[] _listProperties = new MaterialPropertyBlock[VgView.HardwareLists];
         private readonly MaterialPropertyBlock _maskedProperties = new();
@@ -128,6 +142,7 @@ namespace LoogaSoft.VirtualGeometry
             _material = material;
             _shadowPass = material != null ? material.FindPass("VgShadowCaster") : -1;
             _mergePass = material != null ? material.FindPass("VgShadowMerge") : -1;
+            _pagesPass = material != null ? material.FindPass("VgShadowPages") : -1;
             Array.Fill(_viewSlots, -1);
             for (int list = 0; list < _listProperties.Length; list++)
             {
@@ -209,6 +224,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             Array.Fill(_viewSlots, -1);
             Array.Clear(_viewSoftware, 0, _viewSoftware.Length);
+            Array.Clear(_viewPages, 0, _viewPages.Length);
             _replayCount = 0;
             VgScene scene = _owner.Scene;
             if (_shadowPass < 0 || !_owner.DrawsShadowsFor(views.Camera)) return;
@@ -301,6 +317,8 @@ namespace LoogaSoft.VirtualGeometry
                 };
                 _viewSlots[view] = view;
                 _viewSoftware[view] = viewSoftware;
+                // A fill view of a page write frame (all levels paged) goes into the static pages.
+                _viewPages[view] = views.PageWrites && shadowView.Persistent && _pagesPass >= 0;
                 _slotFrames[view] = frame;
             }
             if (software)
@@ -326,7 +344,7 @@ namespace LoogaSoft.VirtualGeometry
             if (pass != LoogaShadowCasterPass.Main || view < 0 || view >= MaximumViews) return;
 
             int slotIndex = _viewSlots[view];
-            if (slotIndex < 0) return;
+            if (slotIndex < 0 || _viewPages[view]) return;
 
             VgView slot = _slots[slotIndex];
             if (_viewSoftware[view])
@@ -373,6 +391,59 @@ namespace LoogaSoft.VirtualGeometry
         public void PrepareShadowPostViews(CommandBuffer cmd, LoogaShadowCasterViews views,
             RenderTargetIdentifier atlas)
         {
+        }
+
+        /// <summary>
+        /// Draws the clusters of this frame's fill views into the static pages of their levels: the hardware lists with
+        /// the VgShadowPages pass, the masked list with the VgShadowPagesMasked pass of each masked material bin. Looga
+        /// Shadows bound the page write state (pool, lookup of the refilled pages, per-level transforms and bias).
+        /// </summary>
+        public void DrawShadowPages(CommandBuffer cmd, LoogaShadowPageTarget target)
+        {
+            if (!target.Views.PageWrites || _pagesPass < 0) return;
+
+            VgScene scene = _owner.Scene;
+            for (int index = 0; index < _replayCount; index++)
+            {
+                int view = _replay[index].Slot;
+                VgView slot = _slots[view];
+                if (!_viewPages[view] || slot == null) continue;
+
+                slot.BindForShadowDraws(cmd, scene);
+                _pageProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
+                _pageProperties.SetInt(PageWriteLevelBitsId, 0);
+                for (int list = 0; list < VgView.HardwareLists; list++)
+                {
+                    _pageProperties.SetInt(ListId, list);
+                    cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesPass, MeshTopology.Triangles,
+                        slot.DrawArguments, VgView.ListArgumentsOffset(list), _pageProperties);
+                }
+                if (scene.MaskedBinCount > 0)
+                {
+                    WarnMaskedPages(scene);
+                    VgCameraRenderer.DrawMaskedBins(cmd, scene, _pageProperties, MaskedPagesPassName, slot.DrawArguments,
+                        VgView.PassLists);
+                }
+            }
+        }
+
+        // A masked material without the page pass casts no shadow into the pages: warn one time.
+        private void WarnMaskedPages(VgScene scene)
+        {
+            if (_warnedMaskedPages) return;
+
+            for (int bin = 0; bin < scene.MaterialBinSlots; bin++)
+            {
+                if (!scene.IsMaskedBin(bin)) continue;
+
+                Material material = scene.GetMaterialBin(bin);
+                if (material.FindPass(MaskedPagesPassName) >= 0) continue;
+
+                _warnedMaskedPages = true;
+                Debug.LogWarning($"Looga virtual geometry: the masked material {material.name} ({material.shader.name}) " +
+                    $"has no {MaskedPagesPassName} pass, so it casts no shadow into the virtual shadow pages.");
+                return;
+            }
         }
 
         /// <summary>

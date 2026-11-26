@@ -38,6 +38,32 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
     return ApplyShadowClamping(TransformWorldToHClip(biased));
 }
 
+// The clip position of a corner of a shadow caster draw: one draw instance for each cluster of the list _VgList, three
+// vertices for each cluster triangle.
+float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
+{
+    uint2 visible = _VgVisible.Load2((_VgList * _VgMaxVisible + instanceId) * 8u);
+    VgInstanceRecord instance = VgLoadInstance(visible.x);
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    uint clusterTriangle = vertexId / 3u;
+    uint corner = vertexId % 3u;
+    // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
+    if ((instance.flags & VG_MIRRORED) != 0u && corner != 0u)
+    {
+        corner = 3u - corner;
+    }
+    // Corners past the triangle count collapse onto one point (no area, nothing drawn).
+    if (clusterTriangle >= cluster.triangleCount)
+    {
+        clusterTriangle = 0u;
+        corner = 0u;
+    }
+    uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
+    uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+    float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
+    return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS);
+}
+
 // The corner of a masked shadow caster draw (pass "VgShadowCasterMasked", rules in LoogaVgVisibility.hlsl).
 VgMaskedCorner VgLoadMaskedShadowCorner(uint vertexId, uint instanceId)
 {

@@ -31,7 +31,8 @@ namespace LoogaSoft.Shadows
     /// allocated page that the tile draws into a dynamic page = the nearer of static page and tile, and points the
     /// table entry at it. The resolve therefore reads one page per texel.
     /// The pool stores depth as R32 uint bits (positive floats order like their bits), so GPU casters
-    /// (<see cref="ILoogaShadowPageCaster"/>) can write it with atomics. They draw between the copies and the merge.
+    /// (<see cref="ILoogaShadowPageCaster"/>) can write it with atomics. In scratch frames they draw in the static page
+    /// write pass, between the copies and the merges.
     /// Budget (stage C1 step 4): a camera's pool holds at most its budget of pages. The levels keep their pages from the
     /// coarsest, each with room for its dynamic pages; the first level that does not fit keeps the pages nearest the
     /// camera and finer levels keep none, so their receivers read a coarser level (coarser shadows, no holes). Under
@@ -1090,9 +1091,8 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>
-        /// Uploads the table, lets the page casters draw into this frame's copied pages, merges the atlas tiles (the
-        /// other casters) into dynamic pages and binds the pages for the resolve. The copies ran before
-        /// (ExecuteCopies).
+        /// Uploads the table, merges the atlas tiles (the other casters) into dynamic pages and binds the pages for the
+        /// resolve. The copies ran before (ExecuteCopies).
         /// </summary>
         public void Execute(CommandBuffer cmd, CameraState state, Vector4 atlasSize, RenderTargetIdentifier atlasDepth)
         {
@@ -1122,22 +1122,20 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>
-        /// Uploads the table and the merge list and lets the page casters draw into this frame's copied pages. Call
-        /// after the copies and before the merges (MergeLevel in scratch frames).
+        /// Uploads the table and the merge list. Call after the copies and the page writes, before the merges (MergeLevel
+        /// in scratch frames).
         /// </summary>
         public void BeginMerges(CommandBuffer cmd, CameraState state)
         {
             using ProfilerMarker.AutoScope markerScope = CommandsMarker.Auto();
             if (state.Gpu != null)
             {
-                DrawPageCasters(cmd, state);
                 cmd.SetBufferData(state.CounterBuffer, ZeroCounter);
                 return;
             }
 
             // The entries of the frame's levels (the capacity holds more).
             cmd.SetBufferData(state.TableBuffer, state.Table, 0, 0, state.ClipmapCount * LevelEntries);
-            DrawPageCasters(cmd, state);
             if (state.WindowPages.Count == 0)
                 return;
 
@@ -1362,8 +1360,11 @@ namespace LoogaSoft.Shadows
         private static readonly ProfilingSampler PropagateSampler = new("Looga Shadows Page Propagation");
         private static readonly ProfilingSampler PageCastersSampler = new("Looga Shadows Page Casters");
 
-        // The registered page casters draw their static casters into this frame's copied pages.
-        private void DrawPageCasters(CommandBuffer cmd, CameraState state)
+        /// <summary>
+        /// The registered page casters draw their static casters into this frame's static pages. The static page write
+        /// pass of a scratch frame calls this while the page write state is bound (<see cref="BeginPageWrites"/>).
+        /// </summary>
+        public void DrawPageCasters(CommandBuffer cmd, CameraState state)
         {
             List<ILoogaShadowCaster> casters = LoogaShadowCasters.Casters;
             if (_casterViews == null || casters.Count == 0)

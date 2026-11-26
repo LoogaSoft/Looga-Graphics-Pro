@@ -67,31 +67,44 @@ Shader "Hidden/Looga/Virtual Geometry"
 
             float4 VgShadowVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) : SV_POSITION
             {
-                uint2 visible = _VgVisible.Load2((_VgList * _VgMaxVisible + instanceId) * 8u);
-                VgInstanceRecord instance = VgLoadInstance(visible.x);
-                VgClusterRecord cluster = VgLoadCluster(visible.y);
-                uint clusterTriangle = vertexId / 3u;
-                uint corner = vertexId % 3u;
-                // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
-                if ((instance.flags & VG_MIRRORED) != 0u && corner != 0u)
-                {
-                    corner = 3u - corner;
-                }
-                // Corners past the triangle count collapse onto one point (no area, nothing drawn).
-                if (clusterTriangle >= cluster.triangleCount)
-                {
-                    clusterTriangle = 0u;
-                    corner = 0u;
-                }
-                uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
-                uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-                float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
-                return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS);
+                return VgShadowCasterCorner(vertexId, instanceId);
             }
 
             half4 VgShadowFragment() : SV_Target
             {
                 return 0;
+            }
+            ENDHLSL
+        }
+
+        // Shadow caster of the Looga Shadows static pages (VgShadowCaster.DrawShadowPages, stage V step 3): the corners of
+        // VgShadowCaster with the page write transforms of LoogaShadowPageWrite.hlsl, which the scene casters' page writes
+        // use too. Each pixel adds the bias of the hardware raster and writes its depth into its static page with an
+        // atomic. Looga Shadows binds the pool, the page lookup and the levels; each draw sets _LoogaPageWriteLevel.
+        Pass
+        {
+            Name "VgShadowPages"
+            ZWrite Off
+            ZTest Always
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma vertex VgShadowPagesVertex
+            #pragma fragment VgShadowPagesFragment
+            #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowCaster.hlsl"
+
+            float4 VgShadowPagesVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) : SV_POSITION
+            {
+                LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
+                return VgShadowCasterCorner(vertexId, instanceId);
+            }
+
+            void VgShadowPagesFragment(float4 positionCS : SV_POSITION)
+            {
+                LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
+                LoogaShadowPageWrite(positionCS, LoogaShadowPageWriteBias(positionCS.z));
             }
             ENDHLSL
         }
