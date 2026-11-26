@@ -162,8 +162,14 @@ UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
     UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrown)
     UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrownSize)
 UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
-#define _CanopyCrown UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _CanopyCrown)
-#define _CanopyCrownSize UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
+// Looga Instancing writes the crown once for each batch, without the per-instance bit. The URP read with a default
+// returns the material value for such metadata, so this read loads the batch value when the metadata is set.
+#ifndef LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT
+#define LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(type, var) (UNITY_DOTS_INSTANCED_METADATA_NAME(type, var) != 0u ? \
+    LoadDOTSInstancedData_##type(UNITY_DOTS_INSTANCED_METADATA_NAME(type, var)) : (var))
+#endif
+#define _CanopyCrown LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrown)
+#define _CanopyCrownSize LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
 #endif
 
 #ifndef LOOGA_FOLIAGE_CANOPY_VERTEX_DEPTH
@@ -193,7 +199,9 @@ float LoogaFoliageCanopyDepth(float4 color, float3 positionOS)
 
 // Returns the outward direction of the crown at a rest position, in world space.
 // With _CrownNormalsBaked, the mesh UV channel 3 holds the crown normal (LoogaCrownNormalBaker). It follows the real
-// crown shape and holds the shell weight in its length. Otherwise the direction is the gradient of the crown ellipsoid.
+// crown shape and holds the shell weight in its length. Otherwise the direction points away from the base of the crown
+// ellipsoid (the center lowered by the half height), so the leaves lean toward the sky and the sun. The shell weight
+// still comes from the center.
 // The length is the shell weight: 0 in the inner third of the crown, 1 near the shell.
 // Near the center the outward direction changes quickly between leaves, so inner leaves keep their own normals.
 float3 LoogaFoliageCrownNormalWS(float3 positionOS, float3 bakedOS)
@@ -209,7 +217,8 @@ float3 LoogaFoliageCrownNormalWS(float3 positionOS, float3 bakedOS)
         float3 radii = max(float3(_CanopyCrown.w, _CanopyCrownSize.x, _CanopyCrown.w), 0.001);
         float3 offset = (positionOS - _CanopyCrown.xyz) / radii;
         float shell = smoothstep(0.35, 0.85, length(offset));
-        normalWS = SafeNormalize(TransformObjectToWorldNormal(offset / radii, false)) * shell;
+        float3 direction = offset + float3(0.0, 1.0, 0.0);
+        normalWS = SafeNormalize(TransformObjectToWorldNormal(direction / radii, false)) * shell;
     }
     return normalWS;
 }

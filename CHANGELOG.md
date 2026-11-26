@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: Looga foliage shaders drawn by Looga Instancing used the material `_CanopyCrown` and `_CanopyCrownSize` instead of the crown
+  that Looga Instancing fits to each tree part. The renderer writes the crown once for each batch (no per-instance bit), and the URP read
+  with a default returned the material value for such metadata. New `LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT` reads the batch value. Changed:
+  the crown normals (`_CrownNormals`) now point away from the base of the crown (the center lowered by the half height), so leaves lean
+  toward the sky and the sun; the shell weight and the canopy depth still use the center. Look: close to the look before the fix, which
+  used a small crown low on the trunk (material default).
+
 - Fixed: Looga Instancing impostor bakes were empty (alpha 0 in every atlas), so impostor LODs drew nothing. The baker used
   `Camera.RenderWithShader`, which URP does not run. It now draws the first LOD of the source with a command buffer. The bake also fills
   the empty texels of each tile with the nearest colour and normal (no dark outline in the mips), stores the normal of the visible side of

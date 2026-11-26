@@ -111,8 +111,14 @@ UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
     UNITY_DOTS_INSTANCED_PROP(float4, _LoogaInstanceData)
 UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
 #if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
-#define _CanopyCrown UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _CanopyCrown)
-#define _CanopyCrownSize UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
+// Looga Instancing writes the crown once for each batch, without the per-instance bit. The URP read with a default
+// returns the material value for such metadata, so this read loads the batch value when the metadata is set.
+#ifndef LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT
+#define LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(type, var) (UNITY_DOTS_INSTANCED_METADATA_NAME(type, var) != 0u ? \
+    LoadDOTSInstancedData_##type(UNITY_DOTS_INSTANCED_METADATA_NAME(type, var)) : (var))
+#endif
+#define _CanopyCrown LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrown)
+#define _CanopyCrownSize LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
 #endif
 #define _LoogaInstanceData UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _LoogaInstanceData)
 #define LOOGA_FOLIAGE_DOTS_DECLARED 1
