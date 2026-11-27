@@ -116,10 +116,13 @@ namespace LoogaSoft.VirtualGeometry
     /// </remarks>
     public static class VgMeshBuilder
     {
-        // Change this value when the builder output changes, so that stored data with an old hash is rebuilt.
+        /// <summary>
+        /// The version of the builder output. Stored data with another version builds again.
+        /// </summary>
+        // Change this value when the builder output changes.
         // 3: the hierarchy goes up to one root (clusters of a group that does not simplify try the next level).
         // 4: meshoptimizer simplifies the groups.
-        private const int BuildVersion = 4;
+        public const int BuildVersion = 4;
 
         // A grid coordinate converts to a float without rounding below 2^24, so the GPU decodes exact grid points
         // (8 km from the mesh origin at the default precision).

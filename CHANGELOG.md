@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Virtual geometry without .vgmesh files: a project rule (Project Settings > LoogaSoft > Virtual Geometry, `VgMeshRule`, default on,
+  from 1,000 triangles) gives virtual geometry data to static meshes (no skinning, no blend shapes, triangle lists). The import header of
+  each model and mesh asset has the override Project Rule / Always / Never (importer user data `LoogaVG:Always` / `LoogaVG:Never`; user
+  data of other tools is never overwritten). `VgMeshes.TryGet(mesh)` builds the data the first time a caller asks and keeps it in
+  `Library/LoogaVirtualGeometry/Meshes` by a content key (asset dependency hash and mesh id, or the hash of the mesh data for a mesh that
+  is not a saved asset, plus the build settings and `VgMeshBuilder.BuildVersion`, now public). A player build adds a `VgMeshTable` to
+  each scene with the data of its LOD0 meshes that have virtual geometry materials (`VgMeshTableBuild`, scene and prefab dependencies);
+  the player finds the data through `VgMeshes.TryGet`. Nothing draws differently yet: Looga Instancing still uses only
+  `InstanceVirtualGeometry` and `.vgmesh` files.
+
 - Fixed: Looga foliage shaders drawn by Looga Instancing used the material `_CanopyCrown` and `_CanopyCrownSize` instead of the crown
   that Looga Instancing fits to each tree part. The renderer writes the crown once for each batch (no per-instance bit), and the URP read
   with a default returned the material value for such metadata. New `LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT` reads the batch value. Changed:
