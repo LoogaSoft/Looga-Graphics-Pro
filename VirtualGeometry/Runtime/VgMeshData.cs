@@ -37,6 +37,15 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Most vertices of one cluster (9-bit local indices).</summary>
         public const int MaximumClusterVertices = 512;
 
+        /// <summary>The most clusters of one mesh (VG_MAX_MESH_CLUSTERS in LoogaVgData.hlsl).</summary>
+        public const int MaximumClusters = 1 << 20;
+
+        /// <summary>The most triangles of one cluster: the largest hardware list of the renderer draws 128.</summary>
+        public const int MaximumClusterTriangles = 128;
+
+        /// <summary>The most vertex fields (VG_MAX_FIELDS in LoogaVgData.hlsl).</summary>
+        public const int MaximumFields = 8;
+
         /// <summary>The hash of the source data and the build settings. Equal hashes give equal data.</summary>
         public Hash128 SourceHash;
 
@@ -103,6 +112,51 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The GPU size of the cluster data and the streams, in bytes.</summary>
         public long ByteSize => (long)Clusters.Length * VgCluster.Stride +
             4L * (Positions.Length + Attributes.Length + AttributeRanges.Length + Triangles.Length);
+
+        /// <summary>
+        /// Checks the values that the GPU uses as counts and loop limits: the cluster, vertex, triangle, field and
+        /// material counts, the stream lengths and finite bounds. Returns null when the data is safe to upload, else the
+        /// first problem. Damaged data must not reach the GPU: a wrong count there can stall the GPU until the driver
+        /// resets it.
+        /// </summary>
+        public string FindDamage()
+        {
+            if (Clusters == null || Positions == null || Attributes == null || AttributeRanges == null || Triangles == null)
+                return "a stream is missing";
+            if (Clusters.Length < 1 || Clusters.Length > MaximumClusters)
+                return $"{Clusters.Length} clusters (1 to {MaximumClusters})";
+            if (MaterialCount < 1 || MaterialCount > MaximumMaterials)
+                return $"{MaterialCount} materials (1 to {MaximumMaterials})";
+            if (Fields == null || Fields.Length > MaximumFields) return $"{Fields?.Length} vertex fields (at most {MaximumFields})";
+            if (RangeStride != RangeStrideOf(ComponentCount) || AttributeRanges.Length != (long)Clusters.Length * RangeStride)
+                return "the attribute ranges do not match the clusters";
+            if (!IsFinite(Sphere) || !IsFinite(Bounds.center) || !IsFinite(Bounds.extents)) return "bounds are not finite";
+
+            for (int index = 0; index < Clusters.Length; index++)
+            {
+                VgCluster cluster = Clusters[index];
+                if (cluster.VertexCount < 1 || cluster.VertexCount > MaximumClusterVertices)
+                    return $"cluster {index} has {cluster.VertexCount} vertices (1 to {MaximumClusterVertices})";
+                if (cluster.TriangleCount < 1 || cluster.TriangleCount > MaximumClusterTriangles)
+                    return $"cluster {index} has {cluster.TriangleCount} triangles (1 to {MaximumClusterTriangles})";
+                if (!IsFinite(cluster.Sphere) || !IsFinite(cluster.BoxCenter) || !IsFinite(cluster.BoxExtent) ||
+                    float.IsNaN(cluster.LodError) || float.IsNaN(cluster.ParentError))
+                {
+                    return $"cluster {index} has bounds or errors that are not finite";
+                }
+            }
+            return null;
+        }
+
+        private static bool IsFinite(Vector4 value)
+        {
+            return float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z) && float.IsFinite(value.w);
+        }
+
+        private static bool IsFinite(Vector3 value)
+        {
+            return float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
+        }
 
         /// <summary>The words of one cluster in <see cref="AttributeRanges"/> for a component count.</summary>
         public static int RangeStrideOf(int componentCount)

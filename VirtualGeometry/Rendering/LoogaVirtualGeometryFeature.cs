@@ -118,6 +118,11 @@ namespace LoogaSoft.VirtualGeometry
             _renderer.ShadowSoftwarePixels = _shadowSoftwarePixels;
             _renderer.Occlusion = _occlusion;
             _renderer.AddPasses(renderer, camera);
+            // The start window of the safe mode: only frames with content can crash in virtual geometry.
+            if (_renderer.Scene.InstanceCount > 0)
+            {
+                VgSafeMode.FrameDrawn();
+            }
         }
 
         protected override void Dispose(bool disposing)

@@ -224,8 +224,14 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        /// <summary>True when the platform can run the scene (compute shaders).</summary>
-        public bool IsSupported => _shader != null && SystemInfo.supportsComputeShaders &&
+        /// <summary>
+        /// True when virtual geometry draws the scene: the platform runs its shaders (compute shaders, not Direct3D 11) and
+        /// <see cref="VgSafeMode"/> is off. Content checks it and draws as meshes without it.
+        /// </summary>
+        public bool IsSupported => ShadersSupported && !VgSafeMode.Active;
+
+        /// <summary>True when the platform can run the scene shaders (compute shaders, not Direct3D 11).</summary>
+        internal bool ShadersSupported => _shader != null && SystemInfo.supportsComputeShaders &&
             SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Direct3D11;
 
         /// <summary>
@@ -363,6 +369,7 @@ namespace LoogaSoft.VirtualGeometry
                 throw new ArgumentException("The instance needs one material for each material slot of its mesh.");
             }
             CheckMaterials(instance.Materials, instance.Mesh.MaterialCount);
+            CheckMeshData(instance.Mesh);
             CheckMeshBudget(instance.Mesh);
 
             int handle = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
@@ -595,6 +602,18 @@ namespace LoogaSoft.VirtualGeometry
             throw new InvalidOperationException($"The virtual geometry mesh pool budget " +
                 $"({MeshPoolBudgetBytes / 1048576.0:F1} MB) is full: {MeshBytes / 1048576.0:F1} MB of meshes, and the " +
                 $"new mesh needs {words * 4L / 1048576.0:F1} MB. Remove instances or raise MeshPoolBudgetBytes.");
+        }
+
+        // Data from any source is checked once before its first upload (VgMeshSerializer checks file data).
+        private void CheckMeshData(VgMeshData data)
+        {
+            if (_meshesByHash.ContainsKey(data.SourceHash)) return;
+
+            string damage = data.FindDamage();
+            if (damage != null)
+            {
+                throw new ArgumentException($"The virtual geometry mesh cannot draw: {damage}.", nameof(data));
+            }
         }
 
         private MeshEntry AcquireMesh(VgMeshData data)

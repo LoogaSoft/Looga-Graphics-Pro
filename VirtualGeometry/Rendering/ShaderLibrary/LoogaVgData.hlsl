@@ -337,6 +337,9 @@ uint VgInstanceMaterialSet(uint slot)
 #define VG_ENCODING_FIXED 4u
 // The mesh entry holds at most this many vertex fields (words 20 to 27).
 #define VG_MAX_FIELDS 8u
+// The most clusters of one mesh. The CPU refuses larger meshes before upload; the GPU caps loop counts that it reads from
+// mesh data to it, so damaged data cannot hang the GPU.
+#define VG_MAX_MESH_CLUSTERS (1u << 20)
 
 // Where the codes of one vertex channel are in the attribute stream of one cluster. VgFindAttribute makes it once for a
 // cluster; VgReadAttribute then reads any vertex of that cluster with it.

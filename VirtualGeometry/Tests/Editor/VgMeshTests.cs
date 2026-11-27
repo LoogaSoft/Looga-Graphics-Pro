@@ -128,6 +128,32 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void DamagedDataIsRefusedBeforeTheGpu()
+        {
+            VgMeshData data = VgMeshBuilder.Build(MakeRockSource(2, 1f), VgMeshSettings.Default);
+            Assert.That(data.FindDamage(), Is.Null, "built data");
+            byte[] bytes = VgMeshSerializer.Write(data);
+            // Each damage would give the GPU a wrong count or bound.
+            var damages = new Action<VgMeshData>[]
+            {
+                damaged => damaged.Clusters[0].VertexCount = 0,
+                damaged => damaged.Clusters[0].VertexCount = VgMeshData.MaximumClusterVertices + 1,
+                damaged => damaged.Clusters[0].TriangleCount = VgMeshData.MaximumClusterTriangles + 1,
+                damaged => damaged.Clusters[0].Sphere = new Vector4(float.NaN, 0f, 0f, 1f),
+                damaged => damaged.Sphere = new Vector4(0f, 0f, 0f, float.PositiveInfinity),
+                damaged => damaged.MaterialCount = VgMeshData.MaximumMaterials + 1
+            };
+            for (int index = 0; index < damages.Length; index++)
+            {
+                VgMeshData damaged = VgMeshSerializer.Read(bytes);
+                damages[index](damaged);
+                Assert.That(damaged.FindDamage(), Is.Not.Null, "damage " + index);
+                byte[] file = VgMeshSerializer.Write(damaged);
+                Assert.Throws<InvalidDataException>(() => VgMeshSerializer.Read(file), "file with damage " + index);
+            }
+        }
+
+        [Test]
         public void SourceHashFollowsSourceAndSettings()
         {
             VgMeshSource source = MakeRockSource(3, 1f);

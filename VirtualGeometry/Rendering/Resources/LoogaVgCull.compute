@@ -420,7 +420,9 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // The mesh sphere holds every parent error sphere, so no parent error projects larger than at this distance.
     float3 objectCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float nearest = max(length(objectCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
-    for (uint first = 0; first < mesh.clusterCount; first += VG_GROUP)
+    // A count from mesh data: capped, so damaged data cannot run the loop (and wrap first) for billions of steps.
+    uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
+    for (uint first = 0; first < clusterCount; first += VG_GROUP)
     {
         // The clusters are sorted by parent error, largest first: when the first cluster of the chunk cannot be in
         // the cut, no later cluster can (the same branch for the whole group).
@@ -433,7 +435,7 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         uint clusterId = 0u;
         VgClusterRecord cluster = (VgClusterRecord)0;
         uint result = VG_SKIP;
-        if (index < mesh.clusterCount)
+        if (index < clusterCount)
         {
             result = SelectCluster(instance.objectToWorld, mesh, index, scale, clusterId, cluster);
         }
@@ -443,7 +445,7 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         }
         AppendClusterWave(result == VG_DRAW, slot, clusterId, cluster, instance.objectToWorld, instance.flags);
 #else
-        if (index >= mesh.clusterCount) continue;
+        if (index >= clusterCount) continue;
 
         uint clusterId;
         VgClusterRecord cluster;

@@ -30,6 +30,8 @@ namespace LoogaSoft.VirtualGeometry
         private const int UnusedSlotFrames = 300;
 
         // The software raster: bins of 32 x 32 texels, one block of 1,024 words per bin in the pool.
+        // The clear dispatch has one group for each block: a dispatch has at most 65,535 groups on an axis.
+        private const int MaximumClearGroups = 65535;
         private const int BinSize = 32;
         private const int BlockWords = BinSize * BinSize;
         private const int ArgumentWords = 8;
@@ -588,7 +590,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(shader, BinsId, _bins);
             cmd.SetComputeIntParam(shader, BinCountId, _binCount);
             cmd.SetComputeIntParam(shader, MaskStrideId, _maskStride);
-            cmd.SetComputeIntParam(shader, BlockCapacityId, _poolBlocks);
+            cmd.SetComputeIntParam(shader, BlockCapacityId, Math.Min(_poolBlocks, MaximumClearGroups));
         }
 
         // The software raster of the software list of a level view into the blocks of its bins.

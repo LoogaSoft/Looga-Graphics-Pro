@@ -111,10 +111,10 @@ namespace LoogaSoft.VirtualGeometry
                 data.Attributes = ReadArray<uint>(reader);
                 data.AttributeRanges = ReadArray<uint>(reader);
                 data.Triangles = ReadArray<uint>(reader);
-                if (data.RangeStride != VgMeshData.RangeStrideOf(data.ComponentCount) ||
-                    data.AttributeRanges.Length != data.Clusters.Length * data.RangeStride)
+                string damage = data.FindDamage();
+                if (damage != null)
                 {
-                    throw new InvalidDataException("The virtual geometry data is damaged.");
+                    throw new InvalidDataException("The virtual geometry data is damaged: " + damage + ".");
                 }
                 return data;
             }

@@ -271,7 +271,9 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             VG_CHANNEL_NORMAL);
     }
     float3 light = _VgShadowLight.xyz;
-    for (uint local = thread; local < cluster.vertexCount; local += 128u)
+    // A count from cluster data: capped to the shared arrays.
+    uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
+    for (uint local = thread; local < vertexCount; local += 128u)
     {
         float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
         float3 biased;

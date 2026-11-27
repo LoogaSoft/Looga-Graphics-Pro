@@ -524,7 +524,7 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>True when the platform and the shaders support the renderer.</summary>
         public bool IsSupported => _cullShader != null && _classifyShader != null && _material != null &&
-            Scene.IsSupported;
+            Scene.ShadersSupported;
 
         /// <summary>Queues the passes of the renderer for one camera.</summary>
         public void AddPasses(ScriptableRenderer renderer, Camera camera)

@@ -19,7 +19,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The device runs compute shaders.</summary>
         public bool ComputeShaders;
 
-        /// <summary>The scene shader exists and runs (<see cref="VgScene.IsSupported"/>).</summary>
+        /// <summary>The scene shader exists and runs on this platform.</summary>
         public bool SceneShaders;
 
         /// <summary>The renderer shaders exist (<see cref="VgCameraRenderer.IsSupported"/>).</summary>
@@ -68,6 +68,12 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>XR rendering is on. Virtual geometry does not support XR.</summary>
         public bool Xr;
+
+        /// <summary>
+        /// <see cref="VgSafeMode"/> is on: a session ended while virtual geometry started, so it stays off until it is
+        /// turned back on.
+        /// </summary>
+        public bool SafeMode;
 
         /// <summary>True when virtual geometry draws.</summary>
         public bool Draws;
@@ -118,7 +124,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 GraphicsApi = api,
                 ComputeShaders = SystemInfo.supportsComputeShaders,
-                SceneShaders = renderer != null ? renderer.Scene.IsSupported : VgScene.Default.IsSupported,
+                SceneShaders = renderer != null ? renderer.Scene.ShadersSupported : VgScene.Default.ShadersSupported,
                 RendererShaders = renderer != null && renderer.IsSupported,
                 SoftwareRaster = renderer != null && renderer.SoftwareRasterSupported,
                 ShadowSoftwareRaster = renderer != null && renderer.ShadowSoftwareRasterSupported,
@@ -126,7 +132,8 @@ namespace LoogaSoft.VirtualGeometry
                 AsyncReadback = SystemInfo.supportsAsyncGPUReadback,
                 RawStructuredBuffers = api != GraphicsDeviceType.Direct3D11,
                 Builds = ClusterDagBuilder.IsSupported,
-                Xr = UnityEngine.XR.XRSettings.enabled
+                Xr = UnityEngine.XR.XRSettings.enabled,
+                SafeMode = VgSafeMode.Active
             };
             if (rendererData is UniversalRendererData universal)
             {
@@ -148,6 +155,11 @@ namespace LoogaSoft.VirtualGeometry
                 missing.Add($"the Deferred or Deferred+ rendering mode (the renderer uses {report.RenderingMode})");
             }
             if (report.Xr) missing.Add("XR support");
+            if (report.SafeMode)
+            {
+                missing.Add("safe mode off (" + VgSafeMode.Reason + " LoogaSoft/Graphics Pro/Virtual Geometry/Turn Safe " +
+                    "Mode Off)");
+            }
             report.Draws = missing.Count == 0;
             if (!report.SoftwareRaster) missing.Add("64-bit buffer atomics (software raster)");
             if (!report.AsyncReadback) missing.Add("asynchronous readback (list growth)");

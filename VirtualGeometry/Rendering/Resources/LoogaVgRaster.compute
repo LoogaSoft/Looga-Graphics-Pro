@@ -159,7 +159,9 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // The instance and the cluster record load in parallel: the record needs no mesh table entry.
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
-    for (uint local = thread; local < cluster.vertexCount; local += 128u)
+    // A count from cluster data: capped to the shared arrays.
+    uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
+    for (uint local = thread; local < vertexCount; local += 128u)
     {
         int2 vertex;
         float depth;
