@@ -41,7 +41,7 @@ namespace LoogaSoft.VirtualGeometry
         /// The name of the material pass that writes virtual geometry pixels into the G-buffer (the resolve contract of
         /// <c>LoogaVgResolve.hlsl</c>). Every material of an instance needs it.
         /// </summary>
-        public const string ResolvePassName = "VgResolve";
+        public const string ResolvePassName = VgMaterials.ResolvePassName;
 
         /// <summary>
         /// The largest number of material bins (distinct materials of the live instances). The tile classification
@@ -79,17 +79,24 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Instance flag: the materials of the instance are masked (<see cref="IsMasked"/>).</summary>
         internal const uint MaskedFlag = 8u;
 
+        /// <summary>Instance flag: a material of the instance draws both faces (<see cref="IsTwoSided"/>).</summary>
+        internal const uint TwoSidedFlag = 16u;
+
+        /// <summary>Instance flag: a material casts with the bias of URP ApplyShadowBias
+        /// (<see cref="VgMaterials.UsesUrpShadowBias"/>).</summary>
+        internal const uint UrpShadowBiasFlag = 32u;
+
         /// <summary>
         /// The name and "LightMode" tag of the pass of a masked material in the hardware visibility raster
         /// (<c>VgMaskedVisibilityVertex</c>, LoogaVgVisibility.hlsl). The pass clips the pixels that the material cuts away.
         /// </summary>
-        public const string MaskedVisibilityPassName = "VgVisibilityMasked";
+        public const string MaskedVisibilityPassName = VgMaterials.MaskedVisibilityPassName;
 
         /// <summary>
         /// The name and "LightMode" tag of the pass of a masked material in the Looga Shadows views
         /// (<c>VgMaskedShadowVertex</c>, LoogaVgVisibility.hlsl). It clips the same pixels as the visibility pass.
         /// </summary>
-        public const string MaskedShadowPassName = "VgShadowCasterMasked";
+        public const string MaskedShadowPassName = VgMaterials.MaskedShadowPassName;
 
         // Bits 8 to 12 of the flags hold the layer.
         private const int LayerShift = 8;
@@ -162,6 +169,8 @@ namespace LoogaSoft.VirtualGeometry
         private readonly List<Material> _bins = new();
         private readonly List<int> _binReferences = new();
         private readonly List<bool> _binMasked = new();
+        private readonly List<bool> _binTwoSided = new();
+        private readonly List<bool> _binUrpShadowBias = new();
         // The words of all meshes, resident and pending (the pool budget).
         private long _meshWordsTotal;
         private readonly Stack<int> _freeBins = new();
@@ -320,22 +329,48 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The material property that switches a shader with masked passes between masked (1) and opaque (0). A shader
-        /// without the property is always masked.
+        /// without the property is always masked. A shader can name another float property (for example its alpha clip
+        /// switch) with the SubShader tag <see cref="MaskedPropertyTag"/>.
         /// </summary>
         public const string MaskedPropertyName = "_VgMasked";
 
         /// <summary>
+        /// The SubShader tag that names the masked switch property in place of <see cref="MaskedPropertyName"/>.
+        /// </summary>
+        public const string MaskedPropertyTag = "VgMaskedProperty";
+
+        /// <summary>
+        /// The material property of the render face (as URP Lit): <see cref="CullMode.Off"/> draws both faces
+        /// (<see cref="IsTwoSided"/>).
+        /// </summary>
+        public const string CullPropertyName = "_Cull";
+
+        /// <summary>
         /// True when virtual geometry clips a material in its rasters (as Unreal masked materials): the shader has the
-        /// passes <see cref="MaskedVisibilityPassName"/> and <see cref="MaskedShadowPassName"/>, the material sets
-        /// <see cref="MaskedPropertyName"/> (when the shader has it) and has not disabled the visibility pass
-        /// (<c>Material.SetShaderPassEnabled</c>). The clusters of a masked instance always take the hardware raster.
-        /// The scene reads the state when the material gets its bin.
+        /// passes <see cref="MaskedVisibilityPassName"/> and <see cref="MaskedShadowPassName"/>, the material sets its
+        /// masked switch (<see cref="MaskedPropertyName"/> or the property of <see cref="MaskedPropertyTag"/>, when the
+        /// shader has it) and has not disabled the visibility pass (<c>Material.SetShaderPassEnabled</c>). The clusters of
+        /// a masked instance always take the hardware raster. The scene reads the state when the material gets its bin.
         /// </summary>
         public static bool IsMasked(Material material)
         {
-            return material != null && material.FindPass(MaskedVisibilityPassName) >= 0 &&
-                (!material.HasFloat(MaskedPropertyName) || material.GetFloat(MaskedPropertyName) > 0.5f) &&
+            if (material == null || material.FindPass(MaskedVisibilityPassName) < 0) return false;
+
+            string property = material.GetTag(MaskedPropertyTag, false, MaskedPropertyName);
+            return (!material.HasFloat(property) || material.GetFloat(property) > 0.5f) &&
                 material.GetShaderPassEnabled(MaskedVisibilityPassName);
+        }
+
+        /// <summary>
+        /// True when a material draws both faces: its <see cref="CullPropertyName"/> is <see cref="CullMode.Off"/>. The
+        /// rasters of a two-sided instance keep the triangles that face away from the view, and the resolve tells the
+        /// faces apart (VgResolveFrontFace, LoogaVgResolve.hlsl). The flag is for the whole instance: with one two-sided
+        /// material, all its materials show both faces. The scene reads the state when the material gets its bin.
+        /// </summary>
+        public static bool IsTwoSided(Material material)
+        {
+            return material != null && material.HasFloat(CullPropertyName) &&
+                Mathf.RoundToInt(material.GetFloat(CullPropertyName)) == (int)CullMode.Off;
         }
 
         /// <summary>True when the material of a bin is masked. False for a free bin.</summary>
@@ -382,7 +417,7 @@ namespace LoogaSoft.VirtualGeometry
             _instanceMaterialSets[handle] = AcquireMaterialSet(instance.Materials);
             uint flags = (instance.CastShadows ? CastShadowsFlag : 0u) |
                 (instance.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) |
-                (MaterialSetMasked(_instanceMaterialSets[handle]) ? MaskedFlag : 0u) |
+                MaterialSetFlags(_instanceMaterialSets[handle]) |
                 (uint)Mathf.Clamp(instance.Layer, 0, 31) << LayerShift;
             int record = handle * InstanceWords;
             _records[record + 24] = (uint)mesh.Slot;
@@ -421,11 +456,11 @@ namespace LoogaSoft.VirtualGeometry
             ReleaseMaterialSet(previous);
             int record = handle * InstanceWords;
             _records[record + 25] = (uint)_instanceMaterialSets[handle];
-            uint flags = _records[record + 26] & ~MaskedFlag;
-            flags |= MaterialSetMasked(_instanceMaterialSets[handle]) ? MaskedFlag : 0u;
+            uint flags = _records[record + 26] & ~(MaskedFlag | TwoSidedFlag | UrpShadowBiasFlag);
+            flags |= MaterialSetFlags(_instanceMaterialSets[handle]);
             if (flags != _records[record + 26] && (flags & CastShadowsFlag) != 0)
             {
-                // The shadow shape of the instance changes (clipped or not).
+                // The shadow shape of the instance changes (clipped or not, one or both faces).
                 _reports.Add(_worldBounds[handle]);
             }
             _records[record + 26] = flags;
@@ -839,17 +874,23 @@ namespace LoogaSoft.VirtualGeometry
             }
             bin = _freeBins.Count > 0 ? _freeBins.Pop() : _bins.Count;
             bool masked = IsMasked(material);
+            bool twoSided = IsTwoSided(material);
+            bool urpShadowBias = VgMaterials.UsesUrpShadowBias(material);
             if (bin == _bins.Count)
             {
                 _bins.Add(material);
                 _binReferences.Add(1);
                 _binMasked.Add(masked);
+                _binTwoSided.Add(twoSided);
+                _binUrpShadowBias.Add(urpShadowBias);
             }
             else
             {
                 _bins[bin] = material;
                 _binReferences[bin] = 1;
                 _binMasked[bin] = masked;
+                _binTwoSided[bin] = twoSided;
+                _binUrpShadowBias[bin] = urpShadowBias;
             }
             if (masked)
             {
@@ -869,6 +910,8 @@ namespace LoogaSoft.VirtualGeometry
                 MaskedBinCount--;
                 _binMasked[bin] = false;
             }
+            _binTwoSided[bin] = false;
+            _binUrpShadowBias[bin] = false;
             _binIndices.Remove(_bins[bin]);
             _bins[bin] = null;
             _freeBins.Push(bin);
@@ -935,13 +978,18 @@ namespace LoogaSoft.VirtualGeometry
             return _binIndices.TryGetValue(material, out int bin) ? _binMasked[bin] : IsMasked(material);
         }
 
-        private bool MaterialSetMasked(int index)
+        // The material flags of an instance (masked, two-sided, URP shadow bias) from its material set.
+        private uint MaterialSetFlags(int index)
         {
+            uint flags = 0u;
             foreach (int bin in _materialSets[index].Bins)
             {
-                if (bin >= 0 && _binMasked[bin]) return true;
+                if (bin < 0) continue;
+
+                flags |= (_binMasked[bin] ? MaskedFlag : 0u) | (_binTwoSided[bin] ? TwoSidedFlag : 0u) |
+                    (_binUrpShadowBias[bin] ? UrpShadowBiasFlag : 0u);
             }
-            return false;
+            return flags;
         }
 
         private static string MaterialKey(Material[] materials)

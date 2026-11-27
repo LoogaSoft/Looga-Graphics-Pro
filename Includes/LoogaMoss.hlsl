@@ -12,6 +12,16 @@ TEXTURE2D(_MossMap); SAMPLER(sampler_MossMap);
 TEXTURE2D(_MossNormalMap);
 TEXTURE2D(_MossMaskMap);
 
+// A pass without screen derivatives (a virtual geometry resolve) defines LOOGA_MOSS_POSITION_STEPS and sets the world
+// position steps of the pixel (one pixel to the right and down) before LoogaApplyMoss.
+#if defined(LOOGA_MOSS_POSITION_STEPS)
+    static float3 LoogaMossPositionDx;
+    static float3 LoogaMossPositionDy;
+    #define LOOGA_MOSS_SAMPLE(textureName, uv) SAMPLE_TEXTURE2D_GRAD(textureName, sampler_MossMap, uv, uv##Dx, uv##Dy)
+#else
+    #define LOOGA_MOSS_SAMPLE(textureName, uv) SAMPLE_TEXTURE2D(textureName, sampler_MossMap, uv)
+#endif
+
 float LoogaMossHash31(float3 p)
 {
     p = frac(p * 0.1031);
@@ -66,15 +76,25 @@ void LoogaApplyMoss(float3 positionWS, half3 geometryNormal, inout half3 albedo,
     float2 uvX = float2(positionWS.z * axisSign.x, positionWS.y) * scale + 0.31;
     float2 uvY = float2(positionWS.x * axisSign.y, positionWS.z) * scale;
     float2 uvZ = float2(-positionWS.x * axisSign.z, positionWS.y) * scale + 0.57;
-    half4 mossAlbedo = SAMPLE_TEXTURE2D(_MossMap, sampler_MossMap, uvX) * weights.x +
-                       SAMPLE_TEXTURE2D(_MossMap, sampler_MossMap, uvY) * weights.y +
-                       SAMPLE_TEXTURE2D(_MossMap, sampler_MossMap, uvZ) * weights.z;
-    half4 mossMask = SAMPLE_TEXTURE2D(_MossMaskMap, sampler_MossMap, uvX) * weights.x +
-                     SAMPLE_TEXTURE2D(_MossMaskMap, sampler_MossMap, uvY) * weights.y +
-                     SAMPLE_TEXTURE2D(_MossMaskMap, sampler_MossMap, uvZ) * weights.z;
-    half3 normalX = UnpackNormalScale(SAMPLE_TEXTURE2D(_MossNormalMap, sampler_MossMap, uvX), _MossNormalStrength);
-    half3 normalY = UnpackNormalScale(SAMPLE_TEXTURE2D(_MossNormalMap, sampler_MossMap, uvY), _MossNormalStrength);
-    half3 normalZ = UnpackNormalScale(SAMPLE_TEXTURE2D(_MossNormalMap, sampler_MossMap, uvZ), _MossNormalStrength);
+    #if defined(LOOGA_MOSS_POSITION_STEPS)
+        float3 stepX = LoogaMossPositionDx * scale;
+        float3 stepY = LoogaMossPositionDy * scale;
+        float2 uvXDx = float2(stepX.z * axisSign.x, stepX.y);
+        float2 uvXDy = float2(stepY.z * axisSign.x, stepY.y);
+        float2 uvYDx = float2(stepX.x * axisSign.y, stepX.z);
+        float2 uvYDy = float2(stepY.x * axisSign.y, stepY.z);
+        float2 uvZDx = float2(-stepX.x * axisSign.z, stepX.y);
+        float2 uvZDy = float2(-stepY.x * axisSign.z, stepY.y);
+    #endif
+    half4 mossAlbedo = LOOGA_MOSS_SAMPLE(_MossMap, uvX) * weights.x +
+                       LOOGA_MOSS_SAMPLE(_MossMap, uvY) * weights.y +
+                       LOOGA_MOSS_SAMPLE(_MossMap, uvZ) * weights.z;
+    half4 mossMask = LOOGA_MOSS_SAMPLE(_MossMaskMap, uvX) * weights.x +
+                     LOOGA_MOSS_SAMPLE(_MossMaskMap, uvY) * weights.y +
+                     LOOGA_MOSS_SAMPLE(_MossMaskMap, uvZ) * weights.z;
+    half3 normalX = UnpackNormalScale(LOOGA_MOSS_SAMPLE(_MossNormalMap, uvX), _MossNormalStrength);
+    half3 normalY = UnpackNormalScale(LOOGA_MOSS_SAMPLE(_MossNormalMap, uvY), _MossNormalStrength);
+    half3 normalZ = UnpackNormalScale(LOOGA_MOSS_SAMPLE(_MossNormalMap, uvZ), _MossNormalStrength);
     half3 mossNormal = LoogaMossTriplanarNormal(geometryNormal, weights, axisSign, normalX, normalY, normalZ);
 
     // Small clumps break the edge between the heights of the moss and the surface.

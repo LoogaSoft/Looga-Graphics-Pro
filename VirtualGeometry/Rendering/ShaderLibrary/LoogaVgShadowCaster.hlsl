@@ -10,8 +10,8 @@
 
 float3 _LightDirection;
 
-// The clip position of a caster corner. The bias is ApplyShadowBias of URP, except that a surface turned away from the
-// light gets no normal inset (NdotL already darkens it). With VG_SHADOW_ALONG_LIGHT the vertex moves along the light
+// The clip position of a caster corner. The bias is ApplyShadowBias of URP, except that by default a surface turned away
+// from the light gets no normal inset (VgShadowNormalInset). With VG_SHADOW_ALONG_LIGHT the vertex moves along the light
 // only: split normals on hard edges then keep the copies of an edge together.
 float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, uint clusterId, uint local,
     float3 positionWS)
@@ -31,8 +31,7 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
         VgAttributeLayout layout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
         float3 normalOS = VgReadAttribute(cluster, layout, local).xyz;
         float3 normalWS = SafeNormalize(mul(normalOS, (float3x3)instance.worldToObject));
-        float facing = dot(lightDirectionWS, normalWS);
-        float inset = facing > 0.0 ? (1.0 - facing) * _ShadowBias.y : 0.0;
+        float inset = VgShadowNormalInset(instance.flags, dot(lightDirectionWS, normalWS), _ShadowBias.y);
         biased = positionWS + lightDirectionWS * _ShadowBias.x + normalWS * inset;
     }
     return ApplyShadowClamping(TransformWorldToHClip(biased));
@@ -59,6 +58,8 @@ float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
         corner = 0u;
     }
     uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
+    // A two-sided caster casts with both faces (as a mesh shadow caster pass with Cull Off).
+    corner = VgTwoSidedCorner(instance, cluster, locals, corner, float4(_LightDirection, 0.0));
     uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
     float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
     return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS);
@@ -67,7 +68,7 @@ float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
 // The corner of a masked shadow caster draw (pass "VgShadowCasterMasked", rules in LoogaVgVisibility.hlsl).
 VgMaskedCorner VgLoadMaskedShadowCorner(uint vertexId, uint instanceId)
 {
-    VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId);
+    VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId, float4(_LightDirection, 0.0));
     c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.positionWS);
     return c;
 }

@@ -7,6 +7,12 @@
 
 uint _VgList;
 
+// The viewer of the camera view for VgFacesAway: the eye position, or the view direction of an orthographic camera.
+float4 VgCameraViewer()
+{
+    return unity_OrthoParams.w > 0.5 ? float4(UNITY_MATRIX_V[2].xyz, 0.0) : float4(_WorldSpaceCameraPos, 1.0);
+}
+
 struct VgVisibilityVaryings
 {
     float4 positionCS : SV_POSITION;
@@ -33,6 +39,7 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
         corner = 0u;
     }
     uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
+    corner = VgTwoSidedCorner(instance, cluster, locals, corner, VgCameraViewer());
     uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
     float3 positionOS = VgClusterPosition(cluster, local);
 
@@ -46,7 +53,7 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
 // pass "VgVisibilityMasked" of the material (and "VgShadowCasterMasked" in the shadow views, LoogaVgShadowCaster.hlsl).
 // Rules for these passes:
 // - Include the URP Core.hlsl and LoogaVgData.hlsl, declare ByteAddressBuffer _VgVisible, then include this file.
-//   Render state: ZWrite On, ZTest LEqual, Cull Back.
+//   Render state: ZWrite On, ZTest LEqual, Cull Back (also for a two-sided material: the corners of a back face swap).
 // - Vertex: call VgLoadMaskedCorner (or VgLoadMaskedShadowCorner) and pass on what the clip needs, for example the world
 //   position and a vertex input from VgMaskedVertexInput. Output positionCS and, for the visibility, the id
 //   (nointerpolation).
@@ -71,8 +78,8 @@ struct VgMaskedCorner
 };
 
 // The corner of a masked draw, as VgVisibilityVertex gives it, without positionCS. The corners of a triangle of
-// another material bin collapse onto one point (no area, nothing drawn).
-VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId)
+// another material bin collapse onto one point (no area, nothing drawn). viewer: see VgFacesAway.
+VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewer)
 {
     uint entry = _VgList * _VgMaxVisible + instanceId;
     uint2 visible = _VgVisible.Load2(entry * 8u);
@@ -94,6 +101,7 @@ VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId)
         corner = 0u;
     }
     uint3 locals = VgClusterTriangle(c.cluster, clusterTriangle);
+    corner = VgTwoSidedCorner(c.instance, c.cluster, locals, corner, viewer);
     c.local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
     c.positionWS = mul(c.instance.objectToWorld, float4(VgClusterPosition(c.cluster, c.local), 1.0)).xyz;
     c.positionCS = 0.0;
@@ -104,7 +112,7 @@ VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId)
 // The corner of a masked visibility draw (camera view).
 VgMaskedCorner VgLoadMaskedCorner(uint vertexId, uint instanceId)
 {
-    VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId);
+    VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId, VgCameraViewer());
     c.positionCS = TransformWorldToHClip(c.positionWS);
     return c;
 }

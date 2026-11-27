@@ -94,7 +94,7 @@ Shader "LoogaSoft/Lit"
 
     SubShader
     {
-        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "Queue" = "Geometry" }
+        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "Queue" = "Geometry" "VgMaskedProperty" = "_AlphaClip" "VgUnsupportedKeywords" = "_LOOGA_IMPASTO _USE_SSSS" "VgShadowBias" = "Urp" }
 
         // =========================================================
         // 1. GBUFFER PASS
@@ -207,181 +207,129 @@ Shader "LoogaSoft/Lit"
                 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitRegionGrade.hlsl"
             #endif
 
-            struct Attributes
-            {
-                UNITY_VERTEX_INPUT_INSTANCE_ID
-                float4 positionOS : POSITION;
-                float3 normalOS : NORMAL;
-                float4 tangentOS : TANGENT;
-                float2 uv : TEXCOORD0;
-                float2 staticLightmapUV : TEXCOORD1;
-                float2 dynamicLightmapUV : TEXCOORD2;
-                #if defined(_LOOGA_VERTEX_CAVITY)
-                    half4 color : COLOR;
-                #endif
-            };
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitGBuffer.hlsl"
 
-            struct Varyings
-            {
-                UNITY_VERTEX_INPUT_INSTANCE_ID
-                float4 positionCS : SV_POSITION;
-                float2 uv : TEXCOORD0;
-                float3 normalWS : TEXCOORD1;
-                float3 positionWS : TEXCOORD2;
-                float4 tangentWS : TEXCOORD3;
-                DECLARE_LIGHTMAP_OR_SH(staticLightmapUV, vertexSH, 4);
-                float2 dynamicLightmapUV : TEXCOORD5;
-                float4 probeOcclusion : TEXCOORD6;
-                #if defined(_LOOGA_VERTEX_CAVITY)
-                    half cavity : TEXCOORD7;
-                #endif
-            };
-
-            TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
-            TEXTURE2D(_BumpMap); SAMPLER(sampler_BumpMap);
-            TEXTURE2D(_MetallicGlossMap);
-            TEXTURE2D(_SpecGlossMap);
-            TEXTURE2D(_OcclusionMap);
-            TEXTURE2D(_MaskMap); SAMPLER(sampler_MaskMap);
-            TEXTURE2D(_EmissionMap);
-
-            TEXTURE2D(_ThicknessMap);
-            LOOGA_DECLARE_MODEL_PARAMETER_TEXTURES;
-
-
-
-            #define FragmentOutput LoogaGBufferOutput
-
-            Varyings Vert(Attributes input)
+            LoogaGBufferOutput Frag(Varyings input, bool isFrontFace : SV_IsFrontFace)
             {
                 UNITY_SETUP_INSTANCE_ID(input);
-                Varyings output = (Varyings)0;
-                UNITY_TRANSFER_INSTANCE_ID(input, output);
-                VertexPositionInputs vertexInput = GetVertexPositionInputs(input.positionOS.xyz);
-                VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
-                output.positionCS = vertexInput.positionCS;
-                output.positionWS = vertexInput.positionWS;
-                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
-                output.normalWS = normalInput.normalWS;
-                output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
-                #if defined(_LOOGA_VERTEX_CAVITY)
-                    output.cavity = input.color.g;
-                #endif
-                OUTPUT_LIGHTMAP_UV(input.staticLightmapUV, unity_LightmapST, output.staticLightmapUV);
-                #if defined(DYNAMICLIGHTMAP_ON)
-                    output.dynamicLightmapUV = input.dynamicLightmapUV.xy * unity_DynamicLightmapST.xy + unity_DynamicLightmapST.zw;
-                #else
-                    output.dynamicLightmapUV = 0.0;
-                #endif
-                OUTPUT_SH4(vertexInput.positionWS, output.normalWS.xyz, GetWorldSpaceNormalizeViewDir(vertexInput.positionWS), output.vertexSH, output.probeOcclusion);
-                return output;
+                return LoogaLitGBufferFragment(input, isFrontFace);
             }
+            ENDHLSL
+        }
 
-            FragmentOutput Frag(Varyings input, bool isFrontFace : SV_IsFrontFace)
+        // =========================================================
+        // VIRTUAL GEOMETRY (Looga Graphics Pro; only virtual geometry draws these passes)
+        // VgResolve writes the G-buffer of virtual geometry pixels with the surface of the G-buffer pass
+        // (LoogaLitVgResolve.hlsl). The masked passes clip alpha-clipped materials in the virtual geometry rasters
+        // (LoogaLitVgMasked.hlsl). The SubShader tags: VgMaskedProperty names the masked switch, and a material with a
+        // keyword of VgUnsupportedKeywords draws as meshes, and VgShadowBias = Urp matches the bias of LoogaStaticShadow.
+        // =========================================================
+        Pass
+        {
+            Name "VgResolve"
+            Tags { "LightMode" = "VgResolve" }
+            ZWrite Off
+            ZTest Equal
+            Cull Off
+            Stencil
             {
-                UNITY_SETUP_INSTANCE_ID(input);
-                FragmentOutput outGBuffer;
-                #if defined(_LOOGA_IMPASTO)
-                    float3 impastoNormal = NormalizeNormalPerPixel(input.normalWS);
-                    impastoNormal = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -impastoNormal : impastoNormal;
-                    float3 impastoPosition = input.positionWS;
-                    float impastoLod = LoogaImpastoMaterialLod(LoogaImpastoStrokePosition(impastoPosition));
-                    #if defined(_LOOGA_IMPASTO_PARALLAX)
-                        // The paint displaces the material's textures, so every later sample uses the shifted UV.
-                        float2x3 impastoUvGradients = LoogaImpastoUvGradients(input.positionWS, input.uv, impastoNormal);
-                        float3 impastoOffset = LoogaImpastoParallaxOffset(impastoPosition, impastoNormal, impastoLod);
-                        input.uv += mul(impastoUvGradients, impastoOffset);
-                        impastoPosition += impastoOffset;
-                    #endif
-                #endif
-                half4 albedo = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv) * _BaseColor;
-                #if defined(_LOOGA_REGION_GRADE)
-                    float gradeShade = LoogaLitGradeShade();
-                    albedo.rgb = VegetationGradeColor(albedo.rgb, gradeShade);
-                #endif
-                if (_AlphaClip > 0.5) clip(albedo.a - _Cutoff);
-                half4 normalSample = SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, input.uv);
-
-                half metallic = 0.0;
-                half occlusion = 1.0;
-                half baseSmoothness = 0.5;
-                half3 specularF0 = kDielectricSpec.rgb;
-
-                #if defined(_SPECULAR_SETUP)
-                    half4 specGlossSample = SAMPLE_TEXTURE2D(_SpecGlossMap, sampler_BaseMap, input.uv);
-                    half4 occlusionSample = SAMPLE_TEXTURE2D(_OcclusionMap, sampler_BaseMap, input.uv);
-                    specularF0 = specGlossSample.rgb * _SpecColor.rgb;
-                    occlusion = lerp(1.0, occlusionSample.g, _OcclusionStrength);
-                    baseSmoothness = (_SmoothnessTextureChannel == 1.0) ? (albedo.a * _BaseSmoothnessScale) : (specGlossSample.a * _BaseSmoothnessScale);
-                #else
-                    #if defined(_USE_MASK_MAP)
-                        half4 maskSample = SAMPLE_TEXTURE2D(_MaskMap, sampler_MaskMap, input.uv);
-                        metallic = maskSample.r;
-                        occlusion = maskSample.g;
-                        baseSmoothness = maskSample.a * _BaseSmoothnessScale;
-                    #else
-                        half4 metallicSample = SAMPLE_TEXTURE2D(_MetallicGlossMap, sampler_BaseMap, input.uv);
-                        metallic = metallicSample.r * _Metallic;
-                        half4 occlusionSample = SAMPLE_TEXTURE2D(_OcclusionMap, sampler_BaseMap, input.uv);
-                        occlusion = lerp(1.0, occlusionSample.g, _OcclusionStrength);
-                        baseSmoothness = (_SmoothnessTextureChannel == 1.0) ? (albedo.a * _BaseSmoothnessScale) : (metallicSample.a * _BaseSmoothnessScale);
-                    #endif
-                #endif
-
-                half3 normalTS = UnpackNormalScale(normalSample, _BumpScale);
-                half sign = input.tangentWS.w * GetOddNegativeScale();
-                half3 bitangentWS = cross(input.normalWS, input.tangentWS.xyz) * sign;
-                half3x3 tangentToWorld = half3x3(input.tangentWS.xyz, bitangentWS, input.normalWS);
-                half3 normalWS = TransformTangentToWorld(normalTS, tangentToWorld);
-                normalWS = NormalizeNormalPerPixel(normalWS);
-                normalWS = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -normalWS : normalWS;
-                #if defined(_LOOGA_IMPASTO)
-                    LoogaApplyImpasto(impastoPosition, impastoNormal, impastoLod, normalWS, occlusion, baseSmoothness);
-                #endif
-                #if defined(_LOOGA_VERTEX_CAVITY)
-                    half cavityShade = 1.0h - (half)input.cavity * (half)_VertexCavityStrength;
-                    occlusion *= cavityShade;
-                    albedo.rgb *= lerp(1.0h, cavityShade, 0.6h);
-                #endif
-                #if defined(_LOOGA_MOSS)
-                    // The normal-mapped normal: meshes baked with hard edges at their UV seams have vertex normals that
-                    // jump there, and the moss edge followed the UV islands.
-                    half3 mossAlbedo = albedo.rgb;
-                    LoogaApplyMoss(input.positionWS, normalWS, mossAlbedo, normalWS, baseSmoothness, occlusion);
-                    albedo.rgb = mossAlbedo;
-                #endif
-                ApplyLoogaDBuffer(input.positionCS, albedo.rgb, normalWS, metallic, specularF0, occlusion, baseSmoothness);
-                baseSmoothness = 1.0 - LoogaSpecularAntiAliasRoughness(1.0 - baseSmoothness, input.normalWS);
-
-                half3 emission = 0.0;
-                #if defined(_EMISSION)
-                    emission = SAMPLE_TEXTURE2D(_EmissionMap, sampler_BaseMap, input.uv).rgb * _EmissionColor.rgb;
-                #endif
-                half3 diffuseColor = GetLoogaDiffuseColor(albedo.rgb, metallic, specularF0);
-                half perceptualRoughness = 1.0 - baseSmoothness;
-                half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(input.uv);
-                half3 bakedGI;
-                half4 shadowMask;
-                LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-                half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
-
-                uint loogaFlags = GetLoogaCommonMaterialFlags();
-
-                #if defined(_USE_BACKLIGHTING)
-                    half thickness = SAMPLE_TEXTURE2D(_ThicknessMap, sampler_BaseMap, input.uv).r;
-                    half transmissionMask = (1.0 - thickness) * _TransmissionStrength;
-                    outGBuffer.GBuffer3 = half4(emission + ambientDiffuse, transmissionMask);
-                #else
-                    outGBuffer.GBuffer3 = half4(emission + ambientDiffuse, 0.0);
-                #endif
-
-                outGBuffer.GBuffer0 = half4(albedo.rgb, PackLoogaMaterialFlags(loogaFlags));
-                half3 packedSpecular = PackLoogaGBufferSpecular(metallic, specularF0);
-                outGBuffer.GBuffer1 = half4(packedSpecular, occlusion);
-                outGBuffer.GBuffer2 = half4(PackGBufferNormal(normalWS), baseSmoothness);
-                FillLoogaGBufferExtraOutputs(outGBuffer, input.positionCS.z, shadowMask);
-                return outGBuffer;
+                Ref 96
+                Comp Always
+                Pass Replace
+                WriteMask 96
             }
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex VgResolveVertex
+            #pragma fragment LitVgResolveFragment
+            #pragma shader_feature_local_fragment _ _USE_MASK_MAP _SPECULAR_SETUP
+            #pragma dynamic_branch_local_fragment _ _RECEIVE_SHADOWS_OFF
+            #pragma dynamic_branch_local_fragment _ _SPECULARHIGHLIGHTS_OFF
+            #pragma dynamic_branch_local_fragment _ _ENVIRONMENTREFLECTIONS_OFF
+            #pragma shader_feature_local_fragment _USE_BACKLIGHTING
+            #pragma shader_feature_local_fragment _EMISSION
+            #pragma shader_feature_local_fragment _LOOGA_VERTEX_CAVITY
+            #pragma shader_feature_local_fragment _LOOGA_MOSS
+            #pragma shader_feature_local_fragment _LOOGA_REGION_GRADE
+            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile_fragment _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
+            #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
+            #pragma multi_compile_fragment _ SHADOWS_SHADOWMASK
+            #pragma multi_compile_fragment _ _RENDER_PASS_ENABLED
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #pragma multi_compile_fragment _ _DBUFFER_MRT1 _DBUFFER_MRT2 _DBUFFER_MRT3
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/RenderingLayers.hlsl"
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ProbeVolumeVariants.hlsl"
+            #pragma require cubearray
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #define LOOGA_DISABLE_MODEL_REFLECTIONS 1
+            #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitVgResolve.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VgVisibilityMasked"
+            Tags { "LightMode" = "VgVisibilityMasked" }
+            ZWrite On
+            ZTest LEqual
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex LitMaskedVertex
+            #pragma fragment LitMaskedFragment
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+            ByteAddressBuffer _VgVisible;
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitVgMasked.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VgShadowCasterMasked"
+            Tags { "LightMode" = "VgShadowCasterMasked" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex LitMaskedVertex
+            #pragma fragment LitMaskedFragment
+            #define LOOGA_LIT_VG_SHADOW 1
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+            ByteAddressBuffer _VgVisible;
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowCaster.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitVgMasked.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VgShadowPagesMasked"
+            Tags { "LightMode" = "VgShadowPagesMasked" }
+            ZWrite Off
+            ZTest Always
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex LitMaskedVertex
+            #pragma fragment LitMaskedFragment
+            #define LOOGA_LIT_VG_SHADOW 1
+            #define LOOGA_LIT_VG_SHADOW_PAGES 1
+            #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+            ByteAddressBuffer _VgVisible;
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowCaster.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitVgMasked.hlsl"
             ENDHLSL
         }
 

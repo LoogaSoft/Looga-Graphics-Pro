@@ -22,6 +22,8 @@
 // The visible cluster lists of the camera view (instance slot, VgClusterId for each entry). VgCameraRenderer binds them
 // and the visibility (VgLoadVisibility, LoogaVgData.hlsl).
 ByteAddressBuffer _VgVisible;
+// VgCameraViewer.
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
 
 // Material binning (VgCameraRenderer): VG_RESOLVE_FULL_SCREEN = one full-screen triangle, the only material bin;
 // VG_RESOLVE_BIN_TEST = one full-screen triangle for each bin; VG_RESOLVE_TILES = one quad for each 8 x 8 pixel tile of
@@ -211,6 +213,63 @@ bool VgResolveHasAttribute(VgResolvePixel p, uint channel)
 float4 VgResolveCustomData(VgResolvePixel p)
 {
     return VgInstanceCustomData(p.instanceSlot);
+}
+
+// True when the pixel shows the front face of its triangle (SV_IsFrontFace of a mesh draw). Only a two-sided instance
+// shows back faces (VgScene.IsTwoSided).
+bool VgResolveFrontFace(VgResolvePixel p)
+{
+    return (p.instance.flags & VG_TWO_SIDED) == 0u ||
+        !VgFacesAwayWS(p.cornerWS0, p.cornerWS1, p.cornerWS2, p.instance.flags, VgCameraViewer());
+}
+
+// VgResolveNormalWS with its change for one pixel step to the right and down (for example for specular anti-aliasing,
+// which a mesh pass computes from ddx and ddy of the normal).
+VgAttribute VgResolveNormal(VgResolvePixel p)
+{
+    VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_NORMAL);
+    float3x3 worldToObject = (float3x3)p.instance.worldToObject;
+    float3 normal0 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.x).xyz, worldToObject));
+    float3 normal1 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.y).xyz, worldToObject));
+    float3 normal2 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.z).xyz, worldToObject));
+    return VgInterpolate(p, float4(normal0, 0.0), float4(normal1, 0.0), float4(normal2, 0.0));
+}
+
+// A world tangent frame for normal maps from the triangle itself, as the implicit tangents of Nanite (virtual geometry
+// stores no tangents): xyz is the direction in which u of the UV channel grows on the triangle, made orthogonal to the
+// normal; w is the sign for the bitangent cross(normal, xyz) * w, which points where v grows. The sign is in world space,
+// so a mirrored instance needs no extra sign. Inside a triangle the frame matches mesh tangents (MikkTSpace); at the
+// triangle edges it changes, where mesh tangents interpolate. A triangle without UV area gets any orthogonal tangent.
+float4 VgResolveTriangleTangent(VgResolvePixel p, uint uvChannel, float3 normalWS)
+{
+    float2 uv0 = 0.0;
+    float2 uv1 = 0.0;
+    float2 uv2 = 0.0;
+    VgAttributeLayout layout = VgFindVertexInput(p.meshSlot, p.mesh, p.clusterIndex, uvChannel);
+    if (layout.found)
+    {
+        uv0 = VgReadAttribute(p.cluster, layout, p.locals.x).xy;
+        uv1 = VgReadAttribute(p.cluster, layout, p.locals.y).xy;
+        uv2 = VgReadAttribute(p.cluster, layout, p.locals.z).xy;
+    }
+    float3 edge1 = p.cornerWS1 - p.cornerWS0;
+    float3 edge2 = p.cornerWS2 - p.cornerWS0;
+    float2 step1 = uv1 - uv0;
+    float2 step2 = uv2 - uv0;
+    float determinant = step1.x * step2.y - step2.x * step1.y;
+    // The position change per unit of u and of v, up to the positive factor 1 / |determinant|.
+    float side = determinant < 0.0 ? -1.0 : 1.0;
+    float3 alongU = (edge1 * step2.y - edge2 * step1.y) * side;
+    float3 alongV = (edge2 * step1.x - edge1 * step2.x) * side;
+    float3 normal = SafeNormalize(normalWS);
+    float3 tangent = alongU - normal * dot(normal, alongU);
+    if (abs(determinant) < 1e-12 || dot(tangent, tangent) < 1e-20)
+    {
+        tangent = cross(abs(normal.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), normal);
+        alongV = cross(normal, tangent);
+    }
+    tangent = normalize(tangent);
+    return float4(tangent, dot(cross(normal, tangent), alongV) < 0.0 ? -1.0 : 1.0);
 }
 
 // The world normal at the pixel, as a mesh vertex shader and the interpolation give it: each corner normal goes to

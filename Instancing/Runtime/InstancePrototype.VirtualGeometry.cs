@@ -7,21 +7,16 @@ namespace LoogaSoft.Instancing
 {
     public sealed partial class InstancePrototype
     {
-        // The material pass of the virtual geometry resolve. It must be equal to VgScene.ResolvePassName (Looga Virtual
-        // Geometry Rendering). A virtual geometry test checks this.
-        internal const string VirtualGeometryResolvePass = "VgResolve";
-
-        // The masked material passes of the virtual geometry rasters, equal to VgScene.MaskedVisibilityPassName and
-        // VgScene.MaskedShadowPassName (checked by the same test).
-        internal const string VirtualGeometryMaskedVisibilityPass = "VgVisibilityMasked";
-        internal const string VirtualGeometryMaskedShadowPass = "VgShadowCasterMasked";
+        // The material passes of virtual geometry (VgMaterials, Looga Virtual Geometry Runtime).
+        internal const string VirtualGeometryResolvePass = VgMaterials.ResolvePassName;
+        internal const string VirtualGeometryMaskedVisibilityPass = VgMaterials.MaskedVisibilityPassName;
+        internal const string VirtualGeometryMaskedShadowPass = VgMaterials.MaskedShadowPassName;
 
         /// <summary>True for a material pass that only virtual geometry draws (the instance renderer never draws it).
         /// </summary>
         internal static bool IsVirtualGeometryPass(string lightMode)
         {
-            return lightMode == VirtualGeometryResolvePass || lightMode == VirtualGeometryMaskedVisibilityPass ||
-                lightMode == VirtualGeometryMaskedShadowPass;
+            return VgMaterials.IsVirtualGeometryPass(lightMode);
         }
 
         /// <summary>The virtual geometry of a prototype: the baked LOD0 mesh with its materials.</summary>
@@ -174,10 +169,8 @@ namespace LoogaSoft.Instancing
             }
             foreach (Material material in materials)
             {
-                if (material != null && material.FindPass(VirtualGeometryResolvePass) >= 0) continue;
-
-                reason = $"Material '{(material ? material.name : "none")}' has no {VirtualGeometryResolvePass} pass.";
-                return false;
+                reason = VgMaterials.Issue(material);
+                if (reason != null) return false;
             }
             if (!BoundsMatch(data, mesh.bounds))
             {

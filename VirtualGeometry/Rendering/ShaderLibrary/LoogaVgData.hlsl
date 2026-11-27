@@ -29,6 +29,20 @@ StructuredBuffer<uint4> _VgInstanceRows;
 #define VG_SHADOW_ALONG_LIGHT 4u
 // The materials of the instance are masked (VgScene.MaskedFlag): its clusters go to the masked list of the pass.
 #define VG_MASKED 8u
+// The instance draws both faces (VgScene.TwoSidedFlag): the rasters keep the triangles that face away from the view.
+#define VG_TWO_SIDED 16u
+// The shadow normal bias of URP ApplyShadowBias (VgScene.UrpShadowBiasFlag): also a corner that faces away from the light
+// gets the normal inset.
+#define VG_SHADOW_URP_BIAS 32u
+
+// The normal inset of a shadow caster corner (a negative distance along the normal). facing: dot of the light direction
+// and the normal. The default leaves a corner that faces away from the light without inset (NdotL already darkens it,
+// the rule of the Looga rock face casters); with VG_SHADOW_URP_BIAS it is the inset of URP ApplyShadowBias.
+float VgShadowNormalInset(uint flags, float facing, float normalBias)
+{
+    return (flags & VG_SHADOW_URP_BIAS) != 0u ? (1.0 - saturate(facing)) * normalBias :
+        (facing > 0.0 ? (1.0 - facing) * normalBias : 0.0);
+}
 
 struct VgInstanceRecord
 {
@@ -629,6 +643,39 @@ uint2 VgLoadVisibility(uint2 pixel)
         visibility = _VgVisibilityTexture.Load(int3(pixel, 0));
     }
     return visibility;
+}
+
+// True when a triangle (corners in world space, in their stored order) faces away from the viewer. The hardware rasters cull back faces, so a two-sided instance swaps
+// two corners of such a triangle (VgTwoSidedCorner), which turns it to the viewer. viewer.w = 1: the world position of
+// a perspective eye; viewer.w = 0: the world direction toward an orthographic viewer or a directional light. A front face
+// winds clockwise as the viewer sees it; a mirrored instance turns its triangles over.
+bool VgFacesAwayWS(float3 corner0, float3 corner1, float3 corner2, uint flags, float4 viewer)
+{
+    float3 normal = cross(corner1 - corner0, corner2 - corner0);
+    if ((flags & VG_MIRRORED) != 0u) normal = -normal;
+    float3 toViewer = viewer.w > 0.5 ? viewer.xyz - corner0 : viewer.xyz;
+    return dot(normal, toViewer) < 0.0;
+}
+
+// VgFacesAwayWS for the cluster triangle with the local vertices locals (in their stored order).
+bool VgFacesAway(VgInstanceRecord instance, VgClusterRecord cluster, uint3 locals, float4 viewer)
+{
+    return VgFacesAwayWS(mul(instance.objectToWorld, float4(VgClusterPosition(cluster, locals.x), 1.0)).xyz,
+        mul(instance.objectToWorld, float4(VgClusterPosition(cluster, locals.y), 1.0)).xyz,
+        mul(instance.objectToWorld, float4(VgClusterPosition(cluster, locals.z), 1.0)).xyz, instance.flags, viewer);
+}
+
+// The corner to draw for a hardware raster: corner 1 and 2 swap for a triangle of a two-sided instance that faces away
+// from the viewer. corner is the corner after the swap of a mirrored instance.
+uint VgTwoSidedCorner(VgInstanceRecord instance, VgClusterRecord cluster, uint3 locals, uint corner, float4 viewer)
+{
+    bool swap = false;
+    [branch]
+    if ((instance.flags & VG_TWO_SIDED) != 0u && corner != 0u)
+    {
+        swap = VgFacesAway(instance, cluster, locals, viewer);
+    }
+    return swap ? 3u - corner : corner;
 }
 
 #endif

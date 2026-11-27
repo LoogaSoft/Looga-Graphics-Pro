@@ -287,8 +287,7 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             // The world normal as the VgShadowCaster pass gives it (SafeNormalize of the inverse transpose).
             float3 normalWS = mul(VgReadAttribute(cluster, layout, local).xyz, (float3x3)instance.worldToObject);
             normalWS *= rsqrt(max(1.175494351e-38, dot(normalWS, normalWS)));
-            float facing = dot(light, normalWS);
-            float inset = facing > 0.0 ? (1.0 - facing) * _VgShadowBias.y : 0.0;
+            float inset = VgShadowNormalInset(instance.flags, dot(light, normalWS), _VgShadowBias.y);
             biased = positionWS + light * _VgShadowBias.x + normalWS * inset;
         }
         float3 texel = mul(_VgShadowTexelMatrix, float4(biased, 1.0)).xyz;
@@ -306,7 +305,8 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 
     int2 vertices[3] = { VgSharedVertices[locals.x], VgSharedVertices[locals.y], VgSharedVertices[locals.z] };
     float depths[3] = { VgSharedDepths[locals.x], VgSharedDepths[locals.y], VgSharedDepths[locals.z] };
-    // A mirrored instance turns its triangles over.
+    // A mirrored instance turns its triangles over. A two-sided instance keeps both faces (sign 0).
     float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgShadowCullSign : _VgShadowCullSign;
+    cullSign = (instance.flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
     RasterShadowTriangle(vertices, depths, cullSign);
 }

@@ -73,7 +73,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int PageWriteLevelBitsId = Shader.PropertyToID("_LoogaPageWriteLevelBits");
 
         // The masked page pass of a masked material bin (as VgScene.MaskedShadowPassName for the views).
-        private const string MaskedPagesPassName = "VgShadowPagesMasked";
+        private const string MaskedPagesPassName = VgMaterials.MaskedPagesPassName;
 
         // A view of the last frame, for RecordLastViews (tools and benchmarks).
         private struct ReplayView

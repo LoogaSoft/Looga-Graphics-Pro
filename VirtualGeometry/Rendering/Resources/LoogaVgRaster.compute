@@ -178,7 +178,8 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 
     int2 vertices[3] = { VgSharedVertices[locals.x], VgSharedVertices[locals.y], VgSharedVertices[locals.z] };
     float depths[3] = { VgSharedDepths[locals.x], VgSharedDepths[locals.y], VgSharedDepths[locals.z] };
-    // A mirrored instance turns its triangles over.
+    // A mirrored instance turns its triangles over. A two-sided instance keeps both faces (sign 0).
     float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgRasterCullSign : _VgRasterCullSign;
+    cullSign = (instance.flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
     RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread);
 }

@@ -1,0 +1,88 @@
+using System;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace LoogaSoft.VirtualGeometry
+{
+    /// <summary>
+    /// The material contract of virtual geometry: the pass names that a material shader provides, and the rules that keep
+    /// a material on meshes. Looga Instancing reads them without the rendering assembly.
+    /// </summary>
+    public static class VgMaterials
+    {
+        /// <summary>
+        /// The pass that writes virtual geometry pixels into the G-buffer (the resolve contract of
+        /// <c>LoogaVgResolve.hlsl</c>). Every material of an instance needs it.
+        /// </summary>
+        public const string ResolvePassName = "VgResolve";
+
+        /// <summary>The pass of a masked material in the hardware visibility raster (<c>LoogaVgVisibility.hlsl</c>).
+        /// </summary>
+        public const string MaskedVisibilityPassName = "VgVisibilityMasked";
+
+        /// <summary>The pass of a masked material in the Looga Shadows views (<c>LoogaVgShadowCaster.hlsl</c>).</summary>
+        public const string MaskedShadowPassName = "VgShadowCasterMasked";
+
+        /// <summary>The pass of a masked material in the Looga Shadows static pages.</summary>
+        public const string MaskedPagesPassName = "VgShadowPagesMasked";
+
+        /// <summary>
+        /// The SubShader tag that lists shader keywords (separated by spaces) that the virtual geometry passes do not
+        /// draw. A material with one of them on keeps its meshes.
+        /// </summary>
+        public const string UnsupportedKeywordsTag = "VgUnsupportedKeywords";
+
+        /// <summary>
+        /// The SubShader tag of the shadow normal bias rule. "Urp": the caster bias of URP ApplyShadowBias, for shaders
+        /// whose shadow caster pass uses it. Without the tag, a surface turned away from the light gets no normal inset
+        /// (the rule of the Looga rock face casters).
+        /// </summary>
+        public const string ShadowBiasTag = "VgShadowBias";
+
+        /// <summary>True when the shadow caster pass of the material uses the bias of URP ApplyShadowBias.</summary>
+        public static bool UsesUrpShadowBias(Material material)
+        {
+            return material != null && material.GetTag(ShadowBiasTag, false, string.Empty) == "Urp";
+        }
+
+        /// <summary>True for a material pass that only virtual geometry draws.</summary>
+        public static bool IsVirtualGeometryPass(string lightMode)
+        {
+            return lightMode == ResolvePassName || lightMode == MaskedVisibilityPassName ||
+                lightMode == MaskedShadowPassName || lightMode == MaskedPagesPassName;
+        }
+
+        /// <summary>
+        /// The reason why virtual geometry cannot draw a material, or null. Virtual geometry draws opaque and masked
+        /// materials with a <see cref="ResolvePassName"/> pass, with one or both faces; not transparent materials, not
+        /// materials that cull front faces, and not materials with a keyword of <see cref="UnsupportedKeywordsTag"/>.
+        /// </summary>
+        public static string Issue(Material material)
+        {
+            if (material == null) return "A material slot has no material.";
+
+            if (material.FindPass(ResolvePassName) < 0)
+            {
+                return $"Material '{material.name}' has no {ResolvePassName} pass.";
+            }
+            if (material.renderQueue > (int)RenderQueue.GeometryLast ||
+                (material.HasFloat("_Surface") && material.GetFloat("_Surface") > 0.5f))
+            {
+                return $"Material '{material.name}' is transparent.";
+            }
+            if (material.HasFloat("_Cull") && Mathf.RoundToInt(material.GetFloat("_Cull")) == (int)CullMode.Front)
+            {
+                return $"Material '{material.name}' culls its front faces.";
+            }
+            string keywords = material.GetTag(UnsupportedKeywordsTag, false, string.Empty);
+            foreach (string keyword in keywords.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (material.IsKeywordEnabled(keyword))
+                {
+                    return $"Material '{material.name}' uses {keyword}, which its virtual geometry passes do not draw.";
+                }
+            }
+            return null;
+        }
+    }
+}
