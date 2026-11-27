@@ -127,6 +127,10 @@ namespace LoogaSoft.VirtualGeometry
                 s_Reason = TryRead(safeMode);
                 return;
             }
+#if UNITY_EDITOR
+            // An asset import worker is another process beside the editor: the live marker of the editor is no crash.
+            if (UnityEditor.AssetDatabase.IsAssetImportWorkerProcess()) return;
+#endif
             string owner = TryRead(guard);
             // A marker of this process is the start window before a script reload in the editor, not a crash.
             if (owner == null || owner == ProcessKey()) return;

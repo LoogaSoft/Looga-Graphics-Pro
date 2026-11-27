@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: virtual geometry safe mode turned on without a crash when an asset import worker process read the start
+  marker of the running editor (for example during a model import). `VgSafeMode` now ignores import worker processes.
+
 - Virtual geometry is automatic in Looga Instancing: a prototype without an `InstanceVirtualGeometry` component draws
   through virtual geometry when every LOD0 mesh renderer has data (`VgMeshes`, the project rule) and every material can
   draw through it (`VgMaterials.Issue`, no vertex motion or wind, no `LoogaInstanceAppearance` per-instance data). A
