@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Virtual geometry is automatic in Looga Instancing: a prototype without an `InstanceVirtualGeometry` component draws
+  through virtual geometry when every LOD0 mesh renderer has data (`VgMeshes`, the project rule) and every material can
+  draw through it (`VgMaterials.Issue`, no vertex motion or wind, no `LoogaInstanceAppearance` per-instance data). A
+  prototype gets one virtual geometry part for each LOD0 mesh renderer (before: one renderer only). Automatic fallbacks
+  keep the meshes with a reason (`InstancePrototype` Info diagnostic, no console message); `SceneInstanceProvider`
+  compatibility reports list only warnings. `InstanceVirtualGeometry` is now an optional override with `Mode` Automatic
+  (its `Mesh` when set, else the automatic data) or Off. New `InstanceRenderer.GetVirtualGeometryRoutes` and the window
+  LoogaSoft/Graphics Pro/Virtual Geometry/Prototypes (each live prototype: virtual geometry or meshes, and the reason).
+  The compiler signature includes the component mode and the project rule.
+  `VgMaterials.Issue` also keeps a material on meshes when its shader has no `UniversalGBuffer` pass: the resolve
+  writes the G-buffer, so the meshes of such a shader (for example a forward-only pass) would get other lighting.
+
 - Virtual geometry without .vgmesh files: a project rule (Project Settings > LoogaSoft > Virtual Geometry, `VgMeshRule`, default on,
   from 1,000 triangles) gives virtual geometry data to static meshes (no skinning, no blend shapes, triangle lists). The import header of
   each model and mesh asset has the override Project Rule / Always / Never (importer user data `LoogaVG:Always` / `LoogaVG:Never`; user

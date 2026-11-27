@@ -145,8 +145,7 @@ namespace LoogaSoft.Instancing
                 NativeLodDistance != other.NativeLodDistance || Profile || other.Profile || Parts.Length != other.Parts.Length || Thresholds.Length != other.Thresholds.Length ||
                 Bounds != other.Bounds || LodCenter != other.LodCenter || LodSize != other.LodSize || CrossFade != other.CrossFade ||
                 AnimatedCrossFade != other.AnimatedCrossFade || PercentageLods != other.PercentageLods ||
-                VirtualGeometry?.Asset != other.VirtualGeometry?.Asset ||
-                VirtualGeometry?.ShadowBiasAlongLight != other.VirtualGeometry?.ShadowBiasAlongLight) return false;
+                !SameVirtualGeometry(VirtualGeometry, other.VirtualGeometry)) return false;
             for (int i = 0; i < Thresholds.Length; i++)
             {
                 if (Thresholds[i] != other.Thresholds[i] || FadeWidths[i] != other.FadeWidths[i]) return false;
@@ -328,6 +327,22 @@ namespace LoogaSoft.Instancing
                 group != null && group.fadeMode == LODFadeMode.SpeedTree ? thresholds.Length - 1 : 0, profile, prefab);
             prototype.ApplySourceVirtualGeometry(prefab);
             return prototype;
+        }
+
+        // Two prototypes share draws only with the same virtual geometry data and shadow bias in each part.
+        private static bool SameVirtualGeometry(VirtualGeometryPart[] a, VirtualGeometryPart[] b)
+        {
+            if (a == null || b == null) return a == b;
+            if (a.Length != b.Length) return false;
+
+            for (int index = 0; index < a.Length; index++)
+            {
+                if (a[index].Mesh != b[index].Mesh || a[index].ShadowBiasAlongLight != b[index].ShadowBiasAlongLight)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>Return a prototype with an independent quality multiplier. Source assets remain unchanged.</summary>

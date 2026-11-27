@@ -39,6 +39,25 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public const string ShadowBiasTag = "VgShadowBias";
 
+        /// <summary>
+        /// The light mode of the G-buffer pass of meshes. The resolve writes the G-buffer, so a material needs this pass
+        /// for the same lighting on meshes and virtual geometry.
+        /// </summary>
+        public const string MeshGBufferLightMode = "UniversalGBuffer";
+
+        /// <summary>True when the shader has a pass with the <see cref="MeshGBufferLightMode"/> light mode.</summary>
+        public static bool HasMeshGBufferPass(Shader shader)
+        {
+            if (shader == null) return false;
+
+            var lightMode = new ShaderTagId("LightMode");
+            for (int pass = 0; pass < shader.passCount; pass++)
+            {
+                if (shader.FindPassTagValue(pass, lightMode).name == MeshGBufferLightMode) return true;
+            }
+            return false;
+        }
+
         /// <summary>True when the shadow caster pass of the material uses the bias of URP ApplyShadowBias.</summary>
         public static bool UsesUrpShadowBias(Material material)
         {
@@ -64,6 +83,11 @@ namespace LoogaSoft.VirtualGeometry
             if (material.FindPass(ResolvePassName) < 0)
             {
                 return $"Material '{material.name}' has no {ResolvePassName} pass.";
+            }
+            if (!HasMeshGBufferPass(material.shader))
+            {
+                return $"Material '{material.name}' has no {MeshGBufferLightMode} pass, so its meshes would get other " +
+                    "lighting than its virtual geometry.";
             }
             if (material.renderQueue > (int)RenderQueue.GeometryLast ||
                 (material.HasFloat("_Surface") && material.GetFloat("_Surface") > 0.5f))

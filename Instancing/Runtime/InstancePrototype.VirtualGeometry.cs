@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using LoogaSoft.VirtualGeometry;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -12,6 +13,9 @@ namespace LoogaSoft.Instancing
         internal const string VirtualGeometryMaskedVisibilityPass = VgMaterials.MaskedVisibilityPassName;
         internal const string VirtualGeometryMaskedShadowPass = VgMaterials.MaskedShadowPassName;
 
+        // Materials with this tag read per-instance data, which virtual geometry instances do not have.
+        private const string InstanceAppearanceTag = "LoogaInstanceAppearance";
+
         /// <summary>True for a material pass that only virtual geometry draws (the instance renderer never draws it).
         /// </summary>
         internal static bool IsVirtualGeometryPass(string lightMode)
@@ -19,9 +23,10 @@ namespace LoogaSoft.Instancing
             return VgMaterials.IsVirtualGeometryPass(lightMode);
         }
 
-        /// <summary>The virtual geometry of a prototype: the baked LOD0 mesh with its materials.</summary>
+        /// <summary>The virtual geometry of one LOD0 mesh renderer of a prototype, with its materials.</summary>
         internal sealed class VirtualGeometryPart
         {
+            // The baked asset of an InstanceVirtualGeometry component, or null for the automatic data.
             internal readonly VgMeshAsset Asset;
             internal readonly VgMeshData Mesh;
             internal readonly Material[] Materials;
@@ -30,11 +35,11 @@ namespace LoogaSoft.Instancing
             internal readonly bool ShadowBiasAlongLight;
             internal readonly uint RenderingLayers;
 
-            internal VirtualGeometryPart(VgMeshAsset asset, Material[] materials, Matrix4x4 local, bool castShadows,
-                bool shadowBiasAlongLight, uint renderingLayers)
+            internal VirtualGeometryPart(VgMeshAsset asset, VgMeshData mesh, Material[] materials, Matrix4x4 local,
+                bool castShadows, bool shadowBiasAlongLight, uint renderingLayers)
             {
                 Asset = asset;
-                Mesh = asset.Data;
+                Mesh = mesh;
                 Materials = materials;
                 Local = local;
                 CastShadows = castShadows;
@@ -57,11 +62,27 @@ namespace LoogaSoft.Instancing
             }
         }
 
-        /// <summary>The virtual geometry of the prototype, or null.</summary>
-        internal VirtualGeometryPart VirtualGeometry { get; private set; }
+        // The LOD0 parts of one mesh renderer while the route is checked.
+        private sealed class RendererParts
+        {
+            public Mesh Mesh;
+            public Matrix4x4 Local;
+            public Material[] Materials;
+            public bool CastShadows;
+            public uint RenderingLayers;
+        }
 
-        /// <summary>The reason why the prototype does not use the virtual geometry of its source, or null.</summary>
+        /// <summary>The virtual geometry parts of the prototype (one for each LOD0 mesh renderer), or null.</summary>
+        internal VirtualGeometryPart[] VirtualGeometry { get; private set; }
+
+        /// <summary>The reason why the prototype draws its meshes instead of virtual geometry, or null.</summary>
         internal string VirtualGeometryIssue { get; private set; }
+
+        /// <summary>
+        /// True when the issue comes from an <see cref="InstanceVirtualGeometry"/> component (the compiler reports a
+        /// warning). An automatic fallback is an Info diagnostic.
+        /// </summary>
+        internal bool VirtualGeometryIssueIsWarning { get; private set; }
 
         /// <summary>
         /// True when the instances draw through virtual geometry while a virtual geometry renderer is attached (see
@@ -70,22 +91,24 @@ namespace LoogaSoft.Instancing
         public bool UsesVirtualGeometry => VirtualGeometry != null;
 
         /// <summary>
-        /// Returns a prototype whose instances draw through virtual geometry (see <see cref="InstanceVirtualGeometry"/>).
-        /// Null returns a prototype without virtual geometry. Source assets remain unchanged.
+        /// Returns a prototype whose instances draw through a baked virtual geometry mesh (see
+        /// <see cref="InstanceVirtualGeometry"/>). Null returns a prototype without virtual geometry. Source assets remain
+        /// unchanged.
         /// </summary>
         /// <param name="mesh">The virtual geometry of the LOD0 mesh.</param>
         /// <param name="shadowBiasAlongLight">See <see cref="VgInstance.ShadowBiasAlongLight"/>.</param>
         /// <exception cref="NotSupportedException">The mesh does not match the LOD0 parts of the prototype.</exception>
         public InstancePrototype WithVirtualGeometry(VgMeshAsset mesh, bool shadowBiasAlongLight = false)
         {
-            VirtualGeometryPart part = null;
-            if (mesh != null && !TryCreateVirtualGeometry(mesh, shadowBiasAlongLight, out part, out string reason))
+            VirtualGeometryPart[] parts = null;
+            if (mesh != null && !TryCreateVirtualGeometry(mesh, shadowBiasAlongLight, out parts, out string reason))
             {
                 throw new NotSupportedException(reason);
             }
             InstancePrototype result = WithLodBias(LodBias);
-            result.VirtualGeometry = part;
+            result.VirtualGeometry = parts;
             result.VirtualGeometryIssue = null;
+            result.VirtualGeometryIssueIsWarning = false;
             return result;
         }
 
@@ -93,94 +116,139 @@ namespace LoogaSoft.Instancing
         {
             target.VirtualGeometry = VirtualGeometry;
             target.VirtualGeometryIssue = VirtualGeometryIssue;
+            target.VirtualGeometryIssueIsWarning = VirtualGeometryIssueIsWarning;
         }
 
-        // Reads the InstanceVirtualGeometry component of the source root. A problem keeps the meshes and records the
-        // reason, which the compiler reports as a warning.
+        // The route of a new prototype: the InstanceVirtualGeometry component when the root has one, else the automatic
+        // data. A component problem keeps the meshes with a warning. An automatic fallback keeps the meshes quietly.
         private void ApplySourceVirtualGeometry(GameObject source)
         {
-            if (!source.TryGetComponent(out InstanceVirtualGeometry settings) || !settings.enabled) return;
-
-            VirtualGeometryPart part = null;
-            string reason = "The Instance Virtual Geometry component has no mesh.";
-            if (settings.Mesh != null &&
-                TryCreateVirtualGeometry(settings.Mesh, settings.ShadowBiasAlongLight, out part, out reason))
+            InstanceVirtualGeometry settings = null;
+            bool component = source.TryGetComponent(out settings) && settings.enabled;
+            if (component && settings.Mode == InstanceVirtualGeometryMode.Off)
             {
-                VirtualGeometry = part;
+                VirtualGeometryIssue = "The Instance Virtual Geometry component turns virtual geometry off.";
+                return;
+            }
+
+            VgMeshAsset asset = component ? settings.Mesh : null;
+            bool alongLight = component && settings.ShadowBiasAlongLight;
+            if (TryCreateVirtualGeometry(asset, alongLight, out VirtualGeometryPart[] parts, out string reason))
+            {
+                VirtualGeometry = parts;
                 return;
             }
 
             VirtualGeometryIssue = reason + " The meshes draw instead.";
-            Debug.LogWarning($"Looga Instancing: '{source.name}' does not use virtual geometry. " +
-                VirtualGeometryIssue, source);
+            VirtualGeometryIssueIsWarning = component;
+            if (component)
+            {
+                Debug.LogWarning($"Looga Instancing: '{source.name}' does not use virtual geometry. " +
+                    VirtualGeometryIssue, source);
+            }
         }
 
-        private bool TryCreateVirtualGeometry(VgMeshAsset asset, bool shadowBiasAlongLight, out VirtualGeometryPart part,
-            out string reason)
+        // Checks the LOD0 renderers, their materials and motion first, so a mesh that cannot draw through virtual
+        // geometry never builds automatic data.
+        private bool TryCreateVirtualGeometry(VgMeshAsset asset, bool shadowBiasAlongLight,
+            out VirtualGeometryPart[] parts, out string reason)
         {
-            part = null;
-            VgMeshData data = asset.Data;
-            if (data == null || data.Clusters == null || data.Clusters.Length == 0)
+            parts = null;
+            if (!TryCollectLod0(out List<RendererParts> renderers, out reason)) return false;
+
+            if (asset != null && renderers.Count != 1)
             {
-                reason = $"'{asset.name}' holds no virtual geometry. Assign its source mesh in the import settings.";
+                reason = "A baked virtual geometry mesh needs one mesh renderer in LOD0.";
                 return false;
             }
+            if (Deforms)
+            {
+                reason = "A material or the material profile moves the vertices (wind or vertex animation).";
+                return false;
+            }
+            foreach (RendererParts renderer in renderers)
+            {
+                foreach (Material material in renderer.Materials)
+                {
+                    reason = VgMaterials.Issue(material);
+                    if (reason != null) return false;
+                    if (!string.IsNullOrEmpty(InstanceShaderInspection.GetTag(material, InstanceAppearanceTag)))
+                    {
+                        reason = $"Material '{material.name}' reads per-instance data ({InstanceAppearanceTag}). " +
+                            "Virtual geometry instances do not have it.";
+                        return false;
+                    }
+                }
+            }
 
-            // The LOD0 parts of the first mesh level: one renderer, one part for each submesh.
-            Mesh mesh = null;
-            Matrix4x4 local = default;
-            Material[] materials = null;
-            bool castShadows = false;
-            uint renderingLayers = 0;
+            var result = new VirtualGeometryPart[renderers.Count];
+            for (int index = 0; index < renderers.Count; index++)
+            {
+                RendererParts renderer = renderers[index];
+                if (!TryGetData(asset, renderer.Mesh, out VgMeshData data, out reason)) return false;
+                if (renderer.Materials.Length != data.MaterialCount)
+                {
+                    string source = asset != null ? asset.name : renderer.Mesh.name;
+                    reason = $"'{source}' has {data.MaterialCount} material slots, but '{renderer.Mesh.name}' has " +
+                        $"{renderer.Materials.Length} submeshes.";
+                    return false;
+                }
+                if (!BoundsMatch(data, renderer.Mesh.bounds))
+                {
+                    reason = $"'{(asset != null ? asset.name : "The virtual geometry")}' was not built from " +
+                        $"'{renderer.Mesh.name}' (the bounds are different).";
+                    return false;
+                }
+                result[index] = new VirtualGeometryPart(asset, data, renderer.Materials, renderer.Local,
+                    renderer.CastShadows, shadowBiasAlongLight, renderer.RenderingLayers);
+            }
+            parts = result;
+            reason = null;
+            return true;
+        }
+
+        // The LOD0 parts of the first mesh level, grouped by mesh renderer (one part for each submesh).
+        private bool TryCollectLod0(out List<RendererParts> renderers, out string reason)
+        {
+            renderers = new List<RendererParts>();
             foreach (Part item in Parts)
             {
                 if (item.Lod != 0 || item.MeshLevel != 0) continue;
 
-                if (mesh == null)
-                {
-                    mesh = item.Mesh;
-                    local = item.Local;
-                    materials = new Material[mesh.subMeshCount];
-                    renderingLayers = item.RenderingLayers;
-                }
-                else if (item.Mesh != mesh || item.Local != local)
-                {
-                    reason = "Virtual geometry needs one mesh renderer in LOD0.";
-                    return false;
-                }
                 if (item.Shadows == ShadowCastingMode.ShadowsOnly)
                 {
                     reason = "Virtual geometry cannot draw a shadows-only renderer.";
                     return false;
                 }
-                materials[item.Submesh] = item.Material;
-                castShadows |= item.Shadows != ShadowCastingMode.Off;
+                RendererParts renderer = renderers.Find(entry => entry.Mesh == item.Mesh && entry.Local == item.Local);
+                if (renderer == null)
+                {
+                    renderer = new RendererParts
+                    {
+                        Mesh = item.Mesh,
+                        Local = item.Local,
+                        Materials = new Material[item.Mesh.subMeshCount],
+                        RenderingLayers = item.RenderingLayers
+                    };
+                    renderers.Add(renderer);
+                }
+                renderer.Materials[item.Submesh] = item.Material;
+                renderer.CastShadows |= item.Shadows != ShadowCastingMode.Off;
             }
-            if (mesh == null)
-            {
-                reason = "The prototype has no LOD0 mesh.";
-                return false;
-            }
-            if (materials.Length != data.MaterialCount)
-            {
-                reason = $"'{asset.name}' has {data.MaterialCount} material slots, but '{mesh.name}' has " +
-                    $"{materials.Length} submeshes.";
-                return false;
-            }
-            foreach (Material material in materials)
-            {
-                reason = VgMaterials.Issue(material);
-                if (reason != null) return false;
-            }
-            if (!BoundsMatch(data, mesh.bounds))
-            {
-                reason = $"'{asset.name}' was not built from '{mesh.name}' (the bounds are different).";
-                return false;
-            }
+            reason = renderers.Count == 0 ? "The prototype has no LOD0 mesh." : null;
+            return reason == null;
+        }
 
-            part = new VirtualGeometryPart(asset, materials, local, castShadows, shadowBiasAlongLight, renderingLayers);
+        private static bool TryGetData(VgMeshAsset asset, Mesh mesh, out VgMeshData data, out string reason)
+        {
             reason = null;
-            return true;
+            if (asset == null) return VgMeshes.TryGet(mesh, out data, out reason);
+
+            data = asset.Data;
+            if (data != null && data.Clusters != null && data.Clusters.Length > 0) return true;
+
+            reason = $"'{asset.name}' holds no virtual geometry. Assign its source mesh in the import settings.";
+            return false;
         }
 
         // The baked positions are on a grid, so the bounds can differ by some grid steps and a small part of the size.

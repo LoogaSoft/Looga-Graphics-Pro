@@ -29,7 +29,10 @@ namespace LoogaSoft.Instancing
             }
         }
 
-        /// <summary>The number of instances that the virtual geometry sink draws for this renderer.</summary>
+        /// <summary>
+        /// The number of instances of this renderer that the virtual geometry sink draws. An instance of a prototype with
+        /// several LOD0 renderers has one sink instance for each of them.
+        /// </summary>
         public int VirtualGeometryInstanceCount { get; private set; }
 
         /// <summary>
@@ -43,10 +46,43 @@ namespace LoogaSoft.Instancing
             return UsesSink(_populations[prototype]);
         }
 
+        /// <summary>
+        /// Adds the virtual geometry route of each prototype of this renderer: virtual geometry or meshes, and the reason
+        /// for the meshes. For diagnostics (the Virtual Geometry Prototypes window).
+        /// </summary>
+        public void GetVirtualGeometryRoutes(List<InstanceVirtualGeometryRoute> routes)
+        {
+            CheckDisposed();
+            foreach (Population population in _populations)
+            {
+                int instances = 0;
+                for (int slot = 0; slot < population.HighWater; slot++)
+                {
+                    if (population.Active[slot]) instances++;
+                }
+                InstancePrototype prototype = population.Prototype;
+                routes.Add(new InstanceVirtualGeometryRoute(prototype.Source, PrototypeName(population), instances,
+                    UsesSink(population), prototype.VirtualGeometry?.Length ?? 0, RouteReason(population)));
+            }
+        }
+
+        private string RouteReason(Population population)
+        {
+            if (population.Prototype.VirtualGeometry == null) return population.Prototype.VirtualGeometryIssue;
+            if (_gpuResident) return "The renderer keeps its instances on the GPU only.";
+            if (!_renderingEnabled) return "The renderer draws through its native fallback.";
+            if (_virtualGeometrySink == null)
+            {
+                return InstanceVirtualGeometryHost.Enabled ? "No virtual geometry renderer is active." :
+                    "Virtual geometry is off for this session.";
+            }
+            return population.VirtualGeometryRefused ? "The virtual geometry renderer refused an instance." : null;
+        }
+
         private sealed partial class Population
         {
-            // The sink handle of each slot that the sink holds.
-            internal readonly Dictionary<int, int> VirtualGeometryHandles = new();
+            // The sink handles of each slot that the sink holds: one for each virtual geometry part.
+            internal readonly Dictionary<int, int[]> VirtualGeometryHandles = new();
             // True after the sink refused an instance (for example its material limit). The population then draws its
             // meshes in all views until the sink changes.
             internal bool VirtualGeometryRefused;
@@ -117,9 +153,9 @@ namespace LoogaSoft.Instancing
         {
             if (_virtualGeometrySink != null)
             {
-                foreach (int handle in population.VirtualGeometryHandles.Values)
+                foreach (int[] handles in population.VirtualGeometryHandles.Values)
                 {
-                    _virtualGeometrySink.Remove(handle);
+                    RemoveHandles(handles, handles.Length);
                 }
             }
             VirtualGeometryInstanceCount -= population.VirtualGeometryHandles.Count;
@@ -133,15 +169,22 @@ namespace LoogaSoft.Instancing
                 population.VirtualGeometryHandles.ContainsKey(slot)) return;
 
             bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            var handles = new int[parts.Length];
+            int added = 0;
             try
             {
-                int handle = _virtualGeometrySink.Add(population.Prototype.VirtualGeometry.CreateInstance(
-                    population.Transforms[slot], _layer, castShadows));
-                population.VirtualGeometryHandles.Add(slot, handle);
+                for (; added < parts.Length; added++)
+                {
+                    handles[added] = _virtualGeometrySink.Add(parts[added].CreateInstance(population.Transforms[slot],
+                        _layer, castShadows));
+                }
+                population.VirtualGeometryHandles.Add(slot, handles);
                 VirtualGeometryInstanceCount++;
             }
             catch (ArgumentException exception)
             {
+                RemoveHandles(handles, added);
                 Debug.LogError("Looga Instancing: the virtual geometry renderer refused an instance of " +
                     $"'{PrototypeName(population)}'. Its meshes draw instead. {exception.Message}");
                 RemoveAllVirtualGeometry(population);
@@ -151,19 +194,29 @@ namespace LoogaSoft.Instancing
 
         private void MoveVirtualGeometry(Population population, int slot)
         {
-            if (population.VirtualGeometryHandles.TryGetValue(slot, out int handle))
+            if (!population.VirtualGeometryHandles.TryGetValue(slot, out int[] handles)) return;
+
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            for (int part = 0; part < handles.Length; part++)
             {
-                _virtualGeometrySink.SetTransform(handle,
-                    population.Transforms[slot] * population.Prototype.VirtualGeometry.Local);
+                _virtualGeometrySink.SetTransform(handles[part], population.Transforms[slot] * parts[part].Local);
             }
         }
 
         private void RemoveVirtualGeometry(Population population, int slot)
         {
-            if (!population.VirtualGeometryHandles.Remove(slot, out int handle)) return;
+            if (!population.VirtualGeometryHandles.Remove(slot, out int[] handles)) return;
 
-            _virtualGeometrySink.Remove(handle);
+            RemoveHandles(handles, handles.Length);
             VirtualGeometryInstanceCount--;
+        }
+
+        private void RemoveHandles(int[] handles, int count)
+        {
+            for (int part = 0; part < count; part++)
+            {
+                _virtualGeometrySink.Remove(handles[part]);
+            }
         }
 
         // A quality change can change the shadow mode, so the population registers again.
@@ -177,8 +230,10 @@ namespace LoogaSoft.Instancing
 
         private static string PrototypeName(Population population)
         {
-            return population.Prototype.Source ? population.Prototype.Source.name :
-                population.Prototype.VirtualGeometry.Asset ? population.Prototype.VirtualGeometry.Asset.name : "prototype";
+            if (population.Prototype.Source) return population.Prototype.Source.name;
+
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            return parts != null && parts[0].Asset ? parts[0].Asset.name : "prototype";
         }
         #endregion
 

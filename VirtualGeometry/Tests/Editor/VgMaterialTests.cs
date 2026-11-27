@@ -81,6 +81,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(VgMaterials.Issue(null), Is.Not.Null, "no material");
                 Assert.That(VgMaterials.Issue(urp), Does.Contain("has no VgResolve pass"), "shader without the pass");
 
+                // A resolve without a mesh G-buffer pass: the meshes would be lit by another model.
+                var forwardOnly = new Material(Shader.Find("Hidden/Looga/VG Test Resolve"));
+                Assert.That(VgMaterials.Issue(forwardOnly), Does.Contain(VgMaterials.MeshGBufferLightMode));
+                Object.DestroyImmediate(forwardOnly);
+
                 var front = new Material(lit);
                 front.SetFloat("_Cull", (float)CullMode.Front);
                 Assert.That(VgMaterials.Issue(front), Does.Contain("front faces"));

@@ -20,6 +20,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private Mesh _mesh;
         private Material _material;
         private VgMeshAsset _asset;
+        private bool _previousRule;
 
         #region Setup
         [SetUp]
@@ -33,6 +34,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 InstanceVirtualGeometryHost.Detach(_previousSink);
             }
             InstanceVirtualGeometryHost.Enabled = true;
+            // The project rule may be off in the project (Kubera until its rollout). The tests turn it on in memory.
+            _previousRule = VgMeshRule.instance.Enabled;
+            VgMeshRule.instance.Enabled = true;
             _mesh = Track(MakeMesh(2, 1f));
             _material = Track(new Material(Shader.Find(InstanceShaderName)));
             _asset = Track(MakeAsset(_mesh));
@@ -42,6 +46,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
         public void TearDown()
         {
             InstanceVirtualGeometryHost.Enabled = _previousEnabled;
+            VgMeshRule.instance.Enabled = _previousRule;
+            VgMeshCache.ClearMemory();
             if (_previousSink != null)
             {
                 InstanceVirtualGeometryHost.Attach(_previousSink);
@@ -77,7 +83,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(result.Succeeded, Is.True, result.Summary);
             Assert.That(result.Prototype.UsesVirtualGeometry, Is.True);
             Assert.That(HasWarning(result), Is.False, result.Summary);
-            InstancePrototype.VirtualGeometryPart part = result.Prototype.VirtualGeometry;
+            Assert.That(result.Prototype.VirtualGeometry.Length, Is.EqualTo(1), "one LOD0 renderer");
+            InstancePrototype.VirtualGeometryPart part = result.Prototype.VirtualGeometry[0];
             Assert.That(part.Mesh, Is.SameAs(_asset.Data));
             Assert.That(part.Materials, Is.EqualTo(new[] { _material }));
             Assert.That(part.Local.GetColumn(3), Is.EqualTo(new Vector4(0f, 0.5f, 0f, 1f)), "child offset");
@@ -123,7 +130,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
             // No mesh on the component.
             InstancePrototypeCompilation empty;
-            using (var log = new VgExpectedLog(LogType.Warning, "has no mesh"))
+            // A component without a mesh uses the automatic data: this small mesh is below the project rule.
+            using (var log = new VgExpectedLog(LogType.Warning, "does not use virtual geometry"))
             {
                 empty = InstancePrototypeCompiler.Compile(MakePrefab(_mesh, _material, null));
                 log.AssertLogged();
@@ -310,6 +318,109 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 renderer.Dispose();
             }
         }
+
+        [Test]
+        public void AutomaticDataMakesAVirtualGeometryPrototype()
+        {
+            Mesh large = Track(VgMeshCacheTests.MakeGrid(VgMeshCacheTests.Cells(), 2f, 11));
+            InstancePrototypeCompilation result = InstancePrototypeCompiler.Compile(MakeAutomaticPrefab(large));
+            Assert.That(result.Succeeded, Is.True, result.Summary);
+            Assert.That(result.Prototype.UsesVirtualGeometry, Is.True, result.Summary);
+            Assert.That(HasWarning(result), Is.False);
+            InstancePrototype.VirtualGeometryPart part = result.Prototype.VirtualGeometry[0];
+            Assert.That(part.Asset, Is.Null, "automatic data");
+            Assert.That(VgMeshes.TryGet(large, out VgMeshData data), Is.True);
+            Assert.That(part.Mesh, Is.SameAs(data), "the cached data");
+
+            // Another prefab of the same mesh shares draws with the first one.
+            InstancePrototype again = InstancePrototype.FromPrefab(MakeAutomaticPrefab(large));
+            Assert.That(again.CanShareWith(result.Prototype), Is.True);
+        }
+
+        [Test]
+        public void AutomaticFallbacksKeepTheMeshesWithAReason()
+        {
+            Mesh large = Track(VgMeshCacheTests.MakeGrid(VgMeshCacheTests.Cells(), 2f, 12));
+            // Below the rule: an Info diagnostic and no console warning.
+            InstancePrototypeCompilation small = InstancePrototypeCompiler.Compile(MakeAutomaticPrefab(_mesh));
+            Assert.That(small.Prototype.UsesVirtualGeometry, Is.False);
+            Assert.That(small.Prototype.VirtualGeometryIssue, Does.Contain("triangles"));
+            Assert.That(HasWarning(small), Is.False, "an automatic fallback is no warning");
+
+            Material lit = Track(new Material(Shader.Find("Universal Render Pipeline/Lit")));
+            GameObject noResolve = MakeAutomaticPrefab(large);
+            noResolve.GetComponentInChildren<MeshRenderer>().sharedMaterial = lit;
+            Assert.That(InstancePrototype.FromPrefab(noResolve).VirtualGeometryIssue, Does.Contain("VgResolve"));
+
+            Shader foliage = Shader.Find("LoogaSoft/Foliage/SeedMesh");
+            if (foliage != null)
+            {
+                GameObject wind = MakeAutomaticPrefab(large);
+                wind.GetComponentInChildren<MeshRenderer>().sharedMaterial = Track(new Material(foliage));
+                Assert.That(InstancePrototype.FromPrefab(wind).VirtualGeometryIssue, Does.Contain("moves the vertices"));
+            }
+
+            GameObject off = MakePrefab(large, _material, null);
+            off.GetComponent<InstanceVirtualGeometry>().Mode = InstanceVirtualGeometryMode.Off;
+            InstancePrototype offPrototype = InstancePrototype.FromPrefab(off);
+            Assert.That(offPrototype.UsesVirtualGeometry, Is.False);
+            Assert.That(offPrototype.VirtualGeometryIssue, Does.Contain("turns virtual geometry off"));
+
+            VgMeshRule.instance.Enabled = false;
+            InstancePrototype ruleOff = InstancePrototype.FromPrefab(MakeAutomaticPrefab(large));
+            Assert.That(ruleOff.UsesVirtualGeometry, Is.False);
+            Assert.That(ruleOff.VirtualGeometryIssue, Does.Contain("rule"));
+        }
+
+        [Test]
+        public void SeveralLod0RenderersDrawOnePartEach()
+        {
+            RequireInstanceRenderer();
+            GameObject root = Track(new GameObject("VG pieces"));
+            for (int piece = 0; piece < 3; piece++)
+            {
+                var child = new GameObject("Piece " + piece);
+                child.transform.SetParent(root.transform, false);
+                child.transform.localPosition = new Vector3(piece * 3f, 0f, 0f);
+                child.AddComponent<MeshFilter>().sharedMesh =
+                    Track(VgMeshCacheTests.MakeGrid(VgMeshCacheTests.Cells(), 1f + piece, 20 + piece));
+                child.AddComponent<MeshRenderer>().sharedMaterial = _material;
+            }
+            InstancePrototype prototype = InstancePrototype.FromPrefab(root);
+            Assert.That(prototype.UsesVirtualGeometry, Is.True, prototype.VirtualGeometryIssue);
+            Assert.That(prototype.VirtualGeometry.Length, Is.EqualTo(3));
+            Assert.That(prototype.VirtualGeometry[2].Local.GetColumn(3), Is.EqualTo(new Vector4(6f, 0f, 0f, 1f)));
+
+            var sink = new FakeSink();
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer();
+            int index = renderer.Register(prototype);
+            InstanceHandle a = renderer.Add(index, Matrix4x4.identity);
+            renderer.Add(index, Matrix4x4.Translate(new Vector3(50f, 0f, 0f)));
+            Assert.That(sink.Live.Count, Is.EqualTo(6), "three parts for each instance");
+            Assert.That(renderer.VirtualGeometryInstanceCount, Is.EqualTo(2));
+
+            Matrix4x4 moved = Matrix4x4.Translate(new Vector3(0f, 10f, 0f));
+            renderer.Update(a, moved);
+            Assert.That(sink.Matrices(), Has.Member(moved * prototype.VirtualGeometry[2].Local));
+            renderer.Remove(a);
+            Assert.That(sink.Live.Count, Is.EqualTo(3));
+
+            var routes = new List<InstanceVirtualGeometryRoute>();
+            renderer.GetVirtualGeometryRoutes(routes);
+            Assert.That(routes.Count, Is.EqualTo(1));
+            Assert.That(routes[0].VirtualGeometry, Is.True);
+            Assert.That(routes[0].Parts, Is.EqualTo(3));
+            Assert.That(routes[0].Instances, Is.EqualTo(1));
+            Assert.That(routes[0].Reason, Is.Null);
+
+            InstanceVirtualGeometryHost.Enabled = false;
+            routes.Clear();
+            renderer.GetVirtualGeometryRoutes(routes);
+            Assert.That(routes[0].VirtualGeometry, Is.False);
+            Assert.That(routes[0].Reason, Does.Contain("off for this session"));
+            Assert.That(sink.Live.Count, Is.Zero);
+        }
         #endregion
 
         #region Helpers
@@ -339,11 +450,19 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return root;
         }
 
+        private GameObject MakeAutomaticPrefab(Mesh mesh)
+        {
+            GameObject root = MakePrefab(mesh, _material, null);
+            Object.DestroyImmediate(root.GetComponent<InstanceVirtualGeometry>());
+            return root;
+        }
+
         private static bool HasWarning(InstancePrototypeCompilation result)
         {
             foreach (InstancePrototypeDiagnostic diagnostic in result.Diagnostics)
             {
-                if (diagnostic.Code == "VirtualGeometry") return true;
+                if (diagnostic.Code == "VirtualGeometry" &&
+                    diagnostic.Severity == InstancePrototypeDiagnosticSeverity.Warning) return true;
             }
             return false;
         }

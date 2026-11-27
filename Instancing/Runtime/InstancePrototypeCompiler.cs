@@ -292,9 +292,16 @@ namespace LoogaSoft.Instancing
             {
                 AddDependency(analysis, virtualGeometry.Mesh);
                 Append(signature, virtualGeometry.enabled ? 1 : 0);
+                Append(signature, (int)virtualGeometry.Mode);
                 Append(signature, virtualGeometry.Mesh ? virtualGeometry.Mesh.GetInstanceID() : 0);
                 Append(signature, virtualGeometry.ShadowBiasAlongLight ? 1 : 0);
             }
+#if UNITY_EDITOR
+            // The project rule decides which meshes have automatic virtual geometry. A mesh reimport invalidates the
+            // entry through the mesh dependency.
+            Append(signature, LoogaSoft.VirtualGeometry.VgMeshRule.instance.Enabled ? 1 : 0);
+            Append(signature, LoogaSoft.VirtualGeometry.VgMeshRule.instance.MinimumTriangles);
+#endif
 
             analysis.Meshes = meshes.Count;
             analysis.Materials = materials.Count;
@@ -311,7 +318,8 @@ namespace LoogaSoft.Instancing
             if (prototype != null && prototype.VirtualGeometryIssue != null)
             {
                 analysis.Diagnostics.Add(new InstancePrototypeDiagnostic("VirtualGeometry",
-                    InstancePrototypeDiagnosticSeverity.Warning, string.Empty, prototype.VirtualGeometryIssue));
+                    prototype.VirtualGeometryIssueIsWarning ? InstancePrototypeDiagnosticSeverity.Warning :
+                    InstancePrototypeDiagnosticSeverity.Info, string.Empty, prototype.VirtualGeometryIssue));
             }
             Bounds bounds = prototype == null ? default : prototype.LocalBounds;
             int partCount = prototype == null ? 0 : prototype.PartCount;

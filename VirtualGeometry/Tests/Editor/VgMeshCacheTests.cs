@@ -18,10 +18,20 @@ namespace LoogaSoft.VirtualGeometry.Tests
     {
         private readonly List<Object> _created = new();
         private readonly List<Hash128> _keys = new();
+        private bool _previousRule;
+
+        // The project rule may be off in the project (Kubera until its rollout). The tests turn it on in memory.
+        [SetUp]
+        public void SetUp()
+        {
+            _previousRule = VgMeshRule.instance.Enabled;
+            VgMeshRule.instance.Enabled = true;
+        }
 
         [TearDown]
         public void TearDown()
         {
+            VgMeshRule.instance.Enabled = _previousRule;
             foreach (Hash128 key in _keys)
             {
                 string path = VgMeshCache.PathOf(key);
@@ -140,7 +150,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
         [Test]
         public void TheBuildCollectsLod0MeshesWithVirtualGeometryMaterials()
         {
-            var shader = Shader.Find("Hidden/Looga/VG Test Resolve");
+            // URP Lit passes (with a GBuffer pass) and a VgResolve pass.
+            var shader = Shader.Find("Hidden/Looga/VG Test Instance");
             Assert.That(shader, Is.Not.Null);
             Material virtualMaterial = Track(new Material(shader) { name = "VG" });
             Material meshMaterial = Track(new Material(Shader.Find("Hidden/InternalErrorShader")) { name = "Mesh" });

@@ -18,10 +18,20 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private const string ModelPath = Folder + "/Grid.obj";
 
         private readonly System.Collections.Generic.List<Hash128> _keys = new();
+        private bool _previousRule;
+
+        // The project rule may be off in the project (Kubera until its rollout). The tests turn it on in memory.
+        [SetUp]
+        public void SetUp()
+        {
+            _previousRule = VgMeshRule.instance.Enabled;
+            VgMeshRule.instance.Enabled = true;
+        }
 
         [TearDown]
         public void TearDown()
         {
+            VgMeshRule.instance.Enabled = _previousRule;
             foreach (Hash128 key in _keys)
             {
                 string path = VgMeshCache.PathOf(key);

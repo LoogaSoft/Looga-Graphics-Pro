@@ -226,7 +226,8 @@ namespace LoogaSoft.Instancing
                     }
                     foreach (InstancePrototypeDiagnostic diagnostic in compilation.Diagnostics)
                     {
-                        if (diagnostic.Severity == InstancePrototypeDiagnosticSeverity.Error) continue;
+                        // An Info diagnostic (an automatic virtual geometry fallback) is not a problem.
+                        if (diagnostic.Severity != InstancePrototypeDiagnosticSeverity.Warning) continue;
                         CompatibilityReport = (CompatibilityReport == null ? string.Empty : CompatibilityReport + "\n") +
                             root.name + ": " + diagnostic;
                     }

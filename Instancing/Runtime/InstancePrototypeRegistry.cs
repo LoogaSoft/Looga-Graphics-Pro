@@ -148,8 +148,15 @@ namespace LoogaSoft.Instancing
             Append(text, prototype.CrossFade);
             Append(text, prototype.AnimatedCrossFade);
             Append(text, prototype.PercentageLods);
-            ObjectKey(text, prototype.VirtualGeometry?.Asset, exactRuntimeIdentity);
-            Append(text, prototype.VirtualGeometry != null && prototype.VirtualGeometry.ShadowBiasAlongLight);
+            // Virtual geometry data has a content hash, so automatic data has a stable identity too.
+            Append(text, prototype.VirtualGeometry?.Length ?? 0);
+            foreach (InstancePrototype.VirtualGeometryPart part in prototype.VirtualGeometry ??
+                Array.Empty<InstancePrototype.VirtualGeometryPart>())
+            {
+                ObjectKey(text, part.Asset, exactRuntimeIdentity);
+                Append(text, part.Mesh.SourceHash.ToString());
+                Append(text, part.ShadowBiasAlongLight);
+            }
             ObjectKey(text, prototype.Profile, exactRuntimeIdentity);
             if (prototype.Profile)
             {
