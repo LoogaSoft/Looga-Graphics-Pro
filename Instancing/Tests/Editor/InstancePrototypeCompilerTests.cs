@@ -20,6 +20,32 @@ namespace LoogaSoft.Instancing.Tests
             InstancePrototypeCompiler.ClearCache();
         }
 
+        // At an editor start, a scene can load before the render pipeline sets Shader.globalRenderPipeline.
+        [Test]
+        public void CompileBeforeThePipelineStartsSelectsThePipelineSubShaders()
+        {
+            RenderPipelineAsset pipeline = GraphicsSettings.currentRenderPipeline;
+            if (pipeline == null) Assert.Ignore("The test needs an active render pipeline asset.");
+
+            string previous = Shader.globalRenderPipeline;
+            GameObject root = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Material material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+            root.GetComponent<Renderer>().sharedMaterial = material;
+            try
+            {
+                Shader.globalRenderPipeline = string.Empty;
+                InstancePrototypeCompilation result = InstancePrototypeCompiler.Compile(root);
+                Assert.IsTrue(result.Succeeded, result.Summary);
+                Assert.AreEqual(pipeline.renderPipelineShaderTag, Shader.globalRenderPipeline);
+            }
+            finally
+            {
+                Shader.globalRenderPipeline = previous;
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(material);
+            }
+        }
+
         [Test]
         public void OrdinaryMultiRendererLodCompilesWithoutChangingSourceObjects()
         {

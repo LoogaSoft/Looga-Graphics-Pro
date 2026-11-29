@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed: at an editor start, Looga Instancing compiled prototypes before the render pipeline set
+  `Shader.globalRenderPipeline`. The SubShaders with a `RenderPipeline` tag were not selected, so the compile read the
+  fallback SubShader (no `VgResolve` pass, no material tags) and the prototype cache kept that result: kit meshes drew
+  as meshes instead of virtual geometry until the cache was cleared. `InstancePrototypeCompiler.Compile` now sets the
+  shader tag of the active pipeline asset first, as the pipeline does when it starts.
+
 - Fixed: virtual geometry safe mode turned on without a crash when an asset import worker process read the start
   marker of the running editor (for example during a model import). `VgSafeMode` now ignores import worker processes.
 

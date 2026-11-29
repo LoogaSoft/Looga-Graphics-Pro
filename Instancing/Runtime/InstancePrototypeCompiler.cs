@@ -56,6 +56,7 @@ namespace LoogaSoft.Instancing
                 return new InstancePrototypeCompilation(null, default, default, false, diagnostics);
             }
 
+            SelectPipelineSubShaders();
             Analysis analysis = Analyze(source, profile, requiredPasses);
             if (analysis.HasErrors)
             {
@@ -82,6 +83,21 @@ namespace LoogaSoft.Instancing
                 analysis.HasErrors = true;
                 return Result(null, source, analysis, false);
             }
+        }
+
+        // Shader passes and tags come from the SubShader that Shader.globalRenderPipeline selects. At an editor start, a
+        // scene can load before the render pipeline exists. Then the global tag is empty, the SubShaders with a
+        // RenderPipeline tag are not selected, and a compile reads the fallback SubShader (no virtual geometry pass, no
+        // material tags). The cache would keep that result. The tag of the active pipeline asset is the value that the
+        // pipeline sets when it starts.
+        private static void SelectPipelineSubShaders()
+        {
+            if (!string.IsNullOrEmpty(Shader.globalRenderPipeline)) return;
+
+            RenderPipelineAsset pipeline = GraphicsSettings.currentRenderPipeline;
+            if (pipeline == null || string.IsNullOrEmpty(pipeline.renderPipelineShaderTag)) return;
+
+            Shader.globalRenderPipeline = pipeline.renderPipelineShaderTag;
         }
 
         /// <summary>Remove derived data that references one changed mesh, material, shader, profile, or source asset.</summary>
