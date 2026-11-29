@@ -100,6 +100,10 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _pagesPass;
         private readonly VgView[] _slots = new VgView[MaximumViews];
         private readonly VgFrameBuffers[] _slotBuffers = new VgFrameBuffers[MaximumViews];
+        // The list capacities of each slot. The levels need very different list sizes (a fine level fewer than 100
+        // clusters, a coarse level 100,000 or more), so each slot sizes its lists to its own need. A capacity stays
+        // when its slot is released: the next fill of the slot starts at the size that it needed before.
+        private readonly VgCapacity[] _slotCapacities = new VgCapacity[MaximumViews];
         private readonly int[] _slotFrames = new int[MaximumViews];
         // The slot of each view of this frame, -1 = the view draws nothing.
         private readonly int[] _viewSlots = new int[MaximumViews];
@@ -204,6 +208,20 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>True when the GPU runs the shadow software raster (compute shaders, 32-bit atomics).</summary>
         public bool SoftwareSupported => _softwareSupported;
 
+        /// <summary>The largest list capacity of the view slots in the next frame (the initial capacity without slots).</summary>
+        public int LargestListCapacity
+        {
+            get
+            {
+                int largest = 0;
+                for (int slot = 0; slot < MaximumViews; slot++)
+                {
+                    if (_slots[slot] != null) largest = Math.Max(largest, _slotCapacities[slot].List);
+                }
+                return largest > 0 ? largest : _owner.ShadowCapacity.List;
+            }
+        }
+
         /// <summary>The pool capacity of the software raster, in bins of 32 x 32 texels.</summary>
         public VgCapacity PoolCapacity => _poolCapacity;
 
@@ -283,7 +301,7 @@ namespace LoogaSoft.VirtualGeometry
                     Width = viewSoftware ? 2 * atlas : 1,
                     Height = viewSoftware ? 2 * atlas : 1,
                     Occlusion = false,
-                    ListCapacity = _owner.ShadowCapacity.List,
+                    ListCapacity = slot.Capacity.List,
                     DeferredCapacity = 1,
                     Planes = _planes,
                     PlaneOffset = shadowView.PlaneOffset,
@@ -713,10 +731,17 @@ namespace LoogaSoft.VirtualGeometry
         #region Slots
         private VgView GetSlot(int slot)
         {
+            // The capacity settings of the renderer apply to every slot. The setters do nothing without a change.
+            VgCapacity settings = _owner.ShadowCapacity;
+            VgCapacity capacity = _slotCapacities[slot] ??=
+                new VgCapacity("shadow cluster lists", settings.Initial, settings.Maximum, settings.Minimum);
+            capacity.Maximum = settings.Maximum;
+            capacity.Initial = settings.Initial;
+            capacity.Minimum = settings.Minimum;
             if (_slots[slot] != null) return _slots[slot];
 
             _slotBuffers[slot] = new VgFrameBuffers(VgView.PassLists);
-            _slots[slot] = new VgView(_slotBuffers[slot], _owner.ShadowCapacity, _cullShader, null, null);
+            _slots[slot] = new VgView(_slotBuffers[slot], capacity, _cullShader, null, null);
             return _slots[slot];
         }
 

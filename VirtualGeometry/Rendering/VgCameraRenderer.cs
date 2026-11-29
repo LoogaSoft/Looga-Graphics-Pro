@@ -275,7 +275,8 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The first capacity of each cluster list of a shadow view (64 to <see cref="MaximumClusterCapacity"/>). Each
-        /// shadow view has 4 lists of 8 bytes per entry. The lists grow and shrink as the camera lists do.
+        /// shadow view has 4 lists of 8 bytes per entry (5 with masked materials). The lists of each view grow and shrink
+        /// with the need of that view, as the camera lists do.
         /// </summary>
         public int InitialShadowClusterCapacity
         {
@@ -290,8 +291,8 @@ namespace LoogaSoft.VirtualGeometry
             set => _shadowCapacity.Minimum = value;
         }
 
-        /// <summary>The capacity of each cluster list of a shadow view in the next frame.</summary>
-        public int ShadowClusterListCapacity => _shadowCapacity.List;
+        /// <summary>The largest capacity of the cluster lists of the shadow views in the next frame.</summary>
+        public int ShadowClusterListCapacity => _shadowCaster.LargestListCapacity;
 
         /// <summary>
         /// Shadow software raster: in the level views, a cluster whose texel box is at most this many shadow texels (up
@@ -677,7 +678,7 @@ namespace LoogaSoft.VirtualGeometry
             return _castShadows && camera != null && camera == _queuedCamera && _queuedFrame == Time.renderedFrameCount;
         }
 
-        /// <summary>The capacity of each cluster list of a shadow view in this frame.</summary>
+        /// <summary>The capacity settings of the shadow views. Each shadow view has its own capacities with these settings.</summary>
         internal VgCapacity ShadowCapacity => _shadowCapacity;
 
         #region Capacities

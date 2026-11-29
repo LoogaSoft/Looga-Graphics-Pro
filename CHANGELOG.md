@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Virtual geometry shadows: each shadow view has its own cluster list capacity. Before, all views took the capacity
+  of the fullest view, so a full static refill (10 cached levels) made 10 lists of the coarsest level's size
+  (201 MB in a large world; 78 MB now, with the same clusters). `ShadowClusterListCapacity` reports the largest
+  view capacity.
+
 - Fixed: at an editor start, Looga Instancing compiled prototypes before the render pipeline set
   `Shader.globalRenderPipeline`. The SubShaders with a `RenderPipeline` tag were not selected, so the compile read the
   fallback SubShader (no `VgResolve` pass, no material tags) and the prototype cache kept that result: kit meshes drew
