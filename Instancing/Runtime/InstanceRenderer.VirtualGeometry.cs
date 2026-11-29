@@ -55,13 +55,10 @@ namespace LoogaSoft.Instancing
             CheckDisposed();
             foreach (Population population in _populations)
             {
-                int instances = 0;
-                for (int slot = 0; slot < population.HighWater; slot++)
-                {
-                    if (population.Active[slot]) instances++;
-                }
+                // The live count: GPU-resident renderers keep no CPU slot arrays.
                 InstancePrototype prototype = population.Prototype;
-                routes.Add(new InstanceVirtualGeometryRoute(prototype.Source, PrototypeName(population), instances,
+                routes.Add(new InstanceVirtualGeometryRoute(prototype.Source, PrototypeName(population),
+                    population.ResidentCount,
                     UsesSink(population), prototype.VirtualGeometry?.Length ?? 0, RouteReason(population)));
             }
         }
