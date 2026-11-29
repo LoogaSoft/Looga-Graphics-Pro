@@ -78,6 +78,8 @@ namespace LoogaSoft.VirtualGeometry
         // A view of the last frame, for RecordLastViews (tools and benchmarks).
         private struct ReplayView
         {
+            // The index of the view in LoogaShadowCasterViews, and the slot whose lists it uses.
+            public int View;
             public int Slot;
             public VgViewParameters Parameters;
             // World to level tile texels (x, y) and stored depth (z).
@@ -101,12 +103,15 @@ namespace LoogaSoft.VirtualGeometry
         private readonly VgView[] _slots = new VgView[MaximumViews];
         private readonly VgFrameBuffers[] _slotBuffers = new VgFrameBuffers[MaximumViews];
         // The list capacities of each slot. The levels need very different list sizes (a fine level fewer than 100
-        // clusters, a coarse level 100,000 or more), so each slot sizes its lists to its own need. A capacity stays
-        // when its slot is released: the next fill of the slot starts at the size that it needed before.
+        // clusters, a coarse level 100,000 or more), so each slot sizes its lists to its own need, and a view uses the
+        // slot of its level and kind when it is free (SelectSlot). A capacity stays when its slot is released: the next
+        // fill of the slot starts at the size that it needed before.
         private readonly VgCapacity[] _slotCapacities = new VgCapacity[MaximumViews];
         private readonly int[] _slotFrames = new int[MaximumViews];
         // The slot of each view of this frame, -1 = the view draws nothing.
         private readonly int[] _viewSlots = new int[MaximumViews];
+        // The slots that a view of this frame uses.
+        private int _usedSlots;
         private readonly bool[] _viewSoftware = new bool[MaximumViews];
         // The view's clusters go into the static pages (DrawShadowPages), not into the view's target.
         private readonly bool[] _viewPages = new bool[MaximumViews];
@@ -243,6 +248,7 @@ namespace LoogaSoft.VirtualGeometry
         public void PrepareShadowViews(CommandBuffer cmd, LoogaShadowCasterViews views)
         {
             Array.Fill(_viewSlots, -1);
+            _usedSlots = 0;
             Array.Clear(_viewSoftware, 0, _viewSoftware.Length);
             Array.Clear(_viewPages, 0, _viewPages.Length);
             _replayCount = 0;
@@ -280,7 +286,8 @@ namespace LoogaSoft.VirtualGeometry
 
                 // The cache rects stay on the hardware raster.
                 bool viewSoftware = software && !shadowView.Persistent;
-                VgView slot = GetSlot(view);
+                int slotIndex = SelectSlot(shadowView);
+                VgView slot = GetSlot(slotIndex);
                 var parameters = new VgViewParameters
                 {
                     Camera = views.Camera,
@@ -325,21 +332,24 @@ namespace LoogaSoft.VirtualGeometry
                         LastTileSize, view * _binCount * 2));
                 }
                 slot.RecordMain(cmd, scene, parameters);
+                // A fill view's clusters stay in the level cache: a fill that overflowed its lists draws again.
+                slot.RedrawOnOverflow = shadowView.Persistent;
                 _owner.RequestStatistics(cmd, slot);
                 _replay[_replayCount++] = new ReplayView
                 {
-                    Slot = view,
+                    View = view,
+                    Slot = slotIndex,
                     Parameters = parameters,
                     Texel = texel,
                     CasterBias = shadowView.CasterBias,
                     Persistent = shadowView.Persistent,
                     Software = viewSoftware
                 };
-                _viewSlots[view] = view;
+                _viewSlots[view] = slotIndex;
                 _viewSoftware[view] = viewSoftware;
                 // A fill view of a page write frame (all levels paged) goes into the static pages.
                 _viewPages[view] = views.PageWrites && shadowView.Persistent && _pagesPass >= 0;
-                _slotFrames[view] = frame;
+                _slotFrames[slotIndex] = frame;
             }
             if (software)
             {
@@ -349,7 +359,7 @@ namespace LoogaSoft.VirtualGeometry
                     ReplayView view = _replay[index];
                     if (!view.Software) continue;
 
-                    RecordRaster(cmd, _slots[view.Slot], view.Slot, view.Texel, view.CasterBias, _replayLight,
+                    RecordRaster(cmd, _slots[view.Slot], view.View, view.Texel, view.CasterBias, _replayLight,
                         _replayDepthBias);
                 }
                 RequestCounter(cmd);
@@ -425,8 +435,8 @@ namespace LoogaSoft.VirtualGeometry
             VgScene scene = _owner.Scene;
             for (int index = 0; index < _replayCount; index++)
             {
-                int view = _replay[index].Slot;
-                VgView slot = _slots[view];
+                int view = _replay[index].View;
+                VgView slot = _slots[_replay[index].Slot];
                 if (!_viewPages[view] || slot == null) continue;
 
                 slot.BindForShadowDraws(cmd, scene);
@@ -508,7 +518,7 @@ namespace LoogaSoft.VirtualGeometry
                         ReplayView view = _replay[index];
                         if (view.Persistent || !view.Software || _slots[view.Slot] == null) continue;
 
-                        RecordRaster(cmd, _slots[view.Slot], view.Slot, view.Texel, view.CasterBias, _replayLight,
+                        RecordRaster(cmd, _slots[view.Slot], view.View, view.Texel, view.CasterBias, _replayLight,
                             _replayDepthBias);
                     }
                 }
@@ -537,12 +547,12 @@ namespace LoogaSoft.VirtualGeometry
                 if (software)
                 {
                     var properties = new MaterialPropertyBlock();
-                    properties.SetVector(MergeTileId, new Vector4(0f, 0f, LastTileSize, view.Slot * _binCount * 2));
+                    properties.SetVector(MergeTileId, new Vector4(0f, 0f, LastTileSize, view.View * _binCount * 2));
                     cmd.SetGlobalDepthBias(0f, 0f);
                     cmd.SetGlobalBuffer(BinListId, _binList);
                     cmd.SetGlobalBuffer(PoolId, _pool);
                     cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _mergePass, MeshTopology.Triangles,
-                        _arguments, view.Slot * ArgumentWords * 4, properties);
+                        _arguments, view.View * ArgumentWords * 4, properties);
                 }
                 cmd.SetGlobalVector(ShadowBiasId, view.CasterBias);
                 cmd.SetGlobalVector(LightDirectionId, _replayLight);
@@ -729,6 +739,22 @@ namespace LoogaSoft.VirtualGeometry
         #endregion
 
         #region Slots
+        // The slot of the view's level: a fill view takes the slot of its level, a level view the slot of its level from
+        // the end. Then a slot keeps the lists of one level while other levels start and stop filling. When two views
+        // of the frame want the same slot, the second takes the first free slot (there is a slot for each view).
+        private int SelectSlot(in LoogaShadowCasterView view)
+        {
+            int level = Math.Clamp(view.Level, 0, MaximumViews - 1);
+            int slot = view.Persistent ? level : MaximumViews - 1 - level;
+            if ((_usedSlots & (1 << slot)) != 0)
+            {
+                slot = 0;
+                while ((_usedSlots & (1 << slot)) != 0) slot++;
+            }
+            _usedSlots |= 1 << slot;
+            return slot;
+        }
+
         private VgView GetSlot(int slot)
         {
             // The capacity settings of the renderer apply to every slot. The setters do nothing without a change.

@@ -285,6 +285,13 @@ namespace LoogaSoft.VirtualGeometry
         public bool TilesPending;
         public int RequestListCapacity;
         public int RequestDeferredCapacity;
+        public bool RequestRedrawOnOverflow;
+
+        /// <summary>
+        /// True when the view's draws stay after its frame (a fill view of a cached shadow level). When such a frame
+        /// overflows its lists and the lists grow, the cached shadows draw again.
+        /// </summary>
+        public bool RedrawOnOverflow;
         public Action<AsyncGPUReadbackRequest> OnStatistics;
         public Action<AsyncGPUReadbackRequest> OnTiles;
 

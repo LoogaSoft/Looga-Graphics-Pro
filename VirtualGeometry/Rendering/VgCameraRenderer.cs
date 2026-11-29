@@ -691,6 +691,7 @@ namespace LoogaSoft.VirtualGeometry
             view.StatisticsPending = true;
             view.RequestListCapacity = view.ListCapacity;
             view.RequestDeferredCapacity = view.DeferredCapacity;
+            view.RequestRedrawOnOverflow = view.RedrawOnOverflow;
             view.OnStatistics ??= request => OnStatisticsReadback(view, request);
             cmd.RequestAsyncReadback(view.Statistics, view.OnStatistics);
         }
@@ -713,7 +714,14 @@ namespace LoogaSoft.VirtualGeometry
             NativeArray<uint> words = request.GetData<uint>();
             view.LastStatistics = ToStatistics(words.AsReadOnlySpan(), view.RequestListCapacity, view.RequestDeferredCapacity);
             view.HasLastStatistics = true;
+            int listCapacity = view.Capacity.List;
             view.Capacity.Update(view.LastStatistics.LargestList, view.LastStatistics.DeferredClusters);
+            // Some clusters of the overflowed fill are missing in the level cache. The grown lists fit in the next fill.
+            // A view at the maximum capacity does not grow, so it does not redraw again and again.
+            if (view.RequestRedrawOnOverflow && view.LastStatistics.Overflow && view.Capacity.List > listCapacity)
+            {
+                LoogaShadowRendererFeature.InvalidateCachedShadows();
+            }
         }
 
         private void OnTilesReadback(VgView view, AsyncGPUReadbackRequest request)

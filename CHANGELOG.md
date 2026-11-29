@@ -6,6 +6,10 @@
   of the fullest view, so a full static refill (10 cached levels) made 10 lists of the coarsest level's size
   (201 MB in a large world; 78 MB now, with the same clusters). `ShadowClusterListCapacity` reports the largest
   view capacity.
+- Fixed: virtual geometry clusters were missing in the coarse cached shadow levels after a full static refill with
+  new list capacities (each editor start and player load). The first fill overflowed the initial lists and the cache
+  kept that draw. A fill view that overflows and grows its lists now redraws the cached shadows once. A fill view
+  keeps the view slot of its level, so its lists keep their size while other levels start and stop filling.
 
 - Fixed: at an editor start, Looga Instancing compiled prototypes before the render pipeline set
   `Shader.globalRenderPipeline`. The SubShaders with a `RenderPipeline` tag were not selected, so the compile read the
