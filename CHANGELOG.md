@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Instancing: arena populations that use temporal Hi-Z stay in the renderer-wide culling passes. The new
+  `BatchSelectOcclusion` kernel tests their selected slots against the camera Hi-Z and counts the weighted samples of
+  all of them in one statistics buffer, with one readback for each view. Before, each Hi-Z population (for example
+  each tree prototype) recorded its own reset, select, cull and readback dispatches (Kubera World: +0.09 to +0.16 ms of
+  camera culling in every view). `InstanceRenderer.BatchedOcclusion` (default true) turns this off for A/B
+  measurements.
 - Instancing Hi-Z occlusion for expensive meshes: a population also uses temporal Hi-Z when its instances have
   `InstanceHierarchySettings.OcclusionTriangles` LOD0 triangles in all (default 1,000,000; 0 = off), not only from
   `OcclusionInstances` (8,192) instances (`InstanceHierarchySettings.DefaultOcclusionTriangles` sets the default before

@@ -28,6 +28,13 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static bool ClusterCulling { get; set; } = true;
 
+        /// <summary>
+        /// True keeps the arena populations that use temporal Hi-Z in the renderer-wide passes: the renderer-wide
+        /// select tests their selected slots against the camera Hi-Z. False culls them with the population passes, for
+        /// A/B measurements.
+        /// </summary>
+        public static bool BatchedOcclusion { get; set; } = true;
+
         // The bounds arena holds a copy of the bounds of each small CPU-storage population. The copy uses 48 bytes for
         // each slot, so large populations keep the population passes.
         private const int BatchedCapacityLimit = 16384;
@@ -40,6 +47,7 @@ namespace LoogaSoft.Instancing
         private readonly int _batchCull;
         private readonly int _batchClamp;
         private readonly int _batchClearHistory;
+        private readonly int _batchSelectOcclusion;
         private readonly int _resetClusterArguments;
         private readonly int _selectVisibilityList;
         private readonly int _selectVisibilityOcclusionList;
@@ -63,6 +71,8 @@ namespace LoogaSoft.Instancing
             _batchCull >= 0 && _batchClamp >= 0 && _batchClearHistory >= 0 && _clampVisible >= 0;
 
         private bool UseBatchedCulling => BatchedCulling && HasBatchKernels;
+
+        private bool UseBatchedOcclusion => BatchedOcclusion && _batchSelectOcclusion >= 0;
 
         // True when a population of the last culling view used a visible cluster list.
         private bool _lastCullClusterLists;
@@ -108,6 +118,13 @@ namespace LoogaSoft.Instancing
         private const int BatchPopulationStride = 160;
         private const uint BatchCrossFade = 1;
         private const uint BatchAnimatedFade = 2;
+        // Temporal Hi-Z. Bits 8-31 of the flags hold the sample weight of one instance (OcclusionWeight).
+        private const uint BatchOcclusion = 4;
+
+        private static uint BatchOcclusionFlags(int instanceTriangles)
+        {
+            return BatchOcclusion | Math.Min(OcclusionWeight(instanceTriangles), 0xffffffu) << 8;
+        }
 
         // LOD transition histories of the arena populations for one culling view, with the cut state of each population.
         private sealed class BatchHistory
@@ -375,7 +392,9 @@ namespace LoogaSoft.Instancing
         }
 
         // Records the renderer-wide select, LOD and cull passes, then the clamp of all culled populations.
-        private void EndBatch(BatchView view, CommandBuffer cmd, bool shadow, bool measure, ref InstanceCullStats work)
+        // visibility: the Hi-Z of the camera, read when the view has Hi-Z populations.
+        private void EndBatch(BatchView view, CommandBuffer cmd, bool shadow, bool measure,
+            in InstanceVisibilityContext visibility, Camera camera, ref InstanceCullStats work)
         {
             // Later population kernels of other renderers and tests expect population buffers and a separate mesh
             // LOD history pass.
@@ -389,16 +408,34 @@ namespace LoogaSoft.Instancing
                 if (view.RuleCount > 0) cmd.SetBufferData(view.Rules, view.RuleData, 0, 0, view.RuleCount);
 
                 if (measure) cmd.BeginSample(SectionSample(CullSection.Select, shadow));
+                bool occlusion = view.OcclusionPopulations > 0;
+                bool sample = occlusion && visibility.Measure;
+                int select = occlusion ? _batchSelectOcclusion : _batchSelect;
+                if (occlusion)
+                {
+                    if (sample)
+                    {
+                        cmd.SetComputeBufferParam(_shader, _resetOcclusionStats, CullIds.OcclusionStatistics,
+                            view.OcclusionStatistics);
+                        cmd.DispatchCompute(_shader, _resetOcclusionStats, 1, 1, 1);
+                        work.Dispatches++;
+                    }
+                    cmd.SetComputeIntParam(_shader, CullIds.MeasureOcclusion, sample ? 1 : 0);
+                    cmd.SetComputeBufferParam(_shader, select, CullIds.OcclusionStatistics, view.OcclusionStatistics);
+                    SetOcclusionInputs(cmd, select, visibility);
+                }
                 cmd.SetComputeIntParam(_shader, CullIds.BatchGroupCount, view.SelectGroupCount);
-                cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.Bounds, _batchBounds);
-                cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.Selection, view.Selection);
-                cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.BatchPopulations, view.Populations);
-                cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.BatchSelectGroups, view.SelectGroups);
+                cmd.SetComputeBufferParam(_shader, select, CullIds.Bounds, _batchBounds);
+                cmd.SetComputeBufferParam(_shader, select, CullIds.Selection, view.Selection);
+                cmd.SetComputeBufferParam(_shader, select, CullIds.BatchPopulations, view.Populations);
+                cmd.SetComputeBufferParam(_shader, select, CullIds.BatchSelectGroups, view.SelectGroups);
                 // The selection keeps instances that only a cache split draws (InCacheSplit).
-                cmd.SetComputeBufferParam(_shader, _batchSelect, CullIds.BatchSplitRules, view.Rules);
-                DispatchGroups(cmd, _batchSelect, view.SelectGroupCount);
+                cmd.SetComputeBufferParam(_shader, select, CullIds.BatchSplitRules, view.Rules);
+                DispatchGroups(cmd, select, view.SelectGroupCount);
                 if (measure) cmd.EndSample(SectionSample(CullSection.Select, shadow));
                 work.Dispatches++;
+                // The kernel weights the counts, so the report needs no population weight.
+                if (sample) RequestOcclusionReport(cmd, view.OcclusionStatistics, camera, visibility.SampleId, 1);
 
                 GraphicsBuffer history = view.History ?? _disabledHistory;
                 if (view.History != null)
@@ -615,6 +652,9 @@ namespace LoogaSoft.Instancing
             internal GraphicsBuffer ClusterList;
             internal int[] ClusterBase = Array.Empty<int>();
             internal bool HasClusterLists;
+            // The Hi-Z populations of the view and their weighted sample counts (candidates, visible).
+            internal int OcclusionPopulations;
+            internal readonly GraphicsBuffer OcclusionStatistics = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 2, 4);
             internal int[] ArgumentBase = Array.Empty<int>();
             internal int[] PlannedSplits = Array.Empty<int>();
             internal int[] PlannedVisibleSplits = Array.Empty<int>();
@@ -645,7 +685,7 @@ namespace LoogaSoft.Instancing
 
             internal long Bytes => Size(Arguments) + Size(Regions) + Size(Visible) + Size(Selection) +
                 Size(Populations) + Size(Rules) + Size(SelectGroups) + Size(CullGroups) + Size(Segments) +
-                Size(ClusterArguments) + Size(ClusterList);
+                Size(ClusterArguments) + Size(ClusterList) + Size(OcclusionStatistics);
 
             private static long Size(GraphicsBuffer buffer)
             {
@@ -675,6 +715,7 @@ namespace LoogaSoft.Instancing
                 CullGroupCount = 0;
                 SegmentCount = 0;
                 BucketCount = 0;
+                OcclusionPopulations = 0;
                 History = null;
             }
 
@@ -930,6 +971,7 @@ namespace LoogaSoft.Instancing
                 Segments?.Dispose();
                 ClusterArguments?.Dispose();
                 ClusterList?.Dispose();
+                OcclusionStatistics.Dispose();
             }
         }
 

@@ -16,6 +16,7 @@
 // Renderer-wide passes. The renderer caches kernel indices, so new kernels go at the end of the list.
 #pragma kernel BatchReset
 #pragma kernel BatchSelect
+#pragma kernel BatchSelectOcclusion
 #pragma kernel BatchUpdateLod
 #pragma kernel BatchCull
 #pragma kernel BatchClamp
@@ -1248,7 +1249,8 @@ struct BatchPopulation
     float4 thresholds1;
     float4 fadeWidths0;
     float4 fadeWidths1;
-    // x: first arena slot, y: high-water mark, z: first argument, w: flags (1 cross fade, 2 animated cross fade).
+    // x: first arena slot, y: high-water mark, z: first argument, w: flags (1 cross fade, 2 animated cross fade,
+    // 4 temporal Hi-Z) and in bits 8-31 the Hi-Z sample weight of one instance.
     uint4 layout;
     // x: LOD count, y: percentage LODs, z: buckets per part, w: buckets per split.
     uint4 levels;
@@ -1324,8 +1326,10 @@ void BatchReset(uint3 id : SV_DispatchThreadID)
     _Arguments.Store((segment.y + id.x - segment.x) * 20 + 4, 0);
 }
 
-[numthreads(64, 1, 1)]
-void BatchSelect(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+// useOcclusion: the populations with flag 4 test the selected slots against the camera Hi-Z, as
+// SelectVisibilityOcclusion does. The sample counts are weighted by the population, so one view-wide count is the sum
+// of the population counts.
+void BatchSelectCommon(uint3 group, uint lane, bool useOcclusion)
 {
     uint groupIndex = BatchGroup(group);
     if (groupIndex >= (uint)_BatchGroupCount) return;
@@ -1334,7 +1338,35 @@ void BatchSelect(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint slot = entry.y + lane;
     if (slot >= population.layout.y) return;
     CullContext c = BatchContext(population);
-    _Selection[c.selectionBase + slot] = SelectInstance(_Bounds[c.boundsBase + slot], c);
+    InstanceBounds item = _Bounds[c.boundsBase + slot];
+    float4 selection = SelectInstance(item, c);
+    if (useOcclusion && (population.layout.w & 4) != 0 && selection.x != 0)
+    {
+        uint weight = population.layout.w >> 8;
+        uint ignored;
+        if (_MeasureOcclusion != 0) _OcclusionStatistics.InterlockedAdd(0, weight, ignored);
+        if (IsOccluded(item.sphere))
+        {
+            selection = 0;
+        }
+        else if (_MeasureOcclusion != 0)
+        {
+            _OcclusionStatistics.InterlockedAdd(4, weight, ignored);
+        }
+    }
+    _Selection[c.selectionBase + slot] = selection;
+}
+
+[numthreads(64, 1, 1)]
+void BatchSelect(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    BatchSelectCommon(group, lane, false);
+}
+
+[numthreads(64, 1, 1)]
+void BatchSelectOcclusion(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    BatchSelectCommon(group, lane, true);
 }
 
 // Uses the select groups. Populations without animated cross fade have no history.

@@ -576,6 +576,7 @@ namespace LoogaSoft.Instancing
             _batchCull = _shader.HasKernel("BatchCull") ? _shader.FindKernel("BatchCull") : -1;
             _batchClamp = _shader.HasKernel("BatchClamp") ? _shader.FindKernel("BatchClamp") : -1;
             _batchClearHistory = _shader.HasKernel("BatchClearHistory") ? _shader.FindKernel("BatchClearHistory") : -1;
+            _batchSelectOcclusion = FindOptionalKernel("BatchSelectOcclusion");
             _resetClusterArguments = FindOptionalKernel("ResetClusterArguments");
             _selectVisibilityList = FindOptionalKernel("SelectVisibilityList");
             _selectVisibilityOcclusionList = FindOptionalKernel("SelectVisibilityOcclusionList");
@@ -1296,6 +1297,33 @@ namespace LoogaSoft.Instancing
             return (uint)Math.Min(uint.MaxValue, (ulong)count * weight);
         }
 
+        // Binds the camera Hi-Z of a select kernel with occlusion.
+        private void SetOcclusionInputs(CommandBuffer cmd, int kernel, in InstanceVisibilityContext visibility)
+        {
+            cmd.SetComputeTextureParam(_shader, kernel, CullIds.OcclusionDepth, visibility.DepthPyramid);
+            cmd.SetComputeMatrixParam(_shader, CullIds.OcclusionViewProjection, visibility.ViewProjection);
+            cmd.SetComputeVectorParam(_shader, CullIds.OcclusionSize, new Vector4(visibility.Width, visibility.Height,
+                visibility.Levels, SystemInfo.usesReversedZBuffer ? 1 : 0));
+            cmd.SetComputeFloatParam(_shader, CullIds.OcclusionBias, visibility.Bias);
+            cmd.SetComputeIntParam(_shader, CullIds.OcclusionFlipY, SystemInfo.graphicsUVStartsAtTop ? 1 : 0);
+        }
+
+        // Reports the sample counts (candidates, visible) of a select with occlusion to the adaptive Hi-Z of the camera.
+        private static void RequestOcclusionReport(CommandBuffer cmd, GraphicsBuffer statistics, Camera camera,
+            int sampleId, uint weight)
+        {
+            cmd.RequestAsyncReadback(statistics, request =>
+            {
+                if (request.hasError || !camera) return;
+                var values = request.GetData<uint>();
+                if (values.Length >= 2)
+                {
+                    InstanceVisibility.Report(camera, sampleId, WeightedCount(values[0], weight),
+                        WeightedCount(values[1], weight));
+                }
+            });
+        }
+
         private bool TryResolve(InstanceHandle handle, out Population population)
         {
             population = null;
@@ -1935,8 +1963,10 @@ namespace LoogaSoft.Instancing
                         _worldHierarchy.ShouldUseOcclusion(population.HighWater, population.Lod0Triangles));
                     bool mixedViewFade = viewFade && population.HasMaterialViewFade && !allMaterialFade;
                     bool fusedParts = (!QualitySettings.enableLODCrossFade || !population.HasMeshLod) && !mixedViewFade;
-                    // The renderer-wide passes cull the arena populations with fused parts and without Hi-Z occlusion.
-                    bool batched = batch != null && population.BatchBase >= 0 && fusedParts && !populationOcclusion;
+                    // The renderer-wide passes cull the arena populations with fused parts, with Hi-Z occlusion only
+                    // when BatchedOcclusion is on.
+                    bool batched = batch != null && population.BatchBase >= 0 && fusedParts &&
+                        (!populationOcclusion || UseBatchedOcclusion);
                     batch?.Record(populationIndex, population, camera, evaluationSequence, listSplits);
                     ViewBuffers view = null;
                     GraphicsBuffer arguments;
@@ -1956,7 +1986,8 @@ namespace LoogaSoft.Instancing
                             FadeWidths0 = population.FadeVectors[0],
                             FadeWidths1 = population.FadeVectors[1],
                             Flags = (population.Prototype.CrossFade ? BatchCrossFade : 0) |
-                                (population.Prototype.AnimatedCrossFade ? BatchAnimatedFade : 0),
+                                (population.Prototype.AnimatedCrossFade ? BatchAnimatedFade : 0) |
+                                (populationOcclusion ? BatchOcclusionFlags(population.Lod0Triangles) : 0),
                             LodCount = (uint)population.Prototype.Thresholds.Length,
                             PercentageLods = (uint)population.Prototype.PercentageLods,
                             BucketsPerPart = (uint)population.BucketsPerPart,
@@ -1965,6 +1996,11 @@ namespace LoogaSoft.Instancing
                             SplitCount = (uint)admittedSplits,
                             CasterBoxes = (uint)(population.CasterBoxHeader + 1)
                         };
+                        if (populationOcclusion)
+                        {
+                            batch.OcclusionPopulations++;
+                            work.Occlusion++;
+                        }
                         CullBatchAddMarker.Begin();
                         AddBatchPopulation(batch, populationIndex, population, data, outputSplits, mergePages, cmd, context,
                             lod, viewForward, ref work);
@@ -2075,17 +2111,7 @@ namespace LoogaSoft.Instancing
                                         CullIds.OcclusionStatistics, view.OcclusionStatistics);
                                     cmd.DispatchCompute(_shader, _resetOcclusionStats, 1, 1, 1);
                                 }
-                                cmd.SetComputeTextureParam(_shader, selectKernel,
-                                    CullIds.OcclusionDepth, visibility.DepthPyramid);
-                                cmd.SetComputeMatrixParam(_shader, CullIds.OcclusionViewProjection,
-                                    visibility.ViewProjection);
-                                cmd.SetComputeVectorParam(_shader, CullIds.OcclusionSize,
-                                    new Vector4(visibility.Width, visibility.Height,
-                                        visibility.Levels,
-                                        SystemInfo.usesReversedZBuffer ? 1 : 0));
-                                cmd.SetComputeFloatParam(_shader, CullIds.OcclusionBias,
-                                    visibility.Bias);
-                                cmd.SetComputeIntParam(_shader, CullIds.OcclusionFlipY, SystemInfo.graphicsUVStartsAtTop ? 1 : 0);
+                                SetOcclusionInputs(cmd, selectKernel, visibility);
                             }
                             cmd.DispatchCompute(_shader, selectKernel, (population.HighWater + 63) / 64, 1, 1);
                             work.Dispatches += populationOcclusion && visibility.Measure ? 2 : 1;
@@ -2094,22 +2120,8 @@ namespace LoogaSoft.Instancing
                             cmd.EndSample(selectSample);
                             if (populationOcclusion && visibility.Measure)
                             {
-                                Camera sampledCamera = camera;
-                                int sampleId = visibility.SampleId;
-                                uint weight = OcclusionWeight(population.Lod0Triangles);
-                                cmd.RequestAsyncReadback(view.OcclusionStatistics, request =>
-                                {
-                                    if (request.hasError || !sampledCamera)
-                                    {
-                                        return;
-                                    }
-                                    var values = request.GetData<uint>();
-                                    if (values.Length >= 2)
-                                    {
-                                        InstanceVisibility.Report(sampledCamera, sampleId,
-                                            WeightedCount(values[0], weight), WeightedCount(values[1], weight));
-                                    }
-                                });
+                                RequestOcclusionReport(cmd, view.OcclusionStatistics, camera, visibility.SampleId,
+                                    OcclusionWeight(population.Lod0Triangles));
                             }
                             if (selectionMode == 2) population.ClusterDirty = false;
                         }
@@ -2395,7 +2407,7 @@ namespace LoogaSoft.Instancing
                     }
                 }
                 using var endScope = CullEndMarker.Auto();
-                if (batch != null) EndBatch(batch, cmd, shadow, measure, ref work);
+                if (batch != null) EndBatch(batch, cmd, shadow, measure, visibility, camera, ref work);
                 if (_demandUsers.Count > 0) RequestDemandReadback(cmd);
                 cmd.EndSample(gpuSample);
                 work.DrawCommands = result->indirectDrawCommandCount;

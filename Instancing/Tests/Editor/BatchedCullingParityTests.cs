@@ -124,13 +124,140 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        // The renderer-wide select tests the Hi-Z populations against the camera Hi-Z, as the population select does.
+        // A published depth pyramid occludes the left half of the view; a far pyramid occludes nothing.
+        [Test]
+        public void BatchedOcclusionMatchesPopulationOcclusion()
+        {
+            using var renderer = new InstanceRenderer(staticTransforms: true);
+            renderer.StaticShadowCaster = false;
+            renderer.AutomaticStaticShadowCasters = false;
+            // Every population uses Hi-Z by its triangles.
+            InstanceHierarchySettings settings = InstanceHierarchySettings.Default;
+            settings.OcclusionTriangles = 1;
+            renderer.ConfigureHierarchy(settings);
+            int multiPart = renderer.Register(InstancePrototype.FromPrefab(CreateMultiPart()));
+            int crossFade = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(false)));
+            AddInstances(renderer, multiPart, 300, 1);
+            AddInstances(renderer, crossFade, 400, 2);
+            renderer.Flush();
+
+            var target = new RenderTexture(512, 288, 24);
+            _objects.Add(target);
+            var cameraObject = new GameObject("Parity occlusion camera");
+            _objects.Add(cameraObject);
+            SceneManager.MoveGameObjectToScene(cameraObject, _scene);
+            var camera = cameraObject.AddComponent<Camera>();
+            camera.enabled = false;
+            camera.scene = _scene;
+            camera.cullingMask = 1;
+            camera.farClipPlane = 400;
+            camera.targetTexture = target;
+            camera.transform.SetPositionAndRotation(new Vector3(0, 4, -20), Quaternion.Euler(8, 10, 0));
+
+            Texture2D halfNear = CreatePyramid(true);
+            Texture2D far = CreatePyramid(false);
+            bool batchedCulling = InstanceRenderer.BatchedCulling;
+            bool batchedOcclusion = InstanceRenderer.BatchedOcclusion;
+            using var feature = InstanceOcclusion.Acquire();
+            try
+            {
+                InstanceRenderer.BatchedOcclusion = true;
+                Render(renderer, camera, target, true, () => Publish(camera, far));
+                int open = CountEntries(renderer, Render(renderer, camera, target, true, () => Publish(camera, far)));
+                List<uint[]>[] batched = Render(renderer, camera, target, true, () => Publish(camera, halfNear));
+                Assert.IsTrue(renderer.LastCullBatched);
+                List<uint[]>[] population = Render(renderer, camera, target, false, () => Publish(camera, halfNear));
+                Assert.IsFalse(renderer.LastCullBatched);
+                // The Hi-Z populations use the population kernels with the renderer-wide lists.
+                InstanceRenderer.BatchedOcclusion = false;
+                List<uint[]>[] fallback = Render(renderer, camera, target, true, () => Publish(camera, halfNear));
+
+                int occluded = CountEntries(renderer, batched);
+                Assert.Greater(occluded, 0, "Some instances must be visible.");
+                Assert.Less(occluded, open, "The near half must occlude instances.");
+                foreach (List<uint[]>[] other in new[] { population, fallback })
+                {
+                    for (int view = 0; view < batched.Length; view++)
+                    {
+                        Assert.AreEqual(Describe(renderer, other[view]), Describe(renderer, batched[view]),
+                            $"Populations of view {view}");
+                        for (int list = 0; list < batched[view].Count; list++)
+                        {
+                            CollectionAssert.AreEqual(other[view][list], batched[view][list], $"View {view}, list {list}");
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                InstanceRenderer.BatchedCulling = batchedCulling;
+                InstanceRenderer.BatchedOcclusion = batchedOcclusion;
+                InstanceOcclusion.Invalidate(camera);
+                camera.targetTexture = null;
+                Object.DestroyImmediate(halfNear);
+                Object.DestroyImmediate(far);
+            }
+        }
+
+        // A 64 x 64 depth pyramid. halfNear: the left half of each level holds the nearest depth, so it occludes all
+        // instances behind it; the rest holds the farthest depth.
+        private static Texture2D CreatePyramid(bool halfNear)
+        {
+            var texture = new Texture2D(64, 64, TextureFormat.RFloat, true, true) { filterMode = FilterMode.Point };
+            float near = SystemInfo.usesReversedZBuffer ? 1 : 0;
+            float far = SystemInfo.usesReversedZBuffer ? 0 : 1;
+            for (int level = 0; level < texture.mipmapCount; level++)
+            {
+                int size = Mathf.Max(1, 64 >> level);
+                var depths = new Color[size * size];
+                for (int index = 0; index < depths.Length; index++)
+                {
+                    depths[index] = new Color(halfNear && index % size < size / 2 ? near : far, 0, 0, 0);
+                }
+                texture.SetPixels(depths, level);
+            }
+            texture.Apply(false);
+            return texture;
+        }
+
+        // Publishes the pyramid as the camera Hi-Z of this frame, with the adaptive state off.
+        private static void Publish(Camera camera, Texture2D pyramid)
+        {
+            Matrix4x4 projection = GL.GetGPUProjectionMatrix(camera.projectionMatrix, true);
+            InstanceOcclusion.Publish(camera, camera, pyramid, projection * camera.worldToCameraMatrix,
+                camera.worldToCameraMatrix, camera.projectionMatrix, 64, 64, pyramid.mipmapCount, 0.0001f, 2, 5, 0.25f,
+                false, 0.2f, 0.15f, 120, 8192);
+        }
+
+        // The visible entries of all views, without the population headers (see Describe).
+        private static int CountEntries(InstanceRenderer renderer, List<uint[]>[] views)
+        {
+            int entries = 0;
+            foreach (List<uint[]> view in views)
+            {
+                for (int index = 0; index < view.Count;)
+                {
+                    uint[] header = view[index++];
+                    int buckets = (int)header[1] * renderer.GetBucketsPerSplitForDiagnostics((int)header[0]);
+                    for (int bucket = 0; bucket < buckets && index < view.Count; bucket++)
+                    {
+                        entries += view[index++].Length;
+                    }
+                }
+            }
+            return entries;
+        }
+
         // Renders twice, so the LOD histories of both paths settle, and reads the lists of the first views.
+        // beforePass runs before each render.
         private static List<uint[]>[] Render(InstanceRenderer renderer, Camera camera, RenderTexture target,
-            bool batched)
+            bool batched, System.Action beforePass = null)
         {
             InstanceRenderer.BatchedCulling = batched;
             for (int pass = 0; pass < 2; pass++)
             {
+                beforePass?.Invoke();
                 RenderPipeline.SubmitRenderRequest(camera,
                     new UniversalRenderPipeline.SingleCameraRequest { destination = target });
                 AsyncGPUReadback.WaitAllRequests();
