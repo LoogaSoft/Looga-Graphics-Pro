@@ -116,6 +116,31 @@ namespace LoogaSoft.Instancing.Tests
             Assert.IsFalse(far.Visible);
         }
 
+        // A small population of an expensive mesh (trees) uses Hi-Z by its triangles; a small cheap one does not.
+        [Test]
+        public void SmallPopulationsUseOcclusionByTheirTriangles()
+        {
+            var hierarchy = InstanceWorldHierarchy.Build("source", InstanceHierarchySettings.Default);
+            Assert.IsTrue(hierarchy.ShouldUseOcclusion(200, 10000), "200 trees of 10,000 triangles");
+            Assert.IsFalse(hierarchy.ShouldUseOcclusion(200, 100), "200 plants of 100 triangles");
+            Assert.IsTrue(hierarchy.ShouldUseOcclusion(9000, 100), "the instance rule still applies");
+            Assert.IsTrue(hierarchy.ShouldUseOcclusion(8191, int.MaxValue), "no overflow");
+            InstanceHierarchySettings off = InstanceHierarchySettings.Default;
+            off.OcclusionTriangles = 0;
+            Assert.IsFalse(InstanceWorldHierarchy.Build("source", off).ShouldUseOcclusion(200, 10000), "rule off");
+        }
+
+        // The adaptive camera sample counts an instance of an expensive mesh once for each 1,000 LOD0 triangles.
+        [Test]
+        public void OcclusionSamplesWeightExpensiveInstances()
+        {
+            Assert.AreEqual(1u, InstanceRenderer.OcclusionWeight(0));
+            Assert.AreEqual(1u, InstanceRenderer.OcclusionWeight(999));
+            Assert.AreEqual(11u, InstanceRenderer.OcclusionWeight(11687));
+            Assert.AreEqual(66000u, InstanceRenderer.WeightedCount(6000, 11));
+            Assert.AreEqual(uint.MaxValue, InstanceRenderer.WeightedCount(uint.MaxValue, 68));
+        }
+
         [Test]
         public void SourceCopyPreservesPrototypeContributions()
         {

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Instancing Hi-Z occlusion for expensive meshes: a population also uses temporal Hi-Z when its instances have
+  `InstanceHierarchySettings.OcclusionTriangles` LOD0 triangles in all (default 1,000,000; 0 = off), not only from
+  `OcclusionInstances` (8,192) instances (`InstanceHierarchySettings.DefaultOcclusionTriangles` sets the default before
+  the renderers start, for example 0 for a benchmark with the old rule). The adaptive camera sample counts an instance once for each 1,000 LOD0
+  triangles, so the 8,192-candidate floor and the rejection ratio follow the saved triangles. Before, tree populations
+  (a few hundred to a few thousand instances of 5,000-70,000 triangles) never used Hi-Z, and trees that terrain hid
+  were drawn (Kubera World: about 4 ms of camera GPU in the tree views).
 - Fixed: `VgScene` threw a NullReferenceException in every camera render after the material sets grew past the
   material bin buffer (more than 16 sets after a flush). It read the size of the buffer after it released it, and
   virtual geometry stayed broken until a domain reload. It now reads the size first.

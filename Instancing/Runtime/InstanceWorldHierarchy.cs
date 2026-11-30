@@ -14,13 +14,23 @@ namespace LoogaSoft.Instancing
         [Min(1)] public int SharedSelectionInstances;
         [Min(1)] public int ClusterSelectionInstances;
         [Min(1)] public int OcclusionInstances;
+        // A smaller population also uses Hi-Z when its instances have this many LOD0 triangles in all (expensive meshes
+        // such as trees). 0 turns the triangle rule off.
+        [Min(0)] public int OcclusionTriangles;
+
+        /// <summary>
+        /// The <see cref="OcclusionTriangles"/> of <see cref="Default"/>. Set it before the renderers start, for example
+        /// 0 for a benchmark with the instance rule only. Renderers that exist keep their settings.
+        /// </summary>
+        public static int DefaultOcclusionTriangles { get; set; } = 1000000;
 
         public static InstanceHierarchySettings Default => new InstanceHierarchySettings
         {
             RegionCells = 8,
             SharedSelectionInstances = 256,
             ClusterSelectionInstances = 2048,
-            OcclusionInstances = 8192
+            OcclusionInstances = 8192,
+            OcclusionTriangles = DefaultOcclusionTriangles
         };
 
         internal void Validate()
@@ -226,6 +236,18 @@ namespace LoogaSoft.Instancing
 
         /// <summary>True when a population is large enough to amortize temporal Hi-Z.</summary>
         public bool ShouldUseOcclusion(int candidates) => candidates >= _settings.OcclusionInstances;
+
+        /// <summary>
+        /// True when a population has enough instances, or enough LOD0 triangles over all its instances, to amortize
+        /// temporal Hi-Z (see <see cref="InstanceHierarchySettings.OcclusionTriangles"/>).
+        /// </summary>
+        /// <param name="instances">The instances of the population.</param>
+        /// <param name="instanceTriangles">The LOD0 triangles of one instance.</param>
+        public bool ShouldUseOcclusion(int instances, int instanceTriangles)
+        {
+            return ShouldUseOcclusion(instances) || _settings.OcclusionTriangles > 0 &&
+                (long)instances * instanceTriangles >= _settings.OcclusionTriangles;
+        }
 
         private static bool Visible(Bounds bounds, Vector4[] planes, int count, Vector3 camera,
             float maximumDistanceSquared, float boundsPadding)

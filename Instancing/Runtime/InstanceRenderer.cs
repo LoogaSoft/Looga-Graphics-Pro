@@ -1281,6 +1281,21 @@ namespace LoogaSoft.Instancing
             return counts.ToArray();
         }
 
+        // The adaptive Hi-Z of a camera counts the candidates of a sample against a floor (InstanceOcclusion). An instance
+        // of an expensive mesh counts as one candidate for each OcclusionWeightTriangles of its LOD0 triangles, so a few
+        // thousand trees keep Hi-Z on, and the rejection becomes a share of the saved triangles.
+        internal const int OcclusionWeightTriangles = 1000;
+
+        internal static uint OcclusionWeight(int instanceTriangles)
+        {
+            return (uint)Mathf.Max(1, instanceTriangles / OcclusionWeightTriangles);
+        }
+
+        internal static uint WeightedCount(uint count, uint weight)
+        {
+            return (uint)Math.Min(uint.MaxValue, (ulong)count * weight);
+        }
+
         private bool TryResolve(InstanceHandle handle, out Population population)
         {
             population = null;
@@ -1917,7 +1932,7 @@ namespace LoogaSoft.Instancing
                     InstanceVisibilityMode populationMode = AdaptiveHierarchy && _worldHierarchy != null ?
                         _worldHierarchy.ChooseVisibility(population.HighWater, adaptiveMode) : adaptiveMode;
                     bool populationOcclusion = hasOcclusion && (!AdaptiveHierarchy || _worldHierarchy == null ||
-                        _worldHierarchy.ShouldUseOcclusion(population.HighWater));
+                        _worldHierarchy.ShouldUseOcclusion(population.HighWater, population.Lod0Triangles));
                     bool mixedViewFade = viewFade && population.HasMaterialViewFade && !allMaterialFade;
                     bool fusedParts = (!QualitySettings.enableLODCrossFade || !population.HasMeshLod) && !mixedViewFade;
                     // The renderer-wide passes cull the arena populations with fused parts and without Hi-Z occlusion.
@@ -2081,6 +2096,7 @@ namespace LoogaSoft.Instancing
                             {
                                 Camera sampledCamera = camera;
                                 int sampleId = visibility.SampleId;
+                                uint weight = OcclusionWeight(population.Lod0Triangles);
                                 cmd.RequestAsyncReadback(view.OcclusionStatistics, request =>
                                 {
                                     if (request.hasError || !sampledCamera)
@@ -2091,7 +2107,7 @@ namespace LoogaSoft.Instancing
                                     if (values.Length >= 2)
                                     {
                                         InstanceVisibility.Report(sampledCamera, sampleId,
-                                            values[0], values[1]);
+                                            WeightedCount(values[0], weight), WeightedCount(values[1], weight));
                                     }
                                 });
                             }
@@ -2998,6 +3014,8 @@ namespace LoogaSoft.Instancing
             internal long UploadRangeCount;
             internal readonly GraphicsBuffer PartParameters;
             internal readonly bool HasMeshLod;
+            // The triangles of the first LOD and mesh level of one instance (the Hi-Z rules).
+            internal readonly int Lod0Triangles;
             internal bool ClusterDirty = true;
 
             internal void IncludeWorldBounds(Bounds bounds)
@@ -3249,6 +3267,7 @@ namespace LoogaSoft.Instancing
                 (_dataPart, _dataSource) = ShareInstanceData(prototype.Parts);
                 foreach (var part in prototype.Parts)
                 {
+                    if (part.Lod == 0 && part.MeshLevel == 0) Lod0Triangles += (int)(part.IndexCount / 3);
                     HasMeshLod |= part.MeshLevels > 1;
                     if (part.MeshLevels > 1) BucketsPerPart = 4;
                     // Static transforms have no history. Previous-matrix metadata then reads the current matrices.
