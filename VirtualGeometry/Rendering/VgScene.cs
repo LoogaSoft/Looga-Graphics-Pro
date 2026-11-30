@@ -1217,8 +1217,9 @@ namespace LoogaSoft.VirtualGeometry
             int capacity = Math.Max(16, _materialSets.Count) * MaterialSetWords;
             if (_materialBins == null || _materialBins.count < capacity)
             {
-                _materialBins?.Release();
+                // Read the old size first: a released buffer throws on count.
                 int words = Math.Max(capacity, (_materialBins?.count ?? 0) * 2);
+                _materialBins?.Release();
                 _materialBins = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, 4)
                 {
                     name = "Looga VG Material Bins"

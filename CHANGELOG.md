@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: `VgScene` threw a NullReferenceException in every camera render after the material sets grew past the
+  material bin buffer (more than 16 sets after a flush). It read the size of the buffer after it released it, and
+  virtual geometry stayed broken until a domain reload. It now reads the size first.
 - Virtual geometry shadows: each shadow view has its own cluster list capacity. Before, all views took the capacity
   of the fullest view, so a full static refill (10 cached levels) made 10 lists of the coarsest level's size
   (201 MB in a large world; 78 MB now, with the same clusters). `ShadowClusterListCapacity` reports the largest

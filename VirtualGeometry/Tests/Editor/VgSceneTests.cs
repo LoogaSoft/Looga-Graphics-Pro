@@ -551,6 +551,41 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // The table grows after a flush (more than the first 16 sets): the old buffer is released after its size is read.
+        [Test]
+        public void MaterialBinTableGrowsAfterAFlush()
+        {
+            VgMeshData rock = MakeMesh(2, 1f);
+            var materials = new List<Material>();
+            try
+            {
+                using var scene = new VgScene { ChangeSink = null };
+                var handles = new List<int>();
+                for (int index = 0; index < 40; index++)
+                {
+                    materials.Add(new Material(_material));
+                    VgInstance instance = Instance(rock, Matrix4x4.identity, false);
+                    instance.Materials = new[] { materials[index] };
+                    handles.Add(scene.Add(instance));
+                    if (index == 9) scene.Flush();
+                }
+                Assert.DoesNotThrow(() => scene.Flush(), "grow after a flush");
+                Assert.DoesNotThrow(() => scene.Flush(), "the next flush");
+                var words = new uint[scene.MaterialBins.count];
+                scene.MaterialBins.GetData(words);
+                for (int index = 0; index < handles.Count; index++)
+                {
+                    int set = (int)scene.GetRecord(handles[index])[25];
+                    uint bin = words[set * VgScene.MaterialSetWords];
+                    Assert.That(scene.GetMaterialBin((int)bin), Is.SameAs(materials[index]), $"instance {index}");
+                }
+            }
+            finally
+            {
+                materials.ForEach(Object.DestroyImmediate);
+            }
+        }
+
         [Test]
         public void MaterialBinLimitRejectsTheNextMaterial()
         {
