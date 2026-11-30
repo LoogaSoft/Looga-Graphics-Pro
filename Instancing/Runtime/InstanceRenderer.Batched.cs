@@ -607,6 +607,12 @@ namespace LoogaSoft.Instancing
             return cursor >= 0 && cursor < _cursorCullSequences.Count ? _cursorCullSequences[cursor] : -1;
         }
 
+        /// <summary>Test access: the count of culling callbacks that recorded work.</summary>
+        internal long CullSequenceForDiagnostics => _cullSequence;
+
+        /// <summary>Test access: the latest culling callback of a view cursor, or -1 when the cursor never culled.</summary>
+        internal long CursorCullSequenceForDiagnostics(int cursor) => CursorCullSequence(cursor);
+
         private static uint[] ReadSorted(GraphicsBuffer buffer, int start, int count)
         {
             var entries = new uint[count];

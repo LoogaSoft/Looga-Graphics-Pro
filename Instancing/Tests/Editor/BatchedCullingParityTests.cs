@@ -103,18 +103,8 @@ namespace LoogaSoft.Instancing.Tests
                 List<uint[]>[] batched = Render(renderer, camera, target, true);
                 Assert.IsTrue(renderer.LastCullBatched, "The CPU-storage renderer must use the renderer-wide passes.");
                 Assert.AreEqual(clusterCulling, renderer.LastCullClusterLists, "Cluster lists");
-                int entries = 0;
-                for (int view = 0; view < legacy.Length; view++)
-                {
-                    Assert.AreEqual(Describe(renderer, legacy[view]), Describe(renderer, batched[view]),
-                        $"Populations of view {view}");
-                    for (int list = 0; list < legacy[view].Count; list++)
-                    {
-                        CollectionAssert.AreEqual(legacy[view][list], batched[view][list], $"View {view}, list {list}");
-                        entries += legacy[view][list].Length;
-                    }
-                }
-                Assert.Greater(entries, 0, "Some instances must be visible.");
+                AssertSameLists(renderer, legacy, batched);
+                Assert.Greater(CountEntries(renderer, legacy), 0, "Some instances must be visible.");
             }
             finally
             {
@@ -176,18 +166,8 @@ namespace LoogaSoft.Instancing.Tests
                 int occluded = CountEntries(renderer, batched);
                 Assert.Greater(occluded, 0, "Some instances must be visible.");
                 Assert.Less(occluded, open, "The near half must occlude instances.");
-                foreach (List<uint[]>[] other in new[] { population, fallback })
-                {
-                    for (int view = 0; view < batched.Length; view++)
-                    {
-                        Assert.AreEqual(Describe(renderer, other[view]), Describe(renderer, batched[view]),
-                            $"Populations of view {view}");
-                        for (int list = 0; list < batched[view].Count; list++)
-                        {
-                            CollectionAssert.AreEqual(other[view][list], batched[view][list], $"View {view}, list {list}");
-                        }
-                    }
-                }
+                AssertSameLists(renderer, population, batched);
+                AssertSameLists(renderer, fallback, batched);
             }
             finally
             {
@@ -230,12 +210,30 @@ namespace LoogaSoft.Instancing.Tests
                 false, 0.2f, 0.15f, 120, 8192);
         }
 
-        // The visible entries of all views, without the population headers (see Describe).
+        // Both paths must cull the same views in the last render and write the same lists for them.
+        private static void AssertSameLists(InstanceRenderer renderer, List<uint[]>[] expected, List<uint[]>[] actual)
+        {
+            Assert.IsNotNull(expected[0], "The last render must cull the camera view.");
+            for (int view = 0; view < expected.Length; view++)
+            {
+                Assert.AreEqual(expected[view] != null, actual[view] != null, $"View {view} culled in the last render");
+                if (expected[view] == null) continue;
+                Assert.AreEqual(Describe(renderer, expected[view]), Describe(renderer, actual[view]),
+                    $"Populations of view {view}");
+                for (int list = 0; list < expected[view].Count; list++)
+                {
+                    CollectionAssert.AreEqual(expected[view][list], actual[view][list], $"View {view}, list {list}");
+                }
+            }
+        }
+
+        // The visible entries of the views that the last render culled, without the population headers (see Describe).
         private static int CountEntries(InstanceRenderer renderer, List<uint[]>[] views)
         {
             int entries = 0;
             foreach (List<uint[]> view in views)
             {
+                if (view == null) continue;
                 for (int index = 0; index < view.Count;)
                 {
                     uint[] header = view[index++];
@@ -250,14 +248,17 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         // Renders twice, so the LOD histories of both paths settle, and reads the lists of the first views.
-        // beforePass runs before each render.
+        // beforePass runs before each render. A view that the last render did not cull is null: the shadow renderer
+        // culls some views only while it fills its cache, and their lists are from an earlier render.
         private static List<uint[]>[] Render(InstanceRenderer renderer, Camera camera, RenderTexture target,
             bool batched, System.Action beforePass = null)
         {
             InstanceRenderer.BatchedCulling = batched;
+            long before = 0;
             for (int pass = 0; pass < 2; pass++)
             {
                 beforePass?.Invoke();
+                before = renderer.CullSequenceForDiagnostics;
                 RenderPipeline.SubmitRenderRequest(camera,
                     new UniversalRenderPipeline.SingleCameraRequest { destination = target });
                 AsyncGPUReadback.WaitAllRequests();
@@ -265,7 +266,8 @@ namespace LoogaSoft.Instancing.Tests
             var views = new List<uint[]>[4];
             for (int view = 0; view < views.Length; view++)
             {
-                views[view] = renderer.ReadVisibleListsForDiagnostics(view);
+                views[view] = renderer.CursorCullSequenceForDiagnostics(view) > before ?
+                    renderer.ReadVisibleListsForDiagnostics(view) : null;
             }
             return views;
         }
