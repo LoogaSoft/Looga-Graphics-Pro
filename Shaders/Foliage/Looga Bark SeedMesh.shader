@@ -65,6 +65,12 @@ Shader "LoogaSoft/Bark/SeedMesh"
         _InteractionParams ("Interaction: maximum local displacement", Vector) = (0, 0, 0, 0)
         _GroundParams ("Ground: tint, normal, conformance limit, blend height", Vector) = (0, 0, 0, 1)
         [HideInInspector] _LoogaInstanceData ("Instance custom data", Vector) = (0, 0, 0, 0)
+        [Toggle(_LOOGA_WIND_SKELETON)] _WindSkeletonOn ("Wind Skeleton", Float) = 0
+        [NoScaleOffset] _WindSkeleton ("Wind Skeleton Texture", 2D) = "black" {}
+        _WindSkeletonGrid ("Skeleton: grid width, grid height, elements, reach (m)", Vector) = (1, 1, 0, 0)
+        _WindSkeletonAngle ("Skeleton: maximum angle of levels 0-3 (rad)", Vector) = (0.02, 0.05, 0.15, 0.25)
+        _WindSkeletonFrequency ("Skeleton: frequency of levels 0-3", Vector) = (1, 1.5, 2.2, 3)
+        _WindSkeletonParams ("Skeleton: bend length, cross share, bend power, anchor height (m)", Vector) = (1, 0.3, 2, 0)
         [ToggleUI] _RegionGrade ("Region Grade (Vegetation Grade Field shades)", Float) = 0
         [HideInInspector] _LeafVariation ("Leaf Variation", Vector) = (0, 0, 0, 3)
 
@@ -83,6 +89,7 @@ Shader "LoogaSoft/Bark/SeedMesh"
 
         HLSLINCLUDE
         #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+        #pragma shader_feature_local_vertex _LOOGA_WIND_SKELETON
         #include "LoogaSeedMeshInput.hlsl"
         ENDHLSL
 

@@ -48,6 +48,12 @@
 #ifndef LOOGA_FOLIAGE_EMISSION
 #define LOOGA_FOLIAGE_EMISSION(surface, input, bakedGI) half3(0.0h, 0.0h, 0.0h)
 #endif
+// With the wind skeleton (_LOOGA_WIND_SKELETON), the vertex finds its skeleton element through UV channel 1.
+#if defined(_LOOGA_WIND_SKELETON) && !defined(LOOGA_FOLIAGE_SPEEDTREE) && !defined(LOOGA_FOLIAGE_DEFORM)
+#define LOOGA_FOLIAGE_SKELETON 1
+#define LOOGA_FOLIAGE_DEFORM(input, previous) \
+    VegetationSkeletonDeform(input.positionOS.xyz, input.staticLightmapUV, previous)
+#endif
 #ifndef LOOGA_FOLIAGE_DEFORM
 #define LOOGA_FOLIAGE_DEFORM(input, previous) \
     VegetationDeform(input.positionOS.xyz, LOOGA_FOLIAGE_WIND_MASK(input.color, input.positionOS.xyz), previous)
@@ -125,6 +131,9 @@ struct AttributesProfile
     float4 texcoord3 : TEXCOORD3;
 #else
     float2 uv : TEXCOORD0;
+#if defined(LOOGA_FOLIAGE_SKELETON)
+    float2 staticLightmapUV : TEXCOORD1; // Wind skeleton element (VegetationDeformation.hlsl)
+#endif
 #endif
     float4 color : COLOR;
 };
@@ -139,6 +148,36 @@ struct VaryingsProfile
     nointerpolation float gradeShade : TEXCOORD2; // Region grade shade, or -1 for none
 #endif
 };
+
+#if defined(UNITY_DOTS_INSTANCING_ENABLED) && !defined(LOOGA_FOLIAGE_DOTS_DECLARED) && \
+    (defined(LOOGA_FOLIAGE_CANOPY_DEPTH) || defined(LOOGA_FOLIAGE_GRADE))
+// Looga Instancing sets the crown of each tree part from its submesh bounds, and writes the placement data of
+// InstanceSet placements (LoogaInstanceAppearance = Data) that the region grade reads. Other renderers use the
+// material values.
+UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
+#if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
+    UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrown)
+    UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrownSize)
+#endif
+#if defined(LOOGA_FOLIAGE_GRADE)
+    UNITY_DOTS_INSTANCED_PROP(float4, _LoogaInstanceData)
+#endif
+UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
+#if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
+// Looga Instancing writes the crown once for each batch, without the per-instance bit. The URP read with a default
+// returns the material value for such metadata, so this read loads the batch value when the metadata is set.
+#ifndef LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT
+#define LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(type, var) (UNITY_DOTS_INSTANCED_METADATA_NAME(type, var) != 0u ? \
+    LoadDOTSInstancedData_##type(UNITY_DOTS_INSTANCED_METADATA_NAME(type, var)) : (var))
+#endif
+#define _CanopyCrown LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrown)
+#define _CanopyCrownSize LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
+#endif
+#if defined(LOOGA_FOLIAGE_GRADE)
+// The wind (VegetationDeformation.hlsl, included before this file) keeps the material value: InstanceSet data X is 0.
+#define _LoogaInstanceData UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _LoogaInstanceData)
+#endif
+#endif
 
 #if defined(LOOGA_FOLIAGE_GRADE)
 #include "VegetationGrade.hlsl"
@@ -156,22 +195,6 @@ float LoogaFoliageGradeShade()
 #endif
 
 #if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
-#if defined(UNITY_DOTS_INSTANCING_ENABLED) && !defined(LOOGA_FOLIAGE_DOTS_DECLARED)
-// Looga Instancing sets the crown of each tree part from its submesh bounds. Other renderers use the material value.
-UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
-    UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrown)
-    UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrownSize)
-UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
-// Looga Instancing writes the crown once for each batch, without the per-instance bit. The URP read with a default
-// returns the material value for such metadata, so this read loads the batch value when the metadata is set.
-#ifndef LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT
-#define LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(type, var) (UNITY_DOTS_INSTANCED_METADATA_NAME(type, var) != 0u ? \
-    LoadDOTSInstancedData_##type(UNITY_DOTS_INSTANCED_METADATA_NAME(type, var)) : (var))
-#endif
-#define _CanopyCrown LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrown)
-#define _CanopyCrownSize LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
-#endif
-
 #ifndef LOOGA_FOLIAGE_CANOPY_VERTEX_DEPTH
 #define LOOGA_FOLIAGE_CANOPY_VERTEX_DEPTH(color) dot(color, float4(_CanopyShape.w < 0.5, \
     abs(_CanopyShape.w - 1.0) < 0.5, abs(_CanopyShape.w - 2.0) < 0.5, _CanopyShape.w > 2.5))
@@ -301,7 +324,14 @@ FoliageVaryings LoogaFoliageVertex(FoliageAttributes input)
 #if defined(LOOGA_FOLIAGE_LEAF_VARIATION)
     output.leafVariation = LoogaFoliageLeafVariation(input.positionOS.xyz);
 #endif
+#if defined(LOOGA_FOLIAGE_SKELETON)
+    // The skeleton also turns the normal and the tangent.
+    float3 skeletonTangent = input.tangentOS.xyz;
+    VegetationSkeletonDeformFrame(input.positionOS.xyz, input.normalOS, skeletonTangent, input.staticLightmapUV);
+    input.tangentOS.xyz = skeletonTangent;
+#else
     input.positionOS.xyz = LOOGA_FOLIAGE_DEFORM(input, false);
+#endif
     output.positionWS = TransformObjectToWorld(input.positionOS.xyz);
 #if defined(LOOGA_FOLIAGE_VERTEX_COLOR)
     output.vertexColor = input.color;

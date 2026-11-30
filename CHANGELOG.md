@@ -39,6 +39,37 @@
   as meshes instead of virtual geometry until the cache was cleared. `InstancePrototypeCompiler.Compile` now sets the
   shader tag of the active pipeline asset first, as the pipeline does when it starts.
 
+- Vegetation wind: `_WindSkeletonParams.w` is the skeleton anchor height in object space meters. The skeleton motion
+  fades in from the ground up to this height, so branch elements that reach the ground (stilt roots) stay on it.
+  0 (default) keeps the full motion everywhere.
+- `LoogaSoft/Foliage` has the tree look inputs of the SeedMesh adapter: `_BaseColor` tint, `_Saturation`,
+  `_RegionGrade` (Vegetation Grade Field shades) and `_LeafVariation` (clump hue, saturation and value). It also has a
+  compact glow: `_GlowMap` (R mask) times the HDR `_GlowColor`, with one slow world-space noise pulse (`_GlowParams`:
+  intensity, noise scale, pulse speed, minimum share; intensity 0 is off). `LoogaSoft/Bark` has `_Saturation` and
+  `_RegionGrade`. Both shaders have the tag `LoogaInstanceAppearance = Data`, so InstanceSet placements give all parts
+  of a plant one grade shade. The default values do not change existing materials. `LoogaSoft/Grass` declares
+  `_BaseColor` and `_Saturation` as hidden neutral properties (shared input).
+
+- Vegetation wind: optional wind skeleton on Looga Foliage and Looga Bark (`_LOOGA_WIND_SKELETON`). Each
+  vertex finds an element (trunk, branch or leaf cluster) through UV channel 1. The element and its parents turn
+  around their own pivots (`_WindSkeleton` texture: pivot, parent, axis, length, level, phase), with a bend along
+  each element. Normals, tangents and motion vectors follow. `_WindSkeletonGrid.w` (reach) extends the instance
+  bounds. Materials without the keyword keep the old wind.
+- Vegetation wind: `_LeafWind.w` adds a leaf flutter phase from the object space rest position (waves per meter,
+  default 0 = no change). Meshes without a per-leaf vertex alpha phase need it, else the whole crown flutters as one.
+  The wind inspector shows the leaf height phase (z) and the position phase (w).
+
+- `LoogaSoft/Bark` has optional bark layers (keyword `_LOOGA_BARK_LAYERS`, inspector section Bark Layers): a second
+  tiled bark blended by vertex red with the layer 2 height (Unreal HeightLerp), and a color surface layer on the high
+  parts where vertex red is low (vertex alpha, a surface mask holds it back). Mask maps hold G occlusion, B height,
+  A smoothness. Each layer has its own UV scale and offset. Materials without the keyword do not change.
+  A top layer (moss, `_TopLayerColor` alpha = amount) takes faces that look up (Unreal WorldAlignedBlend), held back
+  by the surface mask and optionally by vertex alpha, with a HeightLerp on its albedo alpha.
+
+- `LoogaSoft/Foliage` has an optional `_MaskMap` (URP Lit layout: G occlusion, A smoothness, keyword `_MASKMAP`,
+  set by the material inspector when a texture is assigned). `_Smoothness` multiplies the map smoothness. Materials
+  without the map do not change.
+
 - Fixed: virtual geometry safe mode turned on without a crash when an asset import worker process read the start
   marker of the running editor (for example during a model import). `VgSafeMode` now ignores import worker processes.
 

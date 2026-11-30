@@ -1,0 +1,694 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace LoogaSoft.Lighting.Editor
+{
+    /// <summary>
+    /// Bakes a wind skeleton from a tree mesh, for the wind skeleton option of the Looga foliage shaders.
+    /// </summary>
+    /// <remarks>
+    /// The skeleton is a hierarchy of elements: the trunk (level 0), branches and leaf cards. Each element has a pivot,
+    /// a unit axis, a length, a parent and a level from 0 to 3 (VegetationDeformation.hlsl).
+    /// The bark island with the lowest vertex is a trunk. Other tall bark islands that stand on the ground are also
+    /// trunks, so a mesh can hold more than one tree. Inside each bark island, a geodesic distance from its base
+    /// is cut into bands; where a band splits into separate pieces, a branch starts. Other bark islands hang on the
+    /// nearest bark that already has elements. Each leaf island (card) is an element on its nearest bark element.
+    /// </remarks>
+    public static class LoogaWindSkeletonBaker
+    {
+        /// <summary>The part of the tree that a submesh holds.</summary>
+        public enum SubmeshKind
+        {
+            /// <summary>Not part of the skeleton, for example a plant or a rock in the same mesh.</summary>
+            Ignore,
+            Bark,
+            Leaf
+        }
+
+        /// <summary>The UV channel that holds the element of each vertex.</summary>
+        public const int ElementChannel = 1;
+        /// <summary>The deepest level. Elements below it join their parent.</summary>
+        public const int MaxLevel = 3;
+        // A bark island is a trunk if its lowest vertex is at most this many meters above the ground (the object
+        // origin, or the lowest bark vertex if that is higher) and it is at least this share of the tallest trunk.
+        private const float TrunkGroundTolerance = 0.5f;
+        private const float TrunkMinHeightShare = 0.25f;
+
+        // Positions closer than this are one vertex for the islands and the distances.
+        private const float WeldDistance = 0.0001f;
+        // Distance band width as a share of the island size, and its limits in meters.
+        private const float BandShare = 0.025f;
+        private const float MinBand = 0.03f;
+        private const float MaxBand = 0.4f;
+        // A branch shorter than this share of the trunk length, or with fewer vertices, joins its parent element.
+        private const float MinBranchShare = 0.06f;
+        private const int MinBranchVertices = 12;
+
+        /// <summary>One skeleton element in object space.</summary>
+        public struct Element
+        {
+            public Vector3 Pivot;
+            public Vector3 Axis;
+            public float Length;
+            public int Parent;
+            public int Level;
+            public bool IsLeaf;
+        }
+
+        /// <summary>The result of a bake: the elements and the element of each vertex.</summary>
+        public sealed class Skeleton
+        {
+            public readonly List<Element> Elements = new List<Element>();
+            public int[] VertexElements;
+        }
+
+        /// <summary>Bakes the skeleton of one mesh.</summary>
+        /// <param name="mesh">A readable mesh, usually the first LOD.</param>
+        /// <param name="isLeafSubmesh">For each submesh: true for leaves, false for bark.</param>
+        public static Skeleton Bake(Mesh mesh, IReadOnlyList<bool> isLeafSubmesh)
+        {
+            return Bake(mesh, ToKinds(mesh, isLeafSubmesh));
+        }
+
+        /// <summary>Bakes the skeleton of one mesh. Vertices of ignored submeshes get element 0.</summary>
+        /// <param name="mesh">A readable mesh, usually the first LOD.</param>
+        /// <param name="submeshKinds">For each submesh: bark, leaf or ignore. Missing entries are ignored.</param>
+        public static Skeleton Bake(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds)
+        {
+            Vector3[] positions = mesh.vertices;
+            int count = positions.Length;
+            SubmeshKind[] kinds = VertexKinds(mesh, submeshKinds);
+            var isLeaf = new bool[count];
+            for (int i = 0; i < count; i++)
+            {
+                isLeaf[i] = kinds[i] == SubmeshKind.Leaf;
+            }
+            // Bark and leaves weld apart, so a card that touches a branch stays its own island.
+            int[] weld = Weld(positions, isLeaf);
+            var used = new bool[count];
+            var islandParent = new int[count];
+            for (int i = 0; i < count; i++) islandParent[i] = i;
+            var neighbors = new List<int>[count];
+            for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
+            {
+                if (KindOf(submeshKinds, submesh) == SubmeshKind.Ignore) continue;
+                int[] triangles = mesh.GetTriangles(submesh);
+                for (int t = 0; t < triangles.Length; t += 3)
+                {
+                    for (int k = 0; k < 3; k++)
+                    {
+                        int a = weld[triangles[t + k]], b = weld[triangles[t + (k + 1) % 3]];
+                        used[a] = true;
+                        Union(islandParent, a, b);
+                        (neighbors[a] ??= new List<int>()).Add(b);
+                        (neighbors[b] ??= new List<int>()).Add(a);
+                    }
+                }
+            }
+
+            // Islands of welded vertices, split by kind.
+            var islands = new Dictionary<int, List<int>>();
+            for (int i = 0; i < count; i++)
+            {
+                if (!used[i] || weld[i] != i) continue;
+                int root = Find(islandParent, i);
+                if (!islands.TryGetValue(root, out List<int> members)) islands[root] = members = new List<int>();
+                members.Add(i);
+            }
+            var bark = new List<List<int>>();
+            var leaves = new List<List<int>>();
+            foreach (List<int> members in islands.Values) (isLeaf[members[0]] ? leaves : bark).Add(members);
+
+            var skeleton = new Skeleton();
+            var weldElement = new int[count];
+            for (int i = 0; i < count; i++) weldElement[i] = -1;
+            if (bark.Count == 0)
+            {
+                // A plant without bark: one root element at the base, axis up.
+                Bounds bounds = UsedBounds(positions, used);
+                skeleton.Elements.Add(new Element
+                {
+                    Pivot = new Vector3(bounds.center.x, bounds.min.y, bounds.center.z), Axis = Vector3.up,
+                    Length = Mathf.Max(bounds.size.y, 0.01f), Parent = 0, Level = 0
+                });
+                for (int i = 0; i < count; i++) weldElement[i] = 0;
+            }
+            else
+            {
+                BuildBark(positions, neighbors, bark, skeleton, weldElement);
+                AttachLeaves(positions, leaves, bark, skeleton, weldElement);
+            }
+
+            skeleton.VertexElements = new int[count];
+            for (int i = 0; i < count; i++) skeleton.VertexElements[i] = Mathf.Max(weldElement[weld[i]], 0);
+            return skeleton;
+        }
+
+        /// <summary>
+        /// Gives each vertex of another mesh (a lower LOD or a part that shares the materials) the element of the
+        /// nearest source vertex of the same kind.
+        /// </summary>
+        public static int[] Transfer(Skeleton skeleton, Mesh source, IReadOnlyList<bool> sourceLeaf, Mesh target,
+            IReadOnlyList<bool> targetLeaf)
+        {
+            return Transfer(skeleton, source, ToKinds(source, sourceLeaf), target, ToKinds(target, targetLeaf));
+        }
+
+        /// <summary>
+        /// Gives each vertex of another mesh the element of the nearest source vertex of the same kind. Ignored source
+        /// vertices are not used. Ignored target vertices get element 0.
+        /// </summary>
+        public static int[] Transfer(Skeleton skeleton, Mesh source, IReadOnlyList<SubmeshKind> sourceKinds, Mesh target,
+            IReadOnlyList<SubmeshKind> targetKinds)
+        {
+            Vector3[] sourcePositions = source.vertices;
+            SubmeshKind[] sourceKind = VertexKinds(source, sourceKinds);
+            var grids = new[]
+            {
+                new PointGrid(sourcePositions, Select(sourceKind, SubmeshKind.Bark)),
+                new PointGrid(sourcePositions, Select(sourceKind, SubmeshKind.Leaf))
+            };
+            Vector3[] targetPositions = target.vertices;
+            SubmeshKind[] targetKind = VertexKinds(target, targetKinds);
+            var result = new int[targetPositions.Length];
+            for (int i = 0; i < targetPositions.Length; i++)
+            {
+                if (targetKind[i] == SubmeshKind.Ignore) continue;
+                bool leaf = targetKind[i] == SubmeshKind.Leaf;
+                PointGrid grid = grids[leaf ? 1 : 0];
+                if (grid.IsEmpty) grid = grids[leaf ? 0 : 1];
+                int nearest = grid.Nearest(targetPositions[i]);
+                result[i] = nearest >= 0 ? skeleton.VertexElements[nearest] : 0;
+            }
+            return result;
+        }
+
+        /// <summary>Writes the element texel centers into UV channel 1. The grid is one row of all elements.</summary>
+        public static void WriteElementUVs(Mesh mesh, int[] vertexElements, int elementCount)
+        {
+            var uvs = new List<Vector2>(vertexElements.Length);
+            foreach (int element in vertexElements) uvs.Add(new Vector2((element + 0.5f) / elementCount, 0.5f));
+            mesh.SetUVs(ElementChannel, uvs);
+        }
+
+        /// <summary>The skeleton texture: one column per element. Row 0 pivot and parent, row 1 axis and length,
+        /// row 2 level and phase. Roots have phase 0, so trunks of one mesh sway together.</summary>
+        public static Texture2D CreateTexture(IReadOnlyList<Element> elements, string name)
+        {
+            int count = elements.Count;
+            var pixels = new Color[count * 3];
+            for (int i = 0; i < count; i++)
+            {
+                Element element = elements[i];
+                float phase = element.Parent == i ? 0 : Mathf.Repeat(i * 0.618034f, 1);
+                pixels[i] = new Color(element.Pivot.x, element.Pivot.y, element.Pivot.z, element.Parent);
+                pixels[count + i] = new Color(element.Axis.x, element.Axis.y, element.Axis.z, element.Length);
+                pixels[2 * count + i] = new Color(element.Level, phase, 0, 0);
+            }
+            var texture = new Texture2D(count, 3, TextureFormat.RGBAFloat, false, true)
+            {
+                name = name,
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp
+            };
+            texture.SetPixels(pixels);
+            texture.Apply(false, false);
+            return texture;
+        }
+
+        /// <summary>The largest distance of an element tip from the object origin, for the reach of the bounds.</summary>
+        public static float TipDistance(IReadOnlyList<Element> elements)
+        {
+            float distance = 0;
+            foreach (Element element in elements)
+                distance = Mathf.Max(distance, (element.Pivot + element.Axis * element.Length).magnitude);
+            return distance;
+        }
+
+        #region Bark
+        private static void BuildBark(Vector3[] positions, List<int>[] neighbors, List<List<int>> bark, Skeleton skeleton,
+            int[] weldElement)
+        {
+            // Height range of each island. The island with the lowest vertex is the first trunk.
+            var islandLow = new float[bark.Count];
+            var islandHigh = new float[bark.Count];
+            int first = 0;
+            for (int island = 0; island < bark.Count; island++)
+            {
+                islandLow[island] = float.MaxValue;
+                islandHigh[island] = float.MinValue;
+                foreach (int v in bark[island])
+                {
+                    islandLow[island] = Mathf.Min(islandLow[island], positions[v].y);
+                    islandHigh[island] = Mathf.Max(islandHigh[island], positions[v].y);
+                }
+                if (islandLow[island] < islandLow[first]) first = island;
+            }
+
+            // Other trunks: tall islands that stand on the ground, for meshes with more than one tree or stem.
+            float ground = Mathf.Max(islandLow[first], 0) + TrunkGroundTolerance;
+            float tallest = 0;
+            for (int island = 0; island < bark.Count; island++)
+            {
+                if (islandLow[island] <= ground)
+                {
+                    tallest = Mathf.Max(tallest, islandHigh[island] - islandLow[island]);
+                }
+            }
+            var trunks = new List<int> { first };
+            for (int island = 0; island < bark.Count; island++)
+            {
+                if (island != first && islandLow[island] <= ground &&
+                    islandHigh[island] - islandLow[island] >= TrunkMinHeightShare * tallest)
+                {
+                    trunks.Add(island);
+                }
+            }
+            float minBranch = Mathf.Max(MinBranchShare * tallest, 0.05f);
+
+            // Each trunk starts at its vertices near its lowest point.
+            var placed = new bool[bark.Count];
+            var placedVertices = new List<int>();
+            foreach (int trunk in trunks)
+            {
+                float height = islandHigh[trunk] - islandLow[trunk];
+                var trunkBase = new List<int>();
+                foreach (int v in bark[trunk])
+                {
+                    if (positions[v].y < islandLow[trunk] + Mathf.Max(0.02f * height, 0.02f))
+                    {
+                        trunkBase.Add(v);
+                    }
+                }
+                Segment(positions, neighbors, bark[trunk], trunkBase, -1, minBranch, skeleton, weldElement);
+                placed[trunk] = true;
+                placedVertices.AddRange(bark[trunk]);
+            }
+
+            // Other islands, nearest first (Prim's order), each on the element of the nearest placed bark vertex.
+            for (int round = trunks.Count; round < bark.Count; round++)
+            {
+                var grid = new PointGrid(positions, placedVertices);
+                int best = -1, bestVertex = -1, bestPlaced = -1;
+                float bestDistance = float.MaxValue;
+                for (int island = 0; island < bark.Count; island++)
+                {
+                    if (placed[island]) continue;
+                    foreach (int v in bark[island])
+                    {
+                        int nearest = grid.Nearest(positions[v]);
+                        float distance = (positions[nearest] - positions[v]).sqrMagnitude;
+                        if (distance < bestDistance) { bestDistance = distance; best = island; bestVertex = v; bestPlaced = nearest; }
+                    }
+                }
+                placed[best] = true;
+                Segment(positions, neighbors, bark[best], new List<int> { bestVertex }, weldElement[bestPlaced], minBranch,
+                    skeleton, weldElement);
+                placedVertices.AddRange(bark[best]);
+            }
+        }
+
+        // Splits one bark island into elements with a level-set skeleton of the geodesic distance from its base.
+        private static void Segment(Vector3[] positions, List<int>[] neighbors, List<int> island, List<int> start,
+            int parentElement, float minBranch, Skeleton skeleton, int[] weldElement)
+        {
+            var distance = new Dictionary<int, float>(island.Count);
+            Geodesic(positions, neighbors, start, distance);
+            float far = 0;
+            foreach (float d in distance.Values) far = Mathf.Max(far, d);
+            float band = Mathf.Clamp(far * BandShare, MinBand, MaxBand);
+
+            // Components of each band, linked to the component of the band below that they touch.
+            var bandOf = new Dictionary<int, int>(island.Count);
+            foreach (int v in island) bandOf[v] = distance.TryGetValue(v, out float d) ? Mathf.FloorToInt(d / band) : 0;
+            var component = new Dictionary<int, int>(island.Count);
+            var components = new List<List<int>>();
+            var order = new List<int>(island);
+            order.Sort((a, b) => bandOf[a].CompareTo(bandOf[b]));
+            foreach (int v in order)
+            {
+                if (component.ContainsKey(v)) continue;
+                var members = new List<int>();
+                var stack = new Stack<int>();
+                stack.Push(v);
+                component[v] = components.Count;
+                while (stack.Count > 0)
+                {
+                    int current = stack.Pop();
+                    members.Add(current);
+                    if (neighbors[current] == null) continue;
+                    foreach (int next in neighbors[current])
+                    {
+                        if (component.ContainsKey(next) || !bandOf.TryGetValue(next, out int nextBand) || nextBand != bandOf[v]) continue;
+                        component[next] = components.Count;
+                        stack.Push(next);
+                    }
+                }
+                components.Add(members);
+            }
+
+            // Parent component: in the highest lower band that the component touches, the one that the most edges
+            // reach. An edge longer than a band can skip bands, so the parent band is not always the band below.
+            int componentCount = components.Count;
+            var parent = new int[componentCount];
+            var children = new List<int>[componentCount];
+            for (int c = 0; c < componentCount; c++)
+            {
+                parent[c] = -1;
+                int myBand = bandOf[components[c][0]];
+                int parentBand = -1;
+                var votes = new Dictionary<int, int>();
+                foreach (int v in components[c])
+                {
+                    if (neighbors[v] == null) continue;
+                    foreach (int next in neighbors[v])
+                    {
+                        if (!component.TryGetValue(next, out int other)) continue;
+                        int nextBand = bandOf[next];
+                        if (nextBand >= myBand || nextBand < parentBand) continue;
+                        if (nextBand > parentBand)
+                        {
+                            parentBand = nextBand;
+                            votes.Clear();
+                        }
+                        votes.TryGetValue(other, out int n);
+                        votes[other] = n + 1;
+                    }
+                }
+                int bestVotes = 0;
+                foreach (KeyValuePair<int, int> vote in votes)
+                    if (vote.Value > bestVotes) { bestVotes = vote.Value; parent[c] = vote.Key; }
+                if (parent[c] >= 0) (children[parent[c]] ??= new List<int>()).Add(c);
+            }
+
+            // Subtree sizes decide which child continues the branch: the one with the most vertices above it.
+            var size = new int[componentCount];
+            for (int c = componentCount - 1; c >= 0; c--)
+            {
+                size[c] += components[c].Count;
+                if (parent[c] >= 0) size[parent[c]] += size[c];
+            }
+
+            // Walk the component tree. A chain is one element; the largest child continues it, others start chains.
+            var chainOf = new int[componentCount];
+            var chains = new List<List<int>>();
+            var chainParent = new List<int>();
+            for (int c = 0; c < componentCount; c++)
+            {
+                if (parent[c] >= 0) continue;
+                chainOf[c] = chains.Count;
+                chains.Add(new List<int> { c });
+                chainParent.Add(-1);
+                var queue = new Queue<int>();
+                queue.Enqueue(c);
+                while (queue.Count > 0)
+                {
+                    int current = queue.Dequeue();
+                    if (children[current] == null) continue;
+                    int main = -1;
+                    foreach (int child in children[current])
+                        if (main < 0 || size[child] > size[main]) main = child;
+                    foreach (int child in children[current])
+                    {
+                        if (child == main)
+                        {
+                            chainOf[child] = chainOf[current];
+                            chains[chainOf[current]].Add(child);
+                        }
+                        else
+                        {
+                            chainOf[child] = chains.Count;
+                            chains.Add(new List<int> { child });
+                            chainParent.Add(chainOf[current]);
+                        }
+                        queue.Enqueue(child);
+                    }
+                }
+            }
+
+            // Short or small chains join their parent chain.
+            var chainElement = new int[chains.Count];
+            for (int chain = 0; chain < chains.Count; chain++)
+            {
+                List<int> parts = chains[chain];
+                Vector3 pivot = Center(positions, components[parts[0]]);
+                Vector3 tip = Center(positions, components[parts[parts.Count - 1]]);
+                int vertices = 0;
+                foreach (int part in parts) vertices += components[part].Count;
+                int owner = chainParent[chain] >= 0 ? chainElement[chainParent[chain]] : parentElement;
+                bool keep = owner < 0 || ((tip - pivot).magnitude >= minBranch && vertices >= MinBranchVertices &&
+                                          skeleton.Elements[owner].Level < MaxLevel);
+                if (!keep)
+                {
+                    chainElement[chain] = owner;
+                    continue;
+                }
+                Vector3 axis = tip - pivot;
+                // A root element points straight up from its base over the height of its chain, so the trunk bends
+                // over its height even where the chain continues into a leaning branch.
+                if (owner < 0) axis = Vector3.up * Mathf.Max(axis.y, 0.01f);
+                chainElement[chain] = skeleton.Elements.Count;
+                skeleton.Elements.Add(new Element
+                {
+                    Pivot = pivot,
+                    Axis = axis.sqrMagnitude > 1e-8f ? axis.normalized : Vector3.up,
+                    Length = Mathf.Max(axis.magnitude, 0.01f),
+                    Parent = owner < 0 ? skeleton.Elements.Count : owner,
+                    Level = owner < 0 ? 0 : skeleton.Elements[owner].Level + 1
+                });
+            }
+            for (int c = 0; c < componentCount; c++)
+                foreach (int v in components[c]) weldElement[v] = chainElement[chainOf[c]];
+        }
+
+        // Dijkstra over the welded edges from the start vertices.
+        private static void Geodesic(Vector3[] positions, List<int>[] neighbors, List<int> start, Dictionary<int, float> distance)
+        {
+            var queue = new SortedSet<(float, int)>();
+            foreach (int v in start)
+            {
+                distance[v] = 0;
+                queue.Add((0, v));
+            }
+            while (queue.Count > 0)
+            {
+                (float d, int v) = queue.Min;
+                queue.Remove(queue.Min);
+                if (d > distance[v] || neighbors[v] == null) continue;
+                foreach (int next in neighbors[v])
+                {
+                    float nd = d + (positions[next] - positions[v]).magnitude;
+                    if (distance.TryGetValue(next, out float old) && old <= nd) continue;
+                    if (distance.ContainsKey(next)) queue.Remove((old, next));
+                    distance[next] = nd;
+                    queue.Add((nd, next));
+                }
+            }
+        }
+        #endregion
+
+        #region Leaves
+        // Each leaf island is an element on the bark element nearest to it. Its pivot is its vertex nearest to that bark.
+        private static void AttachLeaves(Vector3[] positions, List<List<int>> leaves, List<List<int>> bark, Skeleton skeleton,
+            int[] weldElement)
+        {
+            var barkVertices = new List<int>();
+            foreach (List<int> island in bark) barkVertices.AddRange(island);
+            var grid = new PointGrid(positions, barkVertices);
+            foreach (List<int> island in leaves)
+            {
+                int pivotVertex = -1, barkVertex = -1;
+                float best = float.MaxValue;
+                foreach (int v in island)
+                {
+                    int nearest = grid.Nearest(positions[v]);
+                    float distance = (positions[nearest] - positions[v]).sqrMagnitude;
+                    if (distance < best) { best = distance; pivotVertex = v; barkVertex = nearest; }
+                }
+                int owner = weldElement[barkVertex];
+                if (skeleton.Elements[owner].Level >= MaxLevel)
+                {
+                    foreach (int v in island) weldElement[v] = owner;
+                    continue;
+                }
+                Vector3 pivot = positions[pivotVertex];
+                Vector3 far = pivot;
+                foreach (int v in island)
+                    if ((positions[v] - pivot).sqrMagnitude > (far - pivot).sqrMagnitude) far = positions[v];
+                Vector3 axis = Center(positions, island) - pivot;
+                int element = skeleton.Elements.Count;
+                skeleton.Elements.Add(new Element
+                {
+                    Pivot = pivot,
+                    Axis = axis.sqrMagnitude > 1e-8f ? axis.normalized : Vector3.up,
+                    Length = Mathf.Max((far - pivot).magnitude, 0.01f),
+                    Parent = owner,
+                    Level = skeleton.Elements[owner].Level + 1,
+                    IsLeaf = true
+                });
+                foreach (int v in island) weldElement[v] = element;
+            }
+        }
+        #endregion
+
+        #region Helpers
+        private static int[] Weld(Vector3[] positions, bool[] isLeaf)
+        {
+            var weld = new int[positions.Length];
+            var cells = new Dictionary<(Vector3Int, bool), int>(positions.Length);
+            for (int i = 0; i < positions.Length; i++)
+            {
+                var key = (Vector3Int.RoundToInt(positions[i] / WeldDistance), isLeaf[i]);
+                if (!cells.TryGetValue(key, out int first)) cells[key] = first = i;
+                weld[i] = first;
+            }
+            return weld;
+        }
+
+        private static int Find(int[] parent, int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        private static void Union(int[] parent, int a, int b)
+        {
+            a = Find(parent, a);
+            b = Find(parent, b);
+            if (a != b) parent[b] = a;
+        }
+
+        private static Vector3 Center(Vector3[] positions, List<int> vertices)
+        {
+            Vector3 sum = Vector3.zero;
+            foreach (int v in vertices) sum += positions[v];
+            return sum / Mathf.Max(vertices.Count, 1);
+        }
+
+        // The bool form of the stage 3 bakes: every submesh is bark unless it is marked as leaves.
+        private static SubmeshKind[] ToKinds(Mesh mesh, IReadOnlyList<bool> isLeafSubmesh)
+        {
+            var kinds = new SubmeshKind[mesh.subMeshCount];
+            for (int submesh = 0; submesh < kinds.Length; submesh++)
+            {
+                bool leaf = submesh < isLeafSubmesh.Count && isLeafSubmesh[submesh];
+                kinds[submesh] = leaf ? SubmeshKind.Leaf : SubmeshKind.Bark;
+            }
+            return kinds;
+        }
+
+        private static SubmeshKind KindOf(IReadOnlyList<SubmeshKind> submeshKinds, int submesh)
+        {
+            return submesh < submeshKinds.Count ? submeshKinds[submesh] : SubmeshKind.Ignore;
+        }
+
+        // The kind of each vertex. A vertex in more than one submesh takes the kind of the last one that is not ignored.
+        private static SubmeshKind[] VertexKinds(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds)
+        {
+            var kinds = new SubmeshKind[mesh.vertexCount];
+            for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
+            {
+                SubmeshKind kind = KindOf(submeshKinds, submesh);
+                if (kind == SubmeshKind.Ignore) continue;
+                foreach (int v in mesh.GetTriangles(submesh))
+                {
+                    kinds[v] = kind;
+                }
+            }
+            return kinds;
+        }
+
+        private static List<int> Select(SubmeshKind[] kinds, SubmeshKind kind)
+        {
+            var points = new List<int>();
+            for (int i = 0; i < kinds.Length; i++)
+            {
+                if (kinds[i] == kind) points.Add(i);
+            }
+            return points;
+        }
+
+        private static Bounds UsedBounds(Vector3[] positions, bool[] used)
+        {
+            var bounds = new Bounds();
+            bool any = false;
+            for (int i = 0; i < positions.Length; i++)
+            {
+                if (!used[i]) continue;
+                if (any)
+                {
+                    bounds.Encapsulate(positions[i]);
+                }
+                else
+                {
+                    bounds = new Bounds(positions[i], Vector3.zero);
+                    any = true;
+                }
+            }
+            return bounds;
+        }
+
+        // Nearest point search on a uniform grid.
+        private sealed class PointGrid
+        {
+            private readonly Vector3[] _positions;
+            private readonly Dictionary<Vector3Int, List<int>> _cells = new Dictionary<Vector3Int, List<int>>();
+            private readonly float _cell;
+            private readonly int _maxRing;
+
+            public bool IsEmpty => _cells.Count == 0;
+
+            public PointGrid(Vector3[] positions, List<int> points)
+            {
+                _positions = positions;
+                if (points.Count == 0) return;
+                var bounds = new Bounds(positions[points[0]], Vector3.zero);
+                foreach (int p in points) bounds.Encapsulate(positions[p]);
+                _cell = Mathf.Max(bounds.size.magnitude / Mathf.Max(Mathf.Pow(points.Count, 1f / 3f), 1), 0.01f);
+                _maxRing = Mathf.CeilToInt(bounds.size.magnitude / _cell) + 1;
+                foreach (int p in points)
+                {
+                    Vector3Int key = Key(positions[p]);
+                    if (!_cells.TryGetValue(key, out List<int> list)) _cells[key] = list = new List<int>();
+                    list.Add(p);
+                }
+            }
+
+            public int Nearest(Vector3 point)
+            {
+                if (IsEmpty) return -1;
+                Vector3Int center = Key(point);
+                int best = -1;
+                float bestDistance = float.MaxValue;
+                for (int ring = 0; ring <= _maxRing; ring++)
+                {
+                    // Points in later rings are at least (ring - 1) cells away.
+                    if (best >= 0 && (ring - 1) * _cell > Mathf.Sqrt(bestDistance)) break;
+                    for (int x = -ring; x <= ring; x++)
+                    for (int y = -ring; y <= ring; y++)
+                    for (int z = -ring; z <= ring; z++)
+                    {
+                        if (Mathf.Max(Mathf.Abs(x), Mathf.Max(Mathf.Abs(y), Mathf.Abs(z))) != ring) continue;
+                        if (!_cells.TryGetValue(center + new Vector3Int(x, y, z), out List<int> list)) continue;
+                        foreach (int p in list)
+                        {
+                            float distance = (_positions[p] - point).sqrMagnitude;
+                            if (distance < bestDistance) { bestDistance = distance; best = p; }
+                        }
+                    }
+                }
+                return best;
+            }
+
+            private Vector3Int Key(Vector3 point)
+            {
+                return Vector3Int.FloorToInt(point / _cell);
+            }
+        }
+        #endregion
+    }
+}

@@ -4,6 +4,13 @@ Shader "LoogaSoft/Foliage"
     {
         _RvtGroundParams ("RVT Ground (Color, Normal, Distance, Height Offset)", Vector) = (0,0,1,0)
         [MainTexture] _BaseMap ("Albedo & Alpha", 2D) = "white" {}
+        [MainColor] _BaseColor ("Color", Color) = (1, 1, 1, 1)
+        _Saturation ("Saturation", Range(0.0, 1.5)) = 1.0
+        [ToggleUI] _RegionGrade ("Region Grade (Vegetation Grade Field shades)", Float) = 0
+        _LeafVariation ("Leaf Variation: hue (deg), saturation, value, clump size (m)", Vector) = (0, 0, 0, 3)
+        [NoScaleOffset] _GlowMap ("Glow Map (R)", 2D) = "black" {}
+        [HDR] _GlowColor ("Glow Color", Color) = (1, 1, 1, 1)
+        _GlowParams ("Glow: intensity, world noise scale (1/m), pulse speed, minimum share", Vector) = (0, 0.05, 0.15, 0.2)
         [Enum(Opaque, 0, Transparent, 1)] _Surface ("Surface Type", Float) = 0.0
         _Cull ("Render Face", Float) = 0.0
         [Enum(Mirror, 0, Flip, 1)] _BackfaceNormalMode ("Backface Normals", Float) = 1.0
@@ -21,6 +28,7 @@ Shader "LoogaSoft/Foliage"
         _BumpMap ("Normal Map", 2D) = "bump" {}
         _BumpScale ("Normal Scale", Float) = 1.0
         _Smoothness ("Smoothness", Range(0, 1)) = 0.1
+        [NoScaleOffset] _MaskMap ("Mask Map (G occlusion, A smoothness)", 2D) = "white" {}
 
         _OrenNayarSigma ("Oren-Nayar Sigma", Range(0, 90)) = 30.0
         _MinnaertK ("Minnaert k", Range(0, 2)) = 0.7
@@ -58,6 +66,12 @@ Shader "LoogaSoft/Foliage"
         _InteractionParams ("Interaction: maximum local displacement", Vector) = (0, 0, 0, 0)
         _GroundParams ("Ground: tint, normal, conformance limit, blend height", Vector) = (0, 0, 0, 1)
         [HideInInspector] _LoogaInstanceData ("Instance custom data", Vector) = (0, 0, 0, 0)
+        [Toggle(_LOOGA_WIND_SKELETON)] _WindSkeletonOn ("Wind Skeleton", Float) = 0
+        [NoScaleOffset] _WindSkeleton ("Wind Skeleton Texture", 2D) = "black" {}
+        _WindSkeletonGrid ("Skeleton: grid width, grid height, elements, reach (m)", Vector) = (1, 1, 0, 0)
+        _WindSkeletonAngle ("Skeleton: maximum angle of levels 0-3 (rad)", Vector) = (0.02, 0.05, 0.15, 0.25)
+        _WindSkeletonFrequency ("Skeleton: frequency of levels 0-3", Vector) = (1, 1.5, 2.2, 3)
+        _WindSkeletonParams ("Skeleton: bend length, cross share, bend power, anchor height (m)", Vector) = (1, 0.3, 2, 0)
 
         [Toggle(_LOOGA_COVERING)] _Covering ("Covering", Float) = 0.0
         _CoveringStrength ("Covering: layer 1, layer 2, edge sharpness, texture scale", Vector) = (1, 1, 4, 1)
@@ -80,13 +94,17 @@ Shader "LoogaSoft/Foliage"
 
     SubShader
     {
-        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "Queue" = "AlphaTest" }
+        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "Queue" = "AlphaTest" }
         Cull [_Cull]
 
         HLSLINCLUDE
         #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+        #pragma shader_feature_local_vertex _LOOGA_WIND_SKELETON
         #define LOOGA_FOLIAGE_CANOPY_DEPTH 1
         #define LOOGA_FOLIAGE_THIN_LEAF 1
+        #define LOOGA_FOLIAGE_GRADE 1
+        #define LOOGA_FOLIAGE_LEAF_VARIATION 1
+        #define LOOGA_FOLIAGE_GLOW 1
         #include "LoogaFoliageCore.hlsl"
         ENDHLSL
 

@@ -5,16 +5,33 @@ namespace LoogaSoft.Lighting.Editor
 {
     public class LoogaFoliageShaderGUI : LoogaShaderGUIBase
     {
+        // The mask map keyword follows the texture.
+        public override void ValidateMaterial(Material material)
+        {
+            base.ValidateMaterial(material);
+            if (!material.HasProperty("_MaskMap")) return;
+            if (material.GetTexture("_MaskMap") != null) material.EnableKeyword("_MASKMAP");
+            else material.DisableKeyword("_MASKMAP");
+        }
+
         public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
         {
             Styles();
             DrawLoogaSoftHeader();
 
             MaterialProperty baseMap = FindProperty("_BaseMap", properties);
+            MaterialProperty baseColor = FindProperty("_BaseColor", properties, false);
+            MaterialProperty saturation = FindProperty("_Saturation", properties, false);
+            MaterialProperty regionGrade = FindProperty("_RegionGrade", properties, false);
+            MaterialProperty leafVariation = FindProperty("_LeafVariation", properties, false);
+            MaterialProperty glowMap = FindProperty("_GlowMap", properties, false);
+            MaterialProperty glowColor = FindProperty("_GlowColor", properties, false);
+            MaterialProperty glowParams = FindProperty("_GlowParams", properties, false);
             MaterialProperty cutoff = FindProperty("_Cutoff", properties);
             MaterialProperty normalMap = FindProperty("_BumpMap", properties);
             MaterialProperty normalScale = FindProperty("_BumpScale", properties);
             MaterialProperty smoothness = FindProperty("_Smoothness", properties);
+            MaterialProperty maskMap = FindProperty("_MaskMap", properties, false);
 
             MaterialProperty globalScale = FindProperty("_GlobalGridScale", properties);
             MaterialProperty globalHue = FindProperty("_GlobalHueVar", properties);
@@ -34,12 +51,30 @@ namespace LoogaSoft.Lighting.Editor
 
             Section("Surface Inputs", "LoogaFoliage_SurfaceInputs", true, () =>
             {
-                materialEditor.TexturePropertySingleLine(new GUIContent("Base Map (RGB) Alpha (A)"), baseMap);
+                materialEditor.TexturePropertySingleLine(new GUIContent("Base Map (RGB) Alpha (A)"), baseMap,
+                    baseColor);
+                if (saturation != null) materialEditor.ShaderProperty(saturation, "Saturation");
+                if (regionGrade != null)
+                {
+                    materialEditor.ShaderProperty(regionGrade, new GUIContent("Region Grade",
+                        "Recolors the leaves with the shades of the Vegetation Grade Field."));
+                }
+                if (leafVariation != null)
+                {
+                    materialEditor.ShaderProperty(leafVariation, new GUIContent("Leaf Variation",
+                        "Hue shift (degrees), saturation share, value share, clump size (m). Zero shares keep the " +
+                        "color."));
+                }
                 materialEditor.ShaderProperty(cutoff, "Alpha Cutoff");
                 EditorGUILayout.Space(2);
                 materialEditor.TexturePropertySingleLine(new GUIContent("Normal Map"), normalMap, normalScale);
                 EditorGUILayout.Space(2);
                 materialEditor.ShaderProperty(smoothness, "Smoothness");
+                if (maskMap != null)
+                {
+                    materialEditor.TexturePropertySingleLine(new GUIContent("Mask Map (G occlusion, A smoothness)",
+                        "Smoothness multiplies the map smoothness."), maskMap);
+                }
                 EditorGUILayout.Space();
                 materialEditor.TextureScaleOffsetProperty(baseMap);
             });
@@ -53,6 +88,17 @@ namespace LoogaSoft.Lighting.Editor
             DrawVegetationWindSection(materialEditor, properties, "LoogaFoliage_ProceduralWind");
 
             DrawCoveringSection(materialEditor, properties, "LoogaFoliage_Covering");
+
+            if (glowMap != null && glowColor != null && glowParams != null)
+            {
+                Section("Glow", "LoogaFoliage_Glow", false, () =>
+                {
+                    materialEditor.TexturePropertySingleLine(new GUIContent("Glow Map (R)",
+                        "Emission mask. The HDR color sets the glow color."), glowMap, glowColor);
+                    materialEditor.ShaderProperty(glowParams, new GUIContent("Glow",
+                        "Intensity (0 is off), world noise scale (1/m), pulse speed, minimum share of the pulse."));
+                });
+            }
 
             Section("Global Color Variation", "LoogaFoliage_GlobalVar", true, () =>
             {

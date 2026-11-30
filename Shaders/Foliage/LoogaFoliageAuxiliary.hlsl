@@ -23,7 +23,14 @@ LoogaFoliageAuxOutput LoogaFoliageAuxVertex(FoliageAttributes input)
     UNITY_SETUP_INSTANCE_ID(input);
     LoogaFoliageAuxOutput output = (LoogaFoliageAuxOutput)0;
     UNITY_TRANSFER_INSTANCE_ID(input, output);
+#if defined(LOOGA_FOLIAGE_SKELETON)
+    float3 current = input.positionOS.xyz;
+    float3 skeletonTangent = input.tangentOS.xyz;
+    VegetationSkeletonDeformFrame(current, input.normalOS, skeletonTangent, input.staticLightmapUV);
+    input.tangentOS.xyz = skeletonTangent;
+#else
     float3 current = LOOGA_FOLIAGE_DEFORM(input, false);
+#endif
     float3 previous = LOOGA_FOLIAGE_DEFORM(input, true);
     float3 world = TransformObjectToWorld(current);
     output.positionWS = world;

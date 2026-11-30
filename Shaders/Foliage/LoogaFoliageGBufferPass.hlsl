@@ -7,6 +7,7 @@
 #pragma vertex LoogaFoliageVertex
 #pragma fragment LoogaFoliageGBufferFragment
 #pragma shader_feature_local_fragment _USE_BACKLIGHTING
+#pragma shader_feature_local_fragment _MASKMAP
 #pragma shader_feature_local_fragment _ _LOOGA_COVERING
 #pragma dynamic_branch_local_fragment _ _RECEIVE_SHADOWS_OFF
 #pragma dynamic_branch_local_fragment _ _SPECULARHIGHLIGHTS_OFF

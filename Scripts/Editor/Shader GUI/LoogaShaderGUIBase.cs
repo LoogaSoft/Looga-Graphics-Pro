@@ -309,19 +309,37 @@ namespace LoogaSoft.Lighting.Editor
             MaterialProperty vertexMask = FindProperty("_VertexWindMask", properties, false);
             MaterialProperty interaction = FindProperty("_InteractionParams", properties, false);
             MaterialProperty ground = FindProperty("_GroundParams", properties, false);
+            MaterialProperty skeleton = FindProperty("_WindSkeletonOn", properties, false);
 
             Section("Wind", prefKey, true, () =>
             {
                 EditorGUILayout.LabelField("A Vegetation Wind Field sets the world direction and the gusts.", EditorStyles.miniLabel);
                 DrawVectorComponents(trunk, "Trunk", new[] { "Amplitude (m)", "Speed", "Height (m)", "Base (m)" });
                 if (branch != null) DrawVectorComponents(branch, "Branch", new[] { "Amplitude (m)", "Frequency", "Height Phase" });
-                if (leaf != null) DrawVectorComponents(leaf, "Leaf", new[] { "Amplitude (m)", "Frequency" });
+                if (leaf != null) DrawVectorComponents(leaf, "Leaf", new[] { "Amplitude (m)", "Frequency", "Height Phase", "Position Phase (1/m)" });
                 if (direction != null) DrawVectorComponents(direction, "Local Direction (No Field)", new[] { "X", "Z" });
                 if (vertexMask != null) materialEditor.ShaderProperty(vertexMask, "Vertex RGB Stiffness Masks");
                 if (interaction != null) DrawVectorComponents(interaction, "Interaction", new[] { "Max Displacement (m)" }, 0, true);
                 if (ground != null) DrawVectorComponents(ground, "Ground", new[] { "Conform Limit (m)" }, 2, true);
+                if (skeleton != null) DrawWindSkeleton(materialEditor, properties, skeleton);
                 extraContent?.Invoke();
             });
+        }
+
+        // The wind skeleton replaces the trunk, branch and leaf sway: each element turns around its own pivot.
+        private void DrawWindSkeleton(MaterialEditor materialEditor, MaterialProperty[] properties, MaterialProperty skeleton)
+        {
+            materialEditor.ShaderProperty(skeleton, "Wind Skeleton");
+            if (skeleton.floatValue < 0.5f && !skeleton.hasMixedValue)
+                return;
+            string[] levels = { "Level 0", "Level 1", "Level 2", "Level 3" };
+            materialEditor.TexturePropertySingleLine(new GUIContent("Skeleton Texture"), FindProperty("_WindSkeleton", properties));
+            DrawVectorComponents(FindProperty("_WindSkeletonGrid", properties), "Skeleton Grid",
+                new[] { "Width", "Height", "Elements", "Reach (m)" });
+            DrawVectorComponents(FindProperty("_WindSkeletonAngle", properties), "Maximum Angle (rad)", levels);
+            DrawVectorComponents(FindProperty("_WindSkeletonFrequency", properties), "Frequency", levels);
+            DrawVectorComponents(FindProperty("_WindSkeletonParams", properties), "Bend",
+                new[] { "Length Share", "Cross-Wind Share", "Power", "Anchor (m)" });
         }
 
         protected void DrawCoveringSection(MaterialEditor materialEditor, MaterialProperty[] properties, string prefKey)

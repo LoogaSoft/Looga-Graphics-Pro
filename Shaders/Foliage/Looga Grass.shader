@@ -4,6 +4,9 @@ Shader "LoogaSoft/Grass"
     {
         _RvtGroundParams ("RVT Ground (Color, Normal, Distance, Height Offset)", Vector) = (0,0,1,0)
         [MainTexture] _BaseMap ("Albedo & Alpha", 2D) = "white" {}
+        // Shared foliage input (LoogaFoliageCore.hlsl). Grass keeps the neutral values.
+        [HideInInspector] _BaseColor ("Color", Color) = (1, 1, 1, 1)
+        [HideInInspector] _Saturation ("Saturation", Float) = 1.0
         [Enum(Opaque, 0, Transparent, 1)] _Surface ("Surface Type", Float) = 0.0
         _Cull ("Render Face", Float) = 0.0
         [Enum(Mirror, 0, Flip, 1)] _BackfaceNormalMode ("Backface Normals", Float) = 1.0

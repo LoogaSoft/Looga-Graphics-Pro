@@ -12,6 +12,8 @@ namespace LoogaSoft.Lighting.Editor
 
             MaterialProperty baseMap = FindProperty("_BaseMap", properties);
             MaterialProperty baseColor = FindProperty("_BaseColor", properties);
+            MaterialProperty saturation = FindProperty("_Saturation", properties, false);
+            MaterialProperty regionGrade = FindProperty("_RegionGrade", properties, false);
             MaterialProperty normalMap = FindProperty("_BumpMap", properties);
             MaterialProperty normalScale = FindProperty("_BumpScale", properties);
             MaterialProperty workflowMode = FindProperty("_WorkflowMode", properties, false);
@@ -45,6 +47,12 @@ namespace LoogaSoft.Lighting.Editor
             Section("Surface Inputs", "LoogaBark_SurfaceInputs", true, () =>
             {
                 materialEditor.TexturePropertySingleLine(new GUIContent("Base Map"), baseMap, baseColor);
+                if (saturation != null) materialEditor.ShaderProperty(saturation, "Saturation");
+                if (regionGrade != null)
+                {
+                    materialEditor.ShaderProperty(regionGrade, new GUIContent("Region Grade",
+                        "Recolors the bark with the shades of the Vegetation Grade Field."));
+                }
                 materialEditor.TexturePropertySingleLine(new GUIContent("Normal Map"), normalMap, normalScale);
 
                 EditorGUILayout.Space(2);
@@ -84,6 +92,23 @@ namespace LoogaSoft.Lighting.Editor
                 EditorGUILayout.Space();
                 materialEditor.TextureScaleOffsetProperty(baseMap);
             });
+
+            MaterialProperty barkLayers = FindProperty("_BarkLayers", properties, false);
+            if (barkLayers != null)
+            {
+                Section("Bark Layers", "LoogaBark_Layers", false, () =>
+                {
+                    materialEditor.ShaderProperty(barkLayers, "Bark Layers");
+                    if (barkLayers.floatValue < 0.5f) return;
+                    foreach (string name in new[] { "_BarkLayer1UV", "_Layer2Map", "_Layer2BumpMap", "_Layer2MaskMap",
+                        "_Layer2UV", "_LayerBlend", "_SurfaceLayerColor", "_SurfaceLayer", "_SurfaceMaskMap", "_SurfaceMaskUV",
+                        "_TopLayerMap", "_TopLayerNormalMap", "_TopLayerUV", "_TopLayerColor", "_TopLayerUp", "_TopLayerMask" })
+                    {
+                        MaterialProperty property = FindProperty(name, properties);
+                        materialEditor.ShaderProperty(property, property.displayName);
+                    }
+                });
+            }
 
             DrawLightingModelInputsSection(materialEditor, properties, "LoogaBark_LightingModelInputs");
 

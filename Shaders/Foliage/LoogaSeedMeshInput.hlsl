@@ -66,6 +66,11 @@ CBUFFER_START(UnityPerMaterial)
     float4 _InteractionParams;
     float4 _GroundParams;
     float4 _LoogaInstanceData;
+    // Wind skeleton contract (VegetationDeformation.hlsl, _LOOGA_WIND_SKELETON)
+    float4 _WindSkeletonGrid;
+    float4 _WindSkeletonAngle;
+    float4 _WindSkeletonFrequency;
+    float4 _WindSkeletonParams;
     // Covering contract (VegetationCovering.hlsl)
     float4 _CoveringStrength;
     float4 _CoveringTint0;

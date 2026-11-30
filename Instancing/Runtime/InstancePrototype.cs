@@ -265,8 +265,15 @@ namespace LoogaSoft.Instancing
                             {
                                 throw new NotSupportedException("Vegetation interaction displacement must be finite and nonnegative.");
                             }
+                            // The wind skeleton stores its largest displacement in _WindSkeletonGrid.w.
+                            float skeletonReach = material.IsKeywordEnabled("_LOOGA_WIND_SKELETON") && material.HasProperty("_WindSkeletonGrid")
+                                ? material.GetVector("_WindSkeletonGrid").w : 0;
+                            if (!float.IsFinite(skeletonReach) || skeletonReach < 0)
+                            {
+                                throw new NotSupportedException("The wind skeleton reach must be finite and nonnegative.");
+                            }
                             windPadding = Mathf.Max(windPadding, Mathf.Abs(wind.x) + Mathf.Abs(material.GetVector("_BranchWind").x) +
-                                Mathf.Abs(material.GetVector("_LeafWind").x) + interaction.x + ground.z);
+                                Mathf.Abs(material.GetVector("_LeafWind").x) + interaction.x + ground.z + skeletonReach);
                         }
                         string displacementProperty = InstanceShaderInspection.GetTag(material, "LoogaInstanceDisplacement");
                         if (!string.IsNullOrEmpty(displacementProperty))
