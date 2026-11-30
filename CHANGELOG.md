@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Looga Shadows caster audit (**LoogaSoft > Graphics Pro > Shadows > Caster Audit**): the report lists the shadow
+  casters on the compatibility path of the virtual shadow pages (shaders without a `LoogaShadowPages` pass) by shader,
+  with renderers, Looga Instancing instances and triangles (`LoogaShadowCasterAuditResult.CompatibilityCasters`). They
+  are not offenders. New `InstanceRenderer.GetPartsWithoutShadowPages` gives the LOD 0 parts of a prototype without the
+  pass. `Shadows/Documentation~/shader-integration.md` describes the compatibility path and how a custom shader adds the
+  page write pass.
 - Instancing: arena populations that use temporal Hi-Z stay in the renderer-wide culling passes. The new
   `BatchSelectOcclusion` kernel tests their selected slots against the camera Hi-Z and counts the weighted samples of
   all of them in one statistics buffer, with one readback for each view. Before, each Hi-Z population (for example

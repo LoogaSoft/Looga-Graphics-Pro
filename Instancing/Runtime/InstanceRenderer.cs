@@ -722,6 +722,24 @@ namespace LoogaSoft.Instancing
             return _populations[prototype].ResidentCount;
         }
 
+        /// <summary>
+        /// Adds the LOD 0 parts of one prototype that cast shadows without a LoogaShadowPages pass: their material and the
+        /// triangles of one instance. Looga Shadows draws these parts through its compatibility path (a scratch target
+        /// that it then copies into the shadow pages).
+        /// </summary>
+        public void GetPartsWithoutShadowPages(int prototype, List<(Material Material, int Triangles)> parts)
+        {
+            CheckDisposed();
+            if ((uint)prototype >= (uint)_populations.Count) throw new ArgumentOutOfRangeException(nameof(prototype));
+            if (parts == null) throw new ArgumentNullException(nameof(parts));
+            foreach (InstancePrototype.Part part in _populations[prototype].Prototype.Parts)
+            {
+                if (part.Lod != 0 || part.MeshLevel != 0 || part.Shadows == ShadowCastingMode.Off || part.HasShadowPages)
+                    continue;
+                parts.Add((part.Material, (int)(part.IndexCount / 3)));
+            }
+        }
+
         /// <summary>Read unique visible slots from the latest camera view. This call stalls the GPU.</summary>
         public int ReadCameraVisibleCount(Camera camera, int prototype)
         {

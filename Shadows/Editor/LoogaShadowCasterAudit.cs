@@ -52,6 +52,12 @@ namespace LoogaSoft.Shadows.Editor
         /// <summary>Unity terrains that draw their heightmap shadows (dynamic casters for the engine).</summary>
         public int NativeTerrains;
 
+        /// <summary>
+        /// Casters whose shader has no LoogaShadowPages pass, by shader name. With virtual shadow pages, Looga Shadows
+        /// draws them through its compatibility path (a scratch target that it then copies into the pages). Not offenders.
+        /// </summary>
+        public readonly Dictionary<string, LoogaShadowCompatibilityCasters> CompatibilityCasters = new();
+
         /// <summary>True when the offenders are not more than the allowed count.</summary>
         public bool Passed;
 
@@ -68,6 +74,19 @@ namespace LoogaSoft.Shadows.Editor
         }
     }
 
+    /// <summary>The casters of one shader on the compatibility path of the shadow pages.</summary>
+    public sealed class LoogaShadowCompatibilityCasters
+    {
+        /// <summary>Scene and generated renderers (one per renderer and material slot).</summary>
+        public int Renderers;
+
+        /// <summary>Resident Looga Instancing instances of prototype parts.</summary>
+        public int Instances;
+
+        /// <summary>The triangles of all of them (LOD 0 for Looga Instancing).</summary>
+        public long Triangles;
+    }
+
     /// <summary>
     /// Lists every shadow caster of the open scenes, hidden and generated objects included, by why it is static or
     /// dynamic for the cached shadow levels. A caster drawn each frame without a reason (not moving, no wind, no
@@ -80,6 +99,7 @@ namespace LoogaSoft.Shadows.Editor
         private const int ListedOffenders = 20;
 
         private static readonly List<Material> s_Materials = new();
+        private static readonly List<(Material Material, int Triangles)> s_Parts = new();
 
         [MenuItem("LoogaSoft/Graphics Pro/Shadows/Caster Audit", priority = 24)]
         private static void RunFromMenu()
@@ -105,6 +125,9 @@ namespace LoogaSoft.Shadows.Editor
                 LoogaShadowCasterClass casterClass = Classify(renderer, source);
                 result.Renderers.TryGetValue(casterClass, out int count);
                 result.Renderers[casterClass] = count + 1;
+                // Looga Instancing draws the sources that it hides (AuditPrototypes counts their parts).
+                if (casterClass != LoogaShadowCasterClass.DrawnElsewhere)
+                    AddCompatibilityRenderer(result, renderer);
                 if (casterClass == LoogaShadowCasterClass.NoReason)
                     offenders.Add(PathOf(renderer.transform) + " (" + renderer.GetType().Name + ")");
             }
@@ -192,6 +215,8 @@ namespace LoogaSoft.Shadows.Editor
                         renderer.GetResidentCount(prototype) == 0)
                         continue;
 
+                    AddCompatibilityPrototype(result, renderer, prototype);
+
                     InstanceShadowMotion motion = renderer.GetQuality(prototype).ShadowMotion;
                     if (motion == InstanceShadowMotion.Animated)
                         result.AnimatedPrototypes++;
@@ -211,6 +236,69 @@ namespace LoogaSoft.Shadows.Editor
                     }
                 }
             }
+        }
+
+        // The material slots of a renderer whose shader casts shadows without a LoogaShadowPages pass.
+        private static void AddCompatibilityRenderer(LoogaShadowCasterAuditResult result, Renderer renderer)
+        {
+            renderer.GetSharedMaterials(s_Materials);
+            Mesh mesh = renderer is SkinnedMeshRenderer skinned ? skinned.sharedMesh :
+                renderer.TryGetComponent(out MeshFilter filter) ? filter.sharedMesh : null;
+            for (int slot = 0; slot < s_Materials.Count; slot++)
+            {
+                Material material = s_Materials[slot];
+                if (!IsCompatibilityCaster(material))
+                    continue;
+
+                LoogaShadowCompatibilityCasters casters = GetCompatibility(result, material);
+                casters.Renderers++;
+                if (mesh != null && slot < mesh.subMeshCount)
+                    casters.Triangles += mesh.GetIndexCount(slot) / 3;
+            }
+
+            s_Materials.Clear();
+        }
+
+        private static void AddCompatibilityPrototype(LoogaShadowCasterAuditResult result, InstanceRenderer renderer,
+            int prototype)
+        {
+            s_Parts.Clear();
+            renderer.GetPartsWithoutShadowPages(prototype, s_Parts);
+            int instances = renderer.GetResidentCount(prototype);
+            foreach ((Material material, int triangles) in s_Parts)
+            {
+                if (material == null)
+                    continue;
+
+                LoogaShadowCompatibilityCasters casters = GetCompatibility(result, material);
+                casters.Instances += instances;
+                casters.Triangles += (long)instances * triangles;
+            }
+
+            s_Parts.Clear();
+        }
+
+        private static bool IsCompatibilityCaster(Material material)
+        {
+            if (material == null)
+                return false;
+
+            InstanceShaderCapabilities capabilities = InstanceShaderInspection.Inspect(material);
+            return (capabilities & InstanceShaderCapabilities.Shadow) != 0 &&
+                (capabilities & InstanceShaderCapabilities.ShadowPages) == 0;
+        }
+
+        private static LoogaShadowCompatibilityCasters GetCompatibility(LoogaShadowCasterAuditResult result,
+            Material material)
+        {
+            string shader = material.shader != null ? material.shader.name : "(no shader)";
+            if (!result.CompatibilityCasters.TryGetValue(shader, out LoogaShadowCompatibilityCasters casters))
+            {
+                casters = new LoogaShadowCompatibilityCasters();
+                result.CompatibilityCasters.Add(shader, casters);
+            }
+
+            return casters;
         }
 
         private static string Describe(LoogaShadowCasterAuditResult result, bool tracking)
@@ -238,6 +326,16 @@ namespace LoogaSoft.Shadows.Editor
 
             if (result.Offenders.Count > ListedOffenders)
                 report.Append("  ... and ").Append(result.Offenders.Count - ListedOffenders).AppendLine(" more");
+            report.Append("Compatibility path (shadow casters without a LoogaShadowPages pass): ")
+                .Append(result.CompatibilityCasters.Count).AppendLine(" shaders");
+            foreach (KeyValuePair<string, LoogaShadowCompatibilityCasters> item in
+                result.CompatibilityCasters.OrderByDescending(entry => entry.Value.Triangles))
+            {
+                report.Append("  ").Append(item.Key).Append(": renderers ").Append(item.Value.Renderers)
+                    .Append(", instances ").Append(item.Value.Instances).Append(", triangles ")
+                    .Append(item.Value.Triangles).AppendLine();
+            }
+
             return report.ToString();
         }
 
