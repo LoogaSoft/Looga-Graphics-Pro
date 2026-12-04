@@ -11,6 +11,8 @@
 #define LOOGA_COVER_LAYERS 2
 // The covering noise patches use the wind field noise.
 #include "VegetationWindField.hlsl"
+// The layer samples go through LOOGA_FOLIAGE_SAMPLE (the virtual geometry resolve samples with UV steps).
+#include "LoogaFoliageSampling.hlsl"
 
 float4 _LoogaCoverLayers[LOOGA_COVER_LAYERS * 6];
 float4 _LoogaCoverRegionRect;
@@ -35,23 +37,24 @@ struct VegetationCoverSample
     half height;
 };
 
-VegetationCoverSample VegetationCoverSampleLayer(int layer, float2 uv)
+// uvScale: the factor from the mesh UV0 to uv (LOOGA_FOLIAGE_SAMPLE, LoogaFoliageSampling.hlsl).
+VegetationCoverSample VegetationCoverSampleLayer(int layer, float2 uv, float uvScale)
 {
     VegetationCoverSample cover;
     half4 color, normal, mask, height;
     if (layer == 0)
     {
-        color = SAMPLE_TEXTURE2D(_LoogaCoverColor0, sampler_TrilinearRepeat, uv);
-        normal = SAMPLE_TEXTURE2D(_LoogaCoverNormal0, sampler_TrilinearRepeat, uv);
-        mask = SAMPLE_TEXTURE2D(_LoogaCoverMask0, sampler_TrilinearRepeat, uv);
-        height = SAMPLE_TEXTURE2D(_LoogaCoverHeight0, sampler_TrilinearRepeat, uv);
+        color = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverColor0, sampler_TrilinearRepeat, uv, uvScale);
+        normal = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverNormal0, sampler_TrilinearRepeat, uv, uvScale);
+        mask = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverMask0, sampler_TrilinearRepeat, uv, uvScale);
+        height = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverHeight0, sampler_TrilinearRepeat, uv, uvScale);
     }
     else
     {
-        color = SAMPLE_TEXTURE2D(_LoogaCoverColor1, sampler_TrilinearRepeat, uv);
-        normal = SAMPLE_TEXTURE2D(_LoogaCoverNormal1, sampler_TrilinearRepeat, uv);
-        mask = SAMPLE_TEXTURE2D(_LoogaCoverMask1, sampler_TrilinearRepeat, uv);
-        height = SAMPLE_TEXTURE2D(_LoogaCoverHeight1, sampler_TrilinearRepeat, uv);
+        color = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverColor1, sampler_TrilinearRepeat, uv, uvScale);
+        normal = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverNormal1, sampler_TrilinearRepeat, uv, uvScale);
+        mask = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverMask1, sampler_TrilinearRepeat, uv, uvScale);
+        height = LOOGA_FOLIAGE_SAMPLE(_LoogaCoverHeight1, sampler_TrilinearRepeat, uv, uvScale);
     }
     float4 surface = _LoogaCoverLayers[layer * 6 + 5];
     cover.color = color.rgb;
@@ -112,7 +115,8 @@ void VegetationCoverApply(inout half3 albedo, inout half3 normalTS, inout half m
         half exposure = VegetationCoverExposure(layer, positionWS, faceNormalWS, strength);
         if (exposure <= 0) continue;
         float4 direction = _LoogaCoverLayers[layer * 6 + 1];
-        VegetationCoverSample cover = VegetationCoverSampleLayer(layer, uv * direction.w * _CoveringStrength.w);
+        float uvScale = direction.w * _CoveringStrength.w;
+        VegetationCoverSample cover = VegetationCoverSampleLayer(layer, uv * uvScale, uvScale);
         half coverage = VegetationCoverCoverage(layer, exposure, positionWS, cover.height, _CoveringStrength.z);
         half4 materialTint = layer == 0 ? _CoveringTint0 : _CoveringTint1;
         half brightest = max(cover.color.r, max(cover.color.g, cover.color.b));

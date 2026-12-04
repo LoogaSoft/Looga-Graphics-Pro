@@ -2,6 +2,7 @@ using System;
 using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
 
 namespace LoogaSoft.VirtualGeometry
 {
@@ -52,12 +53,97 @@ namespace LoogaSoft.VirtualGeometry
         /// Reads one triangle sub-mesh of a mesh as material slot 0, for example the part of a mesh that virtual
         /// geometry draws while the other sub-meshes keep a mesh renderer. The vertices stay complete.
         /// </summary>
-        /// <param name="mesh">A mesh with CPU data (in a player the mesh must be readable).</param>
+        /// <param name="mesh">A mesh. A mesh without CPU data (Read/Write off) is read from its GPU buffers.</param>
         /// <param name="subMesh">The sub-mesh to read, or -1 for all of them.</param>
         public static VgMeshSource FromMesh(Mesh mesh, int subMesh)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
 
+            // The editor drops the CPU copy of a mesh with Read/Write off when it loads the mesh again (for example
+            // after a script reload), so such a mesh is read through a temporary copy of its GPU buffers.
+            Mesh readable = mesh.isReadable ? mesh : ReadableCopy(mesh);
+            try
+            {
+                return Read(readable, subMesh);
+            }
+            finally
+            {
+                if (readable != mesh) DestroyCopy(readable);
+            }
+        }
+
+        /// <summary>
+        /// A mesh with CPU data: the mesh itself when it is readable, else a temporary copy from its GPU buffers (same
+        /// layout and sub-meshes). Give the result to <see cref="ReleaseReadable"/> after use.
+        /// </summary>
+        public static Mesh AcquireReadable(Mesh mesh)
+        {
+            if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+
+            return mesh.isReadable ? mesh : ReadableCopy(mesh);
+        }
+
+        /// <summary>Destroys a copy from <see cref="AcquireReadable"/>; the source mesh itself stays.</summary>
+        public static void ReleaseReadable(Mesh source, Mesh readable)
+        {
+            if (readable != null && readable != source) DestroyCopy(readable);
+        }
+
+        // A readable copy of a mesh from its GPU vertex and index buffers (the same bytes, layout and sub-meshes).
+        private static Mesh ReadableCopy(Mesh mesh)
+        {
+            const MeshUpdateFlags Flags = MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontValidateIndices |
+                MeshUpdateFlags.DontNotifyMeshUsers | MeshUpdateFlags.DontResetBoneBounds;
+            var copy = new Mesh { name = mesh.name, hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                copy.SetVertexBufferParams(mesh.vertexCount, mesh.GetVertexAttributes());
+                for (int stream = 0; stream < mesh.vertexBufferCount; stream++)
+                {
+                    using GraphicsBuffer buffer = mesh.GetVertexBuffer(stream);
+                    var bytes = new byte[buffer.count * buffer.stride];
+                    buffer.GetData(bytes);
+                    copy.SetVertexBufferData(bytes, 0, 0, bytes.Length, stream, Flags);
+                }
+                using (GraphicsBuffer indices = mesh.GetIndexBuffer())
+                {
+                    copy.SetIndexBufferParams(indices.count, mesh.indexFormat);
+                    if (mesh.indexFormat == IndexFormat.UInt16)
+                    {
+                        var values = new ushort[indices.count];
+                        indices.GetData(values);
+                        copy.SetIndexBufferData(values, 0, 0, values.Length, Flags);
+                    }
+                    else
+                    {
+                        var values = new uint[indices.count];
+                        indices.GetData(values);
+                        copy.SetIndexBufferData(values, 0, 0, values.Length, Flags);
+                    }
+                }
+                copy.subMeshCount = mesh.subMeshCount;
+                for (int index = 0; index < mesh.subMeshCount; index++)
+                {
+                    copy.SetSubMesh(index, mesh.GetSubMesh(index), Flags);
+                }
+                copy.bounds = mesh.bounds;
+                return copy;
+            }
+            catch
+            {
+                DestroyCopy(copy);
+                throw;
+            }
+        }
+
+        private static void DestroyCopy(Mesh copy)
+        {
+            if (Application.isPlaying) Object.Destroy(copy);
+            else Object.DestroyImmediate(copy);
+        }
+
+        private static VgMeshSource Read(Mesh mesh, int subMesh)
+        {
             using Mesh.MeshDataArray meshes = Mesh.AcquireReadOnlyMeshData(mesh);
             Mesh.MeshData data = meshes[0];
             int vertexCount = data.vertexCount;

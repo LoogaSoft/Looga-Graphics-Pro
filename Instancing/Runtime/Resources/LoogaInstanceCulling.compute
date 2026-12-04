@@ -117,8 +117,26 @@ int _PageMarksEnabled;
 // Texels around the bounds: the caster bias moves the vertices, and a triangle can cover a texel at the bounds.
 #define PAGE_MARK_MARGIN 2.0
 
-// Marks the resident pages from firstPage to lastPage. False when none is there. mark: false only tests.
-bool MarkPageRect(float4 info, int2 firstPage, int2 lastPage, bool mark)
+// Fill views of a GPU-owned page table (_FillPageRectsEnabled != 0): per table slot (level * 1024 + (global page y and 31)
+// * 32 + (global page x and 31)) the texels that the page to fill fills, x0 | y0 << 8 | x1 << 16 | y1 << 24 in page
+// texels, end exclusive (the layout of LoogaSoft.Shadows LoogaShadowPageRects.hlsl). An instance of a fill view draws
+// only when its texel box touches these texels.
+StructuredBuffer<uint> _FillPageRects;
+int _FillPageRectsEnabled;
+
+// True when the global level texels low to high touch the fill rect of a global page.
+bool TouchesFillRect(uint level, int2 page, int2 low, int2 high)
+{
+    uint rect = _FillPageRects[(level * 32u + ((uint)page.y & 31u)) * 32u + ((uint)page.x & 31u)];
+    int2 pageTexel = page * 128;
+    int2 rectFirst = int2(rect & 0xFFu, (rect >> 8) & 0xFFu) + pageTexel;
+    int2 rectEnd = int2((rect >> 16) & 0xFFu, rect >> 24) + pageTexel;
+    return all(high >= rectFirst) && all(low < rectEnd);
+}
+
+// Marks the resident pages from firstPage to lastPage. False when none is there. mark: false only tests. low, high: the
+// global level texels of the bounds (a fill view tests the fill rects of its pages with them).
+bool MarkPageRect(float4 info, int2 firstPage, int2 lastPage, bool mark, int2 low, int2 high)
 {
     bool fill = info.w < 0;
     // An empty rectangle has no rows: a negative count as uint would loop over 4 billion rows and hang the GPU.
@@ -129,11 +147,24 @@ bool MarkPageRect(float4 info, int2 firstPage, int2 lastPage, bool mark)
     uint level = (uint)abs(info.w) - 1u;
     uint pageBase = fill ? PAGE_MARK_LEVELS * PAGE_MARK_ROWS : 0u;
     uint rows = (uint)clamp(lastPage.y - firstPage.y + 1, 0, PAGE_MARK_ROWS);
+    bool rects = fill && _FillPageRectsEnabled != 0;
     bool resident = false;
     for (uint row = 0; row < rows; row++)
     {
         uint word = level * PAGE_MARK_ROWS + (((uint)firstPage.y + row) & 31u);
         uint pages = _ResidentPages[pageBase + word] & bits;
+        if (rects && pages != 0)
+        {
+            // At most 32 columns: the fill rect of each page to fill.
+            bool touches = false;
+            for (uint column = 0; column < width; column++)
+            {
+                int2 page = int2(firstPage.x + (int)column, firstPage.y + (int)row);
+                if ((pages >> ((uint)page.x & 31u) & 1u) != 0u && TouchesFillRect(level, page, low, high)) touches = true;
+            }
+            pages = touches ? pages : 0u;
+        }
+
         resident = resident || pages != 0;
         // Most instances touch pages that other instances marked.
         if (mark && !fill && pages != 0 && (_PageMarks[word] & pages) != pages) InterlockedOr(_PageMarks[word], pages);
@@ -205,7 +236,9 @@ bool MarkPages(InstanceBounds item, int casterBoxes, uint part, int split)
         scale = UnpackOrientation(item.state, rotation);
     }
     bool testsBoxes = boxes.y != 0 && scale != 0;
-    bool resident = MarkPageRect(info, firstPage, lastPage, !testsBoxes);
+    int2 low = (int2)floor(center - reach) + (int2)info.xy;
+    int2 high = (int2)floor(center + reach) + (int2)info.xy;
+    bool resident = MarkPageRect(info, firstPage, lastPage, !testsBoxes, low, high);
     if (!testsBoxes || !resident) return resident;
 
     // The level rows for vectors in prototype space.
@@ -226,7 +259,9 @@ bool MarkPages(InstanceBounds item, int casterBoxes, uint part, int split)
         // Nested tests: && evaluates both sides in HLSL.
         if (PageRect(info, boxCenter, boxReach, firstBoxPage, lastBoxPage))
         {
-            if (MarkPageRect(info, firstBoxPage, lastBoxPage, true)) resident = true;
+            int2 boxLow = (int2)floor(boxCenter - boxReach) + (int2)info.xy;
+            int2 boxHigh = (int2)floor(boxCenter + boxReach) + (int2)info.xy;
+            if (MarkPageRect(info, firstBoxPage, lastBoxPage, true, boxLow, boxHigh)) resident = true;
         }
     }
     return resident;

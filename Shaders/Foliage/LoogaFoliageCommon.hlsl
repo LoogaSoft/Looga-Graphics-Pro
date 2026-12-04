@@ -29,6 +29,9 @@
 //     canopy crown properties. This file then declares none.
 //   LOOGA_FOLIAGE_SUBSURFACE_COLOR(input) - the subsurface color of the forward backlight, from FoliageVaryings.
 //     The default is _SubsurfaceColor. The thin leaf model does not use it.
+//   LOOGA_FOLIAGE_VG_RESOLVE - the pass is the virtual geometry resolve (LoogaFoliageVgResolvePass.hlsl). Define it
+//     in the pass before the input file. The surface functions then sample with LOOGA_FOLIAGE_SAMPLE, clip with
+//     LOOGA_FOLIAGE_CLIP and take LOOGA_FOLIAGE_ODD_NEGATIVE_SCALE (LoogaFoliageSampling.hlsl), as the input files do.
 //   LOOGA_FOLIAGE_THIN_LEAF - the shader is a leaf shader. The backlighting is then the thin leaf transmission
 //     (EvaluateLoogaLeafTransmission): the leaf color times the transmission strength, transmitted through the side of
 //     the leaf that faces away from the camera, with a forward scattering lobe, and the sky light behind the leaf.
@@ -37,6 +40,7 @@
 // The input file also declares the covering properties (VegetationCovering.hlsl). The _LOOGA_COVERING keyword turns
 // the covering layers on.
 
+#include "LoogaFoliageSampling.hlsl"
 #ifndef LOOGA_FOLIAGE_WIND_MASK
 #define LOOGA_FOLIAGE_WIND_MASK(color, positionOS) (color)
 #endif
@@ -184,13 +188,16 @@ UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
 
 // Returns the region grade shade of this plant, or -1. Looga Instancing placement data (_LoogaInstanceData Y group
 // plus random, ZW root XZ) keeps all parts of a plant on one shade. Other renderers use the object pivot.
-float LoogaFoliageGradeShade()
+float LoogaFoliageGradeShadeAt(float4 data, float3 pivotWS)
 {
     if (_RegionGrade < 0.5) return -1;
-    float4 data = _LoogaInstanceData;
     if (data.y > 0) return VegetationGradeShade(data.zw, data.y);
-    float3 pivot = TransformObjectToWorld(float3(0, 0, 0));
-    return VegetationGradeShade(pivot.xz, VegetationGradeHash(pivot));
+    return VegetationGradeShade(pivotWS.xz, VegetationGradeHash(pivotWS));
+}
+
+float LoogaFoliageGradeShade()
+{
+    return LoogaFoliageGradeShadeAt(_LoogaInstanceData, TransformObjectToWorld(float3(0, 0, 0)));
 }
 #endif
 
@@ -227,13 +234,14 @@ float LoogaFoliageCanopyDepth(float4 color, float3 positionOS)
 // still comes from the center.
 // The length is the shell weight: 0 in the inner third of the crown, 1 near the shell.
 // Near the center the outward direction changes quickly between leaves, so inner leaves keep their own normals.
-float3 LoogaFoliageCrownNormalWS(float3 positionOS, float3 bakedOS)
+// worldToObject: the inverse object matrix, which takes the normals to world space (as TransformObjectToWorldNormal).
+float3 LoogaFoliageCrownNormalAt(float3 positionOS, float3 bakedOS, float3x3 worldToObject)
 {
     float3 normalWS;
     if (_CrownNormalsBaked > 0.5)
     {
         float baked = length(bakedOS);
-        normalWS = baked > 0.001 ? SafeNormalize(TransformObjectToWorldNormal(bakedOS, false)) * saturate(baked) : 0;
+        normalWS = baked > 0.001 ? SafeNormalize(mul(bakedOS, worldToObject)) * saturate(baked) : 0;
     }
     else
     {
@@ -241,9 +249,14 @@ float3 LoogaFoliageCrownNormalWS(float3 positionOS, float3 bakedOS)
         float3 offset = (positionOS - _CanopyCrown.xyz) / radii;
         float shell = smoothstep(0.35, 0.85, length(offset));
         float3 direction = offset + float3(0.0, 1.0, 0.0);
-        normalWS = SafeNormalize(TransformObjectToWorldNormal(direction / radii, false)) * shell;
+        normalWS = SafeNormalize(mul(direction / radii, worldToObject)) * shell;
     }
     return normalWS;
+}
+
+float3 LoogaFoliageCrownNormalWS(float3 positionOS, float3 bakedOS)
+{
+    return LoogaFoliageCrownNormalAt(positionOS, bakedOS, (float3x3)GetWorldToObjectMatrix());
 }
 #endif
 
@@ -272,15 +285,19 @@ float LoogaFoliageLeafNoise(float3 position)
 }
 
 // Two clump noise values from -1 to 1 at a rest position, so the wind does not move the pattern. The plant pivot
-// offsets the pattern, so copies of one prefab differ.
-float2 LoogaFoliageLeafVariation(float3 positionOS)
+// (world position of the object origin) offsets the pattern, so copies of one prefab differ.
+float2 LoogaFoliageLeafVariationAt(float3 positionOS, float3 pivot)
 {
-    float3 pivot = TransformObjectToWorld(float3(0, 0, 0));
     float3 p = positionOS / max(_LeafVariation.w, 0.1) + frac(pivot * 0.01731) * 97.0;
     float value = LoogaFoliageLeafNoise(p) * 0.65 + LoogaFoliageLeafNoise(p * 2.7 + 17.3) * 0.35;
     float hue = LoogaFoliageLeafNoise(p * 0.8 + 43.1) * 0.65 + LoogaFoliageLeafNoise(p * 2.3 + 71.9) * 0.35;
     // The sum of two octaves rarely reaches its ends, so the range is stretched.
     return clamp(float2(value, hue) * 3.0 - 1.5, -1.0, 1.0);
+}
+
+float2 LoogaFoliageLeafVariation(float3 positionOS)
+{
+    return LoogaFoliageLeafVariationAt(positionOS, TransformObjectToWorld(float3(0, 0, 0)));
 }
 
 // Moves a linear leaf color by the clump noise: value and saturation by X, hue by Y.
@@ -400,7 +417,7 @@ void LoogaFoliageCanopyShade(inout LoogaFoliageSurface surface, FoliageVaryings 
 // Converts the surface normal to world space. Back faces flip when Backface Normals is Flip.
 half3 LoogaFoliageNormalWS(FoliageVaryings input, half3 normalTS, bool isFrontFace)
 {
-    half sign = input.tangentWS.w * GetOddNegativeScale();
+    half sign = input.tangentWS.w * LOOGA_FOLIAGE_ODD_NEGATIVE_SCALE;
     half3 bitangentWS = cross(input.normalWS, input.tangentWS.xyz) * sign;
     half3 normalWS = TransformTangentToWorld(normalTS, half3x3(input.tangentWS.xyz, bitangentWS, input.normalWS));
     normalWS = NormalizeNormalPerPixel(normalWS);
@@ -411,7 +428,7 @@ half3 LoogaFoliageNormalWS(FoliageVaryings input, half3 normalTS, bool isFrontFa
 // leaf transmission needs the true side of the leaf, whatever the Backface Normals mode.
 half3 LoogaFoliageVisibleNormalWS(FoliageVaryings input, half3 normalTS, bool isFrontFace)
 {
-    half sign = input.tangentWS.w * GetOddNegativeScale();
+    half sign = input.tangentWS.w * LOOGA_FOLIAGE_ODD_NEGATIVE_SCALE;
     half3 bitangentWS = cross(input.normalWS, input.tangentWS.xyz) * sign;
     half3 normalWS = TransformTangentToWorld(normalTS, half3x3(input.tangentWS.xyz, bitangentWS, input.normalWS));
     normalWS = NormalizeNormalPerPixel(normalWS);

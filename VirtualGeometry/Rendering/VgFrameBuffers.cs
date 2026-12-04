@@ -13,19 +13,40 @@ namespace LoogaSoft.VirtualGeometry
     /// </summary>
     internal sealed class VgFrameBuffers : IDisposable
     {
-        // The opaque lists, and the masked lists after them (two for the two passes of a camera view, one for a shadow
-        // view). The masked lists exist only while the scene has masked materials.
+        // The opaque lists, the masked lists after them and the brick lists after those (two each for the two passes of
+        // a camera view, one each for a shadow view). The masked lists exist only while the scene has masked materials or
+        // bricks, the brick lists only while it has bricks, so a list keeps its number in every layout.
         private readonly int _baseLists;
         private readonly int _maskedLists;
+        private readonly int _brickLists;
         private int _listCount;
 
         /// <summary>
-        /// The largest capacity of one visible cluster list. A visibility pixel keeps the visible entry plus one in
-        /// 25 bits (LoogaVgData.hlsl), and the entries of all lists must fit.
+        /// The entries of all triangle lists of a view: a triangle visibility pixel keeps the visible entry plus one in
+        /// 24 bits, so its id stays below 2^31 and a brick pixel takes bit 31 (LoogaVgData.hlsl).
         /// </summary>
-        public const int MaximumListCapacity = ((1 << 25) - 1) / VgView.ListCount;
+        public const int MaximumListEntries = (1 << 24) - 1;
+
+        /// <summary>The largest capacity of one visible cluster list (the entries of all triangle lists must fit).</summary>
+        public const int MaximumListCapacity = MaximumListEntries / VgView.ListCount;
+
+        /// <summary>
+        /// The largest capacity of one brick list (voxel clusters). A brick pixel id keeps the entry plus one in 23 bits
+        /// and the brick of the voxel cluster in 7 bits (as the Nanite visibility id keeps the visible cluster in 25 bits).
+        /// </summary>
+        public const int MaximumBrickCapacity = (1 << 23) - 1;
+
+        /// <summary>
+        /// The words of a triangle list entry: instance slot, VgClusterId and the card record of an assembly part
+        /// cluster plus one (0 = no card; LoogaVgData.hlsl VgEntryAddress).
+        /// </summary>
+        public const int TriangleEntryWords = 3;
+
+        /// <summary>The words of a brick list entry: instance slot and VgClusterId.</summary>
+        public const int BrickEntryWords = 2;
 
         private GraphicsBuffer _visible;
+        private GraphicsBuffer _partInstances;
         private GraphicsBuffer _deferredClusters;
         private GraphicsBuffer _visibleInstances;
         private GraphicsBuffer _postInstances;
@@ -33,8 +54,21 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _tileMasks;
         private GraphicsBuffer _binTiles;
 
-        /// <summary>The visible cluster lists of both passes: list * ListCapacity + entry, two words each.</summary>
+        /// <summary>
+        /// The visible cluster lists of both passes: the triangle lists at list * ListCapacity + entry
+        /// (<see cref="TriangleEntryWords"/> each), then the brick lists at FirstBrickList * ListCapacity +
+        /// (list - FirstBrickList) * BrickCapacity + entry (<see cref="BrickEntryWords"/> each).
+        /// </summary>
         public GraphicsBuffer Visible => _visible;
+
+        /// <summary>
+        /// The part instances of an assembly pass (LoogaVgCull.compute VgSelectParts): instance slot and card record word.
+        /// The main pass and the post pass use the list in turn.
+        /// </summary>
+        public GraphicsBuffer PartInstances => _partInstances;
+
+        /// <summary>The capacity of <see cref="PartInstances"/>.</summary>
+        public int PartInstanceCapacity { get; private set; }
 
         /// <summary>The clusters that the main pass deferred: two words each.</summary>
         public GraphicsBuffer DeferredClusters => _deferredClusters;
@@ -48,8 +82,14 @@ namespace LoogaSoft.VirtualGeometry
         public GraphicsBuffer TileMasks => _tileMasks;
         public GraphicsBuffer BinTiles => _binTiles;
 
-        /// <summary>The capacity of each visible cluster list.</summary>
+        /// <summary>The capacity of each visible cluster list (the triangle lists).</summary>
         public int ListCapacity { get; private set; }
+
+        /// <summary>The capacity of each brick list.</summary>
+        public int BrickCapacity { get; private set; }
+
+        /// <summary>The number of the first brick list: the brick lists are the last lists.</summary>
+        public int FirstBrickList => _baseLists + _maskedLists;
 
         /// <summary>The capacity of the deferred cluster list.</summary>
         public int DeferredCapacity { get; private set; }
@@ -58,14 +98,15 @@ namespace LoogaSoft.VirtualGeometry
         public int TileCapacity { get; private set; }
 
         /// <summary>The bytes of all buffers.</summary>
-        public long GpuBytes => Bytes(_visible) + Bytes(_deferredClusters) + Bytes(_visibleInstances) +
-            Bytes(_postInstances) + Bytes(_rasterTarget) + Bytes(_tileMasks) + Bytes(_binTiles);
+        public long GpuBytes => Bytes(_visible) + Bytes(_partInstances) + Bytes(_deferredClusters) +
+            Bytes(_visibleInstances) + Bytes(_postInstances) + Bytes(_rasterTarget) + Bytes(_tileMasks) + Bytes(_binTiles);
 
         /// <summary>Creates the buffers of views with the given number of opaque visible lists.</summary>
         public VgFrameBuffers(int listCount = VgView.ListCount)
         {
             _baseLists = listCount;
             _maskedLists = listCount == VgView.ListCount ? 2 : 1;
+            _brickLists = _maskedLists;
             _listCount = listCount;
         }
 
@@ -75,21 +116,36 @@ namespace LoogaSoft.VirtualGeometry
             return _baseLists + Math.Min(pass, _maskedLists - 1);
         }
 
-        /// <summary>
-        /// Makes the cluster lists with the given capacities, with the masked lists when <paramref name="masked"/>.
-        /// Other capacities make new buffers. With the masked lists, the entries of all lists still fit the pixel id.
-        /// </summary>
-        public void EnsureLists(int listCapacity, int deferredCapacity, bool masked = false)
+        /// <summary>The brick list of a pass (0 main, 1 post): after the masked lists.</summary>
+        public int BrickList(int pass)
         {
-            int listCount = _baseLists + (masked ? _maskedLists : 0);
-            listCapacity = Math.Clamp(listCapacity, 1, Math.Min(MaximumListCapacity, ((1 << 25) - 1) / listCount));
+            return _baseLists + _maskedLists + Math.Min(pass, _brickLists - 1);
+        }
+
+        /// <summary>
+        /// Makes the cluster lists with the given capacities, with the masked lists when <paramref name="masked"/> or
+        /// <paramref name="bricks"/>, and the brick lists of <paramref name="brickCapacity"/> when
+        /// <paramref name="bricks"/>. Other capacities make new buffers. The entries of the triangle lists still fit the
+        /// pixel id.
+        /// </summary>
+        public void EnsureLists(int listCapacity, int deferredCapacity, int brickCapacity, bool masked = false,
+            bool bricks = false)
+        {
+            int triangleLists = _baseLists + (masked || bricks ? _maskedLists : 0);
+            int listCount = triangleLists + (bricks ? _brickLists : 0);
+            listCapacity = Math.Clamp(listCapacity, 1, Math.Min(MaximumListCapacity, MaximumListEntries / triangleLists));
+            brickCapacity = bricks ? Math.Clamp(brickCapacity, 1, MaximumBrickCapacity) : 0;
             deferredCapacity = Math.Max(1, deferredCapacity);
-            if (_visible == null || ListCapacity != listCapacity || _listCount != listCount)
+            if (_visible == null || ListCapacity != listCapacity || BrickCapacity != brickCapacity ||
+                _listCount != listCount)
             {
                 _visible?.Release();
                 ListCapacity = listCapacity;
+                BrickCapacity = brickCapacity;
                 _listCount = listCount;
-                _visible = new GraphicsBuffer(GraphicsBuffer.Target.Raw, _listCount * listCapacity * 2, 4)
+                long words = (long)triangleLists * listCapacity * TriangleEntryWords +
+                    (long)(listCount - triangleLists) * brickCapacity * BrickEntryWords;
+                _visible = new GraphicsBuffer(GraphicsBuffer.Target.Raw, (int)words, 4)
                 {
                     name = "Looga VG Visible Clusters"
                 };
@@ -103,6 +159,23 @@ namespace LoogaSoft.VirtualGeometry
                     name = "Looga VG Deferred Clusters"
                 };
             }
+        }
+
+        /// <summary>
+        /// Makes the part instance list with the given capacity (1 while the scene has no assembly: the selection kernels
+        /// always bind it).
+        /// </summary>
+        public void EnsurePartInstances(int capacity)
+        {
+            capacity = Math.Max(1, capacity);
+            if (_partInstances != null && PartInstanceCapacity == capacity) return;
+
+            _partInstances?.Release();
+            PartInstanceCapacity = capacity;
+            _partInstances = new GraphicsBuffer(GraphicsBuffer.Target.Raw, capacity * 2, 4)
+            {
+                name = "Looga VG Part Instances"
+            };
         }
 
         /// <summary>Makes the visible and post instance lists for the given instance count, or larger.</summary>
@@ -168,6 +241,7 @@ namespace LoogaSoft.VirtualGeometry
         public void Dispose()
         {
             _visible?.Release();
+            _partInstances?.Release();
             _deferredClusters?.Release();
             _visibleInstances?.Release();
             _postInstances?.Release();
@@ -175,6 +249,8 @@ namespace LoogaSoft.VirtualGeometry
             _tileMasks?.Release();
             _binTiles?.Release();
             _visible = null;
+            _partInstances = null;
+            PartInstanceCapacity = 0;
             _deferredClusters = null;
             _visibleInstances = null;
             _postInstances = null;

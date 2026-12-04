@@ -64,6 +64,14 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The number of card levels (scaled copies), with <see cref="PreserveArea"/>. 0 uses 4.</summary>
         public int CardLevels;
 
+        /// <summary>
+        /// Voxel brick parents (as Unreal Nanite voxels): each group takes the simplified triangles or one voxel brick of
+        /// its triangles, whichever has the smaller error, and bricks merge up to a root (<see cref="ClusterBrickInput"/>).
+        /// The bricks hold geometry only (coverage, material slot, mean vertex values). Off by default: the renderer
+        /// does not draw bricks yet. Keep this field last: while it is off, the hash covers only the fields before it.
+        /// </summary>
+        public bool VoxelBricks;
+
         /// <summary>The default settings.</summary>
         public static VgMeshSettings Default => new()
         {
@@ -79,6 +87,21 @@ namespace LoogaSoft.VirtualGeometry
             Uv2Step = 1f / 1024f,
             Uv3Step = 1f / 1024f
         };
+
+        /// <summary>
+        /// The settings for meshes with masked materials (leaf cards): <see cref="Default"/> with a 4 times finer
+        /// position grid (1/8192, 0.12 mm in meters). Overlapping and crossing cards otherwise change their depth order
+        /// at some edge pixels. The data grows by about 3 to 4 percent.
+        /// </summary>
+        public static VgMeshSettings Masked
+        {
+            get
+            {
+                VgMeshSettings settings = Default;
+                settings.PositionPrecision = 1f / 8192f;
+                return settings;
+            }
+        }
 
         /// <summary>The encoding of a UV channel (0 to 3).</summary>
         public VgAttributeEncoding UvEncoding(int channel)
@@ -122,18 +145,1120 @@ namespace LoogaSoft.VirtualGeometry
         // Change this value when the builder output changes.
         // 3: the hierarchy goes up to one root (clusters of a group that does not simplify try the next level).
         // 4: meshoptimizer simplifies the groups.
-        public const int BuildVersion = 4;
+        // 5: the simplification error holds the normals, the colors and the UVs with the Unreal Nanite weights (and the
+        //    voxel bricks of 12-02: coverage pruning, Nanite voxel budget and brick cap).
+        // 6: groups of 20 clusters (Unreal Nanite group size; was 4).
+        // 7: the group error was the simplifier error with the attribute error (rejected 12-02).
+        // 8: the group error is the distance error again (as 6).
+        // 9: the group error was the error of the Unreal Nanite simplifier (patch option meshopt_SimplifyLoogaNaniteError;
+        //    rejected 12-02: it is small only for Nanite's own collapse order and vertex placement).
+        // 10: the group error is the distance error again (as 8).
+        // 11: voxels go into bricks as Unreal Nanite packs them (a brick starts at any voxel).
+        // 12: the Nanite-method builder (ClusterSimplifierKind.Quadric) is the default.
+        public const int BuildVersion = 12;
+
+        // The UV channels of a source that exist (xy), for the attribute error of the simplification (as Unreal Nanite),
+        // or null without any.
+        internal static Vector2[][] SimplifierUvs(VgMeshSource source)
+        {
+            int vertexCount = source.Positions.Length;
+            var channels = new List<Vector2[]>();
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                Vector4[] uv = source.Uvs[channel];
+                if (uv == null || uv.Length != vertexCount) continue;
+
+                var values = new Vector2[vertexCount];
+                for (int vertex = 0; vertex < vertexCount; vertex++)
+                {
+                    values[vertex] = uv[vertex];
+                }
+                channels.Add(values);
+            }
+            return channels.Count > 0 ? channels.ToArray() : null;
+        }
 
         // A grid coordinate converts to a float without rounding below 2^24, so the GPU decodes exact grid points
         // (8 km from the mesh origin at the default precision).
         private const float LargestGridCoordinate = 1 << 24;
 
+        /// <summary>
+        /// The halving levels above the merge levels of an assembly (<see cref="BuildAssembly"/>): each level keeps about
+        /// half of the cards, so 8 levels reach 1/256 of the cards before the voxel bricks.
+        /// </summary>
+        public const int AssemblyCardLevels = 8;
+
+        /// <summary>
+        /// The error of the first merge level above the cards of an assembly, in card space (a card edge is 1): about 1/6
+        /// of a card edge (USER 12-02). Closer views draw the cards as part instances; each next merge level doubles it.
+        /// </summary>
+        public const float AssemblyMergeError = 1f / 6f;
+
         /// <summary>Builds the virtual geometry of a mesh source.</summary>
         public static VgMeshData Build(VgMeshSource source, VgMeshSettings settings)
         {
+            return Build(source, settings, null, null, out _);
+        }
+
+        /// <summary>
+        /// Builds the virtual geometry of a mesh source with area-preserving cluster levels (as the Unreal Nanite
+        /// "Preserve Area" option for foliage, <see cref="ClusterPreserveArea"/>). The new border vertices of the
+        /// levels take all values of their source vertex and their own position.
+        /// </summary>
+        /// <param name="source">The mesh source.</param>
+        /// <param name="settings">The settings. <see cref="VgMeshSettings.PreserveArea"/> (card levels) must be off.</param>
+        /// <param name="preserveArea">The area-preserving levels.</param>
+        internal static VgMeshData Build(VgMeshSource source, VgMeshSettings settings, ClusterPreserveArea preserveArea)
+        {
+            if (preserveArea == null) throw new ArgumentNullException(nameof(preserveArea));
+
+            return Build(source, settings, null, null, out _, preserveArea);
+        }
+
+        /// <summary>
+        /// Builds an assembly (as Unreal Nanite assemblies): each part once in card space, then the mesh, where each card
+        /// shows its part root, placed by the card corners, with the corner values blended. The plain triangles of the
+        /// source stay; the card triangles of the source are replaced. Coarser levels and voxel bricks of the mesh come
+        /// from the placed part roots, so far views draw the whole assembly as one mesh.
+        /// </summary>
+        /// <param name="assembly">The source mesh, the parts and the cards (for example from the leaf cutout).</param>
+        /// <param name="settings">
+        /// The settings of the mesh. The levels above the cards preserve the leaf area (USER U-F23, as Nanite "Preserve
+        /// Area" for foliage): first merge levels (all cards, each with a coarser part shape: the part cut at
+        /// <see cref="AssemblyMergeError"/>, doubled per level, until the part root), then
+        /// <see cref="AssemblyCardLevels"/> halving levels (half of the cards, the part roots enlarged), then the voxel
+        /// bricks when <see cref="VgMeshSettings.VoxelBricks"/> is on. The parts build without bricks.
+        /// </param>
+        public static VgMeshData BuildAssembly(VgAssemblySource assembly, VgMeshSettings settings)
+        {
+            if (assembly?.Source == null) throw new ArgumentNullException(nameof(assembly));
+            if (assembly.RigidParts.Count > 0) return BuildRigidAssembly(assembly, settings);
+
+            VgMeshSource source = assembly.Source;
+            Validate(source, settings);
+            VgMeshSettings partSettings = settings;
+            partSettings.PreserveArea = false;
+            settings.PreserveArea = false;
+            partSettings.VoxelBricks = false;
+            partSettings.PositionPrecision = PartPositionPrecision;
+            int partCount = assembly.Parts.Count;
+            var data = new VgAssemblyData
+            {
+                Parts = new VgMeshData[partCount],
+                PartSlots = new int[partCount],
+                CardParts = new int[assembly.Cards.Count],
+                CardScales = new float[assembly.Cards.Count]
+            };
+            var shapes = new PartShapes[partCount];
+            // A card of each part: its UV0 corners give the exact map from part weights to UV0.
+            var partCard = new int[partCount];
+            Array.Fill(partCard, -1);
+            foreach (VgAssemblyCard card in assembly.Cards)
+            {
+                if (partCard[card.Part] >= 0) continue;
+
+                partCard[card.Part] = card.Triangle;
+            }
+            for (int part = 0; part < partCount; part++)
+            {
+                VgAssemblyPart input = assembly.Parts[part];
+                data.PartSlots[part] = input.MaterialSlot;
+                if (input.Indices == null || input.Indices.Length == 0) continue;
+
+                VgPartLevels.Result levels = VgPartLevels.Build(input.Weights, input.Indices, partSettings.Clusters);
+                VgMeshSource partSource = PartSource(input, levels, source, partCard[part]);
+                data.Parts[part] = Build(partSource, partSettings, PartInput(input, levels), null,
+                    out ClusterDag partDag);
+                StampPartSlot(data.Parts[part], input.MaterialSlot);
+                shapes[part] = ShapesOf(partDag, partSource, settings.Clusters);
+            }
+            VgMeshSource proxy = PlaceCards(assembly, shapes, data, out ClusterAssemblyInput cards,
+                out ClusterCards cardLevels);
+            // Leaf outlines are mesh borders: they simplify above the cards too.
+            cards.SimplifyMeshBorders = true;
+            VgMeshData mesh = Build(proxy, settings, cards, cardLevels, out _);
+            StripCardGeometry(mesh, data);
+            mesh.Assembly = data;
+            return mesh;
+        }
+
+        #region Rigid Assembly
+        // The part grid of a rigid assembly against the mesh grid: parts are stored once, so a 4 times finer grid costs
+        // little and keeps a placed part within the mesh grid up to an instance scale of 4.
+        private const float RigidPartGridDivisor = 4f;
+
+        // A rigid assembly (USER 12-02, stage F L2, as Unreal Nanite assemblies): each rigid part builds its own
+        // hierarchy with Preserve Area; a part of one cluster is one root cluster. The mesh: the plain triangles, then for
+        // each instance one reference cluster at level 0 that holds the part root placed by the instance transform, then
+        // one cluster hierarchy above them with Preserve Area (and voxel bricks with VoxelBricks). The reference clusters
+        // keep no geometry: each draws its part.
+        private static VgMeshData BuildRigidAssembly(VgAssemblySource assembly, VgMeshSettings settings)
+        {
+            if (assembly.Cards.Count > 0 || assembly.Parts.Count > 0)
+            {
+                throw new ArgumentException("An assembly has cards or rigid parts, not both.");
+            }
+            if (settings.PreserveArea)
+            {
+                throw new ArgumentException("A rigid assembly preserves area by its cluster levels: card levels must be off.");
+            }
+            VgMeshSource source = assembly.Source;
+            Validate(source, settings);
+            VgMeshSettings partSettings = settings;
+            partSettings.VoxelBricks = false;
+            partSettings.PositionPrecision = settings.PositionPrecision / RigidPartGridDivisor;
+            int partCount = assembly.RigidParts.Count;
+            int instanceCount = assembly.Instances.Count;
+            var data = new VgAssemblyData
+            {
+                Parts = new VgMeshData[partCount],
+                PartSlots = new int[partCount],
+                PartConstants = new int[partCount],
+                CardParts = new int[instanceCount],
+                CardScales = new float[instanceCount],
+                InstanceTransforms = new Vector4[instanceCount * 3]
+            };
+            var roots = new RigidRoot[partCount];
+            for (int part = 0; part < partCount; part++)
+            {
+                VgRigidPart input = assembly.RigidParts[part];
+                VgMeshSource partSource = RigidPartSource(input, source);
+                data.Parts[part] = Build(partSource, partSettings, null, null, out ClusterDag partDag,
+                    new ClusterPreserveArea());
+                StampPartSlot(data.Parts[part], input.MaterialSlot);
+                data.PartSlots[part] = input.MaterialSlot;
+                data.PartConstants[part] = (input.ConstantColor ? 1 : 0) | (input.ConstantUvs[0] ? 2 : 0) |
+                    (input.ConstantUvs[1] ? 4 : 0) | (input.ConstantUvs[2] ? 8 : 0) | (input.ConstantUvs[3] ? 16 : 0);
+                roots[part] = RootOf(partDag, partSource);
+            }
+            VgMeshSource proxy = PlaceInstances(assembly, roots, data, out ClusterAssemblyInput instances);
+            // Leaf outlines are mesh borders: they simplify above the instances too.
+            instances.SimplifyMeshBorders = true;
+            VgMeshData mesh = Build(proxy, settings, instances, null, out _, new ClusterPreserveArea());
+            StripCardGeometry(mesh, data);
+            mesh.Assembly = data;
+            return mesh;
+        }
+
+        // The mesh source of a rigid part in its frame: the part channels, one material.
+        private static VgMeshSource RigidPartSource(VgRigidPart part, VgMeshSource meshSource)
+        {
+            var source = new VgMeshSource
+            {
+                Positions = part.Positions,
+                Normals = part.Normals,
+                HasNormalW = meshSource.HasNormalW,
+                Colors = part.Colors,
+                Indices = part.Indices,
+                MaterialCount = 1
+            };
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                source.Uvs[channel] = part.Uvs[channel];
+                source.UvComponents[channel] = meshSource.UvComponents[channel];
+            }
+            return source;
+        }
+
+        // The root of a rigid part hierarchy: its vertices (all channels, Preserve Area vertices included), its triangles
+        // into them and the sphere that holds the error spheres of the root clusters.
+        private sealed class RigidRoot
+        {
+            public VgMeshSource Vertices;
+            public int[] Triangles;
+            public Vector4 Bounds;
+        }
+
+        private static RigidRoot RootOf(ClusterDag dag, VgMeshSource partSource)
+        {
+            VgMeshSource expanded = dag.ExtraVertexOrigins.Length > 0 ? AddExtraVertices(partSource, dag) : partSource;
+            var local = new Dictionary<int, int>();
+            var vertices = new List<int>();
+            var triangles = new List<int>();
+            var box = new Bounds();
+            bool first = true;
+            foreach (Cluster cluster in dag.Clusters)
+            {
+                if (cluster.Group >= 0) continue;
+
+                for (int index = 0; index < cluster.TriangleCount * 3; index++)
+                {
+                    int vertex = dag.Indices[cluster.IndexStart + index];
+                    if (!local.TryGetValue(vertex, out int compact))
+                    {
+                        compact = vertices.Count;
+                        local.Add(vertex, compact);
+                        vertices.Add(vertex);
+                    }
+                    triangles.Add(compact);
+                }
+                Vector4 sphere = cluster.LodBounds;
+                var sphereBox = new Bounds(sphere, Vector3.one * (2f * sphere.w));
+                if (first)
+                {
+                    box = sphereBox;
+                    first = false;
+                }
+                else
+                {
+                    box.Encapsulate(sphereBox);
+                }
+            }
+            int[] order = vertices.ToArray();
+            var root = new VgMeshSource
+            {
+                Positions = Pick(expanded.Positions, order),
+                Normals = Pick(expanded.Normals, order),
+                HasNormalW = expanded.HasNormalW,
+                Colors = Pick(expanded.Colors, order),
+                MaterialCount = 1
+            };
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                root.Uvs[channel] = Pick(expanded.Uvs[channel], order);
+                root.UvComponents[channel] = expanded.UvComponents[channel];
+            }
+            return new RigidRoot
+            {
+                Vertices = root,
+                Triangles = triangles.ToArray(),
+                Bounds = new Vector4(box.center.x, box.center.y, box.center.z, box.extents.magnitude)
+            };
+        }
+
+        private static T[] Pick<T>(T[] values, int[] order)
+        {
+            if (values == null) return null;
+
+            var picked = new T[order.Length];
+            for (int index = 0; index < order.Length; index++)
+            {
+                picked[index] = values[order[index]];
+            }
+            return picked;
+        }
+
+        // The mesh source of a rigid assembly: the source vertices and plain triangles, then the part root of each
+        // instance placed by its transform (normals by the inverse transpose, instance constants from the instance). Fills
+        // the instance arrays of the assembly data and the reference input of the cluster build.
+        private static VgMeshSource PlaceInstances(VgAssemblySource assembly, RigidRoot[] roots, VgAssemblyData data,
+            out ClusterAssemblyInput instances)
+        {
+            VgMeshSource source = assembly.Source;
+            int instanceCount = assembly.Instances.Count;
+            int sourceTriangles = source.Indices.Length / 3;
+            var replaced = new bool[sourceTriangles];
+            int placedVertices = 0;
+            foreach (VgPartInstance instance in assembly.Instances)
+            {
+                foreach (int triangle in instance.SourceTriangles)
+                {
+                    replaced[triangle] = true;
+                }
+                placedVertices += roots[instance.Part].Vertices.Positions.Length;
+            }
+            int sourceVertices = source.Positions.Length;
+            int vertexTotal = sourceVertices + placedVertices;
+            var proxy = new VgMeshSource
+            {
+                Positions = Grow(source.Positions, vertexTotal),
+                Normals = Grow(source.Normals, vertexTotal),
+                HasNormalW = source.HasNormalW,
+                Colors = Grow(source.Colors, vertexTotal),
+                MaterialCount = source.MaterialCount
+            };
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                proxy.Uvs[channel] = Grow(source.Uvs[channel], vertexTotal);
+                proxy.UvComponents[channel] = source.UvComponents[channel];
+            }
+            var indices = new List<int>(source.Indices.Length);
+            var materials = new List<int>(sourceTriangles);
+            var triangleInstance = new List<int>(sourceTriangles);
+            for (int triangle = 0; triangle < sourceTriangles; triangle++)
+            {
+                if (replaced[triangle]) continue;
+
+                indices.Add(source.Indices[triangle * 3]);
+                indices.Add(source.Indices[triangle * 3 + 1]);
+                indices.Add(source.Indices[triangle * 3 + 2]);
+                materials.Add(source.TriangleMaterials != null ? source.TriangleMaterials[triangle] : 0);
+                triangleInstance.Add(-1);
+            }
+
+            bool anyConstantColor = false;
+            var constantUv = new bool[VgMeshSource.UvChannels];
+            foreach (VgRigidPart part in assembly.RigidParts)
+            {
+                anyConstantColor |= part.ConstantColor;
+                for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+                {
+                    constantUv[channel] |= part.ConstantUvs[channel];
+                }
+            }
+            data.InstanceColors = anyConstantColor ? new Color32[instanceCount] : null;
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                data.InstanceUvs[channel] = constantUv[channel] ? new Vector4[instanceCount] : null;
+            }
+            instances = new ClusterAssemblyInput
+            {
+                CardError = new float[instanceCount],
+                CardBounds = new Vector4[instanceCount]
+            };
+            int next = sourceVertices;
+            for (int index = 0; index < instanceCount; index++)
+            {
+                VgPartInstance instance = assembly.Instances[index];
+                VgRigidPart part = assembly.RigidParts[instance.Part];
+                RigidRoot root = roots[instance.Part];
+                Matrix4x4 transform = instance.Transform;
+                Matrix4x4 normalMatrix = transform.inverse.transpose;
+                float scale = LargestAxisScale(transform);
+                data.CardParts[index] = instance.Part;
+                data.CardScales[index] = scale;
+                data.InstanceTransforms[index * 3] = transform.GetRow(0);
+                data.InstanceTransforms[index * 3 + 1] = transform.GetRow(1);
+                data.InstanceTransforms[index * 3 + 2] = transform.GetRow(2);
+                if (data.InstanceColors != null) data.InstanceColors[index] = instance.Color;
+                for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+                {
+                    if (data.InstanceUvs[channel] != null) data.InstanceUvs[channel][index] = instance.Uvs[channel];
+                }
+                Vector3 center = transform.MultiplyPoint3x4(root.Bounds);
+                // A reference draws every level of its part, the finest included: its own error is 0.
+                instances.CardBounds[index] = new Vector4(center.x, center.y, center.z, root.Bounds.w * scale);
+
+                VgMeshSource vertices = root.Vertices;
+                int first = next;
+                for (int vertex = 0; vertex < vertices.Positions.Length; vertex++)
+                {
+                    proxy.Positions[next] = transform.MultiplyPoint3x4(vertices.Positions[vertex]);
+                    if (proxy.Normals != null)
+                    {
+                        Vector4 normal = vertices.Normals[vertex];
+                        Vector3 direction = normalMatrix.MultiplyVector(normal).normalized;
+                        proxy.Normals[next] = new Vector4(direction.x, direction.y, direction.z, normal.w);
+                    }
+                    if (proxy.Colors != null)
+                    {
+                        proxy.Colors[next] = part.ConstantColor ? instance.Color : vertices.Colors[vertex];
+                    }
+                    for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+                    {
+                        if (proxy.Uvs[channel] == null) continue;
+
+                        proxy.Uvs[channel][next] = part.ConstantUvs[channel] ? instance.Uvs[channel] :
+                            vertices.Uvs[channel][vertex];
+                    }
+                    next++;
+                }
+                for (int corner = 0; corner < root.Triangles.Length; corner += 3)
+                {
+                    indices.Add(first + root.Triangles[corner]);
+                    indices.Add(first + root.Triangles[corner + 1]);
+                    indices.Add(first + root.Triangles[corner + 2]);
+                    materials.Add(part.MaterialSlot);
+                    triangleInstance.Add(index);
+                }
+            }
+            proxy.Indices = indices.ToArray();
+            proxy.TriangleMaterials = source.MaterialCount > 1 ? materials.ToArray() : null;
+            instances.TriangleCard = triangleInstance.ToArray();
+            return proxy;
+        }
+
+        // The largest stretch of the transform (the largest singular value of its 3 x 3 part, by power iteration on
+        // M^T M), so a part error times this value is an object-space error. Without shear it is the largest axis scale.
+        private static float LargestAxisScale(Matrix4x4 transform)
+        {
+            var matrix = new double3x3(transform.m00, transform.m01, transform.m02, transform.m10, transform.m11,
+                transform.m12, transform.m20, transform.m21, transform.m22);
+            double3x3 gram = math.mul(math.transpose(matrix), matrix);
+            var vector = new double3(0.577, 0.578, 0.579);
+            double value = 0.0;
+            for (int step = 0; step < 64; step++)
+            {
+                double3 next = math.mul(gram, vector);
+                value = math.length(next);
+                if (value <= 0.0) return 0f;
+
+                vector = next / value;
+            }
+            return (float)math.sqrt(value);
+        }
+        #endregion
+
+        // A part is built with one material; its clusters carry the slot of the part in the slots of the assembly, so the
+        // GPU readers of material slots (classification, raster bins, resolve) need no card. The slot joins the hash:
+        // equal geometry with another slot is another part.
+        private static void StampPartSlot(VgMeshData part, int slot)
+        {
+            for (int index = 0; index < part.Clusters.Length; index++)
+            {
+                part.Clusters[index].MaterialMask = 1u << slot;
+            }
+            part.MaterialCount = slot + 1;
+            part.SourceHash.Append(slot);
+        }
+
+        // The card clusters keep their records (spheres and errors, for the selection) without geometry: each card
+        // draws its part, placed by the card corners. The placed part roots were only the source of the coarser levels.
+        private static void StripCardGeometry(VgMeshData mesh, VgAssemblyData assembly)
+        {
+            var positions = new List<uint>(mesh.Positions.Length);
+            var attributes = new List<uint>(mesh.Attributes.Length);
+            var triangles = new List<uint>(mesh.Triangles.Length);
+            for (int index = 0; index < mesh.Clusters.Length; index++)
+            {
+                ref VgCluster cluster = ref mesh.Clusters[index];
+                bool brick = cluster.IsBrick;
+                int positionWords = brick ? 0 : (int)Words((long)cluster.VertexCount *
+                    (cluster.PositionBitsX + cluster.PositionBitsY + cluster.PositionBitsZ));
+                int attributeWords = (int)Words((long)cluster.VertexCount * cluster.AttributeBits);
+                int triangleWords = brick ? cluster.BrickCount * VgMeshData.BrickHeaderWords + (int)cluster.VertexCount :
+                    (int)Words((long)cluster.TriangleCount * (3 * cluster.IndexBits + cluster.MaterialBits));
+                if (cluster.Card >= 0)
+                {
+                    cluster.VertexCount = 0;
+                    cluster.TriangleCount = 0;
+                    cluster.PositionStart = 0;
+                    cluster.AttributeStart = 0;
+                    cluster.TriangleStart = 0;
+                    cluster.Packing = 0;
+                    cluster.GridMin = Vector3Int.zero;
+                    cluster.MaterialMask = 1u << assembly.PartSlots[assembly.CardParts[cluster.Card]];
+                    continue;
+                }
+                // A voxel cluster keeps its voxel edge in its position start (it has no positions).
+                if (!brick)
+                {
+                    cluster.PositionStart = (uint)CopyWords(mesh.Positions, (int)cluster.PositionStart, positionWords,
+                        positions);
+                }
+                cluster.AttributeStart = (uint)CopyWords(mesh.Attributes, (int)cluster.AttributeStart, attributeWords,
+                    attributes);
+                cluster.TriangleStart = (uint)CopyWords(mesh.Triangles, (int)cluster.TriangleStart, triangleWords,
+                    triangles);
+            }
+            mesh.Positions = positions.ToArray();
+            mesh.Attributes = attributes.ToArray();
+            mesh.Triangles = triangles.ToArray();
+        }
+
+        // Appends a word range to a stream; returns its new start.
+        private static int CopyWords(uint[] source, int start, int count, List<uint> target)
+        {
+            int first = target.Count;
+            for (int word = 0; word < count; word++)
+            {
+                target.Add(source[start + word]);
+            }
+            return first;
+        }
+
+        // The position grid of the parts in card space (one unit = one card edge): 1/65536 of a card edge.
+        private const float PartPositionPrecision = 1f / 65536f;
+
+        // The shapes that the cards of a part show in the mesh: the vertices that they use (weights and UV0) and the
+        // triangles (indices into those vertices) and card-space error of each shape. Shape 0 is the part root (the card
+        // cluster: a stand-in, it keeps no geometry); shapes 1 to the end are the merge levels: the part cut at
+        // AssemblyMergeError, doubled for each level, up to the cut that is the root. Bounds: the root error sphere.
+        private sealed class PartShapes
+        {
+            public Vector2[] Weights;
+            public Vector2[] Uv0;
+            public readonly List<int[]> Triangles = new();
+            public readonly List<float> Errors = new();
+            public Vector4 Bounds;
+        }
+
+        private static PartShapes ShapesOf(ClusterDag dag, VgMeshSource partSource, ClusterDagSettings clusters)
+        {
+            var shapes = new PartShapes();
+            var local = new Dictionary<int, int>();
+            var weights = new List<Vector2>();
+            var uv0 = new List<Vector2>();
+            shapes.Triangles.Add(Cut(dag, float.PositiveInfinity, partSource, local, weights, uv0, out float rootError));
+            shapes.Errors.Add(rootError);
+            var box = new Bounds();
+            bool first = true;
+            foreach (Cluster cluster in dag.Clusters)
+            {
+                if (cluster.Group >= 0) continue;
+
+                Vector4 sphere = cluster.LodBounds;
+                var sphereBox = new Bounds(sphere, Vector3.one * (2f * sphere.w));
+                if (first)
+                {
+                    box = sphereBox;
+                    first = false;
+                }
+                else
+                {
+                    box.Encapsulate(sphereBox);
+                }
+            }
+            shapes.Bounds = new Vector4(box.center.x, box.center.y, box.center.z, box.extents.magnitude);
+
+            // The first merge level is the cut at AssemblyMergeError. Each next merge level is the first cut of the part
+            // hierarchy (its parent errors, in order) with at most the cluster reduction (about half) of the triangles of
+            // the level before, so the triangles halve as in a cluster level; the root ends the merge levels.
+            var errors = new List<float> { AssemblyMergeError };
+            foreach (Cluster cluster in dag.Clusters)
+            {
+                if (cluster.Group < 0 || cluster.ParentError <= AssemblyMergeError) continue;
+
+                errors.Add(cluster.ParentError);
+            }
+            errors.Sort();
+            foreach (float error in errors)
+            {
+                if (shapes.Triangles.Count > 1 && error >= rootError) break;
+
+                int[] cut = Cut(dag, error, partSource, local, weights, uv0, out float cutError);
+                int count = shapes.Triangles.Count;
+                if (count == 1 || cut.Length <= shapes.Triangles[count - 1].Length * clusters.GroupReduction)
+                {
+                    shapes.Triangles.Add(cut);
+                    shapes.Errors.Add(cutError);
+                }
+            }
+            // The root ends the merge levels (it replaces a last level that it hardly reduces).
+            int last = shapes.Triangles.Count - 1;
+            int[] root = shapes.Triangles[0];
+            if (last == 0 || root.Length <= shapes.Triangles[last].Length * clusters.MinimumProgress)
+            {
+                shapes.Triangles.Add(root);
+                shapes.Errors.Add(rootError);
+            }
+            else if (root.Length < shapes.Triangles[last].Length)
+            {
+                shapes.Triangles[last] = root;
+                shapes.Errors[last] = Mathf.Max(shapes.Errors[last], rootError);
+            }
+            shapes.Weights = weights.ToArray();
+            shapes.Uv0 = uv0.ToArray();
+            return shapes;
+        }
+
+        // The cut of a part DAG at a card-space error: the clusters with error <= error < parent error (the roots for
+        // infinity). Returns its triangles as indices into the compact vertices (added in first-use order) and its
+        // largest cluster error.
+        private static int[] Cut(ClusterDag dag, float error, VgMeshSource partSource, Dictionary<int, int> local,
+            List<Vector2> weights, List<Vector2> uv0, out float cutError)
+        {
+            var indices = new List<int>();
+            cutError = 0f;
+            foreach (Cluster cluster in dag.Clusters)
+            {
+                bool inCut = float.IsPositiveInfinity(error) ? cluster.Group < 0 :
+                    cluster.LodError <= error && error < cluster.ParentError;
+                if (!inCut) continue;
+
+                cutError = Mathf.Max(cutError, cluster.LodError);
+                for (int index = 0; index < cluster.TriangleCount * 3; index++)
+                {
+                    int vertex = dag.Indices[cluster.IndexStart + index];
+                    if (!local.TryGetValue(vertex, out int compact))
+                    {
+                        compact = weights.Count;
+                        local.Add(vertex, compact);
+                        weights.Add(partSource.Positions[vertex]);
+                        uv0.Add(partSource.Uvs[0][vertex]);
+                    }
+                    indices.Add(compact);
+                }
+            }
+            return indices.ToArray();
+        }
+
+        // The cluster build input of a part: no cards; above level 0 the area-preserving part levels (VgPartLevels), which
+        // also move the card edges (the gap between two cards stays within the error of the level). A part without such
+        // levels gets cluster levels: the leaf outlines (mesh border) simplify, the vertices on the card edges stay, so
+        // the parts of two cards that share an edge keep the same points on it.
+        private static ClusterAssemblyInput PartInput(VgAssemblyPart part, VgPartLevels.Result levels)
+        {
+            const float OnEdge = 1e-5f;
+            var input = new ClusterAssemblyInput
+            {
+                TriangleCard = new int[part.Indices.Length / 3],
+                CardError = Array.Empty<float>(),
+                CardBounds = Array.Empty<Vector4>(),
+                SimplifyMeshBorders = true,
+                LockedVertices = new bool[levels.Positions.Count],
+                RootLevels = levels.Triangles.ToArray(),
+                RootLevelErrors = levels.Errors.ToArray()
+            };
+            Array.Fill(input.TriangleCard, -1);
+            for (int vertex = 0; vertex < part.Weights.Length; vertex++)
+            {
+                Vector2 weights = part.Weights[vertex];
+                input.LockedVertices[vertex] = weights.x <= OnEdge || weights.y <= OnEdge ||
+                    weights.x + weights.y >= 1f - OnEdge;
+            }
+            return input;
+        }
+
+        // A part in card space: position (weight 1, weight 2, 0), UV0 xy, one material. A moved outline copy of the part
+        // levels takes the UV0 of the vertex that it was moved from plus its offset through the map from weights to UV0:
+        // the UV0 corners of a card of the part (cardTriangle), else the least-squares map of the part vertices.
+        private static VgMeshSource PartSource(VgAssemblyPart part, VgPartLevels.Result levels, VgMeshSource meshSource,
+            int cardTriangle)
+        {
+            List<Vector2> positions = levels.Positions;
+            int count = positions.Count;
+            var source = new VgMeshSource
+            {
+                Positions = new Vector3[count],
+                Indices = part.Indices,
+                MaterialCount = 1
+            };
+            var uv0 = new Vector4[count];
+            bool mapped;
+            Vector2 axisX;
+            Vector2 axisY;
+            if (cardTriangle >= 0 && meshSource.Uvs[0] != null)
+            {
+                Vector2 corner0 = meshSource.Uvs[0][meshSource.Indices[cardTriangle * 3]];
+                axisX = (Vector2)meshSource.Uvs[0][meshSource.Indices[cardTriangle * 3 + 1]] - corner0;
+                axisY = (Vector2)meshSource.Uvs[0][meshSource.Indices[cardTriangle * 3 + 2]] - corner0;
+                mapped = true;
+            }
+            else
+            {
+                mapped = UvMap(part, out _, out axisX, out axisY);
+            }
+            for (int vertex = 0; vertex < count; vertex++)
+            {
+                Vector2 weights = positions[vertex];
+                source.Positions[vertex] = new Vector3(weights.x, weights.y, 0f);
+                int origin = levels.Origins[vertex];
+                Vector2 offset = weights - part.Weights[origin];
+                Vector2 uv = part.Uv0[origin] + (mapped ? axisX * offset.x + axisY * offset.y : Vector2.zero);
+                uv0[vertex] = new Vector4(uv.x, uv.y, 0f, 0f);
+            }
+            source.Uvs[0] = uv0;
+            source.UvComponents[0] = 2;
+            return source;
+        }
+
+        // The affine map from part weights to UV0 (least squares over the part vertices; exact for a cutout of one UV
+        // triangle). False when the vertices lie on one line.
+        private static bool UvMap(VgAssemblyPart part, out Vector2 origin, out Vector2 axisX, out Vector2 axisY)
+        {
+            // Normal equations of uv = origin + axisX x + axisY y, with the basis (1, x, y).
+            var matrix = double3x3.zero;
+            var sumU = double3.zero;
+            var sumV = double3.zero;
+            for (int vertex = 0; vertex < part.Weights.Length; vertex++)
+            {
+                var basis = new double3(1.0, part.Weights[vertex].x, part.Weights[vertex].y);
+                matrix += new double3x3(basis * basis.x, basis * basis.y, basis * basis.z);
+                sumU += basis * part.Uv0[vertex].x;
+                sumV += basis * part.Uv0[vertex].y;
+            }
+            if (Math.Abs(math.determinant(matrix)) < 1e-12)
+            {
+                origin = axisX = axisY = Vector2.zero;
+                return false;
+            }
+            double3x3 inverse = math.inverse(matrix);
+            double3 mapU = math.mul(inverse, sumU);
+            double3 mapV = math.mul(inverse, sumV);
+            origin = new Vector2((float)mapU.x, (float)mapV.x);
+            axisX = new Vector2((float)mapU.y, (float)mapV.y);
+            axisY = new Vector2((float)mapU.z, (float)mapV.z);
+            return true;
+        }
+
+        // The mesh source of an assembly: the source vertices and plain triangles, then the part root of each card
+        // placed by the card (positions by the corner map, other channels blended from the corners, UV0 xy from the
+        // part). Fills the card arrays of the assembly data and the card input of the cluster build. The card levels
+        // (cardLevels): level 0 is the placed part root; the merge levels place the part shapes (PartShapes) of the
+        // card, all cards go; the halving levels place the part root enlarged by sqrt(2) for each level about its area
+        // centre, half of the cards go. Each card level has vertices of its own, so a vertex gives its level.
+        private static VgMeshSource PlaceCards(VgAssemblySource assembly, PartShapes[] shapes, VgAssemblyData data,
+            out ClusterAssemblyInput cards, out ClusterCards cardLevels)
+        {
+            VgMeshSource source = assembly.Source;
+            int cardCount = assembly.Cards.Count;
+            int sourceTriangles = source.Indices.Length / 3;
+            var isCard = new bool[sourceTriangles];
+            // Each shape of a part as its own vertex list (compact part vertices) and triangles into that list.
+            var shapeVertices = new int[shapes.Length][][];
+            var shapeTriangles = new int[shapes.Length][][];
+            for (int part = 0; part < shapes.Length; part++)
+            {
+                if (shapes[part] == null) continue;
+
+                int count = shapes[part].Triangles.Count;
+                shapeVertices[part] = new int[count][];
+                shapeTriangles[part] = new int[count][];
+                for (int shape = 0; shape < count; shape++)
+                {
+                    shapeTriangles[part][shape] = LocalTriangles(shapes[part].Triangles[shape], out shapeVertices[part][shape]);
+                }
+            }
+            int placedVertices = 0;
+            int placedTriangles = 0;
+            int levelCount = 0;
+            foreach (VgAssemblyCard card in assembly.Cards)
+            {
+                isCard[card.Triangle] = true;
+                if (shapes[card.Part] == null) continue;
+
+                int[][] vertices = shapeVertices[card.Part];
+                int[][] triangles = shapeTriangles[card.Part];
+                for (int shape = 0; shape < vertices.Length; shape++)
+                {
+                    placedVertices += vertices[shape].Length;
+                    placedTriangles += triangles[shape].Length / 3;
+                }
+                placedVertices += AssemblyCardLevels * vertices[0].Length;
+                placedTriangles += AssemblyCardLevels * triangles[0].Length / 3;
+                levelCount = Math.Max(levelCount, vertices.Length - 1 + AssemblyCardLevels);
+            }
+            int sourceVertices = source.Positions.Length;
+            int vertexTotal = sourceVertices + placedVertices;
+            var proxy = new VgMeshSource
+            {
+                Positions = Grow(source.Positions, vertexTotal),
+                Normals = Grow(source.Normals, vertexTotal),
+                HasNormalW = source.HasNormalW,
+                Colors = Grow(source.Colors, vertexTotal),
+                MaterialCount = source.MaterialCount
+            };
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                proxy.Uvs[channel] = Grow(source.Uvs[channel], vertexTotal);
+                proxy.UvComponents[channel] = source.UvComponents[channel];
+            }
+            var indices = new List<int>(source.Indices.Length);
+            var materials = new List<int>(sourceTriangles);
+            var triangleCard = new List<int>(sourceTriangles);
+            for (int triangle = 0; triangle < sourceTriangles; triangle++)
+            {
+                if (isCard[triangle]) continue;
+
+                indices.Add(source.Indices[triangle * 3]);
+                indices.Add(source.Indices[triangle * 3 + 1]);
+                indices.Add(source.Indices[triangle * 3 + 2]);
+                materials.Add(source.TriangleMaterials != null ? source.TriangleMaterials[triangle] : 0);
+                triangleCard.Add(-1);
+            }
+
+            data.CardCorners = new Vector3[cardCount * 3];
+            data.CardNormals = source.Normals != null ? new Vector4[cardCount * 3] : null;
+            data.CardColors = source.Colors != null ? new Color32[cardCount * 3] : null;
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                data.CardUvs[channel] = source.Uvs[channel] != null ? new Vector4[cardCount * 3] : null;
+            }
+            cards = new ClusterAssemblyInput { CardError = new float[cardCount], CardBounds = new Vector4[cardCount] };
+            int stride = levelCount + 1;
+            cardLevels = new ClusterCards
+            {
+                Levels = levelCount,
+                SourceVertexCount = vertexTotal,
+                VertexSource = new int[vertexTotal],
+                CardOfVertex = new int[vertexTotal],
+                LevelVertices = Array.Empty<int>(),
+                CardTriangleCount = new int[cardCount],
+                CardCenters = new Vector3[cardCount],
+                CardRanks = new float[cardCount],
+                LevelTriangleStart = new int[cardCount * stride + 1],
+                LevelTriangles = new int[placedTriangles * 3],
+                LevelHalves = new bool[cardCount * stride],
+                LevelErrors = new float[cardCount * stride],
+                LevelOfVertex = new int[vertexTotal]
+            };
+            for (int vertex = 0; vertex < vertexTotal; vertex++)
+            {
+                cardLevels.VertexSource[vertex] = vertex;
+                cardLevels.CardOfVertex[vertex] = -1;
+                cardLevels.LevelOfVertex[vertex] = -1;
+            }
+            int next = sourceVertices;
+            int levelCursor = 0;
+            for (int cardIndex = 0; cardIndex < cardCount; cardIndex++)
+            {
+                VgAssemblyCard card = assembly.Cards[cardIndex];
+                int c0 = source.Indices[card.Triangle * 3];
+                int c1 = source.Indices[card.Triangle * 3 + 1];
+                int c2 = source.Indices[card.Triangle * 3 + 2];
+                Vector3 p0 = source.Positions[c0];
+                Vector3 edge1 = source.Positions[c1] - p0;
+                Vector3 edge2 = source.Positions[c2] - p0;
+                float scale = CardScale(edge1, edge2);
+                data.CardParts[cardIndex] = card.Part;
+                data.CardScales[cardIndex] = scale;
+                CopyCorners(source, data, cardIndex, c0, c1, c2);
+                PartShapes shape = shapes[card.Part];
+                int levelStart = cardIndex * stride;
+                if (shape == null)
+                {
+                    for (int level = 0; level <= levelCount; level++)
+                    {
+                        cardLevels.LevelTriangleStart[levelStart + level] = levelCursor;
+                    }
+                    continue;
+                }
+
+                Vector4 bounds = shape.Bounds;
+                Vector3 center = p0 + edge1 * bounds.x + edge2 * bounds.y;
+                // A card reference draws every level of its part, the finest included: its own error is 0.
+                cards.CardError[cardIndex] = 0f;
+                cards.CardBounds[cardIndex] = new Vector4(center.x, center.y, center.z, bounds.w * scale);
+                VgAssemblyPart part = assembly.Parts[card.Part];
+                int[][] vertices = shapeVertices[card.Part];
+                int[][] triangles = shapeTriangles[card.Part];
+                int merges = vertices.Length - 1;
+
+                // Level 0 (the part root) and the merge levels, unscaled.
+                int rootFirst = next;
+                for (int level = 0; level <= merges; level++)
+                {
+                    int first = next;
+                    foreach (int vertex in vertices[level])
+                    {
+                        PlaceVertex(source, proxy, next, shape.Weights[vertex], shape.Uv0[vertex], c0, c1, c2);
+                        cardLevels.CardOfVertex[next] = cardIndex;
+                        cardLevels.LevelOfVertex[next] = level;
+                        next++;
+                    }
+                    cardLevels.LevelTriangleStart[levelStart + level] = levelCursor;
+                    cardLevels.LevelErrors[levelStart + level] = shape.Errors[level] * scale;
+                    foreach (int index in triangles[level])
+                    {
+                        cardLevels.LevelTriangles[levelCursor++] = first + index;
+                    }
+                }
+                int[] root = triangles[0];
+                for (int index = 0; index < root.Length; index += 3)
+                {
+                    indices.Add(rootFirst + root[index]);
+                    indices.Add(rootFirst + root[index + 1]);
+                    indices.Add(rootFirst + root[index + 2]);
+                    materials.Add(part.MaterialSlot);
+                    triangleCard.Add(cardIndex);
+                }
+                cardLevels.CardTriangleCount[cardIndex] = part.Indices.Length / 3;
+                Vector3 areaCenter = AreaCenter(proxy.Positions, rootFirst, root);
+                cardLevels.CardCenters[cardIndex] = areaCenter;
+                // The rank follows the card position, so it does not depend on the card order.
+                cardLevels.CardRanks[cardIndex] = (math.hash(math.round((float3)areaCenter * 1024f)) & 0xFFFFFF) /
+                    16777216f;
+
+                // The halving levels: the part root enlarged about its area centre. The error of an enlarged root also
+                // holds how far its outline moves: (enlargement - 1) x its radius about the centre.
+                float radius = 0f;
+                for (int vertex = 0; vertex < vertices[0].Length; vertex++)
+                {
+                    radius = Mathf.Max(radius, Vector3.Distance(proxy.Positions[rootFirst + vertex], areaCenter));
+                }
+                for (int halving = 1; halving <= AssemblyCardLevels; halving++)
+                {
+                    int level = merges + halving;
+                    float enlarge = Mathf.Pow(2f, halving * 0.5f);
+                    int first = next;
+                    for (int vertex = 0; vertex < vertices[0].Length; vertex++)
+                    {
+                        int placed = rootFirst + vertex;
+                        CopyVertex(proxy, placed, next);
+                        proxy.Positions[next] = areaCenter + (proxy.Positions[placed] - areaCenter) * enlarge;
+                        cardLevels.CardOfVertex[next] = cardIndex;
+                        cardLevels.LevelOfVertex[next] = level;
+                        next++;
+                    }
+                    cardLevels.LevelTriangleStart[levelStart + level] = levelCursor;
+                    cardLevels.LevelHalves[levelStart + level] = true;
+                    cardLevels.LevelErrors[levelStart + level] = shape.Errors[0] * scale + (enlarge - 1f) * radius;
+                    foreach (int index in root)
+                    {
+                        cardLevels.LevelTriangles[levelCursor++] = first + index;
+                    }
+                }
+                for (int level = merges + AssemblyCardLevels + 1; level <= levelCount; level++)
+                {
+                    cardLevels.LevelTriangleStart[levelStart + level] = levelCursor;
+                }
+            }
+            cardLevels.LevelTriangleStart[cardCount * stride] = levelCursor;
+            proxy.Indices = indices.ToArray();
+            proxy.TriangleMaterials = source.MaterialCount > 1 ? materials.ToArray() : null;
+            cards.TriangleCard = triangleCard.ToArray();
+            return proxy;
+        }
+
+        // The triangles of a shape as indices into its own vertex list (vertices: the shape vertices in first-use order).
+        private static int[] LocalTriangles(int[] triangles, out int[] vertices)
+        {
+            var local = new Dictionary<int, int>();
+            var list = new List<int>();
+            var result = new int[triangles.Length];
+            for (int index = 0; index < triangles.Length; index++)
+            {
+                if (!local.TryGetValue(triangles[index], out int compact))
+                {
+                    compact = list.Count;
+                    local.Add(triangles[index], compact);
+                    list.Add(triangles[index]);
+                }
+                result[index] = compact;
+            }
+            vertices = list.ToArray();
+            return result;
+        }
+
+        // The area centre of placed triangles (indices relative to first); the vertex mean when they have no area.
+        private static Vector3 AreaCenter(Vector3[] positions, int first, int[] triangles)
+        {
+            double area = 0.0;
+            var sum = double3.zero;
+            var mean = double3.zero;
+            for (int index = 0; index < triangles.Length; index += 3)
+            {
+                Vector3 a = positions[first + triangles[index]];
+                Vector3 b = positions[first + triangles[index + 1]];
+                Vector3 c = positions[first + triangles[index + 2]];
+                double triangleArea = Vector3.Cross(b - a, c - a).magnitude * 0.5;
+                area += triangleArea;
+                sum += (double3)(float3)((a + b + c) / 3f) * triangleArea;
+                mean += (double3)(float3)((a + b + c) / 3f);
+            }
+            double3 center = area > 0.0 ? sum / area : mean / math.max(1, triangles.Length / 3);
+            return (Vector3)(float3)center;
+        }
+
+        // Copies all channels of a proxy vertex.
+        private static void CopyVertex(VgMeshSource proxy, int from, int to)
+        {
+            proxy.Positions[to] = proxy.Positions[from];
+            if (proxy.Normals != null)
+            {
+                proxy.Normals[to] = proxy.Normals[from];
+            }
+            if (proxy.Colors != null)
+            {
+                proxy.Colors[to] = proxy.Colors[from];
+            }
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                if (proxy.Uvs[channel] == null) continue;
+
+                proxy.Uvs[channel][to] = proxy.Uvs[channel][from];
+            }
+        }
+
+        // The largest stretch of the corner map of a card: the larger singular value of the matrix [edge1 edge2].
+        private static float CardScale(Vector3 edge1, Vector3 edge2)
+        {
+            float a = Vector3.Dot(edge1, edge1);
+            float b = Vector3.Dot(edge1, edge2);
+            float c = Vector3.Dot(edge2, edge2);
+            float half = (a + c) * 0.5f;
+            float root = Mathf.Sqrt(Mathf.Max(0f, half * half - (a * c - b * b)));
+            return Mathf.Sqrt(half + root);
+        }
+
+        private static void CopyCorners(VgMeshSource source, VgAssemblyData data, int card, int c0, int c1, int c2)
+        {
+            int first = card * 3;
+            data.CardCorners[first] = source.Positions[c0];
+            data.CardCorners[first + 1] = source.Positions[c1];
+            data.CardCorners[first + 2] = source.Positions[c2];
+            if (data.CardNormals != null)
+            {
+                data.CardNormals[first] = source.Normals[c0];
+                data.CardNormals[first + 1] = source.Normals[c1];
+                data.CardNormals[first + 2] = source.Normals[c2];
+            }
+            if (data.CardColors != null)
+            {
+                data.CardColors[first] = source.Colors[c0];
+                data.CardColors[first + 1] = source.Colors[c1];
+                data.CardColors[first + 2] = source.Colors[c2];
+            }
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                Vector4[] uvs = data.CardUvs[channel];
+                if (uvs == null) continue;
+
+                int components = source.UvComponents[channel];
+                uvs[first] = MeshInput(source.Uvs[channel][c0], components);
+                uvs[first + 1] = MeshInput(source.Uvs[channel][c1], components);
+                uvs[first + 2] = MeshInput(source.Uvs[channel][c2], components);
+            }
+        }
+
+        // A vertex value as a mesh draw gives it to a four-component input: z = 0 and w = 1 past the source components.
+        private static Vector4 MeshInput(Vector4 value, int components)
+        {
+            if (components < 3) value.z = 0f;
+            if (components < 4) value.w = 1f;
+            return value;
+        }
+
+        // One placed part vertex: the corner map of its weights for the position, the corner blend for the other
+        // channels, the part UV0 for UV0 xy.
+        private static void PlaceVertex(VgMeshSource source, VgMeshSource proxy, int target, Vector2 weights,
+            Vector2 partUv0, int c0, int c1, int c2)
+        {
+            float w0 = 1f - weights.x - weights.y;
+            float w1 = weights.x;
+            float w2 = weights.y;
+            proxy.Positions[target] = source.Positions[c0] * w0 + source.Positions[c1] * w1 + source.Positions[c2] * w2;
+            if (proxy.Normals != null)
+            {
+                Vector4 normal = source.Normals[c0] * w0 + source.Normals[c1] * w1 + source.Normals[c2] * w2;
+                Vector3 direction = ((Vector3)normal).normalized;
+                proxy.Normals[target] = new Vector4(direction.x, direction.y, direction.z, normal.w);
+            }
+            if (proxy.Colors != null)
+            {
+                proxy.Colors[target] = Color32.Lerp(Color32.Lerp(source.Colors[c0], source.Colors[c1],
+                    w1 / Mathf.Max(1e-6f, w0 + w1)), source.Colors[c2], w2);
+            }
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                Vector4[] uvs = source.Uvs[channel];
+                if (uvs == null) continue;
+
+                Vector4 value = uvs[c0] * w0 + uvs[c1] * w1 + uvs[c2] * w2;
+                if (channel == 0)
+                {
+                    value.x = partUv0.x;
+                    value.y = partUv0.y;
+                }
+                proxy.Uvs[channel][target] = value;
+            }
+        }
+
+        private static T[] Grow<T>(T[] array, int length)
+        {
+            if (array == null) return null;
+
+            var grown = new T[length];
+            Array.Copy(array, grown, array.Length);
+            return grown;
+        }
+
+        // The build of a mesh source, with the assembly cards and the card levels (ClusterCards with level shapes, for
+        // the source as it is) when given; also returns the cluster hierarchy. Without card levels, PreserveArea finds
+        // the cards and adds their scaled copies.
+        private static VgMeshData Build(VgMeshSource source, VgMeshSettings settings, ClusterAssemblyInput assembly,
+            ClusterCards cardLevels, out ClusterDag builtDag, ClusterPreserveArea preserveArea = null)
+        {
             Validate(source, settings);
             Hash128 sourceHash = ComputeSourceHash(source, settings);
-            ClusterCards cards = settings.PreserveArea ? AddCardCopies(ref source, settings) : null;
+            if (preserveArea != null)
+            {
+                // The Preserve Area levels make other data: they join the hash (builds without them keep their hash).
+                sourceHash.Append(nameof(ClusterPreserveArea));
+                sourceHash.Append(preserveArea.VertexCapacity);
+            }
+            ClusterCards cards = cardLevels ?? (settings.PreserveArea ? AddCardCopies(ref source, settings) : null);
             float step = PositionStep(settings.PositionPrecision);
             int vertexCount = source.Positions.Length;
             Vector3[] normals = null;
@@ -154,8 +1279,30 @@ namespace LoogaSoft.VirtualGeometry
                     colors[vertex] = (Color)source.Colors[vertex];
                 }
             }
+            ClusterBrickInput bricks = settings.VoxelBricks ? BrickInput(source, step) : null;
             ClusterDag dag = ClusterDagBuilder.Build(source.Positions, normals, colors, source.Indices,
-                source.TriangleMaterials, settings.Clusters, cards);
+                source.TriangleMaterials, settings.Clusters, cards, bricks, assembly, preserveArea, SimplifierUvs(source));
+            builtDag = dag;
+            if (dag.ExtraVertexOrigins.Length > 0)
+            {
+                source = AddExtraVertices(source, dag);
+            }
+            if (assembly != null)
+            {
+                // Card clusters are references (StripCardGeometry): their placed part roots were only the source of
+                // the coarser levels, so they encode no vertices and no triangles.
+                for (int index = 0; index < dag.Clusters.Length; index++)
+                {
+                    if (dag.Clusters[index].AssemblyCard > 0) dag.Clusters[index].TriangleCount = 0;
+                }
+            }
+            int voxelVertexStart = source.Positions.Length;
+            uint[] voxelShapes = null;
+            if (dag.Voxels != null && dag.Voxels.Length > 0)
+            {
+                voxelShapes = VoxelShapes(source, dag, out Vector4[] axes);
+                source = AddVoxelVertices(source, dag, axes);
+            }
 
             VgVertexField[] fields = LayoutFields(source, settings);
             int componentCount = 0;
@@ -174,8 +1321,299 @@ namespace LoogaSoft.VirtualGeometry
                 ComponentCount = componentCount,
                 RangeStride = VgMeshData.RangeStrideOf(componentCount)
             };
-            Encode(source, dag, data);
+            Encode(source, dag, data, voxelVertexStart, voxelShapes);
             return data;
+        }
+
+        // The vertex values that each brick voxel averages: the normal (with w), the colour and each UV channel of the
+        // source, as float4 channels in that order (AddVoxelVertices reads them back in the same order). Then the voxel
+        // shape channels (VoxelShapes): the orientation n n^T of the normal (xx yy zz xy, xz yz 0 0) and the square of
+        // UV0 (u^2 v^2 0 0). Means of these merge exactly into coarser bricks.
+        private static ClusterBrickInput BrickInput(VgMeshSource source, float step)
+        {
+            int vertexCount = source.Positions.Length;
+            var channels = new List<Vector4[]>();
+            if (source.Normals != null) channels.Add(source.Normals);
+            if (source.Colors != null)
+            {
+                var colors = new Vector4[vertexCount];
+                for (int vertex = 0; vertex < vertexCount; vertex++)
+                {
+                    colors[vertex] = (Color)source.Colors[vertex];
+                }
+                channels.Add(colors);
+            }
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                if (source.Uvs[channel] != null) channels.Add(source.Uvs[channel]);
+            }
+            if (source.Normals != null)
+            {
+                var orientation = new Vector4[vertexCount];
+                var cross = new Vector4[vertexCount];
+                for (int vertex = 0; vertex < vertexCount; vertex++)
+                {
+                    Vector3 normal = ((Vector3)source.Normals[vertex]).normalized;
+                    orientation[vertex] = new Vector4(normal.x * normal.x, normal.y * normal.y, normal.z * normal.z,
+                        normal.x * normal.y);
+                    cross[vertex] = new Vector4(normal.x * normal.z, normal.y * normal.z, 0f, 0f);
+                }
+                channels.Add(orientation);
+                channels.Add(cross);
+            }
+            if (source.Uvs[0] != null)
+            {
+                var square = new Vector4[vertexCount];
+                for (int vertex = 0; vertex < vertexCount; vertex++)
+                {
+                    Vector4 uv = source.Uvs[0][vertex];
+                    square[vertex] = new Vector4(uv.x * uv.x, uv.y * uv.y, 0f, 0f);
+                }
+                channels.Add(square);
+            }
+            var values = new Vector4[vertexCount * channels.Count];
+            for (int vertex = 0; vertex < vertexCount; vertex++)
+            {
+                for (int channel = 0; channel < channels.Count; channel++)
+                {
+                    values[vertex * channels.Count + channel] = channels[channel][vertex];
+                }
+            }
+            return new ClusterBrickInput
+            {
+                MinimumEdge = step,
+                VertexValues = values,
+                Channels = channels.Count,
+                MaterialCount = Math.Max(1, source.MaterialCount)
+            };
+        }
+
+        // The vertex channels of the brick values before the shape channels (BrickInput order).
+        private static int VertexChannels(VgMeshSource source)
+        {
+            int count = (source.Normals != null ? 1 : 0) + (source.Colors != null ? 1 : 0);
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                if (source.Uvs[channel] != null) count++;
+            }
+            return count;
+        }
+
+        // The shape of each voxel, as the voxel word bits 13 to 28 (VgMeshData), and its leaf axis. Two-sided cards have
+        // an axis, not a side: the axis is the main axis of the mean orientation n n^T (power iteration), with the sign
+        // of the mean normal, and the agreement is 1 when all normals are on that axis and 0 for all directions (the
+        // InstanceVoxelBaker rule). The UV spread is the area-weighted standard deviation of UV0, for the texture mip.
+        private static uint[] VoxelShapes(VgMeshSource source, ClusterDag dag, out Vector4[] axes)
+        {
+            int channels = dag.VoxelChannels;
+            int shape = VertexChannels(source);
+            int orientation = source.Normals != null ? shape : -1;
+            int square = source.Uvs[0] != null ? shape + (orientation >= 0 ? 2 : 0) : -1;
+            int uv0 = source.Uvs[0] != null ? (source.Normals != null ? 1 : 0) + (source.Colors != null ? 1 : 0) : -1;
+            var shapes = new uint[dag.Voxels.Length];
+            axes = new Vector4[dag.Voxels.Length];
+            for (int voxel = 0; voxel < dag.Voxels.Length; voxel++)
+            {
+                int start = voxel * channels;
+                uint bits = 0;
+                if (orientation >= 0)
+                {
+                    Vector4 mean = dag.VoxelValues[start];
+                    Vector4 a = dag.VoxelValues[start + orientation];
+                    Vector4 b = dag.VoxelValues[start + orientation + 1];
+                    Vector3 axis = LeafAxis(a.x, a.y, a.z, a.w, b.x, b.y, mean, out float agreement);
+                    axes[voxel] = new Vector4(axis.x, axis.y, axis.z, mean.w);
+                    bits |= (uint)Mathf.RoundToInt(agreement * 255f) << 13;
+                }
+                if (square >= 0)
+                {
+                    Vector4 uv = dag.VoxelValues[start + uv0];
+                    Vector4 uvSquare = dag.VoxelValues[start + square];
+                    float variance = Mathf.Max(0f, uvSquare.x - uv.x * uv.x) + Mathf.Max(0f, uvSquare.y - uv.y * uv.y);
+                    bits |= (uint)UvSpreadCode(Mathf.Sqrt(variance)) << 21;
+                }
+                shapes[voxel] = bits;
+            }
+            return shapes;
+        }
+
+        // The main axis of a mean orientation (xx yy zz xy xz yz) and its agreement; the sign follows the mean normal.
+        private static Vector3 LeafAxis(float xx, float yy, float zz, float xy, float xz, float yz, Vector3 mean,
+            out float agreement)
+        {
+            agreement = 0f;
+            float trace = xx + yy + zz;
+            Vector3 fallback = mean.sqrMagnitude > 1e-12f ? mean.normalized : Vector3.forward;
+            if (trace <= 1e-9f) return fallback;
+
+            // Power iteration from the mean normal with a fixed tilt (no start on an exact null direction).
+            Vector3 axis = (fallback + new Vector3(0.11f, 0.13f, 0.17f)).normalized;
+            float value = 0f;
+            for (int iteration = 0; iteration < 24; iteration++)
+            {
+                var next = new Vector3(xx * axis.x + xy * axis.y + xz * axis.z, xy * axis.x + yy * axis.y + yz * axis.z,
+                    xz * axis.x + yz * axis.y + zz * axis.z);
+                value = next.magnitude;
+                if (value <= 1e-12f) return fallback;
+
+                axis = next / value;
+            }
+            agreement = Mathf.Clamp01((value / trace - 1f / 3f) * 1.5f);
+            return Vector3.Dot(axis, mean) < 0f ? -axis : axis;
+        }
+
+        /// <summary>
+        /// The 8-bit code of a UV spread (VgMeshData voxel word bits 21 to 28): 0 for at most 2^-16, else
+        /// round((log2(spread) + 16) * 8), at most 255 (eighth-octave steps up to about 2^16).
+        /// </summary>
+        internal static int UvSpreadCode(float spread)
+        {
+            if (!(spread > 1f / 65536f)) return 0;
+
+            return Mathf.Clamp(Mathf.RoundToInt((Mathf.Log(spread, 2f) + 16f) * 8f), 1, 255);
+        }
+
+        // The source with one vertex for each brick voxel after its vertices: the voxel centre and the mean values
+        // (the normal replaced by the leaf axis of VoxelShapes), so the encoding writes voxel attributes as cluster
+        // vertex attributes.
+        // Preserve Area and quadric builds: the source with the new vertices of the hierarchy appended
+        // (ClusterDag.ExtraVertexOrigins). Each new vertex takes its own position, its own attributes
+        // (ClusterDag.ExtraVertexAttributes: normal, color, UV xy) and the other values of its source vertex.
+        internal static VgMeshSource AddExtraVertices(VgMeshSource source, ClusterDag dag)
+        {
+            int[] origins = dag.ExtraVertexOrigins;
+            int vertexCount = source.Positions.Length;
+            var expanded = new VgMeshSource
+            {
+                Positions = new Vector3[vertexCount + origins.Length],
+                Normals = Extend(source.Normals, origins),
+                HasNormalW = source.HasNormalW,
+                Colors = Extend(source.Colors, origins),
+                Indices = source.Indices,
+                TriangleMaterials = source.TriangleMaterials,
+                MaterialCount = source.MaterialCount
+            };
+            Array.Copy(source.Positions, expanded.Positions, vertexCount);
+            Array.Copy(dag.ExtraVertexPositions, 0, expanded.Positions, vertexCount, origins.Length);
+            for (int uv = 0; uv < VgMeshSource.UvChannels; uv++)
+            {
+                expanded.UvComponents[uv] = source.UvComponents[uv];
+                expanded.Uvs[uv] = Extend(source.Uvs[uv], origins);
+            }
+            int stride = dag.ExtraVertexAttributeStride;
+            float[] values = dag.ExtraVertexAttributes;
+            if (stride == 0 || values.Length != origins.Length * stride) return expanded;
+
+            // The attribute layout of ClusterDagBuilder: the normal, the color, then the UV channels that the build had
+            // (SimplifierUvs skips missing channels).
+            for (int index = 0; index < origins.Length; index++)
+            {
+                int vertex = vertexCount + index;
+                int start = index * stride;
+                int offset = 0;
+                if (expanded.Normals != null)
+                {
+                    Vector4 normal = expanded.Normals[vertex];
+                    expanded.Normals[vertex] = new Vector4(values[start], values[start + 1], values[start + 2], normal.w);
+                    offset += 3;
+                }
+                if (expanded.Colors != null)
+                {
+                    expanded.Colors[vertex] = (Color32)new Color(values[start + offset], values[start + offset + 1],
+                        values[start + offset + 2], values[start + offset + 3]);
+                    offset += 4;
+                }
+                for (int uv = 0; uv < VgMeshSource.UvChannels && offset + 1 < stride; uv++)
+                {
+                    Vector4[] channel = expanded.Uvs[uv];
+                    if (channel == null || source.Uvs[uv].Length != vertexCount) continue;
+
+                    Vector4 value = channel[vertex];
+                    channel[vertex] = new Vector4(values[start + offset], values[start + offset + 1], value.z, value.w);
+                    offset += 2;
+                }
+            }
+            return expanded;
+        }
+
+        // The values with a copy of the value of each origin appended, or null for null values.
+        private static T[] Extend<T>(T[] values, int[] origins)
+        {
+            if (values == null) return null;
+
+            var extended = new T[values.Length + origins.Length];
+            Array.Copy(values, extended, values.Length);
+            for (int index = 0; index < origins.Length; index++)
+            {
+                extended[values.Length + index] = values[origins[index]];
+            }
+            return extended;
+        }
+
+        private static VgMeshSource AddVoxelVertices(VgMeshSource source, ClusterDag dag, Vector4[] axes)
+        {
+            int vertexCount = source.Positions.Length;
+            int voxelCount = dag.Voxels.Length;
+            var positions = new Vector3[vertexCount + voxelCount];
+            Array.Copy(source.Positions, positions, vertexCount);
+            foreach (Cluster cluster in dag.Clusters)
+            {
+                if (!cluster.IsBrick) continue;
+
+                for (int brick = cluster.BrickStart; brick < cluster.BrickStart + cluster.BrickCount; brick++)
+                {
+                    ClusterBrick part = dag.Bricks[brick];
+                    for (int voxel = part.VoxelStart; voxel < part.VoxelStart + part.VoxelCount; voxel++)
+                    {
+                        int index = dag.Voxels[voxel].Index;
+                        const int Size = VgMeshData.BrickSize;
+                        var cell = new Vector3(index % Size, index / Size % Size, index / (Size * Size));
+                        positions[vertexCount + voxel] = part.Origin + (cell + Vector3.one * 0.5f) * cluster.VoxelEdge;
+                    }
+                }
+            }
+
+            int channels = dag.VoxelChannels;
+            int channel = 0;
+            var expanded = new VgMeshSource
+            {
+                Positions = positions,
+                HasNormalW = source.HasNormalW,
+                Indices = source.Indices,
+                TriangleMaterials = source.TriangleMaterials,
+                MaterialCount = source.MaterialCount
+            };
+            if (source.Normals != null)
+            {
+                expanded.Normals = Append(source.Normals, dag, channels, channel++, (voxel, value) => axes[voxel]);
+            }
+            if (source.Colors != null)
+            {
+                Vector4[] colors = Append(Array.ConvertAll(source.Colors, color => (Vector4)(Color)color), dag, channels,
+                    channel++, (voxel, value) => value);
+                expanded.Colors = Array.ConvertAll(colors, color => (Color32)(Color)color);
+            }
+            for (int uv = 0; uv < VgMeshSource.UvChannels; uv++)
+            {
+                expanded.UvComponents[uv] = source.UvComponents[uv];
+                if (source.Uvs[uv] == null) continue;
+
+                expanded.Uvs[uv] = Append(source.Uvs[uv], dag, channels, channel++, (voxel, value) => value);
+            }
+            return expanded;
+        }
+
+        // The source values of a vertex channel with the voxel means of one brick channel appended.
+        private static Vector4[] Append(Vector4[] values, ClusterDag dag, int channels, int channel,
+            Func<int, Vector4, Vector4> convert)
+        {
+            var result = new Vector4[values.Length + dag.Voxels.Length];
+            Array.Copy(values, result, values.Length);
+            for (int voxel = 0; voxel < dag.Voxels.Length; voxel++)
+            {
+                result[values.Length + voxel] = convert(voxel, dag.VoxelValues[voxel * channels + channel]);
+            }
+            return result;
         }
 
         // With PreserveArea: finds the cards and gives the source the scaled card copies (ClusterCards), with each vertex
@@ -245,7 +1683,7 @@ namespace LoogaSoft.VirtualGeometry
             var hash = new Hash128();
             hash.Append(VgMeshData.FormatVersion);
             hash.Append(BuildVersion);
-            hash.Append(ref settings);
+            AppendSettings(ref hash, settings);
             hash.Append(source.Positions);
             hash.Append(source.HasNormalW ? 1 : 0);
             AppendArray(ref hash, source.Normals);
@@ -258,7 +1696,33 @@ namespace LoogaSoft.VirtualGeometry
             hash.Append(source.Indices);
             AppendArray(ref hash, source.TriangleMaterials);
             hash.Append(source.MaterialCount);
+            if (settings.Clusters.Simplifier != ClusterSimplifierKind.Meshoptimizer)
+            {
+                // Another simplifier makes other data (meshoptimizer builds keep the hash form of BuildVersion 11).
+                hash.Append(nameof(ClusterSimplifierKind));
+                hash.Append((int)settings.Clusters.Simplifier);
+            }
             return hash;
+        }
+
+        // The bytes of the settings before VoxelBricks: the whole struct before the field existed.
+        private static readonly int SettingsBytesBeforeBricks =
+            UnsafeUtility.GetFieldOffset(typeof(VgMeshSettings).GetField(nameof(VgMeshSettings.VoxelBricks)));
+
+        /// <summary>
+        /// Appends the settings to a hash. Without <see cref="VgMeshSettings.VoxelBricks"/> only the bytes before that
+        /// field count, so data of builds before the field keeps its hash and its Library cache entries.
+        /// </summary>
+        internal static unsafe void AppendSettings(ref Hash128 hash, VgMeshSettings settings)
+        {
+            if (settings.VoxelBricks)
+            {
+                hash.Append(ref settings);
+                // The brick format: data with bricks of another brick size builds again.
+                hash.Append(VgMeshData.BrickFormatVersion);
+                return;
+            }
+            hash.Append(&settings, (ulong)SettingsBytesBeforeBricks);
         }
 
         /// <summary>The attribute fields of a source, in channel order.</summary>
@@ -392,13 +1856,14 @@ namespace LoogaSoft.VirtualGeometry
         #endregion
 
         #region Encode
-        private static void Encode(VgMeshSource source, ClusterDag dag, VgMeshData data)
+        private static void Encode(VgMeshSource source, ClusterDag dag, VgMeshData data, int voxelVertexStart,
+            uint[] voxelShapes)
         {
             int clusterCount = dag.Clusters.Length;
             int components = data.ComponentCount;
-            var input = new EncodeInput(source, dag, data);
-            var localVertices = new NativeArray<int>(dag.Indices.Length, Allocator.Persistent);
-            var localCorners = new NativeArray<int>(dag.Indices.Length, Allocator.Persistent);
+            var input = new EncodeInput(source, dag, data, voxelVertexStart);
+            var localVertices = new NativeArray<int>(input.Indices.Length, Allocator.Persistent);
+            var localCorners = new NativeArray<int>(input.Indices.Length, Allocator.Persistent);
             var clusterVertices = new NativeArray<int>(clusterCount, Allocator.Persistent);
             var gridMin = new NativeArray<int3>(clusterCount, Allocator.Persistent);
             var gridMax = new NativeArray<int3>(clusterCount, Allocator.Persistent);
@@ -414,6 +1879,7 @@ namespace LoogaSoft.VirtualGeometry
                     Materials = input.Materials,
                     IndexStart = input.IndexStart,
                     TriangleCount = input.TriangleCount,
+                    CornerCount = input.CornerCount,
                     Positions = input.Positions,
                     Normals = input.Normals,
                     Colors = input.Colors,
@@ -433,6 +1899,19 @@ namespace LoogaSoft.VirtualGeometry
                     CodeMin = codeMin,
                     CodeMax = codeMax
                 }.Schedule(clusterCount, 16).Complete();
+                // A brick has the material slots of its voxels.
+                for (int cluster = 0; cluster < clusterCount; cluster++)
+                {
+                    Cluster brick = dag.Clusters[cluster];
+                    if (!brick.IsBrick) continue;
+
+                    uint mask = 0;
+                    for (int voxel = brick.VoxelStart; voxel < brick.VoxelStart + brick.VoxelCount; voxel++)
+                    {
+                        mask |= 1u << dag.Voxels[voxel].Material;
+                    }
+                    materialMask[cluster] = mask;
+                }
 
                 int materialBits = Bits((uint)Math.Max(0, data.MaterialCount - 1));
                 var ranges = new uint[clusterCount * data.RangeStride];
@@ -442,7 +1921,8 @@ namespace LoogaSoft.VirtualGeometry
                 for (int cluster = 0; cluster < clusterCount; cluster++)
                 {
                     int vertices = clusterVertices[cluster];
-                    if (vertices > VgMeshData.MaximumClusterVertices)
+                    // A voxel cluster holds its voxels as vertices (FindBrickDamage limits them).
+                    if (vertices > VgMeshData.MaximumClusterVertices && !dag.Clusters[cluster].IsBrick)
                     {
                         throw new InvalidOperationException("A cluster has more than 512 vertices.");
                     }
@@ -459,11 +1939,14 @@ namespace LoogaSoft.VirtualGeometry
                     }
                     if (attributeBits > 1023) throw new InvalidOperationException("A vertex has more than 1023 bits.");
 
+                    // A brick stores no positions and no triangles: its mask and voxel words take the triangle range.
+                    bool brick = dag.Clusters[cluster].IsBrick;
                     var clusterLayout = new ClusterLayout
                     {
-                        PositionBits = new int3(Bits((uint)extent.x), Bits((uint)extent.y), Bits((uint)extent.z)),
-                        IndexBits = Bits((uint)Math.Max(0, vertices - 1)),
-                        MaterialBits = math.countbits(materialMask[cluster]) > 1 ? materialBits : 0,
+                        PositionBits = brick ? int3.zero :
+                            new int3(Bits((uint)extent.x), Bits((uint)extent.y), Bits((uint)extent.z)),
+                        IndexBits = brick ? 0 : Bits((uint)Math.Max(0, vertices - 1)),
+                        MaterialBits = !brick && math.countbits(materialMask[cluster]) > 1 ? materialBits : 0,
                         AttributeBits = attributeBits,
                         PositionStart = (int)positionWords,
                         AttributeStart = (int)attributeWords,
@@ -474,8 +1957,9 @@ namespace LoogaSoft.VirtualGeometry
                     int3 positionBits = clusterLayout.PositionBits;
                     positionWords += Words((long)vertices * (positionBits.x + positionBits.y + positionBits.z));
                     attributeWords += Words((long)vertices * attributeBits);
-                    triangleWords += Words((long)dag.Clusters[cluster].TriangleCount *
-                        (3 * clusterLayout.IndexBits + clusterLayout.MaterialBits));
+                    triangleWords += brick ? dag.Clusters[cluster].BrickCount * VgMeshData.BrickHeaderWords + vertices :
+                        Words((long)dag.Clusters[cluster].TriangleCount *
+                            (3 * clusterLayout.IndexBits + clusterLayout.MaterialBits));
                 }
                 if (Math.Max(positionWords, Math.Max(attributeWords, triangleWords)) > int.MaxValue)
                 {
@@ -515,6 +1999,7 @@ namespace LoogaSoft.VirtualGeometry
                         AttributeStream = attributeStream,
                         TriangleStream = triangleStream
                     }.Schedule(clusterCount, 16).Complete();
+                    WriteBricks(dag, voxelShapes, layout, triangleStream);
                     data.Positions = positionStream.ToArray();
                     data.Attributes = attributeStream.ToArray();
                     data.Triangles = triangleStream.ToArray();
@@ -536,10 +2021,24 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     Cluster cluster = dag.Clusters[index];
                     ClusterLayout clusterLayout = layout[index];
+                    float3 boxMin, boxMax;
+                    if (cluster.IsBrick)
+                    {
+                        // The grid minimum is the smallest brick corner: the brick corners (WriteBricks) and the
+                        // decoders count from it. The box is the box of the occupied voxels (on the grid: voxel edges
+                        // are grid multiples).
+                        gridMin[index] = (int3)math.round((float3)cluster.VoxelOrigin / step);
+                        gridMax[index] = (int3)math.round((float3)cluster.Box.max / step);
+                        boxMin = math.round((float3)cluster.Box.min / step) * step;
+                        boxMax = (float3)gridMax[index] * step;
+                    }
+                    else
+                    {
+                        boxMin = (float3)gridMin[index] * step;
+                        boxMax = (float3)gridMax[index] * step;
+                    }
                     meshMin = math.min(meshMin, gridMin[index]);
                     meshMax = math.max(meshMax, gridMax[index]);
-                    float3 boxMin = (float3)gridMin[index] * step;
-                    float3 boxMax = (float3)gridMax[index] * step;
                     Vector4 sphere = cluster.Bounds;
                     // A grid point is at most half a step diagonal from its source position.
                     sphere.w += step;
@@ -562,10 +2061,17 @@ namespace LoogaSoft.VirtualGeometry
                         VertexCount = (uint)clusterVertices[index],
                         TriangleStart = (uint)clusterLayout.TriangleStart,
                         TriangleCount = (uint)cluster.TriangleCount,
-                        Level = (uint)cluster.Level,
+                        Level = (uint)cluster.Level | (uint)cluster.AssemblyCard << VgCluster.CardShift,
                         MaterialMask = materialMask[index],
                         Group = cluster.Group
                     };
+                    if (cluster.IsBrick)
+                    {
+                        ref VgCluster brick = ref data.Clusters[index];
+                        brick.GridMin = ToVector3Int((int3)math.round((float3)cluster.VoxelOrigin / step));
+                        brick.Packing = VgCluster.PackBrickBits(cluster.BrickCount, clusterLayout.AttributeBits);
+                        brick.PositionStart = (uint)VoxelSteps(cluster.VoxelEdge, step);
+                    }
                 }
                 var bounds = new Bounds();
                 if (clusterCount > 0)
@@ -600,6 +2106,64 @@ namespace LoogaSoft.VirtualGeometry
                 codeMax.Dispose();
                 layout.Dispose();
             }
+        }
+
+        // The brick headers and voxel words of each voxel cluster (VgMeshData): for each brick its corner from the cluster
+        // corner in voxels, the rank of its first voxel and its mask; then for each voxel the area density code in bits 0
+        // to 7, the material slot in bits 8 to 12, the shape bits of VoxelShapes in bits 13 to 28.
+        private static void WriteBricks(ClusterDag dag, uint[] voxelShapes, NativeArray<ClusterLayout> layout,
+            NativeArray<uint> stream)
+        {
+            for (int cluster = 0; cluster < dag.Clusters.Length; cluster++)
+            {
+                Cluster voxels = dag.Clusters[cluster];
+                if (!voxels.IsBrick) continue;
+
+                int start = layout[cluster].TriangleStart;
+                int voxelWords = start + voxels.BrickCount * VgMeshData.BrickHeaderWords;
+                float size = voxels.VoxelEdge;
+                for (int slot = 0; slot < voxels.BrickCount; slot++)
+                {
+                    ClusterBrick brick = dag.Bricks[voxels.BrickStart + slot];
+                    Vector3 offset = (brick.Origin - voxels.VoxelOrigin) / size;
+                    var corner = Vector3Int.RoundToInt(offset);
+                    if ((offset - corner).sqrMagnitude > 1e-6f || corner.x < 0 || corner.y < 0 || corner.z < 0 ||
+                        Math.Max(corner.x, Math.Max(corner.y, corner.z)) > VgMeshData.MaximumBrickOffset)
+                    {
+                        throw new InvalidOperationException($"Brick {slot} of voxel cluster {cluster} is not on the " +
+                            $"voxel grid of its cluster within {VgMeshData.MaximumBrickOffset} voxels ({offset}).");
+                    }
+                    int header = start + slot * VgMeshData.BrickHeaderWords;
+                    stream[header] = (uint)(corner.x | corner.y << 10 | corner.z << 20);
+                    int rank = brick.VoxelStart - voxels.VoxelStart;
+                    stream[header + 1] = (uint)rank;
+                    for (int voxel = 0; voxel < brick.VoxelCount; voxel++)
+                    {
+                        int source = brick.VoxelStart + voxel;
+                        BrickVoxel value = dag.Voxels[source];
+                        stream[header + 2 + value.Index / 32] |= 1u << (value.Index % 32);
+                        uint density = VgMeshData.EncodeVoxelDensity(value.Density);
+                        stream[voxelWords + rank + voxel] = density | (uint)value.Material << 8 | voxelShapes[source];
+                    }
+                }
+            }
+        }
+
+        // The voxel edge in whole grid steps (edges are multiples of the grid step: VoxelEdge rounds them up).
+        private static int VoxelSteps(float edge, float step)
+        {
+            int steps = (int)math.round(edge / step);
+            if (steps < 1 || steps > VgMeshData.MaximumVoxelSteps || math.abs(steps * step - edge) > 1e-3f * edge)
+            {
+                throw new InvalidOperationException($"A voxel edge of {edge} is not 1 to {VgMeshData.MaximumVoxelSteps} " +
+                    $"grid steps of {step}.");
+            }
+            return steps;
+        }
+
+        private static Vector3Int ToVector3Int(int3 value)
+        {
+            return new Vector3Int(value.x, value.y, value.z);
         }
 
         // The bits of an unsigned range: 0 for one value.
@@ -677,6 +2241,8 @@ namespace LoogaSoft.VirtualGeometry
             public NativeArray<int> Materials;
             public NativeArray<int> IndexStart;
             public NativeArray<int> TriangleCount;
+            // The corners of each cluster in Indices: three for each triangle, or one for each voxel of a brick.
+            public NativeArray<int> CornerCount;
             public NativeArray<float3> Positions;
             public NativeArray<float4> Normals;
             public NativeArray<Color32> Colors;
@@ -688,18 +2254,36 @@ namespace LoogaSoft.VirtualGeometry
             public int Components;
             public float InverseStep;
 
-            public EncodeInput(VgMeshSource source, ClusterDag dag, VgMeshData data)
+            // A brick gets a run of its voxel vertices (from voxelVertexStart, AddVoxelVertices) after the hierarchy
+            // indices, so its voxels encode as its vertices, in voxel order.
+            public EncodeInput(VgMeshSource source, ClusterDag dag, VgMeshData data, int voxelVertexStart)
             {
-                Indices = new NativeArray<int>(dag.Indices, Allocator.Persistent);
+                int voxelCount = dag.Voxels?.Length ?? 0;
+                Indices = new NativeArray<int>(dag.Indices.Length + voxelCount, Allocator.Persistent);
+                NativeArray<int>.Copy(dag.Indices, Indices, dag.Indices.Length);
                 Materials = dag.TriangleMaterials != null ?
                     new NativeArray<int>(dag.TriangleMaterials, Allocator.Persistent) :
                     new NativeArray<int>(dag.Indices.Length / 3, Allocator.Persistent);
                 IndexStart = new NativeArray<int>(dag.Clusters.Length, Allocator.Persistent);
                 TriangleCount = new NativeArray<int>(dag.Clusters.Length, Allocator.Persistent);
+                CornerCount = new NativeArray<int>(dag.Clusters.Length, Allocator.Persistent);
+                int cursor = dag.Indices.Length;
                 for (int cluster = 0; cluster < dag.Clusters.Length; cluster++)
                 {
-                    IndexStart[cluster] = dag.Clusters[cluster].IndexStart;
-                    TriangleCount[cluster] = dag.Clusters[cluster].TriangleCount;
+                    Cluster value = dag.Clusters[cluster];
+                    if (value.IsBrick)
+                    {
+                        IndexStart[cluster] = cursor;
+                        CornerCount[cluster] = value.VoxelCount;
+                        for (int voxel = 0; voxel < value.VoxelCount; voxel++)
+                        {
+                            Indices[cursor++] = voxelVertexStart + value.VoxelStart + voxel;
+                        }
+                        continue;
+                    }
+                    IndexStart[cluster] = value.IndexStart;
+                    TriangleCount[cluster] = value.TriangleCount;
+                    CornerCount[cluster] = value.TriangleCount * 3;
                 }
                 Positions = new NativeArray<float3>(source.Positions.Length, Allocator.Persistent);
                 Positions.Reinterpret<Vector3>().CopyFrom(source.Positions);
@@ -772,6 +2356,7 @@ namespace LoogaSoft.VirtualGeometry
                 Materials.Dispose();
                 IndexStart.Dispose();
                 TriangleCount.Dispose();
+                CornerCount.Dispose();
                 Positions.Dispose();
                 Normals.Dispose();
                 Colors.Dispose();
@@ -803,6 +2388,7 @@ namespace LoogaSoft.VirtualGeometry
             [ReadOnly] public NativeArray<int> Materials;
             [ReadOnly] public NativeArray<int> IndexStart;
             [ReadOnly] public NativeArray<int> TriangleCount;
+            [ReadOnly] public NativeArray<int> CornerCount;
             [ReadOnly] public NativeArray<float3> Positions;
             [ReadOnly] public NativeArray<float4> Normals;
             [ReadOnly] public NativeArray<Color32> Colors;
@@ -842,7 +2428,7 @@ namespace LoogaSoft.VirtualGeometry
                     InverseStep = InverseStep
                 };
                 int start = input.IndexStart[cluster];
-                int corners = input.TriangleCount[cluster] * 3;
+                int corners = CornerCount[cluster];
                 int components = input.Components;
                 var localOf = new UnsafeHashMap<int, int>(corners, Allocator.Persistent);
                 int count = 0;
@@ -875,9 +2461,9 @@ namespace LoogaSoft.VirtualGeometry
                     LocalCorners[start + corner] = local;
                 }
                 uint mask = 0;
-                for (int triangle = start / 3; triangle < (start + corners) / 3; triangle++)
+                for (int triangle = 0; triangle < input.TriangleCount[cluster]; triangle++)
                 {
-                    mask |= 1u << input.Materials[triangle];
+                    mask |= 1u << input.Materials[start / 3 + triangle];
                 }
                 localOf.Dispose();
                 ClusterVertices[cluster] = count;

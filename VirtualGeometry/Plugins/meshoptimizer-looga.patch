@@ -1,21 +1,23 @@
 diff --git a/meshoptimizer-v1.3/src/meshoptimizer.h b/meshoptimizer-v1.3-looga/src/meshoptimizer.h
-index ff69785..90e1385 100644
+index ff69785..f746533 100644
 --- a/meshoptimizer-v1.3/src/meshoptimizer.h
 +++ b/meshoptimizer-v1.3-looga/src/meshoptimizer.h
-@@ -483,6 +483,8 @@ enum
+@@ -483,6 +483,10 @@ enum
  	meshopt_SimplifyPreserveFolds = 1 << 7,
  	/* Experimental: Clamp attribute error to match position error scale and avoid extreme error values in areas with high attribute variance. */
  	meshopt_SimplifyErrorClamped = 1 << 8,
 +	/* Looga patch: reject collapses that break the link condition (a repeated triangle or a non-manifold edge) or that join two locked vertices with a new edge (it can reach across a locked border into the area of a neighboring mesh part). For cluster LOD groups whose borders must stay exact. */
 +	meshopt_SimplifyLoogaStrictTopology = 1 << 28,
++	/* Looga patch: the result error is the error of the Unreal Nanite simplifier (UE 5.8 FMeshSimplifier, memoryless area-weighted quadrics with Nanite scales, limited to the surface area); the collapses do not change. Attribute weights must be the Nanite weight x the mean triangle size / 0.25; positions are in meters (Nanite scales in centimeters). */
++	meshopt_SimplifyLoogaNaniteError = 1 << 27,
  };
  
  /**
 diff --git a/meshoptimizer-v1.3/src/simplifier.cpp b/meshoptimizer-v1.3-looga/src/simplifier.cpp
-index 85c5025..681ff97 100644
+index 85c5025..b934744 100644
 --- a/meshoptimizer-v1.3/src/simplifier.cpp
 +++ b/meshoptimizer-v1.3-looga/src/simplifier.cpp
-@@ -1292,6 +1292,70 @@ static bool hasTriangleFlips(const EdgeAdjacency& adjacency, const Vector3* vert
+@@ -1292,6 +1292,419 @@ static bool hasTriangleFlips(const EdgeAdjacency& adjacency, const Vector3* vert
  	return false;
  }
  
@@ -83,19 +85,368 @@ index 85c5025..681ff97 100644
 +	return false;
 +}
 +
++// Looga patch (meshopt_SimplifyLoogaNaniteError): the collapse error of the Unreal Nanite simplifier (UE 5.8
++// FMeshSimplifier::EvaluateMerge, as FCluster::SimplifyTriangles uses it). The collapses stay meshoptimizer's (its order,
++// half-edge collapses); only the reported error changes. Nanite's error is memoryless: its quadrics come from the current
++// triangles around the collapsed pair, not from the source mesh. Positions are scaled to a mean triangle size of 0.25
++// Unreal units (a power of two), plane and attribute quadrics are weighted by area and not normalized, open edges add
++// edge quadrics (weight 2, half on attribute seams), each wedge error and the sum are limited to the surface area, and a
++// collapse that removes a separate piece costs its area.
++struct NaniteErrorState
++{
++	unsigned int* offsets; // vertex_count + 1: the triangles around each position (welded) vertex of the current result
++	unsigned int* triangles;
++	float* component_areas; // prune: the area of the pruned triangles of each component
++	float position_scale; // internal positions to Nanite space
++	float attribute_scale; // internal attributes to Nanite space
++	float max_error; // the largest collapse error in Nanite space (area x squared distance)
++};
++
++// Unreal units (centimeters) for each unit of the input (meters). Nanite rounds its position scale to a power of two in
++// its own units.
++const float kNaniteUnitsPerUnit = 100.f;
++// FCluster::SimplifyTriangles: Simplifier.SetEdgeWeight( 2.0f ).
++const float kNaniteEdgeWeight = 2.f;
++// FMeshSimplifier: THRESH_POINTS_ARE_SAME, the smallest triangle size of the scale.
++const float kNaniteSmallestSize = 0.00002f;
++const size_t kNaniteMaxTriangles = 128;
++
++static float triangleArea(const Vector3& p0, const Vector3& p1, const Vector3& p2)
++{
++	Vector3 p10 = {p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
++	Vector3 p20 = {p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
++	Vector3 normal = {p10.y * p20.z - p10.z * p20.y, p10.z * p20.x - p10.x * p20.z, p10.x * p20.y - p10.y * p20.x};
++
++	return 0.5f * sqrtf(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
++}
++
++// The scales of FCluster::SimplifyTriangles. The attributes arrive weighted with the Nanite weight x the mean triangle size
++// / 0.25 (distance units, as Looga ClusterSimplifier gives them); Nanite space multiplies them by 0.25 / the mean size.
++static void prepareNaniteError(NaniteErrorState& state, const unsigned int* indices, size_t index_count, const Vector3* vertex_positions, float vertex_scale, size_t vertex_count, size_t component_count, meshopt_Allocator& allocator)
++{
++	state.offsets = allocator.allocate<unsigned int>(vertex_count + 1);
++	state.triangles = allocator.allocate<unsigned int>(index_count);
++	state.component_areas = component_count ? allocator.allocate<float>(component_count) : NULL;
++	state.max_error = 0.f;
++
++	double area = 0;
++	for (size_t i = 0; i < index_count; i += 3)
++		area += triangleArea(vertex_positions[indices[i]], vertex_positions[indices[i + 1]], vertex_positions[indices[i + 2]]);
++
++	size_t triangle_count = index_count / 3;
++	float size = triangle_count ? float(sqrt(area / double(triangle_count))) * vertex_scale : 0.f;
++
++	// lossless power of two scale: only the float exponent changes (DesiredSize 0.25 against CurrentSize)
++	float unreal_size = size * kNaniteUnitsPerUnit;
++	unreal_size = unreal_size > kNaniteSmallestSize ? unreal_size : kNaniteSmallestSize;
++	int size_exponent = 0, desired_exponent = 0;
++	frexpf(unreal_size, &size_exponent);
++	frexpf(0.25f, &desired_exponent);
++	int exponent = desired_exponent - size_exponent;
++	exponent = exponent < -126 ? -126 : (exponent > 127 ? 127 : exponent);
++
++	state.position_scale = vertex_scale * kNaniteUnitsPerUnit * ldexpf(1.f, exponent);
++	state.attribute_scale = size > 0 ? 0.25f / size : 0.f;
++}
++
++// The triangles around each position vertex of the current result; one entry for each distinct position of a triangle.
++static void updateNaniteTriangles(NaniteErrorState& state, const unsigned int* indices, size_t index_count, const unsigned int* remap, size_t vertex_count)
++{
++	unsigned int* offsets = state.offsets;
++	memset(offsets, 0, (vertex_count + 1) * sizeof(unsigned int));
++
++	for (size_t i = 0; i < index_count; i += 3)
++	{
++		unsigned int a = remap[indices[i]], b = remap[indices[i + 1]], c = remap[indices[i + 2]];
++
++		offsets[a]++;
++		if (b != a)
++			offsets[b]++;
++		if (c != a && c != b)
++			offsets[c]++;
++	}
++
++	unsigned int offset = 0;
++	for (size_t i = 0; i < vertex_count; ++i)
++	{
++		unsigned int count = offsets[i];
++		offsets[i] = offset;
++		offset += count;
++	}
++	offsets[vertex_count] = offset;
++
++	for (size_t i = 0; i < index_count; i += 3)
++	{
++		unsigned int a = remap[indices[i]], b = remap[indices[i + 1]], c = remap[indices[i + 2]];
++		unsigned int triangle = unsigned(i / 3);
++
++		state.triangles[offsets[a]++] = triangle;
++		if (b != a)
++			state.triangles[offsets[b]++] = triangle;
++		if (c != a && c != b)
++			state.triangles[offsets[c]++] = triangle;
++	}
++
++	// the fill moved each offset to the start of the next vertex
++	for (size_t i = vertex_count; i > 0; --i)
++		offsets[i] = offsets[i - 1];
++	offsets[0] = 0;
++}
++
++static unsigned int naniteWedgeRoot(unsigned int* parent, unsigned int i)
++{
++	while (parent[i] != i)
++		i = parent[i] = parent[parent[i]];
++
++	return i;
++}
++
++// FMeshSimplifier::EvaluateMerge for moving position r0 to the position of vertex i1 (position r1), in Nanite space.
++static float naniteCollapseError(const NaniteErrorState& state, const unsigned int* indices, const unsigned int* remap, const unsigned int* collapse_remap, const Vector3* vertex_positions, const float* vertex_attributes, size_t attribute_count, unsigned int r0, unsigned int r1, unsigned int i1)
++{
++	const float k = state.position_scale;
++	const float ka = state.attribute_scale;
++
++	// the current triangles around both positions; a triangle that a collapse of this pass made degenerate is gone
++	unsigned int triangles[kNaniteMaxTriangles];
++	unsigned int corners[kNaniteMaxTriangles][3]; // current vertices
++	size_t triangle_count = 0;
++
++	for (int side = 0; side < 2; ++side)
++	{
++		unsigned int r = side == 0 ? r0 : r1;
++
++		for (unsigned int j = state.offsets[r]; j < state.offsets[r + 1]; ++j)
++		{
++			unsigned int t = state.triangles[j];
++			bool known = false;
++
++			for (size_t m = 0; m < triangle_count; ++m)
++				known |= triangles[m] == t;
++
++			if (known)
++				continue;
++
++			unsigned int a = collapse_remap[indices[t * 3]], b = collapse_remap[indices[t * 3 + 1]], c = collapse_remap[indices[t * 3 + 2]];
++
++			if (remap[a] == remap[b] || remap[b] == remap[c] || remap[c] == remap[a])
++				continue;
++
++			// a larger neighborhood than the limit counts only the first triangles
++			if (triangle_count == kNaniteMaxTriangles)
++				break;
++
++			triangles[triangle_count] = t;
++			corners[triangle_count][0] = a;
++			corners[triangle_count][1] = b;
++			corners[triangle_count][2] = c;
++			triangle_count++;
++		}
++	}
++
++	if (triangle_count == 0)
++		return 0.f;
++
++	// wedges: triangles that share a vertex (not only a position) at r0 or r1
++	unsigned int parent[kNaniteMaxTriangles];
++	size_t degree = 0;
++
++	for (size_t m = 0; m < triangle_count; ++m)
++		parent[m] = unsigned(m);
++
++	for (size_t m = 0; m < triangle_count; ++m)
++		for (int j = 0; j < 3; ++j)
++		{
++			unsigned int v = corners[m][j];
++
++			if (remap[v] != r0 && remap[v] != r1)
++				continue;
++
++			degree++;
++
++			for (size_t n = 0; n < m; ++n)
++				for (int l = 0; l < 3; ++l)
++					if (corners[n][l] == v)
++						parent[naniteWedgeRoot(parent, unsigned(m))] = naniteWedgeRoot(parent, unsigned(n));
++		}
++
++	Vector3 target = {vertex_positions[i1].x * k, vertex_positions[i1].y * k, vertex_positions[i1].z * k};
++
++	// per triangle: area, squared plane distance and the attributes interpolated at the target
++	float areas[kNaniteMaxTriangles];
++	float distances[kNaniteMaxTriangles];
++	float values[kNaniteMaxTriangles][kMaxAttributes];
++
++	for (size_t m = 0; m < triangle_count; ++m)
++	{
++		const Vector3& v0 = vertex_positions[corners[m][0]];
++		const Vector3& v1 = vertex_positions[corners[m][1]];
++		const Vector3& v2 = vertex_positions[corners[m][2]];
++		Vector3 p0 = {v0.x * k, v0.y * k, v0.z * k};
++		Vector3 e1 = {v1.x * k - p0.x, v1.y * k - p0.y, v1.z * k - p0.z};
++		Vector3 e2 = {v2.x * k - p0.x, v2.y * k - p0.y, v2.z * k - p0.z};
++		Vector3 normal = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
++		float length = normalize(normal);
++		Vector3 q = {target.x - p0.x, target.y - p0.y, target.z - p0.z};
++
++		// FQuadricAttr: a degenerate triangle gives a zero quadric
++		if (0.5f * length < 1e-12f)
++		{
++			areas[m] = 0.f;
++			distances[m] = 0.f;
++			for (size_t a = 0; a < attribute_count; ++a)
++				values[m][a] = 0.f;
++			continue;
++		}
++
++		float distance = normal.x * q.x + normal.y * q.y + normal.z * q.z;
++		areas[m] = 0.5f * length;
++		distances[m] = distance * distance;
++
++		// barycentric coordinates of the target projected onto the plane
++		float d00 = e1.x * e1.x + e1.y * e1.y + e1.z * e1.z;
++		float d01 = e1.x * e2.x + e1.y * e2.y + e1.z * e2.z;
++		float d11 = e2.x * e2.x + e2.y * e2.y + e2.z * e2.z;
++		float d20 = q.x * e1.x + q.y * e1.y + q.z * e1.z;
++		float d21 = q.x * e2.x + q.y * e2.y + q.z * e2.z;
++		float denom = d00 * d11 - d01 * d01;
++		float denomr = denom == 0 ? 0.f : 1.f / denom;
++		float bv = (d11 * d20 - d01 * d21) * denomr;
++		float bw = (d00 * d21 - d01 * d20) * denomr;
++
++		for (size_t a = 0; a < attribute_count; ++a)
++		{
++			float a0 = vertex_attributes[corners[m][0] * attribute_count + a] * ka;
++			float a1 = vertex_attributes[corners[m][1] * attribute_count + a] * ka;
++			float a2 = vertex_attributes[corners[m][2] * attribute_count + a] * ka;
++			values[m][a] = a0 + bv * (a1 - a0) + bw * (a2 - a0);
++		}
++	}
++
++	// wedge errors: plane error + attribute error at the best attributes of the wedge (FQuadricAttr
++	// CalcAttributesAndEvaluate: the area-weighted mean of the interpolated values), limited to the wedge area
++	double error = 0, surface_area = 0;
++
++	for (size_t m = 0; m < triangle_count; ++m)
++	{
++		if (naniteWedgeRoot(parent, unsigned(m)) != m)
++			continue;
++
++		double wedge_area = 0, wedge_error = 0;
++		double sums[kMaxAttributes] = {}, squares[kMaxAttributes] = {};
++
++		for (size_t n = 0; n < triangle_count; ++n)
++		{
++			if (naniteWedgeRoot(parent, unsigned(n)) != m)
++				continue;
++
++			wedge_area += areas[n];
++			wedge_error += double(areas[n]) * distances[n];
++
++			for (size_t a = 0; a < attribute_count; ++a)
++			{
++				sums[a] += double(areas[n]) * values[n][a];
++				squares[a] += double(areas[n]) * values[n][a] * values[n][a];
++			}
++		}
++
++		if (wedge_area > 1e-8)
++		{
++			for (size_t a = 0; a < attribute_count; ++a)
++			{
++				double attribute_error = squares[a] - sums[a] * sums[a] / wedge_area;
++				wedge_error += attribute_error > 0 ? attribute_error : 0;
++			}
++
++			error += wedge_error < wedge_area ? wedge_error : wedge_area;
++		}
++
++		surface_area += wedge_area;
++	}
++
++	// edge quadrics of the edges at r0 or r1 without a matching opposite edge (FMeshSimplifier::CalcEdgeQuadric)
++	for (size_t m = 0; m < triangle_count; ++m)
++		for (int j = 0; j < 3; ++j)
++		{
++			unsigned int u = corners[m][j], v = corners[m][(j + 1) % 3];
++
++			if (remap[u] != r0 && remap[u] != r1 && remap[v] != r0 && remap[v] != r1)
++				continue;
++
++			bool same = false, positional = false;
++
++			for (size_t n = 0; n < triangle_count && !same; ++n)
++				for (int l = 0; l < 3; ++l)
++				{
++					unsigned int x = corners[n][l], y = corners[n][(l + 1) % 3];
++
++					if (x == v && y == u)
++						same = true;
++					else if (remap[x] == remap[v] && remap[y] == remap[u])
++						positional = true;
++				}
++
++			if (same)
++				continue;
++
++			Vector3 pu = {vertex_positions[u].x * k, vertex_positions[u].y * k, vertex_positions[u].z * k};
++			Vector3 n = {vertex_positions[v].x * k - pu.x, vertex_positions[v].y * k - pu.y, vertex_positions[v].z * k - pu.z};
++			float length = normalize(n);
++
++			if (length < 1e-8f)
++				continue;
++
++			Vector3 q = {target.x - pu.x, target.y - pu.y, target.z - pu.z};
++			float along = q.x * n.x + q.y * n.y + q.z * n.z;
++			Vector3 off = {q.x - along * n.x, q.y - along * n.y, q.z - along * n.z};
++			float weight = kNaniteEdgeWeight * (positional ? 0.5f : 1.f);
++
++			error += double(weight * length) * (off.x * off.x + off.y * off.y + off.z * off.z);
++		}
++
++	// limit the error to the area of the triangles it can change; removing a separate piece costs its area
++	error = error < surface_area ? error : surface_area;
++
++	if (triangle_count == 1 || (triangle_count == 2 && degree == 4))
++		error = surface_area;
++
++	return float(error);
++}
++
++// Prune with meshopt_SimplifyLoogaNaniteError: a pruned component costs its area in Nanite space (Nanite collapses a
++// separate piece away; its last collapse costs the area that is left).
++static void recordNanitePrune(NaniteErrorState& state, const unsigned int* indices, size_t index_count, const unsigned int* components, const float* component_errors, size_t component_count, float error_cutoff, const Vector3* vertex_positions)
++{
++	memset(state.component_areas, 0, component_count * sizeof(float));
++
++	for (size_t i = 0; i < index_count; i += 3)
++	{
++		unsigned int c = components[indices[i]];
++
++		if (component_errors[c] <= error_cutoff)
++			state.component_areas[c] += triangleArea(vertex_positions[indices[i]], vertex_positions[indices[i + 1]], vertex_positions[indices[i + 2]]);
++	}
++
++	for (size_t c = 0; c < component_count; ++c)
++	{
++		float area = state.component_areas[c] * state.position_scale * state.position_scale;
++		state.max_error = state.max_error < area ? area : state.max_error;
++	}
++}
++
  static float getNeighborhoodRadius(const EdgeAdjacency& adjacency, const Vector3* vertex_positions, unsigned int i0)
  {
  	const Vector3& v0 = vertex_positions[i0];
-@@ -1524,7 +1588,7 @@ static void sortEdgeCollapses(unsigned int* sort_order, const Collapse* collapse
+@@ -1524,7 +1937,7 @@ static void sortEdgeCollapses(unsigned int* sort_order, const Collapse* collapse
  	}
  }
  
 -static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float& result_error)
-+static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float& result_error, bool strict_topology)
++static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float& result_error, bool strict_topology, NaniteErrorState* nanite, const unsigned int* indices, const float* vertex_attributes, size_t attribute_count)
  {
  	size_t edge_collapses = 0;
  	size_t triangle_collapses = 0;
-@@ -1593,6 +1657,15 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char*
+@@ -1593,9 +2006,25 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char*
  			continue;
  		}
  
@@ -111,12 +462,75 @@ index 85c5025..681ff97 100644
  		assert(collapse_remap[r0] == r0);
  		assert(collapse_remap[r1] == r1);
  
-@@ -2516,7 +2589,7 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
++		// Looga patch: meshopt_SimplifyLoogaNaniteError (before this collapse changes collapse_remap)
++		if (nanite)
++		{
++			float nanite_error = naniteCollapseError(*nanite, indices, remap, collapse_remap, vertex_positions, vertex_attributes, attribute_count, r0, r1, i1);
++			nanite->max_error = nanite->max_error < nanite_error ? nanite_error : nanite->max_error;
++		}
++
+ 		if (kind == Kind_Complex || kind == Kind_Fringe)
+ 		{
+ 			collapse_remap[i0] = i1;
+@@ -2485,6 +2914,15 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
+ 	float result_error = 0;
+ 	float vertex_error = 0;
+ 
++	// Looga patch: meshopt_SimplifyLoogaNaniteError
++	NaniteErrorState nanite_state = {};
++	NaniteErrorState* nanite = NULL;
++	if (options & meshopt_SimplifyLoogaNaniteError)
++	{
++		prepareNaniteError(nanite_state, result, index_count, vertex_positions, vertex_scale, vertex_count, component_count, allocator);
++		nanite = &nanite_state;
++	}
++
+ 	// target_error input is linear; we need to adjust it to match quadricError units
+ 	float error_scale = (options & meshopt_SimplifyErrorAbsolute) ? vertex_scale : 1.f;
+ 	float error_limit = (target_error * target_error) / (error_scale * error_scale);
+@@ -2516,7 +2954,10 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
  
  		memset(collapse_locked, 0, vertex_count);
  
 -		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, result_error);
-+		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, result_error, (options & meshopt_SimplifyLoogaStrictTopology) != 0);
++		if (nanite)
++			updateNaniteTriangles(*nanite, result, result_count, remap, vertex_count);
++
++		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, result_error, (options & meshopt_SimplifyLoogaStrictTopology) != 0, nanite, result, vertex_attributes, attribute_count);
  
  		// no edges can be collapsed any more due to hitting the error limit or triangle collapse limit
  		if (collapses == 0)
+@@ -2536,7 +2977,12 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
+ 		result_count = remapIndexBuffer(result, result_count, collapse_remap, remap);
+ 
+ 		if ((options & meshopt_SimplifyPrune) && result_count > target_index_count && component_nexterror <= vertex_error)
++		{
++			if (nanite)
++				recordNanitePrune(*nanite, result, result_count, components, component_errors, component_count, vertex_error, vertex_positions);
++
+ 			result_count = pruneComponents(result, result_count, components, component_errors, component_count, vertex_error, component_nexterror);
++		}
+ 	}
+ 
+ 	// at this point, component_nexterror might be stale: component it references may have been removed through a series of edge collapses
+@@ -2557,6 +3003,9 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
+ 			if (component_errors[i] > component_maxerror && component_errors[i] <= component_cutoff)
+ 				component_maxerror = component_errors[i];
+ 
++		if (nanite)
++			recordNanitePrune(*nanite, result, result_count, components, component_errors, component_count, component_cutoff, vertex_positions);
++
+ 		size_t new_count = pruneComponents(result, result_count, components, component_errors, component_count, component_cutoff, component_nexterror);
+ 		if (new_count == result_count && !component_nextstale)
+ 			break;
+@@ -2621,6 +3070,10 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
+ 	if (out_result_error)
+ 		*out_result_error = sqrtf(result_error) * error_scale;
+ 
++	// Looga patch: the Nanite error, from Nanite space back to the input units (or relative, as the default error)
++	if (out_result_error && nanite)
++		*out_result_error = sqrtf(nanite->max_error) / nanite->position_scale * error_scale;
++
+ 	return result_count;
+ }
+ 

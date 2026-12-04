@@ -94,18 +94,18 @@ Shader "LoogaSoft/Foliage"
 
     SubShader
     {
-        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "Queue" = "AlphaTest" }
+        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "VgMaskedProperty" = "_AlphaClip" "VgBrickAlpha" = "_BaseMap" "VgBrickCutoff" = "_Cutoff" "VgShadowBias" = "Urp" "Queue" = "AlphaTest" }
         Cull [_Cull]
 
         HLSLINCLUDE
-        #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
         #pragma shader_feature_local_vertex _LOOGA_WIND_SKELETON
         #define LOOGA_FOLIAGE_CANOPY_DEPTH 1
         #define LOOGA_FOLIAGE_THIN_LEAF 1
         #define LOOGA_FOLIAGE_GRADE 1
         #define LOOGA_FOLIAGE_LEAF_VARIATION 1
         #define LOOGA_FOLIAGE_GLOW 1
-        #include "LoogaFoliageCore.hlsl"
+        // Each pass includes DOTS.hlsl and the input file itself: the virtual geometry resolve defines
+        // LOOGA_FOLIAGE_VG_RESOLVE before the input file, and only the mesh passes take the DOTS instancing variants.
         ENDHLSL
 
         // =========================================================
@@ -124,7 +124,85 @@ Shader "LoogaSoft/Foliage"
             }
 
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageGBufferPass.hlsl"
+            ENDHLSL
+        }
+
+        // =========================================================
+        // VIRTUAL GEOMETRY (Looga Graphics Pro; only virtual geometry draws these passes)
+        // VgResolve writes the G-buffer of virtual geometry pixels with the body of the G-buffer pass
+        // (LoogaFoliageVgResolvePass.hlsl). The masked passes clip alpha-clipped materials in the virtual geometry
+        // rasters (LoogaFoliageVgMaskedPass.hlsl). The resolve defines LOOGA_FOLIAGE_VG_RESOLVE before the input file,
+        // so each pass includes the input file itself (not the HLSLINCLUDE block).
+        // =========================================================
+        Pass
+        {
+            Name "VgResolve"
+            Tags { "LightMode" = "VgResolve" }
+            ZWrite Off
+            ZTest Equal
+            Cull Off
+            Stencil
+            {
+                Ref 96
+                Comp Always
+                Pass Replace
+                WriteMask 96
+            }
+
+            HLSLPROGRAM
+            #define LOOGA_FOLIAGE_VG_RESOLVE 1
+            #include "LoogaFoliageCore.hlsl"
+            #include_with_pragmas "LoogaFoliageVgResolvePass.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VgVisibilityMasked"
+            Tags { "LightMode" = "VgVisibilityMasked" }
+            ZWrite On
+            ZTest LEqual
+            Cull Back
+
+            HLSLPROGRAM
+            #include "LoogaFoliageCore.hlsl"
+            #include_with_pragmas "LoogaFoliageVgMaskedPass.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VgShadowCasterMasked"
+            Tags { "LightMode" = "VgShadowCasterMasked" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #define LOOGA_FOLIAGE_VG_SHADOW 1
+            #include "LoogaFoliageCore.hlsl"
+            #include_with_pragmas "LoogaFoliageVgMaskedPass.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "VgShadowPagesMasked"
+            Tags { "LightMode" = "VgShadowPagesMasked" }
+            ZWrite Off
+            ZTest Always
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #define LOOGA_FOLIAGE_VG_SHADOW 1
+            #define LOOGA_FOLIAGE_VG_SHADOW_PAGES 1
+            #include "LoogaFoliageCore.hlsl"
+            #include_with_pragmas "LoogaFoliageVgMaskedPass.hlsl"
             ENDHLSL
         }
 
@@ -142,6 +220,8 @@ Shader "LoogaSoft/Foliage"
             Cull [_Cull]
 
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageForwardPass.hlsl"
             ENDHLSL
         }
@@ -159,6 +239,8 @@ Shader "LoogaSoft/Foliage"
             Cull [_Cull]
 
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageProfilePass.hlsl"
             ENDHLSL
         }
@@ -172,6 +254,8 @@ Shader "LoogaSoft/Foliage"
             Tags { "LightMode"="Meta" }
             Cull Off
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -188,6 +272,8 @@ Shader "LoogaSoft/Foliage"
             ZWrite On
             ColorMask 0
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -205,6 +291,8 @@ Shader "LoogaSoft/Foliage"
             ZWrite Off ZTest Always
             ColorMask 0
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -222,6 +310,8 @@ Shader "LoogaSoft/Foliage"
             ZWrite On
             ColorMask R
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -237,6 +327,8 @@ Shader "LoogaSoft/Foliage"
             Tags { "LightMode"="DepthNormals" }
             ZWrite On
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -253,6 +345,8 @@ Shader "LoogaSoft/Foliage"
             ZWrite On
             ColorMask RG
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -269,6 +363,8 @@ Shader "LoogaSoft/Foliage"
             ZWrite Off
             ZTest Equal
             HLSLPROGRAM
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+            #include "LoogaFoliageCore.hlsl"
             #pragma target 4.5
             #pragma multi_compile_instancing
             #pragma multi_compile _ LOD_FADE_CROSSFADE

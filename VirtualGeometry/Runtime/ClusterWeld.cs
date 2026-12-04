@@ -22,22 +22,38 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The first entry of each class in <see cref="Members"/>. One more entry than classes.</summary>
         public NativeList<int> MemberStart;
 
-        /// <summary>The source vertices of each class, in vertex order.</summary>
+        /// <summary>
+        /// The source vertices of each class, in vertex order. Only the classes of the source vertices have members
+        /// (not the classes that a <see cref="ClusterPreserveArea"/> build adds).
+        /// </summary>
         public NativeArray<int> Members;
 
         /// <summary>Makes the classes of the given positions.</summary>
         public static ClusterWeld Create(NativeArray<float3> positions)
         {
+            return Create(positions, positions.Length);
+        }
+
+        /// <summary>
+        /// Makes the classes of the first <paramref name="sourceVertices"/> positions. The other entries of
+        /// <see cref="ClassOf"/> are room for new vertices, with class -1.
+        /// </summary>
+        public static ClusterWeld Create(NativeArray<float3> positions, int sourceVertices)
+        {
             var weld = new ClusterWeld
             {
                 ClassOf = new NativeArray<int>(positions.Length, Allocator.Persistent),
-                Positions = new NativeList<float3>(positions.Length, Allocator.Persistent),
-                MemberStart = new NativeList<int>(positions.Length + 1, Allocator.Persistent),
-                Members = new NativeArray<int>(positions.Length, Allocator.Persistent)
+                Positions = new NativeList<float3>(sourceVertices, Allocator.Persistent),
+                MemberStart = new NativeList<int>(sourceVertices + 1, Allocator.Persistent),
+                Members = new NativeArray<int>(sourceVertices, Allocator.Persistent)
             };
+            for (int vertex = sourceVertices; vertex < positions.Length; vertex++)
+            {
+                weld.ClassOf[vertex] = -1;
+            }
             new WeldJob
             {
-                Source = positions,
+                Source = positions.GetSubArray(0, sourceVertices),
                 ClassOf = weld.ClassOf,
                 Positions = weld.Positions,
                 MemberStart = weld.MemberStart,

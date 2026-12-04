@@ -12,6 +12,7 @@
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaRuntimeVirtualTexture.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaModelParameters.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaScatteringPacking.hlsl"
+#include "LoogaFoliageSampling.hlsl"
 
 // --- SHARED VARIABLES ---
 TEXTURE2D(_BaseMap);    SAMPLER(sampler_BaseMap);
@@ -90,6 +91,10 @@ CBUFFER_START(UnityPerMaterial)
     float4 _WindTint;
     float _WindTintStrength;
     LOOGA_MODEL_PARAMETER_CBUFFER_FIELDS;
+    // A shader that reuses these material values can add its own fields (the voxel foliage shader).
+#if defined(LOOGA_FOLIAGE_EXTRA_CBUFFER_FIELDS)
+    LOOGA_FOLIAGE_EXTRA_CBUFFER_FIELDS
+#endif
 CBUFFER_END
 
 #include "VegetationDeformation.hlsl"
@@ -124,7 +129,7 @@ half3 LoogaFoliageGlow(float2 uv, float3 positionWS)
     half3 glow = half3(0.0h, 0.0h, 0.0h);
     UNITY_BRANCH if (_GlowParams.x > 0.0)
     {
-        half mask = SAMPLE_TEXTURE2D(_GlowMap, sampler_BaseMap, uv).r;
+        half mask = LOOGA_FOLIAGE_SAMPLE(_GlowMap, sampler_BaseMap, uv, 1.0).r;
         float pulse = ValueNoise3D(positionWS * _GlowParams.y - float3(0.0, _Time.y * _GlowParams.z, 0.0));
         glow = (half3)(_GlowColor.rgb * (_GlowParams.x * mask * lerp(saturate(_GlowParams.w), 1.0, pulse)));
     }
@@ -157,8 +162,8 @@ half3 GetVariedColor(half3 baseColor, float3 positionWS)
 // --- SURFACE (LoogaFoliageCommon.hlsl contract) ---
 LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
 {
-    half4 albedo = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv);
-    if (_AlphaClip > 0.5) clip(albedo.a - _Cutoff);
+    half4 albedo = LOOGA_FOLIAGE_SAMPLE(_BaseMap, sampler_BaseMap, input.uv, 1.0);
+    if (_AlphaClip > 0.5) LOOGA_FOLIAGE_CLIP(albedo.a - _Cutoff);
 
     LoogaFoliageSurface surface;
     // The region grade recolors the base map and the tint separately, as the SeedMesh adapter does.
@@ -177,12 +182,12 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
     half3 windTintedColor = surface.albedo * _WindTint.rgb;
     surface.albedo = lerp(surface.albedo, windTintedColor, input.windGust * _WindTintStrength);
 #endif
-    surface.normalTS = UnpackNormalScale(SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, input.uv), _BumpScale);
+    surface.normalTS = UnpackNormalScale(LOOGA_FOLIAGE_SAMPLE(_BumpMap, sampler_BumpMap, input.uv, 1.0), _BumpScale);
     surface.metallic = 0.0h;
     surface.specularF0 = kDielectricSpec.rgb;
 #if defined(_MASKMAP)
     // Mask map in the URP Lit layout: G occlusion, A smoothness. _Smoothness multiplies the map smoothness.
-    half4 masks = SAMPLE_TEXTURE2D(_MaskMap, sampler_BaseMap, input.uv);
+    half4 masks = LOOGA_FOLIAGE_SAMPLE(_MaskMap, sampler_BaseMap, input.uv, 1.0);
     surface.occlusion = masks.g;
     surface.smoothness = masks.a * _Smoothness;
 #else
@@ -190,7 +195,7 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
     surface.smoothness = _Smoothness;
 #endif
 #if defined(_USE_BACKLIGHTING)
-    half thickness = SAMPLE_TEXTURE2D(_ThicknessMap, sampler_BaseMap, input.uv).r;
+    half thickness = LOOGA_FOLIAGE_SAMPLE(_ThicknessMap, sampler_BaseMap, input.uv, 1.0).r;
     surface.transmission = (1.0 - thickness) * _TransmissionStrength;
 #else
     surface.transmission = 0.0h;

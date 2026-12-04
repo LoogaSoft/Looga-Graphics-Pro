@@ -23,18 +23,103 @@ namespace LoogaSoft.VirtualGeometry
     /// <item><see cref="Triangles"/>: from <see cref="VgCluster.TriangleStart"/>, three local vertex indices and the
     /// material slot of each triangle. A cluster with one material stores no material bits.</item>
     /// </list>
+    /// A voxel cluster (<see cref="VgCluster.IsBrick"/>, format <see cref="BrickFormatVersion"/>, as an Unreal Nanite voxel
+    /// cluster) is a cluster without triangles that holds 1 to <see cref="MaximumClusterBricks"/> bricks
+    /// (<see cref="VgCluster.BrickCount"/>): grids of <see cref="BrickSize"/> cubed voxels, each voxel
+    /// <see cref="VgCluster.VoxelSteps"/> grid steps on each side (any whole number, as the continuous voxel sizes of
+    /// Unreal Nanite), all from <see cref="VgCluster.GridMin"/>. Its
+    /// <see cref="VgCluster.VertexCount"/> is the number of occupied voxels of all its bricks, brick by brick, each brick
+    /// in the order of the voxel index x + 4 y + 16 z. A voxel cluster stores no positions. <see cref="Attributes"/>
+    /// holds the attribute codes of each occupied voxel as of a cluster vertex (the area-weighted mean of the source
+    /// surface in the voxel). <see cref="Triangles"/> holds, from <see cref="VgCluster.TriangleStart"/>,
+    /// <see cref="BrickHeaderWords"/> words for each brick: the brick corner from the grid minimum in voxels (bits 0 to
+    /// 9 x, 10 to 19 y, 20 to 29 z, at most <see cref="MaximumBrickOffset"/>; any voxel, as the bricks of Unreal
+    /// Nanite), the rank of its first voxel, and
+    /// <see cref="BrickMaskWords"/> words with one bit for each voxel (bit i % 32 of word i / 32 for voxel index i);
+    /// then one word for each occupied voxel: bits 0 to 7 the area density code (1 to
+    /// 255 for 2^-10 to 2^6 on a log scale, <see cref="DecodeVoxelDensity"/>: the source area in the voxel divided by the voxel edge squared, without
+    /// the material alpha; the renderer makes the voxel solid or empty from it), bits 8 to 12 the
+    /// material slot, bits 13 to 20 the normal agreement (0 to 255 for 0 to 1: 1 when all leaf normals in the voxel are
+    /// on the axis of its normal, 0 for all directions), bits 21 to 28 the UV0 spread (0 for at most 2^-16, else
+    /// 2^(code / 8 - 16): the area-weighted standard deviation of UV0 in the voxel, for the texture mip), the other bits
+    /// 0. The normal of a voxel is the main axis of its leaf normals (two-sided cards have an axis, not a side). The
+    /// rank of a voxel (the first rank of its brick plus the set mask bits before its bit) gives its attribute codes and
+    /// its voxel word. A brick holds geometry only: the renderer runs the material at the voxel
+    /// attributes (as Unreal Nanite voxels), so a material change needs no build.
     /// <see cref="VgMeshDecoder"/> is the CPU reference of the decoding.
     /// </remarks>
     [Serializable]
     public sealed class VgMeshData
     {
-        /// <summary>The version of the data format. A reader refuses other versions.</summary>
+        /// <summary>The version of the data format of data without voxel bricks.</summary>
         public const int FormatVersion = 1;
+
+        /// <summary>
+        /// The version of the data format of data with voxel bricks (<see cref="HasBricks"/>). A reader refuses other
+        /// versions, and bricks in data of <see cref="FormatVersion"/>.
+        /// </summary>
+        // 2: bricks of 8 cubed voxels. 3: bricks of 4 cubed voxels (as Unreal Nanite). 4: voxel clusters of up to 128
+        // bricks (as Unreal Nanite). 5: voxel edges of any whole number of grid steps (as Unreal Nanite). 6: brick
+        // corners in voxels (a brick starts at any voxel, as Unreal Nanite).
+        public const int BrickFormatVersion = 6;
+
+        /// <summary>The voxels on each side of a brick (as Unreal Nanite: one 64-bit occupancy mask).</summary>
+        public const int BrickSize = 4;
+
+        /// <summary>The voxels of a brick (<see cref="BrickSize"/> cubed).</summary>
+        public const int BrickVoxels = BrickSize * BrickSize * BrickSize;
+
+        /// <summary>The words of the occupancy mask of a brick in <see cref="Triangles"/>.</summary>
+        public const int BrickMaskWords = BrickVoxels / 32;
+
+        /// <summary>The words of each brick of a voxel cluster in <see cref="Triangles"/>: corner, first rank, mask.</summary>
+        public const int BrickHeaderWords = 2 + BrickMaskWords;
+
+        /// <summary>The most bricks of a voxel cluster (as the 128 bricks of an Unreal Nanite voxel cluster).</summary>
+        public const int MaximumClusterBricks = 128;
+
+        /// <summary>The largest brick corner of a voxel cluster from its grid minimum, in voxels on each axis.</summary>
+        public const int MaximumBrickOffset = 1023;
+
+        /// <summary>
+        /// The largest <see cref="VgCluster.VoxelSteps"/>. A brick then spans 2^22 grid steps, so its grid points stay
+        /// exact floats (as the cluster vertices).
+        /// </summary>
+        public const int MaximumVoxelSteps = 1 << 20;
+
+        /// <summary>The smallest area density of a voxel word, 2^-10 (<see cref="EncodeVoxelDensity"/>).</summary>
+        public const float MinimumVoxelDensity = 1f / 1024f;
+
+        /// <summary>
+        /// The largest area density of a voxel word, 2^6 (<see cref="EncodeVoxelDensity"/>). A crown voxel can hold many
+        /// cards; the renderer multiplies the density by the projection and the leaf share of the alpha, so a low cap
+        /// would leave holes.
+        /// </summary>
+        public const float MaximumVoxelDensity = 64f;
+
+        // The log2 steps of the density codes: codes 1 to 255 cover 2^-10 to 2^6 (about 4.5 % for each step).
+        private const float DensityCodeSteps = 254f / 16f;
+
+        /// <summary>
+        /// The 8-bit code (1 to 255) of a voxel area density: 1 + round((log2(density) + 10) * 254 / 16), clamped to
+        /// <see cref="MinimumVoxelDensity"/> to <see cref="MaximumVoxelDensity"/> (the same relative step everywhere).
+        /// </summary>
+        public static uint EncodeVoxelDensity(float density)
+        {
+            float clamped = Mathf.Clamp(density, MinimumVoxelDensity, MaximumVoxelDensity);
+            return (uint)Mathf.Clamp(1 + Mathf.RoundToInt((Mathf.Log(clamped, 2f) + 10f) * DensityCodeSteps), 1, 255);
+        }
+
+        /// <summary>The area density of a voxel density code (the low 8 bits of a voxel word).</summary>
+        public static float DecodeVoxelDensity(uint code)
+        {
+            return Mathf.Pow(2f, (Mathf.Max(code & 255u, 1u) - 1u) / DensityCodeSteps - 10f);
+        }
 
         /// <summary>Most material slots of one mesh.</summary>
         public const int MaximumMaterials = 32;
 
-        /// <summary>Most vertices of one cluster (9-bit local indices).</summary>
+        /// <summary>Most vertices of one cluster of triangles (9-bit local indices).</summary>
         public const int MaximumClusterVertices = 512;
 
         /// <summary>The most clusters of one mesh (VG_MAX_MESH_CLUSTERS in LoogaVgData.hlsl).</summary>
@@ -95,6 +180,15 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Bit-packed triangles of the clusters.</summary>
         public uint[] Triangles;
 
+        /// <summary>
+        /// The parts and cards of an assembly (<see cref="VgMeshBuilder.BuildAssembly"/>), or null for a plain mesh.
+        /// The CPU data only: the renderer does not draw assemblies yet.
+        /// </summary>
+        public VgAssemblyData Assembly;
+
+        /// <summary>True when a cluster is a voxel brick (<see cref="VgCluster.IsBrick"/>).</summary>
+        public bool HasBricks => Clusters != null && Array.Exists(Clusters, cluster => cluster.IsBrick);
+
         /// <summary>The number of cluster vertices (a vertex on a cluster border is in each of its clusters).</summary>
         public long ClusterVertexCount
         {
@@ -115,8 +209,8 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// Checks the values that the GPU uses as counts and loop limits: the cluster, vertex, triangle, field and
-        /// material counts, the stream lengths and finite bounds. Returns null when the data is safe to upload, else the
-        /// first problem. Damaged data must not reach the GPU: a wrong count there can stall the GPU until the driver
+        /// material counts, the stream lengths, finite bounds, and the masks and material slots of the voxel bricks.
+        /// Returns null when the data is safe to upload, else the first problem. Damaged data must not reach the GPU: a wrong count there can stall the GPU until the driver
         /// resets it.
         /// </summary>
         public string FindDamage()
@@ -135,10 +229,23 @@ namespace LoogaSoft.VirtualGeometry
             for (int index = 0; index < Clusters.Length; index++)
             {
                 VgCluster cluster = Clusters[index];
-                if (cluster.VertexCount < 1 || cluster.VertexCount > MaximumClusterVertices)
+                if (cluster.IsCardReference)
+                {
+                    // A card reference of an assembly draws the part of its card.
+                    if (Assembly == null || cluster.Card < 0 || cluster.Card >= Assembly.CardCount)
+                        return $"cluster {index} has 0 vertices and no card of an assembly";
+                }
+                else if (cluster.VertexCount < 1 || cluster.VertexCount > MaximumClusterVertices && !cluster.IsBrick)
                     return $"cluster {index} has {cluster.VertexCount} vertices (1 to {MaximumClusterVertices})";
-                if (cluster.TriangleCount < 1 || cluster.TriangleCount > MaximumClusterTriangles)
+                if (cluster.IsBrick)
+                {
+                    string brickDamage = FindBrickDamage(cluster);
+                    if (brickDamage != null) return $"brick {index} {brickDamage}";
+                }
+                else if (cluster.TriangleCount > MaximumClusterTriangles)
+                {
                     return $"cluster {index} has {cluster.TriangleCount} triangles (1 to {MaximumClusterTriangles})";
+                }
                 if (!IsFinite(cluster.Sphere) || !IsFinite(cluster.BoxCenter) || !IsFinite(cluster.BoxExtent) ||
                     float.IsNaN(cluster.LodError) || float.IsNaN(cluster.ParentError))
                 {
@@ -146,6 +253,54 @@ namespace LoogaSoft.VirtualGeometry
                 }
             }
             return null;
+        }
+
+        // The voxel size, the brick headers (corner, first rank, a mask with voxels) against the voxel count, and the
+        // density and material slot of each voxel.
+        private string FindBrickDamage(in VgCluster cluster)
+        {
+            if (cluster.VoxelSteps < 1 || cluster.VoxelSteps > MaximumVoxelSteps ||
+                (cluster.Packing & VgCluster.BrickUnusedBits) != 0)
+                return "has a damaged packing";
+            int bricks = cluster.BrickCount;
+            if (cluster.VertexCount > (long)bricks * BrickVoxels)
+                return $"has {cluster.VertexCount} voxels (at most {bricks * BrickVoxels})";
+            long first = cluster.TriangleStart + (long)bricks * BrickHeaderWords;
+            if (first + cluster.VertexCount > Triangles.Length) return "is outside the voxel stream";
+
+            long occupied = 0;
+            for (int brick = 0; brick < bricks; brick++)
+            {
+                long header = cluster.TriangleStart + (long)brick * BrickHeaderWords;
+                if (Triangles[header] >> 30 != 0) return $"has a damaged corner of brick {brick}";
+                if (Triangles[header + 1] != occupied) return $"has a damaged first rank of brick {brick}";
+                int voxels = 0;
+                for (int word = 0; word < BrickMaskWords; word++)
+                {
+                    voxels += CountBits(Triangles[header + 2 + word]);
+                }
+                if (voxels == 0) return $"has an empty brick {brick}";
+                occupied += voxels;
+            }
+            if (occupied != cluster.VertexCount) return $"has {occupied} mask voxels and {cluster.VertexCount} voxels";
+
+            for (long voxel = first; voxel < first + cluster.VertexCount; voxel++)
+            {
+                uint value = Triangles[voxel];
+                if ((value & 255u) == 0 || value >> 29 != 0 || (int)(value >> 8 & 31) >= MaterialCount)
+                    return $"has a damaged voxel {voxel - first}";
+            }
+            return null;
+        }
+
+        private static int CountBits(uint value)
+        {
+            int count = 0;
+            for (; value != 0; value &= value - 1)
+            {
+                count++;
+            }
+            return count;
         }
 
         private static bool IsFinite(Vector4 value)
@@ -206,6 +361,8 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// Bit counts. Bits 0 to 14: position x, y and z (5 bits each). Bits 15 to 18: one local vertex index. Bits 19
         /// to 21: the material slot (0 when the cluster has one material). Bits 22 to 31: the attributes of one vertex.
+        /// A voxel cluster: bits 5 to 11 the brick count - 1 (<see cref="BrickCount"/>), bits 22 to 31 the attributes of
+        /// one voxel, the other bits 0.
         /// </summary>
         public uint Packing;
 
@@ -221,11 +378,28 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>First word of the cluster in <see cref="VgMeshData.Triangles"/>.</summary>
         public uint TriangleStart;
 
-        /// <summary>The number of triangles. At most <see cref="ClusterDagSettings.ClusterTriangles"/>.</summary>
+        /// <summary>
+        /// The number of triangles. At most <see cref="ClusterDagSettings.ClusterTriangles"/>. 0 for a voxel brick.
+        /// </summary>
         public uint TriangleCount;
 
-        /// <summary>Level of the cluster. 0 is the source.</summary>
+        /// <summary>
+        /// Bits 0 to 7: the level of the cluster (0 is the source). Bits 8 to 31: the card index + 1 of an assembly card
+        /// cluster (<see cref="Card"/>), else 0.
+        /// </summary>
         public uint Level;
+
+        /// <summary>The first bit of the card in <see cref="Level"/>.</summary>
+        public const int CardShift = 8;
+
+        /// <summary>The level of the cluster (0 is the source).</summary>
+        public int LevelIndex => (int)(Level & 255u);
+
+        /// <summary>
+        /// The card of an assembly card cluster (index into the cards of <see cref="VgMeshData.Assembly"/>), or -1. The
+        /// cluster shows the part root of the card; the finer levels of the part are in its part data.
+        /// </summary>
+        public int Card => (int)(Level >> CardShift) - 1;
 
         /// <summary>Bit n is set when a triangle of the cluster uses material slot n.</summary>
         public uint MaterialMask;
@@ -245,6 +419,39 @@ namespace LoogaSoft.VirtualGeometry
         public int MaterialBits => (int)(Packing >> 19 & 7);
         /// <summary>The bits of all attribute codes of one vertex.</summary>
         public int AttributeBits => (int)(Packing >> 22);
+
+        // The Packing bits that a voxel cluster does not use (they are 0).
+        internal const uint BrickUnusedBits = 0x003FF01Fu;
+
+        /// <summary>
+        /// True for a voxel brick: a cluster without triangles whose occupied voxels stand in for its vertices (see
+        /// <see cref="VgMeshData"/>).
+        /// </summary>
+        public bool IsBrick => TriangleCount == 0 && VertexCount > 0;
+
+        /// <summary>
+        /// True for an assembly card reference (<see cref="Card"/>): a record without vertices and triangles. Its card
+        /// draws the part of the card (<see cref="VgMeshData.Assembly"/>), placed by the card corners.
+        /// </summary>
+        public bool IsCardReference => TriangleCount == 0 && VertexCount == 0;
+
+        /// <summary>
+        /// The voxel edge of a voxel cluster in grid steps (1 to <see cref="VgMeshData.MaximumVoxelSteps"/>). A voxel
+        /// cluster stores no positions: its <see cref="PositionStart"/> holds the edge.
+        /// </summary>
+        public int VoxelSteps => (int)PositionStart;
+
+        /// <summary>The bricks of a voxel cluster (1 to <see cref="VgMeshData.MaximumClusterBricks"/>).</summary>
+        public int BrickCount => (int)(Packing >> 5 & 127) + 1;
+
+        /// <summary>The first word of the voxel words of a voxel cluster in <see cref="VgMeshData.Triangles"/>.</summary>
+        public long VoxelWordStart => TriangleStart + (long)BrickCount * VgMeshData.BrickHeaderWords;
+
+        /// <summary>Packs the <see cref="Packing"/> of a voxel cluster.</summary>
+        public static uint PackBrickBits(int brickCount, int attribute)
+        {
+            return (uint)((brickCount - 1) << 5 | attribute << 22);
+        }
 
         /// <summary>Packs the bit counts of <see cref="Packing"/>.</summary>
         public static uint PackBits(int positionX, int positionY, int positionZ, int index, int material, int attribute)

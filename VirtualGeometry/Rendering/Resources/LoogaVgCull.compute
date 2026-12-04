@@ -12,12 +12,18 @@
 //   VgPreparePost writes the dispatches of the post instances and the deferred clusters. VgSelectClusters selects the
 //   clusters of the post instances, VgPostClusters tests the deferred clusters, both against the new pyramid. VgFinish
 //   finishes the post lists.
+// Assembly parts (both passes): a card reference in the cut (VgIsCardReference) adds a part instance (instance slot,
+//   card record) instead of a list entry. VgPrepareParts and VgSelectParts then select the clusters of each part
+//   instance with the card transform (one group each), as Nanite selects assembly parts in its hierarchy descent. The
+//   part instance was tested against the pyramid as its card reference, so its clusters are not tested again.
 #pragma kernel VgClear
 #pragma kernel VgCullInstances
 #pragma kernel VgPrepareSelect
 #pragma kernel VgSelectClusters
 #pragma kernel VgPreparePost
 #pragma kernel VgPostClusters
+#pragma kernel VgPrepareParts
+#pragma kernel VgSelectParts
 #pragma kernel VgFinish
 #pragma kernel VgBuildHzbFromDepth
 #pragma kernel VgBuildHzbMip
@@ -34,6 +40,7 @@
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
 #if defined(VG_WAVE_APPEND) && defined(UNITY_DEVICE_SUPPORTS_WAVE_ANY)
 #define VG_USE_WAVE_APPEND
@@ -42,9 +49,10 @@
 #define VG_GROUP 64u
 // Lists of one pass: 0 to 2 = hardware bins of up to 32, 64 and 128 triangles, 3 = software raster. Lists 8 and 9 are
 // the masked lists of a camera view (main, post); a shadow view uses list 4 (_VgMaskedLists). Their draws take up to
-// 128 triangles for each cluster.
+// 128 triangles for each cluster. Lists 10 and 11 are the brick lists of a camera view (main, post); a shadow view uses
+// list 5 (_VgBrickLists). Voxel bricks (VgIsBrick) always go there, as dispatch counts of the brick raster.
 #define VG_PASS_LISTS 4u
-#define VG_LISTS 10u
+#define VG_LISTS 12u
 #define VG_SOFTWARE_LIST 3u
 #define VG_MASKED_VERTICES 384u
 // The largest group count on one dispatch axis.
@@ -54,23 +62,31 @@
 // 0). Then four words for each pass: the merge draw (3 vertices, 1 instance when the software list has clusters).
 RWByteAddressBuffer _VgDrawArguments;
 // Dispatches, three words each: 0 main selection, 1 main software raster, 2 post selection, 3 deferred clusters,
-// 4 post software raster.
+// 4 post software raster, 5 main brick raster, 6 post brick raster, 7 part selection (of the current pass).
 RWByteAddressBuffer _VgSelectArguments;
 RWByteAddressBuffer _VgVisibleInstances;
 RWByteAddressBuffer _VgPostInstances;
 // Two words for each deferred cluster: instance slot, VgClusterId.
 RWByteAddressBuffer _VgDeferredClusters;
 RWByteAddressBuffer _VgVisible;
-// Words: 0 visible instances, 1 selected clusters, 2 selected triangles, 3 largest list count (overflow when larger
-// than _VgMaxVisible), 4 post instances, 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters drawn
-// by the post pass, 7 clusters of the software lists of both passes. The counts are not clamped, so the renderer reads
+// Words: 0 visible instances, 1 selected clusters, 2 selected triangles, 3 largest triangle list count (overflow when
+// larger than _VgMaxVisible), 4 post instances, 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters
+// drawn by the post pass, 7 clusters of the software lists of both passes, 8 largest brick list count (overflow when
+// larger than _VgMaxBricks), 9 part instances of the main pass, 10 part instances of the post pass, 11 dropped part
+// instances (more than _VgMaxPartInstances). The counts are not clamped, so the renderer reads
 // the capacity that a view needs (VgCameraRenderer grows the lists from an asynchronous readback).
 RWByteAddressBuffer _VgStatistics;
+
+// The part instances of the current pass, two words each: instance slot, card record word (VgLoadCard).
+RWByteAddressBuffer _VgPartInstances;
+uint _VgMaxPartInstances;
 
 uint _VgInstanceCount;
 uint _VgPhase;
 // The masked list of the main pass (x) and of the post pass (y).
 uint2 _VgMaskedLists;
+// The brick list of the main pass (x) and of the post pass (y).
+uint2 _VgBrickLists;
 // The culling planes of the view (6 for a camera, up to 10 for a shadow view). A point is in the view when it is on the
 // positive side of each plane.
 float4 _VgPlanes[10];
@@ -107,6 +123,58 @@ RWByteAddressBuffer _VgShadowMask;
 uint4 _VgShadowMarkParameters;
 // xy = the tile origin in atlas texels, z = the margin in texels (normal inset and snap), w = the tile size - 1.
 float4 _VgShadowMarkTile;
+
+// Fill views of a GPU-owned shadow page table (LoogaSoft.Shadows.LoogaShadowPageMask): an instance or cluster is
+// selected only when its texel box touches the texels that a page to fill fills. x = 1 when the test is on, y = the first
+// mask word of the level, zw = the global page of the first window page. Tile texel = dot(row.xyz, position) + row.w;
+// window page = floor(texel / 128); the page bits are toroidal (word y + (global page y and 31), bit global page x and
+// 31); the filled texels of a page are its rect in _VgPageRects (LoogaShadowPages.hlsl). _VgPageMaskWindow: x = window
+// pages, y = level.
+StructuredBuffer<uint> _VgPageMasks;
+StructuredBuffer<uint> _VgPageRects;
+int4 _VgPageMaskParameters;
+uint2 _VgPageMaskWindow;
+float4 _VgPageMaskRowX;
+float4 _VgPageMaskRowY;
+
+// Texels around the box: the caster bias moves vertices, and a triangle can cover a texel at the bounds (as the
+// Instancing page marks).
+#define VG_PAGE_MARGIN 2.0
+
+bool TouchesFillPage(float3 center, float radius)
+{
+    if (_VgPageMaskParameters.x == 0) return true;
+
+    float2 texel = float2(dot(_VgPageMaskRowX.xyz, center) + _VgPageMaskRowX.w,
+        dot(_VgPageMaskRowY.xyz, center) + _VgPageMaskRowY.w);
+    float2 reach = radius * float2(length(_VgPageMaskRowX.xyz), length(_VgPageMaskRowY.xyz)) + VG_PAGE_MARGIN;
+    int2 low = int2(floor(texel - reach));
+    int2 high = int2(floor(texel + reach));
+    int2 first = low >> LOOGA_PAGE_TEXEL_SHIFT;
+    int2 last = high >> LOOGA_PAGE_TEXEL_SHIFT;
+    int window = (int)min(_VgPageMaskWindow.x, 32u);
+    if (last.x < 0 || last.y < 0 || first.x >= window || first.y >= window) return false;
+
+    first = max(first, 0);
+    last = min(last, window - 1);
+    // At most 32 rows and 32 columns (the window is clamped to 32 pages).
+    for (int row = first.y; row <= last.y; row++)
+    {
+        uint fill = _VgPageMasks[(uint)_VgPageMaskParameters.y + ((uint)(_VgPageMaskParameters.w + row) & 31u)];
+        if (fill == 0u) continue;
+
+        for (int column = first.x; column <= last.x; column++)
+        {
+            int2 page = _VgPageMaskParameters.zw + int2(column, row);
+            if ((fill >> ((uint)page.x & 31u) & 1u) == 0u) continue;
+
+            int2 pageTexel = int2(column, row) * LOOGA_PAGE_TEXELS;
+            uint rect = _VgPageRects[LoogaPageSlot(_VgPageMaskWindow.y, page)];
+            if (LoogaPageRectTouches(rect, low - pageTexel, high - pageTexel)) return true;
+        }
+    }
+    return false;
+}
 
 bool SphereVisible(float3 center, float radius)
 {
@@ -233,14 +301,20 @@ void MarkShadowBins(float2 minimum, float2 maximum)
 }
 
 // The list of a selected cluster in the current pass: its raster path and size. A software cluster of a shadow view
-// marks its bins. A cluster of a masked instance goes to the masked list (hardware raster with its material).
+// marks its bins. A cluster of a masked instance goes to the masked list (hardware raster with its material), except a
+// small cluster of a VG_MASKED_SOFTWARE instance in a camera view: the software raster tests its material alpha (as
+// Nanite rasters small masked triangles in software).
 uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags)
 {
-    if ((flags & VG_MASKED) != 0u) return _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
+    if (VgIsBrick(cluster)) return _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
+    bool masked = (flags & VG_MASKED) != 0u;
+    uint maskedList = _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
+    if (masked && (_VgShadowView != 0u || (flags & VG_MASKED_SOFTWARE) == 0u)) return maskedList;
 
     float2 minimum, maximum;
     bool software = UseSoftwareRaster(objectToWorld, cluster.boxCenter, cluster.boxExtent, cluster.triangleCount,
         minimum, maximum);
+    if (masked && !software) return maskedList;
     if (software && _VgShadowMarkParameters.z != 0u)
     {
         MarkShadowBins(minimum, maximum);
@@ -248,12 +322,21 @@ uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags)
     return _VgPhase * VG_PASS_LISTS + (software ? VG_SOFTWARE_LIST : BinOf(cluster.triangleCount));
 }
 
-// Stores a selected cluster at its list entry and adds it to the statistics.
-void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRecord cluster)
+// Stores a selected cluster at its list entry and adds it to the statistics. card: the card record word + 1 of an
+// assembly part cluster, 0 for other clusters.
+void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRecord cluster, uint card)
 {
-    if (entry < _VgMaxVisible)
+    if (entry < VgListCapacity(list))
     {
-        _VgVisible.Store2((list * _VgMaxVisible + entry) * 8u, uint2(slot, clusterId));
+        uint address = VgEntryAddress(VgListStart(list) + entry);
+        if (VgIsBrick(cluster))
+        {
+            _VgVisible.Store2(address, uint2(slot, clusterId));
+        }
+        else
+        {
+            _VgVisible.Store3(address, uint3(slot, clusterId, card));
+        }
     }
     _VgStatistics.InterlockedAdd(4, 1u);
     _VgStatistics.InterlockedAdd(8, cluster.triangleCount);
@@ -264,12 +347,27 @@ void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRec
 }
 
 // Appends a selected cluster to the list of its raster path and size in the current pass.
-void AppendCluster(uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld, uint flags)
+void AppendCluster(uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld, uint flags, uint card)
 {
     uint list = ClusterList(cluster, objectToWorld, flags);
     uint entry;
     _VgDrawArguments.InterlockedAdd(list * 16u + 4u, 1u, entry);
-    StoreCluster(list, entry, slot, clusterId, cluster);
+    StoreCluster(list, entry, slot, clusterId, cluster, card);
+}
+
+// Adds the part instance of a card reference in the cut to the part instances of the current pass.
+void AppendPartInstance(uint slot, VgClusterRecord reference)
+{
+    uint entry;
+    _VgStatistics.InterlockedAdd(_VgPhase == 0u ? 36 : 40, 1u, entry);
+    if (entry < _VgMaxPartInstances)
+    {
+        _VgPartInstances.Store2(entry * 8u, uint2(slot, reference.positionStart));
+    }
+    else
+    {
+        _VgStatistics.InterlockedAdd(44, 1u);
+    }
 }
 
 #if defined(VG_USE_WAVE_APPEND)
@@ -278,7 +376,7 @@ void AppendCluster(uint slot, uint clusterId, VgClusterRecord cluster, float4x4 
 // the whole wave, so all threads run the same iterations. The count of a list is taken before the branch of the first
 // thread, because only that thread runs inside it.
 void AppendClusterWave(bool take, uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld,
-    uint flags)
+    uint flags, uint card)
 {
     uint list = 0u;
     if (take)
@@ -305,7 +403,7 @@ void AppendClusterWave(bool take, uint slot, uint clusterId, VgClusterRecord clu
     }
     if (take)
     {
-        StoreCluster(list, entry, slot, clusterId, cluster);
+        StoreCluster(list, entry, slot, clusterId, cluster, card);
     }
 }
 #endif
@@ -317,19 +415,24 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     for (uint list = 0; list < VG_LISTS; list++)
     {
         uint passList = list % VG_PASS_LISTS;
+        // A brick list draws the 36 corners of a box for each brick slot of a voxel cluster (the brick shadow casters,
+        // LoogaVgShadowBricks.hlsl).
         uint vertices = list == _VgMaskedLists.x || list == _VgMaskedLists.y ? VG_MASKED_VERTICES :
-            passList == VG_SOFTWARE_LIST ? 0u : (32u << passList) * 3u;
+            list == _VgBrickLists.x || list == _VgBrickLists.y ? 36u * VG_MAX_CLUSTER_BRICKS :
+            passList == VG_SOFTWARE_LIST ? 0u :
+            (32u << passList) * 3u;
         _VgDrawArguments.Store4(list * 16u, uint4(vertices, 0u, 0u, 0u));
     }
     _VgDrawArguments.Store4(VG_LISTS * 16u, uint4(3u, 0u, 0u, 0u));
     _VgDrawArguments.Store4(VG_LISTS * 16u + 16u, uint4(3u, 0u, 0u, 0u));
     [unroll]
-    for (uint dispatch = 0; dispatch < 5; dispatch++)
+    for (uint dispatch = 0; dispatch < 8; dispatch++)
     {
         _VgSelectArguments.Store3(dispatch * 12u, uint3(0u, 1u, 1u));
     }
     _VgStatistics.Store4(0, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(16, uint4(0u, 0u, 0u, 0u));
+    _VgStatistics.Store4(32, uint4(0u, 0u, 0u, 0u));
 }
 
 [numthreads(VG_GROUP, 1, 1)]
@@ -346,7 +449,8 @@ void VgCullInstances(uint3 id : SV_DispatchThreadID)
 
     VgMeshEntry mesh = VgLoadMesh(meshSlot);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-    if (!SphereVisible(center, mesh.sphere.w * VgMaximumScale(instance.objectToWorld))) return;
+    float radius = mesh.sphere.w * VgMaximumScale(instance.objectToWorld);
+    if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return;
 
     uint entry;
     // An instance hidden behind last frame's pyramid waits for the post pass.
@@ -373,7 +477,7 @@ void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
 
 // VG_DRAW when a cluster of the mesh is in the cut and in the view, VG_OCCLUDED when it is also hidden behind the
 // pyramid, else VG_SKIP. Each test reads only its own fields: most clusters fail the first test.
-uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, out uint clusterId,
+uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, bool occlusion, out uint clusterId,
     out VgClusterRecord cluster)
 {
     clusterId = 0u;
@@ -387,11 +491,11 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
 
     float4 sphere = VgClusterSphere(row);
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
-    if (!SphereVisible(center, sphere.w * scale)) return VG_SKIP;
+    if (!SphereVisible(center, sphere.w * scale) || !TouchesFillPage(center, sphere.w * scale)) return VG_SKIP;
 
     clusterId = VgClusterId(mesh, index);
     cluster = VgLoadCluster(clusterId);
-    return BoxOccluded(objectToWorld, cluster.boxCenter, cluster.boxExtent) ? VG_OCCLUDED : VG_DRAW;
+    return occlusion && BoxOccluded(objectToWorld, cluster.boxCenter, cluster.boxExtent) ? VG_OCCLUDED : VG_DRAW;
 }
 
 // An occluded cluster: in the main pass it waits for the post pass, in the post pass it stays hidden.
@@ -407,19 +511,19 @@ void DeferCluster(uint slot, uint clusterId)
     }
 }
 
-[numthreads(VG_GROUP, 1, 1)]
-void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+// Selects the clusters of one mesh with one group: of an instance (toWorld = its object to world matrix, card = 0), or
+// of an assembly part (toWorld = object to world x card to object, card = the card record word + 1, no occlusion test:
+// the card reference was tested). scale: the largest scale of toWorld for errors and spheres. A card reference in the
+// cut adds a part instance.
+void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, VgMeshEntry mesh, float scale,
+    uint thread, uint card)
 {
-    uint visible = group.y * VG_ROW + group.x;
-    if (visible >= _VgStatistics.Load(_VgPhase == 0u ? 0 : 16)) return;
-
-    uint slot = _VgPhase == 0u ? _VgVisibleInstances.Load(visible * 4u) : _VgPostInstances.Load(visible * 4u);
-    VgInstanceRecord instance = VgLoadInstance(slot);
-    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-    float scale = VgMaximumScale(instance.objectToWorld);
     // The mesh sphere holds every parent error sphere, so no parent error projects larger than at this distance.
-    float3 objectCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-    float nearest = max(length(objectCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
+    float3 meshCenter = mul(toWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
+    float nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
+    bool occlusion = card == 0u;
+    // Assembly parts are opaque leaf geometry (U-F17): their clusters take the opaque lists.
+    uint flags = card != 0u ? instance.flags & ~(VG_MASKED | VG_MASKED_SOFTWARE) : instance.flags;
     // A count from mesh data: capped, so damaged data cannot run the loop (and wrap first) for billions of steps.
     uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
     for (uint first = 0; first < clusterCount; first += VG_GROUP)
@@ -437,19 +541,24 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         uint result = VG_SKIP;
         if (index < clusterCount)
         {
-            result = SelectCluster(instance.objectToWorld, mesh, index, scale, clusterId, cluster);
+            result = SelectCluster(toWorld, mesh, index, scale, occlusion, clusterId, cluster);
         }
         if (result == VG_OCCLUDED)
         {
             DeferCluster(slot, clusterId);
         }
-        AppendClusterWave(result == VG_DRAW, slot, clusterId, cluster, instance.objectToWorld, instance.flags);
+        bool reference = result == VG_DRAW && VgIsCardReference(cluster);
+        if (reference)
+        {
+            AppendPartInstance(slot, cluster);
+        }
+        AppendClusterWave(result == VG_DRAW && !reference, slot, clusterId, cluster, toWorld, flags, card);
 #else
         if (index >= clusterCount) continue;
 
         uint clusterId;
         VgClusterRecord cluster;
-        uint result = SelectCluster(instance.objectToWorld, mesh, index, scale, clusterId, cluster);
+        uint result = SelectCluster(toWorld, mesh, index, scale, occlusion, clusterId, cluster);
         if (result == VG_SKIP) continue;
 
         if (result == VG_OCCLUDED)
@@ -457,9 +566,58 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             DeferCluster(slot, clusterId);
             continue;
         }
-        AppendCluster(slot, clusterId, cluster, instance.objectToWorld, instance.flags);
+        if (VgIsCardReference(cluster))
+        {
+            AppendPartInstance(slot, cluster);
+            continue;
+        }
+        AppendCluster(slot, clusterId, cluster, toWorld, flags, card);
 #endif
     }
+}
+
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint visible = group.y * VG_ROW + group.x;
+    if (visible >= _VgStatistics.Load(_VgPhase == 0u ? 0 : 16)) return;
+
+    uint slot = _VgPhase == 0u ? _VgVisibleInstances.Load(visible * 4u) : _VgPostInstances.Load(visible * 4u);
+    VgInstanceRecord instance = VgLoadInstance(slot);
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    SelectMeshClusters(slot, instance, instance.objectToWorld, mesh, VgMaximumScale(instance.objectToWorld), thread, 0u);
+}
+
+// The number of part instances of the current pass (at most the list capacity).
+uint PartInstanceCount()
+{
+    return min(_VgStatistics.Load(_VgPhase == 0u ? 36 : 40), _VgMaxPartInstances);
+}
+
+[numthreads(1, 1, 1)]
+void VgPrepareParts(uint3 id : SV_DispatchThreadID)
+{
+    uint count = PartInstanceCount();
+    _VgSelectArguments.Store3(84, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// One group for each part instance: the clusters of the card's part, placed by the card corners.
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectParts(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint partInstance = group.y * VG_ROW + group.x;
+    if (partInstance >= PartInstanceCount()) return;
+
+    uint2 entry = _VgPartInstances.Load2(partInstance * 8u);
+    VgCard card = VgLoadCard(entry.y);
+    if (card.partMesh == VG_DEAD_MESH) return;
+
+    VgInstanceRecord instance = VgLoadInstance(entry.x);
+    VgMeshEntry mesh = VgLoadMesh(card.partMesh);
+    float4x4 toWorld = mul(instance.objectToWorld, VgCardToObject(card));
+    // Part errors and spheres are in card units: the card scale makes them object-space lengths.
+    float scale = VgMaximumScale(instance.objectToWorld) * card.scale;
+    SelectMeshClusters(entry.x, instance, toWorld, mesh, scale, thread, entry.y + 1u);
 }
 
 [numthreads(1, 1, 1)]
@@ -490,7 +648,12 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         cluster = VgLoadCluster(entry.y);
         visible = !BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent);
     }
-    AppendClusterWave(visible, entry.x, entry.y, cluster, instance.objectToWorld, instance.flags);
+    bool reference = visible && VgIsCardReference(cluster);
+    if (reference)
+    {
+        AppendPartInstance(entry.x, cluster);
+    }
+    AppendClusterWave(visible && !reference, entry.x, entry.y, cluster, instance.objectToWorld, instance.flags, 0u);
 #else
     if (deferred >= min(_VgStatistics.Load(20), _VgMaxDeferred)) return;
 
@@ -499,7 +662,12 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     VgClusterRecord cluster = VgLoadCluster(entry.y);
     if (BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent)) return;
 
-    AppendCluster(entry.x, entry.y, cluster, instance.objectToWorld, instance.flags);
+    if (VgIsCardReference(cluster))
+    {
+        AppendPartInstance(entry.x, cluster);
+        return;
+    }
+    AppendCluster(entry.x, entry.y, cluster, instance.objectToWorld, instance.flags, 0u);
 #endif
 }
 
@@ -520,11 +688,20 @@ void VgFinish(uint3 id : SV_DispatchThreadID)
     uint masked = _VgDrawArguments.Load(maskedList * 16u + 4u);
     largest = max(largest, masked);
     _VgDrawArguments.Store(maskedList * 16u + 4u, min(masked, _VgMaxVisible));
+    uint brickList = _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
+    uint bricks = _VgDrawArguments.Load(brickList * 16u + 4u);
+    _VgStatistics.Store(32, max(_VgStatistics.Load(32), bricks));
+    bricks = min(bricks, VgListCapacity(brickList));
+    _VgDrawArguments.Store(brickList * 16u + 4u, bricks);
+    // The brick raster runs one group for each voxel cluster (one thread for each brick; VgRasterBricks).
+    _VgSelectArguments.Store3(_VgPhase == 0u ? 60 : 72, VgDispatchGrid(bricks));
     _VgStatistics.Store(12, largest);
     uint software = min(_VgDrawArguments.Load((firstList + VG_SOFTWARE_LIST) * 16u + 4u), _VgMaxVisible);
     _VgStatistics.Store(28, (_VgPhase == 0u ? 0u : _VgStatistics.Load(28)) + software);
     _VgSelectArguments.Store3(_VgPhase == 0u ? 12 : 48, VgDispatchGrid(software));
-    _VgDrawArguments.Store4(VG_LISTS * 16u + _VgPhase * 16u, uint4(3u, software > 0u ? 1u : 0u, 0u, 0u));
+    // The merge copies the software raster target: also when only bricks wrote it.
+    uint brickCount = bricks;
+    _VgDrawArguments.Store4(VG_LISTS * 16u + _VgPhase * 16u, uint4(3u, software + brickCount > 0u ? 1u : 0u, 0u, 0u));
 }
 
 // Hi-Z mip 0 (half the screen size) from the camera depth: the farthest (smallest, reversed Z) depth of each 2 x 2

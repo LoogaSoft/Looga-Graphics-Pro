@@ -515,6 +515,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Live[handle] = localToWorld;
             }
 
+            public void SetCustomData(int handle, Vector4 customData)
+            {
+                Assert.That(Live.ContainsKey(handle), Is.True);
+            }
+
             public void Remove(int handle)
             {
                 Assert.That(Live.Remove(handle), Is.True, "remove of a live handle");
@@ -546,6 +551,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
 
             public void SetTransform(int handle, Matrix4x4 localToWorld) => _scene.SetTransform(handle, localToWorld);
+
+            public void SetCustomData(int handle, Vector4 customData) => _scene.SetCustomData(handle, customData);
 
             public void Remove(int handle) => _scene.Remove(handle);
         }

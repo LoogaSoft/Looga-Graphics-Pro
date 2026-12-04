@@ -31,7 +31,8 @@ namespace LoogaSoft.VirtualGeometry
         public static void Write(BinaryWriter writer, VgMeshData data)
         {
             writer.Write(Magic);
-            writer.Write(VgMeshData.FormatVersion);
+            // Data without bricks keeps the first version, so readers of that version still read it.
+            writer.Write(data.HasBricks ? VgMeshData.BrickFormatVersion : VgMeshData.FormatVersion);
             writer.Write(data.SourceHash.ToString());
             writer.Write(data.SourceTriangles);
             writer.Write(data.LevelCount);
@@ -58,7 +59,9 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>Reads data that <see cref="Write(VgMeshData)"/> wrote.</summary>
-        /// <exception cref="InvalidDataException">The bytes are not virtual geometry data of this format version.</exception>
+        /// <exception cref="InvalidDataException">
+        /// The bytes are not virtual geometry data of a supported format version.
+        /// </exception>
         public static VgMeshData Read(byte[] bytes)
         {
             if (bytes == null) throw new ArgumentNullException(nameof(bytes));
@@ -68,7 +71,9 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>Reads data from a reader, for example inside a larger cache file.</summary>
-        /// <exception cref="InvalidDataException">The bytes are not virtual geometry data of this format version.</exception>
+        /// <exception cref="InvalidDataException">
+        /// The bytes are not virtual geometry data of a supported format version.
+        /// </exception>
         public static VgMeshData Read(BinaryReader reader)
         {
             try
@@ -76,10 +81,11 @@ namespace LoogaSoft.VirtualGeometry
                 if (reader.ReadUInt32() != Magic) throw new InvalidDataException("The data is not virtual geometry.");
 
                 int version = reader.ReadInt32();
-                if (version != VgMeshData.FormatVersion)
+                // Formats 2 to 4 (power-of-two voxel edges, older brick layouts) are not read: their bricks build again.
+                if (version != VgMeshData.FormatVersion && version != VgMeshData.BrickFormatVersion)
                 {
-                    throw new InvalidDataException(
-                        $"Virtual geometry format {version} is not supported (expected {VgMeshData.FormatVersion}).");
+                    throw new InvalidDataException($"Virtual geometry format {version} is not supported (expected " +
+                        $"{VgMeshData.FormatVersion} or {VgMeshData.BrickFormatVersion}).");
                 }
                 var data = new VgMeshData
                 {
@@ -112,6 +118,10 @@ namespace LoogaSoft.VirtualGeometry
                 data.AttributeRanges = ReadArray<uint>(reader);
                 data.Triangles = ReadArray<uint>(reader);
                 string damage = data.FindDamage();
+                if (damage == null && version != VgMeshData.BrickFormatVersion && data.HasBricks)
+                {
+                    damage = "voxel bricks in data of format " + version;
+                }
                 if (damage != null)
                 {
                     throw new InvalidDataException("The virtual geometry data is damaged: " + damage + ".");

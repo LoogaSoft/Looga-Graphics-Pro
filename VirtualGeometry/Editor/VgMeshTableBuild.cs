@@ -87,7 +87,9 @@ namespace LoogaSoft.VirtualGeometry.Editor
         public static VgMeshTableContent Collect(IEnumerable<GameObject> roots)
         {
             var content = new VgMeshTableContent();
-            var seen = new HashSet<Mesh>();
+            // Each mesh once; masked when any renderer uses it with a masked material (VgMeshes.TryGet).
+            var meshes = new Dictionary<Mesh, bool>();
+            var order = new List<Mesh>();
             int builds = VgMeshCache.BuildCount;
             double buildSeconds = VgMeshCache.BuildSeconds;
             double start = EditorApplication.timeSinceStartup;
@@ -100,21 +102,31 @@ namespace LoogaSoft.VirtualGeometry.Editor
                 {
                     Mesh mesh = filter.sharedMesh;
                     // A mesh that is not saved (generated at load) is not in the player.
-                    if (mesh == null || (mesh.hideFlags & HideFlags.DontSave) != 0 || seen.Contains(mesh)) continue;
+                    if (mesh == null || (mesh.hideFlags & HideFlags.DontSave) != 0) continue;
                     if (!filter.TryGetComponent(out MeshRenderer renderer) || coarse.Contains(renderer)) continue;
                     if (!HasVirtualGeometryMaterials(renderer, mesh)) continue;
 
-                    seen.Add(mesh);
-                    if (!VgMeshCache.TryGet(mesh, out VgMeshData data, out string reason))
+                    bool masked = VgMaterials.AnyMasked(renderer.sharedMaterials);
+                    if (meshes.TryGetValue(mesh, out bool known))
                     {
-                        content.Skipped.Add(reason);
+                        meshes[mesh] = known || masked;
                         continue;
                     }
-                    byte[] bytes = VgMeshSerializer.Write(data);
-                    content.Entries.Add(new VgMeshTable.Entry { Mesh = mesh, Bytes = bytes });
-                    content.Triangles += VgMeshRule.TriangleCount(mesh);
-                    content.Bytes += bytes.Length;
+                    meshes.Add(mesh, masked);
+                    order.Add(mesh);
                 }
+            }
+            foreach (Mesh mesh in order)
+            {
+                if (!VgMeshCache.TryGet(mesh, meshes[mesh], out VgMeshData data, out string reason))
+                {
+                    content.Skipped.Add(reason);
+                    continue;
+                }
+                byte[] bytes = VgMeshSerializer.Write(data);
+                content.Entries.Add(new VgMeshTable.Entry { Mesh = mesh, Bytes = bytes });
+                content.Triangles += VgMeshRule.TriangleCount(mesh);
+                content.Bytes += bytes.Length;
             }
             content.Built = VgMeshCache.BuildCount - builds;
             content.BuildSeconds = VgMeshCache.BuildSeconds - buildSeconds;

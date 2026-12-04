@@ -1,5 +1,7 @@
 // Looga virtual geometry: the software raster of small clusters. VgSelectClusters puts clusters with small triangles in
-// the software list of the pass (3 or 7). VgRasterClusters runs one group for each cluster of that list: the group transforms each
+// the software list of the pass (3 or 7), also the small clusters of masked instances with software alpha
+// (VG_MASKED_SOFTWARE): VgView dispatches the list once for the bins without an alpha pass and once for each bin with one,
+// whose triangles pass the alpha test of their material per pixel. VgRasterClusters runs one group for each cluster of that list: the group transforms each
 // cluster vertex once into group-shared memory, then each thread rasterizes one triangle. The coverage rules are the
 // D3D rules of the hardware raster: vertices snap to 8 subpixel bits, integer edge functions at pixel centers, the
 // top-left rule. For each covered pixel center, the thread writes InterlockedMax64(depth << 32 | id) into a 64-bit
@@ -7,12 +9,31 @@
 // copies the buffer into the visibility target and the depth, with the depth test against the hardware raster.
 #pragma kernel VgRasterClear
 #pragma kernel VgRasterClusters
+#pragma kernel VgRasterBricks
+#pragma kernel VgBrickLargeArgs
+#pragma kernel VgRasterLargeBricks
+#pragma kernel VgRasterBinStart
+#pragma kernel VgRasterBinCount
+#pragma kernel VgRasterBinPrefix
+#pragma kernel VgRasterBinScatter
 #pragma use_dxc
 #pragma require int64
 #pragma require int64bufferatomics
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgBrickMarch.hlsl"
+
+// The alpha passes of masked triangles (VG_MASKED_SOFTWARE; VgView.BrickAlphaPasses): _VgBrickBin is the material bin
+// of an alpha pass, or a negative value for the pass of every bin without an alpha pass; _VgBrickBinFlags has one bit for
+// each material bin (VgScene.MaximumMaterialBins = 256) with an alpha pass. The alpha texture of the pass, the _ST of
+// UV0 (xy scale, zw offset) and its size (xy texels, z mips, w the cutoff or -1 for none).
+int _VgBrickBin;
+StructuredBuffer<uint> _VgBrickBinFlags;
+Texture2D<float4> _VgBrickAlphaTexture;
+SamplerState sampler_linear_repeat;
+float4 _VgBrickAlphaST;
+float4 _VgBrickAlphaSize;
 
 ByteAddressBuffer _VgVisible;
 ByteAddressBuffer _VgDrawArguments;
@@ -34,6 +55,92 @@ uint _VgRasterPairs;
 // The software list of the pass: 3 (main pass) or 7 (post pass).
 uint _VgRasterList;
 
+// Raster bins (as Nanite's raster bins): with alpha passes, VgView sorts the entries of the software list of a pass by
+// raster bin before its raster (the bins of set 1, the brick list, are not used: bricks have no alpha passes). Raster bin 0 holds the clusters with material slots without an
+// alpha pass, raster bin 1 + n the clusters with slots of the n-th material bin with an alpha pass (_VgBrickBinFlags, in
+// bin order as VgView.BrickAlphaPasses). A cluster with slots of several raster bins goes to each of them. Each alpha
+// pass then draws only the entries of its raster bin (_VgRasterBin), not the whole list.
+//
+// _VgRasterBins: for each set (0 the software list, 1 the brick list) VG_RASTER_SET_WORDS words: 3 unused words and the
+// entries that did not fit (1 word), then for each raster bin VG_RASTER_BIN_WORDS words:
+// the dispatch of its raster (3 words, VgDispatchGrid), its entry count, its first entry, its scatter cursor.
+// _VgRasterBinEntries: the list entries of the set, by raster bin, from _VgRasterBinRegions (first word, capacity).
+#define VG_MAX_RASTER_BINS 257u
+#define VG_RASTER_BIN_WORDS 6u
+#define VG_RASTER_SET_WORDS (4u + VG_MAX_RASTER_BINS * VG_RASTER_BIN_WORDS)
+RWByteAddressBuffer _VgRasterBins;
+RWByteAddressBuffer _VgRasterBinEntries;
+// The same buffers for the rasters: read only, because the raster dispatch takes its arguments from _VgRasterBins.
+ByteAddressBuffer _VgRasterBinsRead;
+ByteAddressBuffer _VgRasterBinEntriesRead;
+// The dispatch of the count and the scatter kernels of each set (4 words each): written by VgRasterBinStart, read by
+// those kernels for their row width.
+RWByteAddressBuffer _VgRasterBinArgs;
+ByteAddressBuffer _VgRasterBinArgsRead;
+// 1 when the rasters draw the entries of one raster bin (_VgRasterBin); 0 draws the whole list (no alpha passes).
+uint _VgRasterBinned;
+uint _VgRasterBin;
+// The set of this dispatch: 0 the software list, 1 the brick list.
+uint _VgRasterBinSet;
+// The raster bins of this frame: 1 + the alpha passes.
+uint _VgRasterBinCount;
+// xy = first entry and capacity of set 0, zw = of set 1.
+uint4 _VgRasterBinRegions;
+
+// The first word of the raster bin of a set.
+uint VgRasterBinWord(uint set, uint rasterBin)
+{
+    return set * VG_RASTER_SET_WORDS + 4u + min(rasterBin, VG_MAX_RASTER_BINS - 1u) * VG_RASTER_BIN_WORDS;
+}
+
+// The raster bin of a material bin.
+uint VgRasterBinOf(uint materialBin)
+{
+    if (materialBin >= 256u) return 0u;
+    uint word = materialBin >> 5;
+    uint bit = materialBin & 31u;
+    uint flags = _VgBrickBinFlags[word];
+    if (((flags >> bit) & 1u) == 0u) return 0u;
+    uint before = countbits(flags & ((1u << bit) - 1u));
+    for (uint earlier = 0u; earlier < word; earlier++)
+    {
+        before += countbits(_VgBrickBinFlags[earlier]);
+    }
+    return 1u + before;
+}
+
+// The raster bin of the material slot with the given rank in the slot mask of a cluster, or 0 past the last slot.
+uint VgRasterBinOfSlot(uint materialSet, uint mask, uint rank)
+{
+    for (uint skip = 0u; skip < rank && mask != 0u; skip++)
+    {
+        mask &= mask - 1u;
+    }
+    return mask != 0u ? VgRasterBinOf(VgMaterialBin(materialSet, firstbitlow(mask))) : 0u;
+}
+
+// The entry of a raster dispatch (VgRasterClusters, VgRasterBricks): the index in the dispatch, or with raster bins the
+// list entry at that index of the raster bin. False past the last entry.
+bool VgRasterEntry(uint index, uint listCount, out uint entry)
+{
+    entry = index;
+    if (_VgRasterBinned == 0u) return index < listCount;
+
+    uint word = VgRasterBinWord(_VgRasterBinSet, _VgRasterBin);
+    if (index >= _VgRasterBinsRead.Load((word + 3u) * 4u)) return false;
+
+    uint first = _VgRasterBinSet == 0u ? _VgRasterBinRegions.x : _VgRasterBinRegions.z;
+    entry = _VgRasterBinEntriesRead.Load((first + _VgRasterBinsRead.Load((word + 4u) * 4u) + index) * 4u);
+    return entry < listCount;
+}
+
+// The row width of a raster dispatch (VgDispatchGrid): of the raster bin, else of the list dispatch.
+uint VgRasterRowWidth()
+{
+    return _VgRasterBinned != 0u ? _VgRasterBinsRead.Load(VgRasterBinWord(_VgRasterBinSet, _VgRasterBin) * 4u) :
+        _VgSelectArguments.Load(_VgRasterDispatchOffset);
+}
+
 [numthreads(256, 1, 1)]
 void VgRasterClear(uint3 id : SV_DispatchThreadID)
 {
@@ -43,8 +150,25 @@ void VgRasterClear(uint3 id : SV_DispatchThreadID)
     _VgRasterTarget[id.x * 2u + 1u] = 0u;
 }
 
-// Writes depth and id of each pixel center that the triangle covers. The vertices are on the 1/256 pixel grid.
-void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id)
+// The alpha test of a masked triangle (VG_MASKED_SOFTWARE): the UV0 of its corners (with the _ST of the alpha texture)
+// and the mip of its texel footprint.
+struct VgTriangleAlpha
+{
+    bool enabled;
+    float2 uvs[3];
+    float mip;
+};
+
+// True when the alpha texture of the pass passes the cutoff at the UV (0.5 without a cutoff).
+bool VgAlphaPasses(float2 uv, float mip)
+{
+    float alpha = _VgBrickAlphaTexture.SampleLevel(sampler_linear_repeat, uv, mip).a;
+    return alpha >= (_VgBrickAlphaSize.w >= 0.0 ? _VgBrickAlphaSize.w : 0.5);
+}
+
+// Writes depth and id of each pixel center that the triangle covers (and, with alpha, passes the alpha test). The
+// vertices are on the 1/256 pixel grid.
+void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, VgTriangleAlpha alpha)
 {
     int2 minimum = min(min(vertices[0], vertices[1]), vertices[2]);
     int2 maximum = max(max(vertices[0], vertices[1]), vertices[2]);
@@ -68,6 +192,9 @@ void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id)
         float swapDepth = depths[1];
         depths[1] = depths[2];
         depths[2] = swapDepth;
+        float2 swapUv = alpha.uvs[1];
+        alpha.uvs[1] = alpha.uvs[2];
+        alpha.uvs[2] = swapUv;
         area = -area;
     }
 
@@ -107,7 +234,15 @@ void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id)
                 // Device depth is linear in screen space.
                 float depth = ((float)value0 * depths[0] + (float)value1 * depths[1] + (float)value2 * depths[2]) *
                     inverseArea;
-                if (depth > 0.0 && depth <= 1.0)
+                bool covered = depth > 0.0 && depth <= 1.0;
+                [branch]
+                if (covered && alpha.enabled)
+                {
+                    float2 uv = ((float)value0 * alpha.uvs[0] + (float)value1 * alpha.uvs[1] + (float)value2 * alpha.uvs[2]) *
+                        inverseArea;
+                    covered = VgAlphaPasses(uv, alpha.mip);
+                }
+                if (covered)
                 {
                     uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
                     InterlockedMax(_VgRasterTarget[y * width + x], packed);
@@ -150,15 +285,16 @@ groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
 void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), _VgMaxVisible);
-    uint clusterEntry = VgDispatchEntry(group.xy, _VgSelectArguments.Load(_VgRasterDispatchOffset));
+    uint clusterEntry;
     // The same for the whole group, so no thread misses the barrier.
-    if (clusterEntry >= count) return;
+    if (!VgRasterEntry(VgDispatchEntry(group.xy, VgRasterRowWidth()), count, clusterEntry)) return;
 
     uint visibleEntry = _VgRasterList * _VgMaxVisible + clusterEntry;
-    uint2 visible = _VgVisible.Load2(visibleEntry * 8u);
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(visibleEntry));
     // The instance and the cluster record load in parallel: the record needs no mesh table entry.
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
+    VgApplyCard(instance, visible.z);
     // A count from cluster data: capped to the shared arrays.
     uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
     for (uint local = thread; local < vertexCount; local += 128u)
@@ -176,10 +312,344 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint3 locals = VgClusterTriangle(cluster, thread);
     if ((VgSharedValid[locals.x] & VgSharedValid[locals.y] & VgSharedValid[locals.z]) == 0u) return;
 
+    // The alpha passes (VgView.DispatchAlphaPasses): the dispatch of all bins skips the triangles of bins with an alpha
+    // pass; the dispatch of one bin takes only its triangles, with the alpha test of its material.
+    uint bin = VgMaterialBin(instance.materialSet, VgTriangleMaterialSlot(visible.y, thread));
+    bool alphaBin = bin < 256u && ((_VgBrickBinFlags[bin >> 5] >> (bin & 31u)) & 1u) != 0u;
+    if (_VgBrickBin >= 0 ? bin != (uint)_VgBrickBin : alphaBin) return;
+
     int2 vertices[3] = { VgSharedVertices[locals.x], VgSharedVertices[locals.y], VgSharedVertices[locals.z] };
     float depths[3] = { VgSharedDepths[locals.x], VgSharedDepths[locals.y], VgSharedDepths[locals.z] };
+    VgTriangleAlpha alpha = (VgTriangleAlpha)0;
+    if (_VgBrickBin >= 0)
+    {
+        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+        VgAttributeLayout uvLayout = VgFindAttribute(instance.mesh, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS,
+            VG_CHANNEL_UV0);
+        alpha.enabled = uvLayout.found;
+        [unroll]
+        for (uint corner = 0; corner < 3u; corner++)
+        {
+            uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+            alpha.uvs[corner] = uvLayout.found ?
+                VgReadAttribute(cluster, uvLayout, local).xy * _VgBrickAlphaST.xy + _VgBrickAlphaST.zw : 0.0;
+        }
+        // The mip of the texel footprint of one pixel: texel area of the triangle over its pixel area.
+        float2 uvEdge1 = (alpha.uvs[1] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;
+        float2 uvEdge2 = (alpha.uvs[2] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;
+        float texelArea = abs(uvEdge1.x * uvEdge2.y - uvEdge1.y * uvEdge2.x);
+        float2 edge1 = (float2)(vertices[1] - vertices[0]) / 256.0;
+        float2 edge2 = (float2)(vertices[2] - vertices[0]) / 256.0;
+        float pixelArea = max(abs(edge1.x * edge2.y - edge1.y * edge2.x), 1e-6);
+        alpha.mip = clamp(0.5 * log2(max(texelArea / pixelArea, 1.0)), 0.0, max(_VgBrickAlphaSize.z - 1.0, 0.0));
+    }
     // A mirrored instance turns its triangles over. A two-sided instance keeps both faces (sign 0).
     float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgRasterCullSign : _VgRasterCullSign;
     cullSign = (instance.flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
-    RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread);
+    RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread, alpha);
+}
+
+// Voxel clusters (VgIsBrick, up to VG_MAX_CLUSTER_BRICKS bricks each, as Unreal Nanite): VgRasterBricks runs one group
+// for each voxel cluster of the brick list of the pass (_VgRasterList), one thread for each brick, and draws the small
+// bricks (most bricks cover a few pixels); the large bricks go to a list that VgRasterLargeBricks draws with one group
+// each (as Nanite splits small and large work). Each pixel casts its ray through the brick (VgMarchBrick,
+// LoogaVgBrickMarch.hlsl). The depth is the ray entry into the solid voxel where it stops, the id VgBrickPixelId (the
+// readers find the voxel again, VgBrickPixelVoxel). The selection draws a voxel cluster only while its voxels project to
+// at most one pixel, so a brick rectangle is small (at most VG_BRICK_MAX_PIXELS on a side). One raster draws the voxels
+// of every material bin (occupied voxels are solid, as Nanite: no alpha passes for bricks).
+
+// The jittered inverse view projection (clip space to world) for the pixel rays.
+float4x4 _VgRasterInverseViewProj;
+// The pass of this dispatch (0 main, 1 post) for the brick ids.
+uint _VgRasterBrickPass;
+
+// The largest side of the screen rectangle of a brick that the raster covers.
+#define VG_BRICK_MAX_PIXELS 32u
+
+// The world position of a point of the pixel ray at a device depth.
+// The device depth of the second point of a brick pixel ray: 1000 times the near distance (reversed Z), so the two
+// points of the ray are far apart, but at a finite distance for any far plane.
+#define VG_BRICK_RAY_FAR_DEPTH 0.001
+
+float3 VgRayPoint(float2 ndc, float depth)
+{
+    float4 world = mul(_VgRasterInverseViewProj, float4(ndc, depth, 1.0));
+    return world.xyz / world.w;
+}
+
+// The bricks whose screen rectangle has more pixels than this go to the large brick list: one group each. A 4^3 brick
+// of voxels of at most one pixel covers at most about 7 x 7 pixels, so it stays small.
+#define VG_SMALL_BRICK_PIXELS 64u
+
+// The large bricks of the pass (VgRasterBricks appends them in the dispatch of all bins): word 0 the count, then one
+// word each, the brick list entry << 7 | the brick. VgView clears the count before that dispatch.
+RWByteAddressBuffer _VgBrickLarge;
+// The dispatch of VgRasterLargeBricks (VgDispatchGrid of the large count; x is the row width).
+RWByteAddressBuffer _VgBrickLargeArgs;
+
+// The capacity of the large brick list (VgView.LargeBrickCapacity: every brick of each brick list entry, at most
+// VG_MAX_LARGE_BRICKS). Large bricks past it are not drawn.
+#define VG_LARGE_BRICKS_PER_ENTRY VG_MAX_CLUSTER_BRICKS
+#define VG_MAX_LARGE_BRICKS (1u << 22)
+
+uint VgLargeBrickCapacity()
+{
+    return min(VgListCapacity(_VgRasterList) * VG_LARGE_BRICKS_PER_ENTRY, VG_MAX_LARGE_BRICKS);
+}
+
+// The voxel cluster of a brick list entry. False when it is no voxel cluster.
+bool LoadBrickCluster(uint entry, out uint2 visible, out VgInstanceRecord instance, out VgClusterRecord cluster)
+{
+    visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgRasterList) + entry));
+    instance = VgLoadInstance(visible.x);
+    cluster = VgLoadCluster(visible.y);
+    return VgIsBrick(cluster);
+}
+
+// The screen rectangle (first pixel and extent) of a brick of a voxel cluster. False when it draws nothing.
+bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick, out int2 first, out uint2 extent)
+{
+    first = 0;
+    extent = 0u;
+    float3 center;
+    float3 halfSize;
+    VgBrickBox(cluster, brick, center, halfSize);
+    // The screen rectangle of the brick box (its eight corners). A corner behind the camera skips the brick: the
+    // selection sends only clusters in front of the near plane, so this is a guard.
+    float2 low = 1e30;
+    float2 high = -1e30;
+    [unroll]
+    for (uint corner = 0; corner < 8u; corner++)
+    {
+        float3 side = float3(corner & 1u ? 1.0 : -1.0, corner & 2u ? 1.0 : -1.0, corner & 4u ? 1.0 : -1.0);
+        float3 positionWS = mul(instance.objectToWorld, float4(center + halfSize * side, 1.0)).xyz;
+        float4 clip = mul(_VgRasterViewProj, float4(positionWS, 1.0));
+        if (clip.w <= 1e-5) return false;
+        float2 ndc = clip.xy / clip.w;
+        float2 screen = float2((ndc.x * 0.5 + 0.5) * _VgRasterSize.x, (0.5 - ndc.y * 0.5) * _VgRasterSize.y);
+        low = min(low, screen);
+        high = max(high, screen);
+    }
+    int2 size = (int2)_VgRasterSize.xy;
+    first = max((int2)floor(low), 0);
+    int2 last = min((int2)floor(high), size - 1);
+    if (any(first > last)) return false;
+
+    extent = min((uint2)(last - first + 1), VG_BRICK_MAX_PIXELS);
+    return true;
+}
+
+// Casts the rays of the rectangle pixels startIndex, startIndex + stride, ... through a brick.
+void RasterBrickPixels(uint entry, uint brickIndex, uint2 visible, VgInstanceRecord instance, VgClusterRecord cluster,
+    VgBrick brick, int2 first, uint2 extent, uint startIndex, uint stride)
+{
+    float edge = VgVoxelEdge(cluster);
+    uint width = (uint)_VgRasterSize.x;
+    uint id = VgBrickPixelId(_VgRasterBrickPass, entry, brickIndex);
+    float3x3 toObject = (float3x3)instance.worldToObject;
+    for (uint index = startIndex; index < extent.x * extent.y; index += stride)
+    {
+        int2 pixel = first + int2(index % extent.x, index / extent.x);
+        float2 ndc = float2((pixel.x + 0.5) / _VgRasterSize.x * 2.0 - 1.0, 1.0 - (pixel.y + 0.5) / _VgRasterSize.y * 2.0);
+        // Two points of the ray (reversed Z: device depth 1 is the near plane). P(t) = nearWS + t * stepWS. The second
+        // point is far along the ray (VG_BRICK_RAY_FAR_DEPTH): two points close to the camera (depth 0.5 is twice the
+        // near distance) are about a millimetre apart in float precision far from the world origin, which turned the
+        // ray direction by pixels at a few hundred metres.
+        float3 nearWS = VgRayPoint(ndc, 1.0);
+        float3 stepWS = VgRayPoint(ndc, VG_BRICK_RAY_FAR_DEPTH) - nearWS;
+        // The ray in grid units of the brick (one unit = one voxel). The instance transform is affine, so t is the same.
+        float3 start = (mul(instance.worldToObject, float4(nearWS, 1.0)).xyz - brick.origin) / edge;
+        float3 direction = mul(toObject, stepWS) / edge;
+        float t;
+        uint voxelIndex;
+        if (!VgMarchBrick(brick, start, direction, t, voxelIndex)) continue;
+
+        float4 clip = mul(_VgRasterViewProj, float4(nearWS + stepWS * t, 1.0));
+        float depth = clip.z / clip.w;
+        if (depth > 0.0 && depth <= 1.0)
+        {
+            uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
+            InterlockedMax(_VgRasterTarget[(uint)pixel.y * width + (uint)pixel.x], packed);
+        }
+    }
+}
+
+// One group for each voxel cluster of the brick list, one thread for each brick (64 threads, so a thread may take two
+// bricks): a small brick (at most VG_SMALL_BRICK_PIXELS) draws in its thread; a large brick goes to _VgBrickLarge.
+[numthreads(64, 1, 1)]
+void VgRasterBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
+    uint entry;
+    if (!VgRasterEntry(VgDispatchEntry(group.xy, VgRasterRowWidth()), count, entry)) return;
+
+    uint2 visible;
+    VgInstanceRecord instance;
+    VgClusterRecord cluster;
+    if (!LoadBrickCluster(entry, visible, instance, cluster)) return;
+
+    uint bricks = VgBrickCount(cluster);
+    for (uint brickIndex = thread; brickIndex < bricks; brickIndex += 64u)
+    {
+        VgBrick brick = VgLoadBrick(cluster, brickIndex);
+        int2 first;
+        uint2 extent;
+        if (!BrickRect(instance, cluster, brick, first, extent)) continue;
+
+        if (extent.x * extent.y > VG_SMALL_BRICK_PIXELS)
+        {
+            uint slot;
+            _VgBrickLarge.InterlockedAdd(0, 1u, slot);
+            if (slot < VgLargeBrickCapacity())
+            {
+                _VgBrickLarge.Store((slot + 1u) * 4u, (entry << 7) | brickIndex);
+            }
+            continue;
+        }
+        RasterBrickPixels(entry, brickIndex, visible, instance, cluster, brick, first, extent, 0u, 1u);
+    }
+}
+
+// One thread: the dispatch of the large bricks.
+[numthreads(1, 1, 1)]
+void VgBrickLargeArgs(uint3 id : SV_DispatchThreadID)
+{
+    _VgBrickLargeArgs.Store3(0, VgDispatchGrid(min(_VgBrickLarge.Load(0), VgLargeBrickCapacity())));
+}
+
+// One group for each large brick of _VgBrickLarge: the 64 threads share its pixels.
+[numthreads(64, 1, 1)]
+void VgRasterLargeBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint large = min(_VgBrickLarge.Load(0), VgLargeBrickCapacity());
+    uint index = VgDispatchEntry(group.xy, _VgBrickLargeArgs.Load(0));
+    if (index >= large) return;
+
+    uint word = _VgBrickLarge.Load((index + 1u) * 4u);
+    uint entry = word >> 7;
+    uint brickIndex = word & 127u;
+    uint2 visible;
+    VgInstanceRecord instance;
+    VgClusterRecord cluster;
+    if (!LoadBrickCluster(entry, visible, instance, cluster) || brickIndex >= VgBrickCount(cluster)) return;
+
+    VgBrick brick = VgLoadBrick(cluster, brickIndex);
+    int2 first;
+    uint2 extent;
+    if (!BrickRect(instance, cluster, brick, first, extent)) return;
+
+    RasterBrickPixels(entry, brickIndex, visible, instance, cluster, brick, first, extent, thread, 64u);
+}
+
+// One thread: the start of the binning of a set (_VgRasterBinSet, list _VgRasterList): the dispatch of the count and the
+// scatter kernels (64 entries to a group), no dropped entries, empty raster bins.
+[numthreads(1, 1, 1)]
+void VgRasterBinStart(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
+    _VgRasterBinArgs.Store4(_VgRasterBinSet * 16u, uint4(VgDispatchGrid((count + 63u) / 64u), 0u));
+    _VgRasterBins.Store((_VgRasterBinSet * VG_RASTER_SET_WORDS + 3u) * 4u, 0u);
+    uint bins = min(_VgRasterBinCount, VG_MAX_RASTER_BINS);
+    for (uint rasterBin = 0u; rasterBin < bins; rasterBin++)
+    {
+        uint word = VgRasterBinWord(_VgRasterBinSet, rasterBin);
+        _VgRasterBins.Store3(word * 4u, uint3(0u, 1u, 1u));
+        _VgRasterBins.Store3((word + 3u) * 4u, uint3(0u, 0u, 0u));
+    }
+}
+
+// The list entry of a binning thread and its cluster. False past the list.
+bool LoadBinEntry(uint3 group, uint thread, out uint entry, out uint materialSet, out uint mask)
+{
+    entry = VgDispatchEntry(group.xy, _VgRasterBinArgsRead.Load(_VgRasterBinSet * 16u)) * 64u + thread;
+    materialSet = 0u;
+    mask = 0u;
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
+    if (entry >= count) return false;
+
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgRasterList) + entry));
+    materialSet = VgLoadInstance(visible.x).materialSet;
+    // A cluster has at least one material slot; 0 (no data) counts as one slot of raster bin 0.
+    mask = VgLoadCluster(visible.y).materialMask;
+    return true;
+}
+
+// True when an earlier slot of the mask has the same raster bin (each raster bin takes a cluster once).
+bool SeenRasterBin(uint materialSet, uint mask, uint rank, uint rasterBin)
+{
+    for (uint earlier = 0u; earlier < rank; earlier++)
+    {
+        if (VgRasterBinOfSlot(materialSet, mask, earlier) == rasterBin) return true;
+    }
+    return false;
+}
+
+// One thread for each list entry: counts it in each raster bin of its material slots.
+[numthreads(64, 1, 1)]
+void VgRasterBinCount(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint entry, materialSet, mask;
+    if (!LoadBinEntry(group, thread, entry, materialSet, mask)) return;
+
+    uint slots = max(countbits(mask), 1u);
+    for (uint rank = 0u; rank < slots; rank++)
+    {
+        uint rasterBin = VgRasterBinOfSlot(materialSet, mask, rank);
+        if (rasterBin >= min(_VgRasterBinCount, VG_MAX_RASTER_BINS) || SeenRasterBin(materialSet, mask, rank, rasterBin))
+        {
+            continue;
+        }
+        _VgRasterBins.InterlockedAdd((VgRasterBinWord(_VgRasterBinSet, rasterBin) + 3u) * 4u, 1u);
+    }
+}
+
+// One thread: the first entry of each raster bin (a prefix sum of the counts) and its raster dispatch: one group for
+// each cluster of the software list, 64 bricks to a group for the brick list. Entries past the capacity of the set are
+// left out and counted.
+[numthreads(1, 1, 1)]
+void VgRasterBinPrefix(uint3 id : SV_DispatchThreadID)
+{
+    uint capacity = _VgRasterBinSet == 0u ? _VgRasterBinRegions.y : _VgRasterBinRegions.w;
+    uint bins = min(_VgRasterBinCount, VG_MAX_RASTER_BINS);
+    uint first = 0u;
+    uint dropped = 0u;
+    for (uint rasterBin = 0u; rasterBin < bins; rasterBin++)
+    {
+        uint word = VgRasterBinWord(_VgRasterBinSet, rasterBin);
+        uint count = _VgRasterBins.Load((word + 3u) * 4u);
+        uint kept = min(count, capacity - first);
+        dropped += count - kept;
+        // One group for each entry: a cluster of triangles (software raster) or a voxel cluster (VgRasterBricks).
+        uint groups = kept;
+        _VgRasterBins.Store3(word * 4u, VgDispatchGrid(groups));
+        _VgRasterBins.Store3((word + 3u) * 4u, uint3(kept, first, 0u));
+        first += kept;
+    }
+    _VgRasterBins.Store((_VgRasterBinSet * VG_RASTER_SET_WORDS + 3u) * 4u, dropped);
+}
+
+// One thread for each list entry: writes it into each raster bin of its material slots.
+[numthreads(64, 1, 1)]
+void VgRasterBinScatter(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint entry, materialSet, mask;
+    if (!LoadBinEntry(group, thread, entry, materialSet, mask)) return;
+
+    uint regionFirst = _VgRasterBinSet == 0u ? _VgRasterBinRegions.x : _VgRasterBinRegions.z;
+    uint slots = max(countbits(mask), 1u);
+    for (uint rank = 0u; rank < slots; rank++)
+    {
+        uint rasterBin = VgRasterBinOfSlot(materialSet, mask, rank);
+        if (rasterBin >= min(_VgRasterBinCount, VG_MAX_RASTER_BINS) || SeenRasterBin(materialSet, mask, rank, rasterBin))
+        {
+            continue;
+        }
+        uint word = VgRasterBinWord(_VgRasterBinSet, rasterBin);
+        uint slot;
+        _VgRasterBins.InterlockedAdd((word + 5u) * 4u, 1u, slot);
+        if (slot < _VgRasterBins.Load((word + 3u) * 4u))
+        {
+            _VgRasterBinEntries.Store((regionFirst + _VgRasterBins.Load((word + 4u) * 4u) + slot) * 4u, entry);
+        }
+    }
 }

@@ -174,7 +174,7 @@ namespace LoogaSoft.Instancing
                 for (; added < parts.Length; added++)
                 {
                     handles[added] = _virtualGeometrySink.Add(parts[added].CreateInstance(population.Transforms[slot],
-                        _layer, castShadows));
+                        _layer, castShadows, population.AppearanceCustom(slot)));
                 }
                 population.VirtualGeometryHandles.Add(slot, handles);
                 VirtualGeometryInstanceCount++;
@@ -197,6 +197,18 @@ namespace LoogaSoft.Instancing
             for (int part = 0; part < handles.Length; part++)
             {
                 _virtualGeometrySink.SetTransform(handles[part], population.Transforms[slot] * parts[part].Local);
+            }
+        }
+
+        // Gives the sink instances of a slot its per-instance material data (LoogaInstanceAppearance = Data).
+        private void SetVirtualGeometryCustomData(Population population, int slot)
+        {
+            if (!population.VirtualGeometryHandles.TryGetValue(slot, out int[] handles)) return;
+
+            Vector4 customData = population.AppearanceCustom(slot);
+            foreach (int handle in handles)
+            {
+                _virtualGeometrySink.SetCustomData(handle, customData);
             }
         }
 

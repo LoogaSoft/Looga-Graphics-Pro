@@ -38,6 +38,9 @@ namespace LoogaSoft.Shadows
         // Rects drawn into a cache in one frame: a scroll uses up to 2 (and a changed rect, else a refill); a paged level
         // draws the fill rects of its page table (LoogaShadowPageTable.GetFillRects).
         internal const int MaximumExposedRects = 4;
+        // The changed caster regions of one frame that a level keeps apart (TryGetChangedRect). More regions merge into
+        // the one changed rect.
+        internal const int MaximumChangedRects = 64;
         private const int MaximumScrollRects = 2;
 
         // Rects whose engine casters a level still owes its cache. More rects merge into one bounding rect.
@@ -120,6 +123,10 @@ namespace LoogaSoft.Shadows
             public Vector2Int WrapOffset;
             public int ExposedCount;
             public readonly RectInt[] Exposed = new RectInt[MaximumExposedRects];
+            // The level texels of each changed caster region of this frame's plan; -1 = too many regions (use the one
+            // changed rect).
+            public int ChangedCount;
+            public readonly RectInt[] Changed = new RectInt[MaximumChangedRects];
             public int PlannedDebtCount;
             public readonly RectInt[] PlannedDebt = new RectInt[MaximumDebtRects];
         }
@@ -388,6 +395,7 @@ namespace LoogaSoft.Shadows
             CameraState state = GetState(camera);
             Level entry = state.Levels[level];
             entry.ExposedCount = 0;
+            entry.ChangedCount = 0;
             entry.PlannedDebtCount = 0;
             entry.PlannedOrigin = origin;
             entry.PlannedRevision = CurrentRevision;
@@ -421,7 +429,10 @@ namespace LoogaSoft.Shadows
             refillAll = !entry.Valid || entry.Revision != entry.PlannedRevision ||
                 !TryGetChangedRect(entry, rotation, origin, resolution, texelSize, padding, out changed);
             if (refillAll)
+            {
                 changed = default;
+                entry.ChangedCount = 0;
+            }
             else
                 KeepDebt(entry, resolution);
 
@@ -512,20 +523,26 @@ namespace LoogaSoft.Shadows
         }
 
         // The level texels that the static caster regions published since the cache was drawn can shadow, as one
-        // rect. The rect is empty when the regions miss the level. False when some regions are no longer kept.
+        // rect, and each region's rect in entry.Changed (entry.ChangedCount = -1 when there are more than
+        // MaximumChangedRects). The rect is empty when the regions miss the level. False when some regions are no longer
+        // kept.
         private static bool TryGetChangedRect(Level entry, Quaternion rotation, Vector2Int origin, int resolution,
             float texelSize, float padding, out RectInt changed)
         {
             changed = default;
+            entry.ChangedCount = 0;
             Quaternion worldToLight = Quaternion.Inverse(rotation);
-            Vector2 min = new(float.MaxValue, float.MaxValue);
-            Vector2 max = new(float.MinValue, float.MinValue);
             for (long region = entry.RegionRevision; region < entry.PlannedRegionRevision; region++)
             {
                 if (!LoogaSoft.Instancing.InstanceShadowSplits.TryGetStaticCasterRegion(region, out Bounds bounds))
+                {
+                    entry.ChangedCount = 0;
                     return false;
+                }
 
                 // Along the light, a caster shadows only the texels under it.
+                Vector2 min = new(float.MaxValue, float.MaxValue);
+                Vector2 max = new(float.MinValue, float.MinValue);
                 Vector3 low = bounds.min;
                 Vector3 high = bounds.max;
                 for (int corner = 0; corner < 8; corner++)
@@ -537,18 +554,22 @@ namespace LoogaSoft.Shadows
                     min = Vector2.Min(min, point);
                     max = Vector2.Max(max, point);
                 }
+
+                // Level texel p covers light-space texel origin + p.
+                int xMin = Mathf.FloorToInt(Mathf.Clamp((min.x - padding) / texelSize - origin.x, 0f, resolution));
+                int yMin = Mathf.FloorToInt(Mathf.Clamp((min.y - padding) / texelSize - origin.y, 0f, resolution));
+                int xMax = Mathf.CeilToInt(Mathf.Clamp((max.x + padding) / texelSize - origin.x, 0f, resolution));
+                int yMax = Mathf.CeilToInt(Mathf.Clamp((max.y + padding) / texelSize - origin.y, 0f, resolution));
+                if (xMax <= xMin || yMax <= yMin)
+                    continue;
+
+                var rect = new RectInt(xMin, yMin, xMax - xMin, yMax - yMin);
+                changed = changed.width > 0 ? Union(changed, rect) : rect;
+                if (entry.ChangedCount >= 0 && entry.ChangedCount < MaximumChangedRects)
+                    entry.Changed[entry.ChangedCount++] = rect;
+                else
+                    entry.ChangedCount = -1;
             }
-
-            if (min.x > max.x)
-                return true;
-
-            // Level texel p covers light-space texel origin + p.
-            int xMin = Mathf.FloorToInt(Mathf.Clamp((min.x - padding) / texelSize - origin.x, 0f, resolution));
-            int yMin = Mathf.FloorToInt(Mathf.Clamp((min.y - padding) / texelSize - origin.y, 0f, resolution));
-            int xMax = Mathf.CeilToInt(Mathf.Clamp((max.x + padding) / texelSize - origin.x, 0f, resolution));
-            int yMax = Mathf.CeilToInt(Mathf.Clamp((max.y + padding) / texelSize - origin.y, 0f, resolution));
-            if (xMax > xMin && yMax > yMin)
-                changed = new RectInt(xMin, yMin, xMax - xMin, yMax - yMin);
 
             return true;
         }

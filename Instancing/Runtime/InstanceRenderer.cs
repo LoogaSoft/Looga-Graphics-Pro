@@ -251,6 +251,7 @@ namespace LoogaSoft.Instancing
         private GraphicsBuffer _pageMarks;
         private GraphicsBuffer _pageMarkViews;
         private GraphicsBuffer _residentPages;
+        private GraphicsBuffer _fillPageRects;
         // The bucket demand of all populations in one buffer, so one readback each DemandReadbackSeconds serves the
         // whole renderer. Each population owns DemandLength entries from its DemandBase. A readback of a buffer of each
         // population made a GPU readback resource for each population and readback (Kubera World: 34 in each frame,
@@ -362,6 +363,10 @@ namespace LoogaSoft.Instancing
         private Bounds _staticCasterChanges;
         private bool _hasStaticCasterChanges;
         private bool _unboundedStaticCasterChanges;
+        // The same changes as at most MaximumStaticCasterChangeParts separate bounds, so that changes far apart do not
+        // publish (and redraw) the space between them.
+        private const int MaximumStaticCasterChangeParts = 8;
+        private readonly List<Bounds> _staticCasterChangeParts = new(MaximumStaticCasterChangeParts);
 
         /// <summary>
         /// Mark all instances as static shadow casters, like <see cref="Renderer.staticShadowCaster"/>. Shadow
@@ -378,6 +383,7 @@ namespace LoogaSoft.Instancing
                 if (_staticShadowCaster == value) return;
                 _staticShadowCaster = value;
                 _hasStaticCasterChanges = false;
+                _staticCasterChangeParts.Clear();
                 InstanceShadowSplits.NotifyStaticCastersChanged();
             }
         }
@@ -399,6 +405,7 @@ namespace LoogaSoft.Instancing
                 if (_automaticStaticShadowCasters == value) return;
                 _automaticStaticShadowCasters = value;
                 _hasStaticCasterChanges = false;
+                _staticCasterChangeParts.Clear();
                 InstanceShadowSplits.NotifyStaticCastersChanged();
             }
         }
@@ -882,6 +889,7 @@ namespace LoogaSoft.Instancing
             _populations[prototype].ValidateAppearance(appearance);
             var handle = Add(prototype, transform);
             _populations[prototype].SetAppearance(handle.Slot, appearance);
+            SetVirtualGeometryCustomData(_populations[prototype], handle.Slot);
             return handle;
         }
 
@@ -893,6 +901,7 @@ namespace LoogaSoft.Instancing
             if (!TryResolve(handle, out Population population)) return false;
             population.ValidateAppearance(appearance);
             population.SetAppearance(handle.Slot, appearance);
+            SetVirtualGeometryCustomData(population, handle.Slot);
             return true;
         }
 
@@ -1138,6 +1147,42 @@ namespace LoogaSoft.Instancing
                 _staticCasterChanges = bounds;
                 _hasStaticCasterChanges = true;
             }
+            IncludeStaticCasterPart(bounds);
+        }
+
+        // Adds the bounds to a part that they touch, as a new part, or (all parts used) to the part whose volume grows
+        // least.
+        private void IncludeStaticCasterPart(Bounds bounds)
+        {
+            int best = -1;
+            bool touches = false;
+            float bestGrowth = float.MaxValue;
+            for (int index = 0; index < _staticCasterChangeParts.Count && !touches; index++)
+            {
+                Bounds part = _staticCasterChangeParts[index];
+                touches = part.Intersects(bounds);
+                Bounds merged = part;
+                merged.Encapsulate(bounds);
+                float growth = Volume(merged) - Volume(part);
+                if (!touches && growth >= bestGrowth) continue;
+
+                bestGrowth = growth;
+                best = index;
+            }
+            if (best >= 0 && (touches || _staticCasterChangeParts.Count >= MaximumStaticCasterChangeParts))
+            {
+                Bounds part = _staticCasterChangeParts[best];
+                part.Encapsulate(bounds);
+                _staticCasterChangeParts[best] = part;
+                return;
+            }
+            _staticCasterChangeParts.Add(bounds);
+        }
+
+        private static float Volume(Bounds bounds)
+        {
+            Vector3 size = bounds.size;
+            return size.x * size.y * size.z;
         }
 
         /// <summary>Release all batches and buffers. Repeated disposal is safe.</summary>
@@ -1488,6 +1533,8 @@ namespace LoogaSoft.Instancing
             internal static readonly int CasterBoxes = Shader.PropertyToID("_CasterBoxes");
             internal static readonly int CasterBoxHeader = Shader.PropertyToID("_CasterBoxHeader");
             internal static readonly int ResidentPages = Shader.PropertyToID("_ResidentPages");
+            internal static readonly int FillPageRects = Shader.PropertyToID("_FillPageRects");
+            internal static readonly int FillPageRectsEnabled = Shader.PropertyToID("_FillPageRectsEnabled");
             internal static readonly int BucketDemandBase = Shader.PropertyToID("_BucketDemandBase");
             internal static readonly int BucketRegions = Shader.PropertyToID("_BucketRegions");
             internal static readonly int BucketStride = Shader.PropertyToID("_BucketStride");
@@ -1889,7 +1936,10 @@ namespace LoogaSoft.Instancing
                 _pageMarkViews = viewCull?.PageMarks != null ? viewCull.PageMarkViews : _noPageMarkViews;
                 // Any buffer of words when the cull marks nothing.
                 _residentPages = viewCull?.PageMarks != null ? viewCull.ResidentPages : _noSplitOverflow;
+                bool fillRects = viewCull?.PageMarks != null && viewCull.FillPageRects != null;
+                _fillPageRects = fillRects ? viewCull.FillPageRects : _noSplitOverflow;
                 cmd.SetComputeIntParam(_shader, CullIds.PageMarksEnabled, viewCull?.PageMarks != null ? 1 : 0);
+                cmd.SetComputeIntParam(_shader, CullIds.FillPageRectsEnabled, fillRects ? 1 : 0);
                 if (_clampVisible >= 0)
                 {
                     cmd.SetComputeBufferParam(_shader, _clampVisible, CullIds.SplitOverflow, splitOverflow);
@@ -2510,6 +2560,7 @@ namespace LoogaSoft.Instancing
             cmd.SetComputeBufferParam(_shader, kernel, CullIds.PageMarks, _pageMarks);
             cmd.SetComputeBufferParam(_shader, kernel, CullIds.PageMarkViews, _pageMarkViews);
             cmd.SetComputeBufferParam(_shader, kernel, CullIds.ResidentPages, _residentPages);
+            cmd.SetComputeBufferParam(_shader, kernel, CullIds.FillPageRects, _fillPageRects ?? _noSplitOverflow);
         }
 
         // True when the shadow renderer draws every split of this light cull through a view cull.
@@ -2570,7 +2621,10 @@ namespace LoogaSoft.Instancing
             long layout = _populations.Count * 2L + (RenderingEnabled ? 1 : 0);
             if (_hasStaticCasterChanges && !_unboundedStaticCasterChanges && layout == _staticCasterLayout)
             {
-                InstanceShadowSplits.NotifyStaticCastersChanged(_staticCasterChanges);
+                foreach (Bounds part in _staticCasterChangeParts)
+                {
+                    InstanceShadowSplits.NotifyStaticCastersChanged(part);
+                }
             }
             else if (TryGetStaticCasterReach(out Bounds reach))
             {
@@ -2582,6 +2636,7 @@ namespace LoogaSoft.Instancing
             if (anyPending) return;
             _hasStaticCasterChanges = false;
             _unboundedStaticCasterChanges = false;
+            _staticCasterChangeParts.Clear();
         }
 
         // Each source revision that a cull sees is one change round. A population that changes or stops being a
@@ -3651,6 +3706,12 @@ namespace LoogaSoft.Instancing
                         throw new NotSupportedException("Lightmap color and custom data require Looga Vegetation Lit.");
                     }
                 }
+            }
+
+            // The custom channel of a slot (_LoogaInstanceData), zero without appearance data.
+            internal Vector4 AppearanceCustom(int slot)
+            {
+                return _appearance == null ? Vector4.zero : _appearance[slot].Custom;
             }
 
             internal void SetAppearance(int slot, InstanceAppearance value)

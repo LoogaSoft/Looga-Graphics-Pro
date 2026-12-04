@@ -70,7 +70,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                     int sourceTriangles = merged.Count / 3;
                     var original = new List<int>(merged);
                     bool kept = ReferenceClusterSimplifier.Simplify(merged, Mathf.Max(1,
-                        Mathf.RoundToInt(sourceTriangles * settings.GroupReduction)), weld, attributes, locked);
+                        Mathf.RoundToInt(sourceTriangles * settings.GroupReduction)), weld, normals, attributes, locked);
                     // A group that hardly simplifies (most of it locked): its clusters try again in the next level.
                     if (!kept || merged.Count / 3 > sourceTriangles * settings.MinimumProgress)
                     {

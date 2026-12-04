@@ -33,11 +33,13 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // An opaque material mixes with a masked one only when it has the masked passes (LoogaSoft/Bark has them).
         [Test]
-        public void MaskedAndOpaqueMaterialsDoNotMix()
+        public void MaskedAndOpaqueMaterialsMixOnlyWithMaskedPasses()
         {
             var masked = new Material(Shader.Find(MaskedShaderName));
             var opaque = new Material(Shader.Find(VgBenchmarkContent.DefaultShaderName));
+            var bark = new Material(Shader.Find("LoogaSoft/Bark"));
             VgBenchmarkContent content = VgBenchmarkContent.Procedural(1, 24f);
             using var scene = new VgScene { ChangeSink = null };
             try
@@ -52,7 +54,14 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 instance.Materials.CopyTo(mixed, 0);
                 mixed[^1] = opaque;
                 instance.Materials = mixed;
-                Assert.That(() => scene.Add(instance), Throws.ArgumentException, "mixed materials");
+                Assert.That(() => scene.Add(instance), Throws.ArgumentException, "opaque without masked passes");
+                Assert.That(VgScene.IsMasked(bark), Is.False, "bark without alpha clip");
+                mixed[^1] = bark;
+                int mixedHandle = scene.Add(instance);
+                Assert.That(scene.GetRecord(mixedHandle)[26] & VgScene.MaskedFlag, Is.EqualTo(VgScene.MaskedFlag));
+                Assert.That(scene.MaskedBinCount, Is.EqualTo(2), "the opaque bin draws the masked lists");
+                scene.Remove(mixedHandle);
+                Assert.That(scene.MaskedBinCount, Is.Zero, "released");
                 instance.Materials = Fill(masked, content);
                 int handle = scene.Add(instance);
                 Assert.That(scene.GetRecord(handle)[26] & VgScene.MaskedFlag, Is.EqualTo(VgScene.MaskedFlag));
@@ -65,6 +74,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             {
                 Object.DestroyImmediate(masked);
                 Object.DestroyImmediate(opaque);
+                Object.DestroyImmediate(bark);
             }
         }
 

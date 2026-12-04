@@ -134,6 +134,8 @@ namespace LoogaSoft.Shadows
         private static readonly int ViewPagesId = Shader.PropertyToID("_LoogaCasterViewPages");
         private static readonly int PageMasksId = Shader.PropertyToID("_LoogaCasterPageMasks");
         private static readonly int FillWordId = Shader.PropertyToID("_LoogaCasterFillWord");
+        private static readonly int PageRectsId = Shader.PropertyToID("_LoogaCasterPageRects");
+        private static readonly int PageRectsEnabledId = Shader.PropertyToID("_LoogaCasterPageRectsEnabled");
         private static readonly int BoundsId = Shader.PropertyToID("_LoogaCasterBounds");
         private static readonly int LodsId = Shader.PropertyToID("_LoogaCasterLods");
         private static readonly int BatchesId = Shader.PropertyToID("_LoogaCasterBatches");
@@ -1075,14 +1077,20 @@ namespace LoogaSoft.Shadows
         /// <summary>
         /// Culls the instances of the views into the indirect arguments and visible lists. pageMasks: the page masks of a
         /// GPU-owned page table, with the pages to fill from word fillWord (<see cref="SetViewMaskPages"/>), or null.
+        /// pageRects: the texels that each page to fill fills (LoogaShadowGpuPages.PageRects), or null; with them a view
+        /// with mask pages draws a caster only over those texels.
         /// </summary>
-        public void RecordCull(CommandBuffer cmd, GraphicsBuffer pageMasks, int fillWord)
+        public void RecordCull(CommandBuffer cmd, GraphicsBuffer pageMasks, int fillWord, GraphicsBuffer pageRects = null)
         {
             if (!IsSupported || _viewCount == 0 || _tableBatchCount == 0)
                 return;
 
             EnsureViewBuffers();
             cmd.SetBufferData(_dirty, _dirtyData);
+            bool rects = pageMasks != null && pageRects != null;
+            cmd.SetComputeIntParam(_shader, PageRectsEnabledId, rects ? 1 : 0);
+            // Without rects the cull reads no rect: the dirty rows stand in for the binding.
+            cmd.SetComputeBufferParam(_shader, _cullKernel, PageRectsId, rects ? pageRects : _dirty);
             if (pageMasks != null)
             {
                 cmd.SetComputeVectorArrayParam(_shader, ViewPagesId, _viewPageData);

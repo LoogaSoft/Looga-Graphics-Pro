@@ -96,6 +96,20 @@ float4 _LoogaLeafContactShadows;
 // every frame. 0 for a camera without temporal antialiasing: the march starts at the middle of the first step in every
 // pixel. A fixed noise pattern showed as hatching on the blades, because no history averages it.
 float _LoogaLeafContactShadowJitter;
+// Distance fade of the leaf contact shadow: x the camera distance in meters where the fade starts, y the distance where
+// the shadow ends. The march finds a hit or a miss in each pixel, so on far blades only a few pixels wide the shadow
+// flickers as the blades or the camera move. y = 0 turns the fade off: the value when the grass renderer does not set it.
+float4 _LoogaLeafContactShadowFade;
+
+// Share of the leaf contact shadow at a world position: 1 before the fade, 0 after it.
+half LoogaLeafContactShadowShare(float3 positionWS)
+{
+    float end = _LoogaLeafContactShadowFade.y;
+    if (end <= 0.0) return 1.0h;
+    float start = min(_LoogaLeafContactShadowFade.x, end);
+    float cameraDistance = length(positionWS - GetCameraPositionWS());
+    return (half)saturate((end - cameraDistance) / max(end - start, 0.001));
+}
 
 half LoogaLeafContactShadow(float3 positionWS, float3 lightDirectionWS, float2 pixel)
 {
@@ -224,9 +238,10 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     // Thin leaves (Looga foliage) use the leaf transmission. GBuffer3 alpha then holds the transmission strength times
     // the leaf geometry term of the main light (LoogaFoliageGBufferPass.hlsl), and profile extra R the strength.
     // Metallic workflow Looga materials can mark a thin leaf in GBuffer1 G (PackLoogaThinLeafStrength), without the
-    // SSSSProfile marker pass.
+    // SSSSProfile marker pass. The mark also tells whether the leaf takes the leaf contact shadow.
+    bool gBufferLeafContact = false;
     half gBufferLeafStrength = isLoogaMaterial && !isSpecularWorkflow
-        ? gBufferData.specularColor.g * LOOGA_THIN_LEAF_STRENGTH_RANGE
+        ? UnpackLoogaThinLeaf(gBufferData.specularColor.g, gBufferLeafContact)
         : 0.0h;
     bool isThinLeaf = gBufferLeafStrength > 0.004h ||
         (_LoogaHasSSSSProfileTexture != 0 && IsLoogaThinLeafProfile(ssssProfileExtra.a));
@@ -307,8 +322,16 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     Light mainLight = GetMainLight(lightInput, shadowMask, aoFactor);
     if (receiveShadowsOff)
         mainLight.shadowAttenuation = 1.0;
-    if (gBufferLeafStrength > 0.004h && _LoogaLeafContactShadows.w > 0.0 && mainLight.shadowAttenuation > 0.0)
-        mainLight.shadowAttenuation *= LoogaLeafContactShadow(positionWS, mainLight.direction, input.positionCS.xy);
+    if (gBufferLeafContact && gBufferLeafStrength > 0.004h && _LoogaLeafContactShadows.w > 0.0 &&
+        mainLight.shadowAttenuation > 0.0)
+    {
+        half contactShare = LoogaLeafContactShadowShare(positionWS);
+        if (contactShare > 0.0h)
+        {
+            mainLight.shadowAttenuation *= lerp(1.0h,
+                LoogaLeafContactShadow(positionWS, mainLight.direction, input.positionCS.xy), contactShare);
+        }
+    }
     // Canopy shadow of metallic workflow Looga materials in GBuffer1 B (PackLoogaCanopyShadow).
     if (isLoogaMaterial && !isSpecularWorkflow)
         mainLight.shadowAttenuation *= 1.0h - gBufferData.specularColor.b;

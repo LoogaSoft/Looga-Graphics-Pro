@@ -64,6 +64,11 @@ namespace LoogaSoft.VirtualGeometry
             VgScene.Default.SetTransform(handle, localToWorld);
         }
 
+        public void SetCustomData(int handle, Vector4 customData)
+        {
+            VgScene.Default.SetCustomData(handle, customData);
+        }
+
         public void Remove(int handle)
         {
             VgScene.Default.Remove(handle);

@@ -1,5 +1,5 @@
 // Deferred G-buffer pass of the Looga foliage shaders. Include it with #include_with_pragmas inside the pass.
-// The shader's HLSLINCLUDE block must include the foliage input file first (see LoogaFoliageCommon.hlsl).
+// Include the foliage input file first (see LoogaFoliageCommon.hlsl).
 // No include guard: pragmas must stay outside preprocessor conditions.
 #pragma target 4.5
 #pragma multi_compile_instancing
@@ -31,6 +31,7 @@
 #define LOOGA_DISABLE_MODEL_REFLECTIONS 1
 #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
+#include "LoogaFoliageGBuffer.hlsl"
 
 LoogaGBufferOutput LoogaFoliageGBufferFragment(FoliageVaryings input, bool isFrontFace : SV_IsFrontFace)
 {
@@ -38,47 +39,5 @@ LoogaGBufferOutput LoogaFoliageGBufferFragment(FoliageVaryings input, bool isFro
 #if defined(LOD_FADE_CROSSFADE)
     LODFadeCrossFade(input.positionCS);
 #endif
-    LoogaFoliageSurface surface = LoogaFoliageGetSurface(input);
-    LoogaFoliageCover(surface, input, isFrontFace);
-    LoogaFoliageCanopyShade(surface, input);
-    half3 normalWS = LoogaFoliageNormalWS(input, surface.normalTS, isFrontFace);
-#if defined(LOOGA_FOLIAGE_THIN_LEAF) && defined(_USE_BACKLIGHTING)
-    half3 visibleLeafNormalWS = LoogaFoliageVisibleNormalWS(input, surface.normalTS, isFrontFace);
-#endif
-    normalWS = LoogaFoliageCrownNormal(normalWS, input);
-#if defined(LOOGA_FOLIAGE_RVT_GROUND)
-    LoogaFoliageGround(input.positionWS, surface.albedo, normalWS, surface.smoothness, surface.metallic);
-#endif
-    ApplyLoogaDBuffer(input.positionCS, surface.albedo, normalWS, surface.metallic, surface.specularF0, surface.occlusion, surface.smoothness);
-    surface.smoothness = 1.0 - LoogaSpecularAntiAliasRoughness(1.0 - surface.smoothness, input.normalWS);
-    half3 diffuseColor = GetLoogaDiffuseColor(surface.albedo, surface.metallic, surface.specularF0);
-    half perceptualRoughness = 1.0 - surface.smoothness;
-    half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(input.uv);
-    half3 bakedGI;
-    half4 shadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-    half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, surface.occlusion) +
-        LOOGA_FOLIAGE_EMISSION(surface, input, bakedGI);
-
-    LoogaGBufferOutput output;
-    output.GBuffer0 = half4(surface.albedo, PackLoogaMaterialFlags(GetLoogaCommonMaterialFlags()));
-#if defined(LOOGA_FOLIAGE_THIN_LEAF) && defined(_USE_BACKLIGHTING)
-    // Sky and bounce light that passes through the leaf from behind it.
-    half3 backBakedGI;
-    half4 backShadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(input, -normalWS, perceptualRoughness, modelParameters, backBakedGI, backShadowMask);
-    ambientDiffuse += EvaluateLoogaLeafAmbientTransmission(surface.albedo * surface.transmission, backBakedGI,
-        surface.occlusion);
-    // The deferred pass has no leaf normal, so the leaf geometry term of the main light goes into the alpha.
-    output.GBuffer3 = half4(ambientDiffuse,
-        surface.transmission * LoogaLeafTransmissionGeometry(visibleLeafNormalWS, _MainLightPosition.xyz));
-#elif defined(_USE_BACKLIGHTING)
-    output.GBuffer3 = half4(ambientDiffuse, surface.transmission);
-#else
-    output.GBuffer3 = half4(ambientDiffuse, 0);
-#endif
-    output.GBuffer1 = half4(PackLoogaGBufferSpecular(surface.metallic, surface.specularF0), surface.occlusion);
-    output.GBuffer2 = half4(PackGBufferNormal(normalWS), surface.smoothness);
-    FillLoogaGBufferExtraOutputs(output, input.positionCS.z, shadowMask);
-    return output;
+    return LoogaFoliageGBuffer(input, isFrontFace);
 }

@@ -35,7 +35,10 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public int[] LevelVertices;
 
-        /// <summary>The triangle count of each card.</summary>
+        /// <summary>
+        /// The triangle count of each card. With <see cref="LevelTriangles"/>: the triangles of the whole card (its part at
+        /// full detail), which the level 0 shape stands in for.
+        /// </summary>
         public int[] CardTriangleCount;
 
         /// <summary>The area centre of each card in object space.</summary>
@@ -43,6 +46,29 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The fixed rank of each card, from 0 to 1. A level keeps the cards with the lower ranks.</summary>
         public float[] CardRanks;
+
+        /// <summary>
+        /// Optional shapes for each card level (assembly cards, VgMeshBuilder.BuildAssembly), or null (<see cref="Find"/>).
+        /// When set, the triangles of card c at level l are the vertex indices of <see cref="LevelTriangles"/> from
+        /// LevelTriangleStart[c * (<see cref="Levels"/> + 1) + l] to before the next entry, and replace the scaled
+        /// copies of the source triangles. An empty range: the card has no such level.
+        /// </summary>
+        public int[] LevelTriangleStart;
+
+        /// <summary>The vertex indices of the card level shapes (three for each triangle).</summary>
+        public int[] LevelTriangles;
+
+        /// <summary>
+        /// With <see cref="LevelTriangles"/>: true where a card level comes from halving (a group keeps the half of these
+        /// cards with the lower ranks); false where all cards of a group go to the level (a coarser shape of each card).
+        /// </summary>
+        public bool[] LevelHalves;
+
+        /// <summary>With <see cref="LevelTriangles"/>: the object-space error of the shape of each card level.</summary>
+        public float[] LevelErrors;
+
+        /// <summary>With <see cref="LevelTriangles"/>: the card level of each vertex, or -1 when it is not on a card.</summary>
+        public int[] LevelOfVertex;
 
         /// <summary>The number of cards.</summary>
         public int Count => CardTriangleCount.Length;

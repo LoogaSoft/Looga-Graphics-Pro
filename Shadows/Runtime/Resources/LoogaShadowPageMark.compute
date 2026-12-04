@@ -60,7 +60,8 @@ StructuredBuffer<uint4> _LoogaPageCopyRegions;
 float4 _LoogaPageCopyPool;
 // xy: the source texel of the level's first texel (the level's atlas tile, or 0 for the scratch target). z: 1 for no
 // source (a level without casters in the scratch target): the copies clear their texels. w: 1 for the pages of the
-// GPU-owned table (LoogaShadowPageTable.compute): whole pages, in the fill list range of level _LoogaPageCopyPool.y.
+// GPU-owned table (LoogaShadowPageTable.compute): its fills (regions: its fill regions), in the fill list range of level
+// _LoogaPageCopyPool.y.
 float4 _LoogaPageCopySourceData;
 // GPU-owned table: its counters (the list ranges) and its free pages.
 StructuredBuffer<uint> _LoogaPageGpuCounters;
@@ -82,9 +83,9 @@ void LoogaCopyPages(uint3 dispatchId : SV_DispatchThreadID)
         firstCopy = _LoogaPageGpuCounters[LOOGA_GPU_COUNT_FILL_OFFSET + firstCopy];
     uint copyIndex = firstCopy + dispatchId.z;
     uint4 copy = _LoogaPageCopies[copyIndex];
-    uint4 region = uint4(0u, LOOGA_PAGE_TEXELS | (LOOGA_PAGE_TEXELS << 16), 0u, 0u);
-    if (!gpuPages)
-        region = _LoogaPageCopyRegions[copyIndex];
+    // GPU-owned table: the region holds the texels of the fill (the whole page, or the changed rects of a page with
+    // only changed casters).
+    uint4 region = _LoogaPageCopyRegions[copyIndex];
     uint2 regionMin = uint2(region.x & 0xFFFFu, region.x >> 16);
     uint2 regionEnd = uint2(region.y & 0xFFFFu, region.y >> 16);
     int tileResolution = (int)_LoogaVirtualShadowAtlasSize.z;

@@ -6,7 +6,10 @@
     "LoogaSoft.VirtualGeometry.Editor",
     "LoogaSoft.Shadows.Runtime",
     "LoogaSoft.Instancing.Runtime",
-    "Unity.RenderPipelines.Universal.Runtime"
+    "Unity.RenderPipelines.Universal.Runtime",
+    "Unity.Collections",
+    "Unity.Mathematics",
+    "Unity.RenderPipelines.Core.Runtime"
   ],
   "includePlatforms": [
     "Editor"

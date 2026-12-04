@@ -74,7 +74,16 @@ namespace LoogaSoft.Shadows
         private const int ArgsWords = ArgsApron + 3;
         private const int WindowFree = 1;
         private const int WindowRefill = 2;
+        // The changed rects of a level that a page with only changed casters fills (partial fill); more rects fill whole
+        // pages. Per level one vector with the count, then the rects.
+        private const int MaximumChangedRects = 64;
+        private const int ChangedRectStride = MaximumChangedRects + 1;
+        // A page rect that holds the whole page (PageRects).
+        private const uint WholePageRect = (uint)PageTexels << 16 | (uint)PageTexels << 24;
 
+        private static readonly int ChangedRectsId = Shader.PropertyToID("_LoogaGpuPageChangedRects");
+        private static readonly int PageRectsId = Shader.PropertyToID("_LoogaGpuPageRects");
+        private static readonly int FillRegionsId = Shader.PropertyToID("_LoogaGpuPageFillRegions");
         private static readonly int WindowsId = Shader.PropertyToID("_LoogaGpuPageWindows");
         private static readonly int CameraId = Shader.PropertyToID("_LoogaGpuPageCamera");
         private static readonly int FrameId = Shader.PropertyToID("_LoogaGpuPageFrame");
@@ -145,6 +154,7 @@ namespace LoogaSoft.Shadows
         private readonly Queue<int> _pendingFeedback = new();
         private readonly Action<AsyncGPUReadbackRequest> _onFeedback;
         private readonly uint[] _cpuWords = new uint[2 * MaskWords];
+        private readonly int[] _changedRects = new int[LevelCount * ChangedRectStride * 4];
         private readonly uint[] _feedback = new uint[FeedbackWords];
         private readonly Vector4[] _windows = new Vector4[LevelCount];
         private readonly Vector4[] _cameraPages = new Vector4[LevelCount];
@@ -173,6 +183,7 @@ namespace LoogaSoft.Shadows
         private Vector2 _sectorNormalB;
 
         private readonly GraphicsBuffer _cpuBuffer;
+        private readonly GraphicsBuffer _changedRectBuffer;
         private readonly GraphicsBuffer _slots;
         private readonly GraphicsBuffer _used;
         private readonly GraphicsBuffer _feedbackBuffer;
@@ -191,6 +202,20 @@ namespace LoogaSoft.Shadows
 
         /// <summary>The pages to fill, per level (level texel xy, level, physical page).</summary>
         public GraphicsBuffer Fills { get; }
+
+        /// <summary>
+        /// The texels of each page to fill that change, in the order of <see cref="Fills"/>: x = first page texel
+        /// (x | y &lt;&lt; 16), y = end page texel (x | y &lt;&lt; 16), as the copy regions of LoogaShadowPageMark.compute.
+        /// </summary>
+        public GraphicsBuffer FillRegions { get; }
+
+        /// <summary>
+        /// Per table slot (level * 1024 + (global page y and 31) * 32 + (global page x and 31)): the texels of the slot's
+        /// page that the static casters fill in this frame, x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 in page
+        /// texels, end exclusive. A new or refilled page fills all its texels; a page with only changed casters fills the
+        /// changed rects. Valid for the pages to fill of the frame (the fill section of <see cref="Masks"/>).
+        /// </summary>
+        public GraphicsBuffer PageRects { get; }
 
         /// <summary>The pages that merge dynamic casters, per level (level texel xy, table index, physical page).</summary>
         public GraphicsBuffer List { get; }
@@ -247,6 +272,7 @@ namespace LoogaSoft.Shadows
                 _records[index] = new FrameRecord();
 
             _cpuBuffer = Create("CPU Pages", _cpuWords.Length, sizeof(uint));
+            _changedRectBuffer = Create("Changed Rects", LevelCount * ChangedRectStride, 4 * sizeof(int));
             _slots = Create("Slots", Slots, 4 * sizeof(uint));
             _used = Create("Used", (Pages + 31) / 32, sizeof(uint));
             _feedbackBuffer = Create("Feedback", FeedbackWords, sizeof(uint));
@@ -254,6 +280,8 @@ namespace LoogaSoft.Shadows
             Counters = Create("Counters", CounterWords, sizeof(uint));
             FreePages = Create("Free", Pages, sizeof(uint));
             Fills = Create("Fills", Pages, 4 * sizeof(uint));
+            FillRegions = Create("Fill Regions", Pages, 4 * sizeof(uint));
+            PageRects = Create("Page Rects", Slots, sizeof(uint));
             List = Create("List", Pages, 4 * sizeof(uint));
             StaticLookup = Create("Static Lookup", Slots, sizeof(uint));
             DynamicLookup = Create("Dynamic Lookup", Slots, sizeof(uint));
@@ -267,11 +295,17 @@ namespace LoogaSoft.Shadows
             Counters.SetData(new uint[CounterWords]);
             Arguments.SetData(new uint[ArgsWords]);
             Masks.SetData(new uint[Masks.count]);
+            var wholePages = new uint[Slots];
+            Array.Fill(wholePages, WholePageRect);
+            PageRects.SetData(wholePages);
         }
 
         public void Dispose()
         {
             _cpuBuffer.Release();
+            _changedRectBuffer.Release();
+            FillRegions.Release();
+            PageRects.Release();
             _slots.Release();
             _used.Release();
             _feedbackBuffer.Release();
@@ -313,6 +347,7 @@ namespace LoogaSoft.Shadows
             record.Frame = frame;
             Array.Clear(record.Changed, 0, record.Changed.Length);
             Array.Clear(_cpuWords, 0, _cpuWords.Length);
+            Array.Clear(_changedRects, 0, _changedRects.Length);
         }
 
         /// <summary>
@@ -394,10 +429,11 @@ namespace LoogaSoft.Shadows
 
         /// <summary>
         /// The planned pages of a level: the static casters of these pages get draws. refillAll: all static casters
-        /// changed. changed: the level texels of the changed static casters. all: plan the whole window (the page check).
-        /// Returns the planned pages' bounds in level texels (empty: none).
+        /// changed. changed: the level texels of the changed static casters. changedRects: the same casters as separate
+        /// rects (empty: use changed), so that scattered changes do not plan the pages between them. all: plan the whole
+        /// window (the page check). Returns the planned pages' bounds in level texels (empty: none).
         /// </summary>
-        public RectInt PlanLevel(int level, bool refillAll, RectInt changed, bool all)
+        public RectInt PlanLevel(int level, bool refillAll, RectInt changed, ReadOnlySpan<RectInt> changedRects, bool all)
         {
             if (!_paged[level])
                 return default;
@@ -409,10 +445,23 @@ namespace LoogaSoft.Shadows
                 _flags[level] |= WindowRefill;
                 Array.Copy(AllWords, 0, record.Changed, word, TableSize);
             }
+            else if (changedRects.Length > 0)
+            {
+                foreach (RectInt rect in changedRects)
+                    AddChanged(level, rect, record.Changed);
+            }
             else if (changed.width > 0 && changed.height > 0)
             {
                 AddChanged(level, changed, record.Changed);
             }
+
+            // A page whose only change is in this frame's rects fills only their texels. A carried frame, a new grid or
+            // a refill fills whole pages.
+            bool partial = !refillAll && !all && !_carries && (_flags[level] & (WindowFree | WindowRefill)) == 0;
+            if (partial && changedRects.Length > 0)
+                SetChangedRects(level, changedRects);
+            else if (partial && changed.width > 0 && changed.height > 0)
+                SetChangedRects(level, stackalloc RectInt[] { changed });
 
             if (_carries)
             {
@@ -559,6 +608,36 @@ namespace LoogaSoft.Shadows
             return mask;
         }
 
+        // The changed rects of a level for the partial fills, in level texels of the window. With more than
+        // MaximumChangedRects the level has none, so its changed pages fill whole.
+        private void SetChangedRects(int level, ReadOnlySpan<RectInt> rects)
+        {
+            int start = level * ChangedRectStride * 4;
+            if (rects.Length > MaximumChangedRects)
+                return;
+
+            int limit = _windowPages * PageTexels;
+            int count = 0;
+            foreach (RectInt rect in rects)
+            {
+                int xMin = Mathf.Clamp(rect.xMin, 0, limit);
+                int yMin = Mathf.Clamp(rect.yMin, 0, limit);
+                int xMax = Mathf.Clamp(rect.xMax, 0, limit);
+                int yMax = Mathf.Clamp(rect.yMax, 0, limit);
+                if (xMax <= xMin || yMax <= yMin)
+                    continue;
+
+                int index = start + (1 + count) * 4;
+                _changedRects[index] = xMin;
+                _changedRects[index + 1] = yMin;
+                _changedRects[index + 2] = xMax;
+                _changedRects[index + 3] = yMax;
+                count++;
+            }
+
+            _changedRects[start] = count;
+        }
+
         // Marks the window pages under a rect of level texels.
         private void AddChanged(int level, RectInt changed, uint[] words)
         {
@@ -592,6 +671,7 @@ namespace LoogaSoft.Shadows
             }
 
             cmd.SetBufferData(_cpuBuffer, _cpuWords);
+            cmd.SetBufferData(_changedRectBuffer, _changedRects);
             cmd.SetComputeVectorArrayParam(shader, WindowsId, _windows);
             cmd.SetComputeVectorArrayParam(shader, CameraId, _cameraPages);
             cmd.SetComputeVectorParam(shader, FrameId, new Vector4(_frame, KeepFrames, CleanFrames, _levelCount));
@@ -611,6 +691,8 @@ namespace LoogaSoft.Shadows
             const int SlotGroups = Slots / GroupSize;
             kernel = _kernels.Classify;
             cmd.SetComputeBufferParam(shader, kernel, CpuId, _cpuBuffer);
+            cmd.SetComputeBufferParam(shader, kernel, ChangedRectsId, _changedRectBuffer);
+            cmd.SetComputeBufferParam(shader, kernel, PageRectsId, PageRects);
             cmd.SetComputeBufferParam(shader, kernel, SlotsId, _slots);
             cmd.SetComputeBufferParam(shader, kernel, MasksId, Masks);
             cmd.SetComputeBufferParam(shader, kernel, CountersId, Counters);
@@ -650,6 +732,8 @@ namespace LoogaSoft.Shadows
             cmd.SetComputeBufferParam(shader, kernel, SlotsId, _slots);
             cmd.SetComputeBufferParam(shader, kernel, CountersId, Counters);
             cmd.SetComputeBufferParam(shader, kernel, FillsId, Fills);
+            cmd.SetComputeBufferParam(shader, kernel, FillRegionsId, FillRegions);
+            cmd.SetComputeBufferParam(shader, kernel, PageRectsId, PageRects);
             cmd.SetComputeBufferParam(shader, kernel, ListId, List);
             cmd.DispatchCompute(shader, kernel, SlotGroups, 1, 1);
 

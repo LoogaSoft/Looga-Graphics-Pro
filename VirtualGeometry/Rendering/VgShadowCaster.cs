@@ -18,7 +18,11 @@ namespace LoogaSoft.VirtualGeometry
     /// atlas. Each view slot has its own lists, because Looga Shadows selects all views before it draws the first one.
     /// In a frame with virtual shadow page writes (<see cref="LoogaShadowCasterViews.PageWrites"/>), the fill views of the
     /// paged levels draw no target: <see cref="DrawShadowPages"/> draws their clusters with the VgShadowPages pass straight
-    /// into the static pages, as the scene casters' page writes do.
+    /// into the static pages, as the scene casters' page writes do. With a GPU-owned page table, a fill view selects only
+    /// the instances and clusters above its pages to fill (<see cref="LoogaShadowCasterViews.TryGetPageMask"/>).
+    /// Voxel bricks draw their light-facing box faces with the VgShadowBricks pass (VgShadowPagesBricks for the pages):
+    /// each texel marches the light ray through the brick (LoogaVgShadowBricks.hlsl), in one draw for every material
+    /// bin (occupied voxels are solid, as Unreal Nanite voxels).
     /// </summary>
     internal sealed class VgShadowCaster : ILoogaShadowCaster, ILoogaShadowPageCaster, ILoogaShadowCasterContent,
         IDisposable
@@ -100,6 +104,9 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _shadowPass;
         private readonly int _mergePass;
         private readonly int _pagesPass;
+        private readonly int _bricksPass;
+        private readonly int _pagesBricksPass;
+        private readonly MaterialPropertyBlock _brickProperties = new();
         private readonly VgView[] _slots = new VgView[MaximumViews];
         private readonly VgFrameBuffers[] _slotBuffers = new VgFrameBuffers[MaximumViews];
         // The list capacities of each slot. The levels need very different list sizes (a fine level fewer than 100
@@ -154,6 +161,8 @@ namespace LoogaSoft.VirtualGeometry
             _shadowPass = material != null ? material.FindPass("VgShadowCaster") : -1;
             _mergePass = material != null ? material.FindPass("VgShadowMerge") : -1;
             _pagesPass = material != null ? material.FindPass("VgShadowPages") : -1;
+            _bricksPass = material != null ? material.FindPass("VgShadowBricks") : -1;
+            _pagesBricksPass = material != null ? material.FindPass("VgShadowPagesBricks") : -1;
             Array.Fill(_viewSlots, -1);
             for (int list = 0; list < _listProperties.Length; list++)
             {
@@ -310,11 +319,25 @@ namespace LoogaSoft.VirtualGeometry
                     Occlusion = false,
                     ListCapacity = slot.Capacity.List,
                     DeferredCapacity = 1,
+                    BrickCapacity = slot.Capacity.Bricks,
+                    PartInstanceCapacity = slot.Capacity.PartInstances,
                     Planes = _planes,
                     PlaneOffset = shadowView.PlaneOffset,
                     PlaneCount = shadowView.PlaneCount,
                     ShadowView = true
                 };
+                // A fill view of a GPU-owned page table selects only the casters above its pages to fill.
+                if (shadowView.Persistent && views.TryGetPageMask(view, out LoogaShadowPageMask pageMask))
+                {
+                    parameters.PageMasks = views.PageMasks;
+                    parameters.PageRects = views.PageRects;
+                    parameters.PageMaskLevel = pageMask.Level;
+                    parameters.PageMaskWord = pageMask.Word;
+                    parameters.PageMaskFirst = pageMask.FirstPage;
+                    parameters.PageMaskWindow = pageMask.WindowPages;
+                    parameters.PageMaskRowX = pageMask.RowX;
+                    parameters.PageMaskRowY = pageMask.RowY;
+                }
                 Vector4 rect = shadowView.AtlasRect;
                 Matrix4x4 texel = Matrix4x4.Translate(new Vector3(-rect.x * atlas, -rect.y * atlas, 0f)) *
                     Matrix4x4.Scale(new Vector3(atlas, atlas, 1f)) * shadowView.WorldToShadow;
@@ -332,6 +355,10 @@ namespace LoogaSoft.VirtualGeometry
                         LastTileSize, view * _binCount * 2));
                 }
                 slot.RecordMain(cmd, scene, parameters);
+                if (scene.BrickMeshCount > 0)
+                {
+                    slot.PrepareBrickBins(cmd, scene);
+                }
                 // A fill view's clusters stay in the level cache: a fill that overflowed its lists draws again.
                 slot.RedrawOnOverflow = shadowView.Persistent;
                 _owner.RequestStatistics(cmd, slot);
@@ -394,6 +421,25 @@ namespace LoogaSoft.VirtualGeometry
                     slot.DrawArguments, VgView.ListArgumentsOffset(bin), _listProperties[bin]);
             }
             DrawMaskedBins(cmd, _owner.Scene, slot);
+            if (DrawsBricks(slot, _bricksPass))
+            {
+                SetBrickDraw(slot, _brickProperties);
+                cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _bricksPass, MeshTopology.Triangles,
+                    slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)), _brickProperties);
+            }
+        }
+
+        // True when a shadow view draws its bricks: one draw for every material bin (occupied voxels are solid). Not without
+        // the pass, without bricks in the scene or before the view prepared its bins (PrepareBrickBins).
+        private bool DrawsBricks(VgView slot, int pass)
+        {
+            return pass >= 0 && _owner.Scene.BrickMeshCount > 0 && slot.BrickBinFlags != null;
+        }
+
+        // The properties of the brick draw (LoogaVgShadowBricks.hlsl). Internal for the tests.
+        internal static void SetBrickDraw(VgView slot, MaterialPropertyBlock properties)
+        {
+            properties.SetInt(ListId, slot.BrickList(0));
         }
 
         // The masked list of a shadow view (list 4) once for each masked material bin, with the bin material's pass
@@ -453,6 +499,14 @@ namespace LoogaSoft.VirtualGeometry
                     WarnMaskedPages(scene);
                     VgCameraRenderer.DrawMaskedBins(cmd, scene, _pageProperties, MaskedPagesPassName, slot.DrawArguments,
                         VgView.PassLists);
+                }
+                _brickProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
+                _brickProperties.SetInt(PageWriteLevelBitsId, 0);
+                if (DrawsBricks(slot, _pagesBricksPass))
+                {
+                    SetBrickDraw(slot, _brickProperties);
+                    cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesBricksPass, MeshTopology.Triangles,
+                        slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)), _brickProperties);
                 }
             }
         }

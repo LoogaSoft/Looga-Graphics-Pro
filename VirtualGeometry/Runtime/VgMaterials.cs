@@ -64,6 +64,44 @@ namespace LoogaSoft.VirtualGeometry
             return material != null && material.GetTag(ShadowBiasTag, false, string.Empty) == "Urp";
         }
 
+        /// <summary>
+        /// The material property that switches a shader with masked passes between masked (1) and opaque (0). A shader
+        /// without the property is always masked. A shader can name another float property (for example its alpha clip
+        /// switch) with the SubShader tag <see cref="MaskedPropertyTag"/>.
+        /// </summary>
+        public const string MaskedPropertyName = "_VgMasked";
+
+        /// <summary>The SubShader tag that names the masked switch property in place of <see cref="MaskedPropertyName"/>.
+        /// </summary>
+        public const string MaskedPropertyTag = "VgMaskedProperty";
+
+        /// <summary>
+        /// True when virtual geometry clips a material in its rasters (as Unreal masked materials): the shader has the
+        /// passes <see cref="MaskedVisibilityPassName"/> and <see cref="MaskedShadowPassName"/>, the material sets its
+        /// masked switch (<see cref="MaskedPropertyName"/> or the property of <see cref="MaskedPropertyTag"/>, when the
+        /// shader has it) and has not disabled the visibility pass (<c>Material.SetShaderPassEnabled</c>).
+        /// </summary>
+        public static bool IsMasked(Material material)
+        {
+            if (material == null || material.FindPass(MaskedVisibilityPassName) < 0) return false;
+
+            string property = material.GetTag(MaskedPropertyTag, false, MaskedPropertyName);
+            return (!material.HasFloat(property) || material.GetFloat(property) > 0.5f) &&
+                material.GetShaderPassEnabled(MaskedVisibilityPassName);
+        }
+
+        /// <summary>True when a material of the set is masked (<see cref="IsMasked"/>).</summary>
+        public static bool AnyMasked(Material[] materials)
+        {
+            if (materials == null) return false;
+
+            foreach (Material material in materials)
+            {
+                if (IsMasked(material)) return true;
+            }
+            return false;
+        }
+
         /// <summary>True for a material pass that only virtual geometry draws.</summary>
         public static bool IsVirtualGeometryPass(string lightMode)
         {

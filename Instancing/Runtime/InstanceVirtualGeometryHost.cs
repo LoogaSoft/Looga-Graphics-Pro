@@ -26,6 +26,12 @@ namespace LoogaSoft.Instancing
         /// <summary>Moves an instance.</summary>
         void SetTransform(int handle, Matrix4x4 localToWorld);
 
+        /// <summary>
+        /// Gives an instance other custom data (<see cref="VgInstance.CustomData"/>): the per-instance material data of
+        /// shaders with the tag LoogaInstanceAppearance = Data (_LoogaInstanceData).
+        /// </summary>
+        void SetCustomData(int handle, Vector4 customData);
+
         /// <summary>Removes an instance.</summary>
         void Remove(int handle);
     }

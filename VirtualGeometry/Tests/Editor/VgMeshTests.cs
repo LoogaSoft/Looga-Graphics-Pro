@@ -85,6 +85,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 {
                     VgMeshDecoder.Triangle(data, cluster, triangle, out _, out _, out _, out int material);
                     int vertex = dag.Indices[dag.Clusters[order[index]].IndexStart + triangle * 3];
+                    // A new vertex of a quadric build belongs to the piece of its source vertex.
+                    if (vertex >= positions.Length) vertex = dag.ExtraVertexOrigins[vertex - positions.Length];
                     Assert.That(material, Is.EqualTo(vertex / piecePositions % 3), $"cluster {index}: material");
                     Assert.That(cluster.MaterialMask & (1u << material), Is.Not.Zero, $"cluster {index}: mask");
                     coarse += cluster.Level > 0 ? 1 : 0;
@@ -263,9 +265,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
         #region Checks
         // Every triangle corner decodes to its source vertex: the position on the grid, the attributes in their
         // encodings. A source vertex in several clusters decodes to the same position in each, so cuts do not crack.
+        // The new vertices of a quadric build (ClusterDag.ExtraVertexOrigins) decode to their own values.
         private static void CheckVertices(VgMeshData data, VgMeshSource source, VgMeshSettings settings)
         {
             ClusterDag dag = BuildDag(source, settings);
+            if (dag.ExtraVertexOrigins.Length > 0) source = VgMeshBuilder.AddExtraVertices(source, dag);
             int[] order = VgMeshBuilder.ClusterOrder(dag);
             Assert.That(data.Clusters.Length, Is.EqualTo(dag.Clusters.Length), "clusters");
             float largestError = 0.5f * Mathf.Sqrt(3f) * data.PositionStep;
@@ -425,7 +429,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 colors = Array.ConvertAll(source.Colors, color => (Vector4)(Color)color);
             }
             return ClusterDagBuilder.Build(source.Positions, normals, colors, source.Indices, source.TriangleMaterials,
-                settings.Clusters);
+                settings.Clusters, null, null, null, null, VgMeshBuilder.SimplifierUvs(source));
         }
 
         // The nearest multiple of the power-of-two step (the builder rounds the step down to a power of two).

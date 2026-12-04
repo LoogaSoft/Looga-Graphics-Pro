@@ -2324,7 +2324,8 @@ namespace LoogaSoft.Shadows
                     masks ? GetPageMarkViews(cull, first, limit, settings) : null,
                     pages,
                     _gpuPages ? _deferredCulls : null,
-                    _singlePassPages);
+                    _singlePassPages,
+                    UsesPageMasks ? _pageTable.GetGpuPages(camera).PageRects : null);
             }
 
             return culls;
@@ -2524,6 +2525,7 @@ namespace LoogaSoft.Shadows
                             int slot = level * LoogaShadowCasterCache.MaximumExposedRects + rect;
                             _exposedViews[slot] = _casterViews.Add(level, true, true, false, texelSize,
                                 _exposedSplits[slot], worldToTarget, atlasRect, casterBias);
+                            SetCasterPageMask(camera, settings, level, _exposedViews[slot]);
                         }
 
                         continue;
@@ -2534,6 +2536,23 @@ namespace LoogaSoft.Shadows
                         _clipmapSplits[level], worldToTarget, atlasRect, casterBias);
                 }
             }
+        }
+
+        // With the GPU-owned page table, a fill view of a paged level gets the level's pages to fill, so a GPU-driven caster
+        // draws only the casters above them (as the scene casters, SetViewMaskPages).
+        private void SetCasterPageMask(Camera camera, LoogaShadowResolvedSettings settings, int level, int view)
+        {
+            if (view < 0 || !UsesPageMasks || !_pagedLevels[level])
+                return;
+
+            LoogaShadowGpuPages gpuPages = _pageTable.GetGpuPages(camera);
+            int pageTexels = LoogaShadowPageStatistics.PageTexels;
+            int windowPages = Mathf.Min(LoogaShadowCasterScene.MaskRows,
+                (settings.TileResolution + pageTexels - 1) / pageTexels);
+            GetSceneLevelRows(level, settings, out Vector4 rowX, out Vector4 rowY, out _);
+            _casterViews.SetPageMask(view, gpuPages.Masks, gpuPages.PageRects, new LoogaShadowPageMask(level,
+                LoogaShadowGpuPages.FillMaskWord + level * LoogaShadowCasterScene.MaskRows, gpuPages.GetFirstPage(level),
+                windowPages, rowX, rowY));
         }
 
         // The culling volume of a level: its shadow box, extended toward the light by the caster reach.
@@ -2682,8 +2701,13 @@ namespace LoogaSoft.Shadows
                     if (!_pagedLevels[level])
                         continue;
 
+                    // The changed casters' rects stay apart, so scattered changes refill only the pages under them.
+                    LoogaShadowCasterCache.Level changedLevel = _cachedLevels[level];
+                    System.ReadOnlySpan<RectInt> changedRects = changedLevel != null && changedLevel.ChangedCount > 0
+                        ? new System.ReadOnlySpan<RectInt>(changedLevel.Changed, 0, changedLevel.ChangedCount)
+                        : default;
                     _plannedRects[level] = pageTable.PlanGpuLevel(camera, level, _pagedRefillAll[level], _pagedChanged[level],
-                        _buildsPageReference);
+                        changedRects, _buildsPageReference);
                     fills += _plannedRects[level].width > 0 ? 1 : 0;
                 }
 
@@ -3437,6 +3461,7 @@ namespace LoogaSoft.Shadows
                 passData.Scene = _scene;
                 passData.Repair = _instancingRepair;
                 passData.PageMasks = gpuPages?.Masks;
+                passData.PageRects = gpuPages?.PageRects;
                 builder.AllowPassCulling(false);
                 builder.AllowGlobalStateModification(true);
                 builder.SetRenderFunc(static (CasterPassData data, UnsafeGraphContext context) =>
@@ -3447,7 +3472,7 @@ namespace LoogaSoft.Shadows
                     if (data.Scene != null)
                     {
                         data.Scene.RecordUpload(cmd);
-                        data.Scene.RecordCull(cmd, data.PageMasks, LoogaShadowGpuPages.FillMaskWord);
+                        data.Scene.RecordCull(cmd, data.PageMasks, LoogaShadowGpuPages.FillMaskWord, data.PageRects);
                     }
 
                     if (data.Views == null)
@@ -3466,6 +3491,7 @@ namespace LoogaSoft.Shadows
                 public LoogaShadowCasterViews Views;
                 public LoogaShadowCasterScene Scene;
                 public GraphicsBuffer PageMasks;
+                public GraphicsBuffer PageRects;
             }
 
             private static void DrawCasters(RasterCommandBuffer cmd, LoogaShadowCasterViews views, int view,

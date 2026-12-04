@@ -33,9 +33,10 @@ LitMaskedVaryings LitMaskedVertex(uint vertexId : SV_VertexID, uint instanceId :
     return output;
 }
 
+// An opaque material (alpha clipping off) in an instance with a masked material keeps all its pixels.
 void LitMaskedClip(LitMaskedVaryings input)
 {
-    clip(SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv).a * _BaseColor.a - _Cutoff);
+    if (_AlphaClip > 0.5) clip(SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv).a * _BaseColor.a - _Cutoff);
 }
 
 #if defined(LOOGA_LIT_VG_SHADOW_PAGES)

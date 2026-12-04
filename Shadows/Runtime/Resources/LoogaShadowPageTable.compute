@@ -113,6 +113,14 @@ RWStructuredBuffer<uint> _LoogaGpuPageEntries;
 RWStructuredBuffer<uint> _LoogaGpuPageStaticLookup;
 RWStructuredBuffer<uint> _LoogaGpuPageDynamicLookup;
 RWStructuredBuffer<uint> _LoogaGpuPageFeedback;
+// Per level: the count of changed rects (x), then the rects (level texels of the window: x, y min, x, y end). A page whose
+// only change is in them fills only their texels (its rect in _LoogaGpuPageRects).
+#define CHANGED_RECTS 64u
+#define CHANGED_RECT_STRIDE (CHANGED_RECTS + 1u)
+StructuredBuffer<int4> _LoogaGpuPageChangedRects;
+// Per slot: the page texels that the static casters fill (LoogaPageRectTouches). Per fill: the copy region.
+RWStructuredBuffer<uint> _LoogaGpuPageRects;
+RWStructuredBuffer<uint4> _LoogaGpuPageFillRegions;
 
 struct Slot
 {
@@ -285,6 +293,33 @@ void LoogaPagesClassify(uint3 id : SV_DispatchThreadID)
         InterlockedAdd(_LoogaGpuPageCounters[COUNT_LATE], 1u, unused);
     }
 
+    // A resident page that was clean and changed only in this frame's rects fills only their texels in its page.
+    uint rect = LOOGA_PAGE_WHOLE_RECT;
+    bool changedOnly = resident && (state.w & SLOT_DIRTY) == 0u && (flags & WINDOW_REFILL) == 0u &&
+        (_LoogaGpuPageCpu[slot.word] & slot.bit) != 0u;
+    uint rectCount = min((uint)_LoogaGpuPageChangedRects[slot.level * CHANGED_RECT_STRIDE].x, CHANGED_RECTS);
+    if (changedOnly && rectCount > 0u)
+    {
+        int2 pageTexel = (slot.page - (int2)_LoogaGpuPageWindows[slot.level].xy) * LOOGA_PAGE_TEXELS;
+        int2 low = LOOGA_PAGE_TEXELS;
+        int2 high = 0;
+        [loop]
+        for (uint index = 0u; index < rectCount; index++)
+        {
+            int4 changed = _LoogaGpuPageChangedRects[slot.level * CHANGED_RECT_STRIDE + 1u + index];
+            int2 first = max(changed.xy - pageTexel, 0);
+            int2 end = min(changed.zw - pageTexel, LOOGA_PAGE_TEXELS);
+            if (all(end > first))
+            {
+                low = min(low, first);
+                high = max(high, end);
+            }
+        }
+
+        rect = all(high > low) ? (uint)low.x | (uint)low.y << 8 | (uint)high.x << 16 | (uint)high.y << 24 : 0u;
+    }
+
+    _LoogaGpuPageRects[id.x] = rect;
     if (wanted && !resident && planned) dirty |= SLOT_REQUEST;
     if (resident && !wanted)
         InterlockedAdd(_LoogaGpuPageCounters[COUNT_AGES + min(frame - state.z, AGE_BINS - 1u)], 1u, unused);
@@ -545,8 +580,11 @@ void LoogaPagesLists(uint3 id : SV_DispatchThreadID)
     if ((state.w & SLOT_FILL) != 0u)
     {
         InterlockedAdd(_LoogaGpuPageCounters[COUNT_FILL_CURSOR + slot.level], 1u, index);
-        _LoogaGpuPageFills[_LoogaGpuPageCounters[COUNT_FILL_OFFSET + slot.level] + index] =
-            uint4(LevelTexel(slot), slot.level, state.x - 1u);
+        uint fill = _LoogaGpuPageCounters[COUNT_FILL_OFFSET + slot.level] + index;
+        _LoogaGpuPageFills[fill] = uint4(LevelTexel(slot), slot.level, state.x - 1u);
+        uint rect = _LoogaGpuPageRects[id.x];
+        _LoogaGpuPageFillRegions[fill] = uint4((rect & 0xFFu) | ((rect >> 8) & 0xFFu) << 16,
+            ((rect >> 16) & 0xFFu) | (rect >> 24) << 16, 0u, 0u);
     }
 
     if ((state.w & SLOT_LISTED) != 0u)

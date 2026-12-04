@@ -4,6 +4,9 @@
 #pragma kernel VgDecodeAttributes
 #pragma kernel VgDecodeTriangles
 #pragma kernel VgDecodeVertexInputs
+#pragma kernel VgDecodeBricks
+#pragma kernel VgReadDepth
+#pragma kernel VgReadVisibility
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
@@ -16,6 +19,12 @@ RWStructuredBuffer<float4> _VgTestAttributes;
 RWStructuredBuffer<uint> _VgTestFound;
 // Local indices and material slot of each triangle.
 RWStructuredBuffer<uint4> _VgTestTriangles;
+// For each cluster and voxel index (512 entries per cluster): x = rank or 0xFFFFFFFF when empty, y = the material slot,
+// z = the voxel index from the slice test (equal to the entry when occupied); _VgTestAttributes gets the area density,
+// agreement, UV spread and the voxel edge.
+RWStructuredBuffer<uint4> _VgTestVoxels;
+// For each cluster and brick (VG_MAX_CLUSTER_BRICKS entries per cluster): xyz the object-space brick origin.
+RWStructuredBuffer<float4> _VgTestBrickOrigins;
 
 // One group for each cluster of the mesh.
 [numthreads(64, 1, 1)]
@@ -72,4 +81,66 @@ void VgDecodeTriangles(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         _VgTestTriangles[base + clusterTriangle] = uint4(VgClusterTriangle(cluster, clusterTriangle),
             VgClusterTriangleMaterial(cluster, clusterTriangle));
     }
+}
+
+// Every voxel index of every brick of every voxel cluster of the mesh: the mask occupancy, the rank, the brick count and
+// the voxel values (one group for each cluster, one thread for each voxel index, VG_MAX_CLUSTER_BRICKS x 64 entries for
+// each cluster; clusters of triangles write nothing).
+[numthreads(64, 1, 1)]
+void VgDecodeBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    VgClusterRecord cluster = VgLoadCluster(VgClusterId(mesh, clusterIndex));
+    if (!VgIsBrick(cluster)) return;
+
+    // One thread for each voxel index (VG_BRICK_VOXELS = 64), for each brick.
+    uint index = thread;
+    uint3 voxel = uint3(index % VG_BRICK_SIZE, (index / VG_BRICK_SIZE) % VG_BRICK_SIZE,
+        index / (VG_BRICK_SIZE * VG_BRICK_SIZE));
+    uint bricks = VgBrickCount(cluster);
+    for (uint brickIndex = 0u; brickIndex < bricks; brickIndex++)
+    {
+        VgBrick brick = VgLoadBrick(cluster, brickIndex);
+        if (index == 0u) _VgTestBrickOrigins[clusterIndex * VG_MAX_CLUSTER_BRICKS + brickIndex] = float4(brick.origin, 0.0);
+        uint entry = (clusterIndex * VG_MAX_CLUSTER_BRICKS + brickIndex) * VG_BRICK_VOXELS + index;
+        if (!VgMaskOccupied(brick.mask, VgVoxelIndex(voxel)))
+        {
+            _VgTestVoxels[entry] = uint4(0xFFFFFFFFu, 0u, VgVoxelIndex(voxel), bricks);
+            _VgTestAttributes[entry] = 0.0;
+            continue;
+        }
+        uint rank = VgBrickRank(brick, index);
+        VgVoxel values = VgLoadVoxel(cluster, rank);
+        _VgTestVoxels[entry] = uint4(rank, values.materialSlot, VgVoxelIndex(voxel), bricks);
+        _VgTestAttributes[entry] = float4(values.density, values.agreement, values.uvSpread, VgVoxelEdge(cluster));
+    }
+}
+
+// The depth of each texel of a depth target (VgBrickSelectionTests), row by row.
+Texture2D<float> _VgTestDepth;
+RWStructuredBuffer<float> _VgTestDepthOut;
+uint _VgTestDepthWidth;
+uint _VgTestDepthCount;
+
+[numthreads(64, 1, 1)]
+void VgReadDepth(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgTestDepthCount) return;
+
+    _VgTestDepthOut[id.x] = _VgTestDepth.Load(int3(id.x % _VgTestDepthWidth, id.x / _VgTestDepthWidth, 0));
+}
+
+// The visibility (id, depth bits) of each texel of a visibility target (VgAssemblyRasterTests), row by row.
+Texture2D<uint2> _VgTestVisibility;
+RWStructuredBuffer<uint2> _VgTestVisibilityOut;
+
+[numthreads(64, 1, 1)]
+void VgReadVisibility(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgTestDepthCount) return;
+
+    _VgTestVisibilityOut[id.x] = _VgTestVisibility.Load(int3(id.x % _VgTestDepthWidth, id.x / _VgTestDepthWidth, 0));
 }

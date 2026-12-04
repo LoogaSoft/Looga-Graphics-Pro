@@ -84,6 +84,7 @@ namespace LoogaSoft.Instancing
             internal GraphicsBuffer PageMarks;
             internal GraphicsBuffer PageMarkViews;
             internal GraphicsBuffer ResidentPages;
+            internal GraphicsBuffer FillPageRects;
             internal List<CommandBuffer> Deferred;
 
             /// <summary>The page mark views (see <see cref="SetViewCull"/>), or null.</summary>
@@ -531,10 +532,16 @@ namespace LoogaSoft.Instancing
         /// (<see cref="MergedPageRenderingLayer"/>). The batch layers must be the view index (one-sided) and the view index
         /// + <see cref="MaximumSplits"/> (two-sided).
         /// </param>
+        /// <param name="fillPageRects">
+        /// Null, or with fill views: per table slot (level * 1024 + (global page y and 31) * 32 + (global page x and 31))
+        /// the texels that the page to fill fills, x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 in page texels (end
+        /// exclusive). The GPU cull of a fill view then drops an instance whose bounds touch none of these texels.
+        /// </param>
         public static void SetViewCull(Camera cullCamera, Light light, int layer, uint cameraCullingMask,
             uint shadowRenderingLayers, ReadOnlySpan<Plane> planes, ReadOnlySpan<InstanceShadowView> views,
             GraphicsBuffer droppedViews = null, GraphicsBuffer pageMarks = null, GraphicsBuffer pageMarkViews = null,
-            GraphicsBuffer residentPages = null, List<CommandBuffer> deferred = null, bool mergePages = false)
+            GraphicsBuffer residentPages = null, List<CommandBuffer> deferred = null, bool mergePages = false,
+            GraphicsBuffer fillPageRects = null)
         {
             if (cullCamera == null) throw new ArgumentNullException(nameof(cullCamera));
             if (light == null) throw new ArgumentNullException(nameof(light));
@@ -599,6 +606,7 @@ namespace LoogaSoft.Instancing
             cull.PageMarks = pageMarkViews != null && residentPages != null ? pageMarks : null;
             cull.PageMarkViews = pageMarkViews;
             cull.ResidentPages = residentPages;
+            cull.FillPageRects = fillPageRects;
             cull.Deferred = deferred;
         }
 

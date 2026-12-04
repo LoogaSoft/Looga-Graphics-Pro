@@ -13,6 +13,8 @@
 #define HEADER_BYTES 256
 #define MATRIX_BYTES 48
 
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
+
 // Upload records, 10 float4 each: x of the first = instance index (asuint), then unity_ObjectToWorld and
 // unity_WorldToObject (3 float4 each, DOTS float3x4 order), bounds min (w = batch) and max, LOD band.
 StructuredBuffer<float4> _LoogaCasterUploads;
@@ -158,6 +160,22 @@ bool InPlanes(uint view, float3 center, float3 extent)
     return inside;
 }
 
+// Per table slot: the texels that a page to fill fills (LoogaShadowPageRects.hlsl). With _LoogaCasterPageRectsEnabled = 1,
+// a view with mask pages (_LoogaCasterViewPages.x = level) draws a caster only over these texels.
+StructuredBuffer<uint> _LoogaCasterPageRects;
+uint _LoogaCasterPageRectsEnabled;
+// Texels around the bounds: the caster bias moves vertices, and a triangle can cover a texel at the bounds.
+#define PAGE_RECT_MARGIN 2.0
+
+// True when a window page of a view with mask pages fills texels under the texel box low to high (level texels).
+bool TouchesPageRect(uint view, int2 windowPage, int2 low, int2 high)
+{
+    float4 pages = _LoogaCasterViewPages[view];
+    int2 pageTexel = ((int2)_LoogaCasterViewInfo[view].yz + windowPage) * (int)PAGE_TEXELS;
+    uint rect = _LoogaCasterPageRects[LoogaPageSlot((uint)pages.x, (int2)pages.yz + windowPage)];
+    return LoogaPageRectTouches(rect, low - pageTexel, high - pageTexel);
+}
+
 bool TouchesDirtyPage(uint view, float3 center, float3 extent)
 {
     float4 info = _LoogaCasterViewInfo[view];
@@ -168,16 +186,29 @@ bool TouchesDirtyPage(uint view, float3 center, float3 extent)
     int2 first = int2(floor((texel - reach) / PAGE_TEXELS)) - int2(info.yz);
     int2 last = int2(floor((texel + reach) / PAGE_TEXELS)) - int2(info.yz);
     int window = (int)info.w;
+    bool rects = _LoogaCasterPageRectsEnabled != 0u && _LoogaCasterViewPages[view].x >= 0;
+    int2 low = int2(floor(texel - reach - PAGE_RECT_MARGIN));
+    int2 high = int2(floor(texel + reach + PAGE_RECT_MARGIN));
     bool touches = false;
     if (last.x >= 0 && last.y >= 0 && first.x < window && first.y < window)
     {
         first = max(first, 0);
-        last = min(last, window - 1);
+        last = min(last, min(window, MASK_ROWS) - 1);
         uint width = (uint)(last.x - first.x + 1);
         uint bits = (width >= 32 ? 0xffffffffu : ((1u << width) - 1u)) << (uint)first.x;
         for (int row = first.y; row <= last.y && !touches; row++)
         {
-            touches = (_LoogaCasterDirty[view * MASK_ROWS + row] & bits) != 0;
+            uint dirty = _LoogaCasterDirty[view * MASK_ROWS + row] & bits;
+            touches = dirty != 0;
+            if (!touches || !rects) continue;
+
+            // At most 32 columns: the page rect of each dirty page.
+            touches = false;
+            for (int column = first.x; column <= last.x && !touches; column++)
+            {
+                if ((dirty >> (uint)column & 1u) != 0u)
+                    touches = TouchesPageRect(view, int2(column, row), low, high);
+            }
         }
     }
     return touches;

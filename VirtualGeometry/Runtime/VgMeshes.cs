@@ -29,6 +29,17 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Returns the virtual geometry of a mesh, or false and the reason why the mesh has none.</summary>
         public static bool TryGet(Mesh mesh, out VgMeshData data, out string reason)
         {
+            return TryGet(mesh, false, out data, out reason);
+        }
+
+        /// <summary>
+        /// Returns the virtual geometry of a mesh for its materials: masked true (a material of the renderer is masked,
+        /// <see cref="VgMaterials.AnyMasked"/>) gives the data with the finer position grid of
+        /// <see cref="VgMeshSettings.Masked"/>. A player build holds one variant for each mesh (masked when a renderer
+        /// of the scene uses the mesh with a masked material).
+        /// </summary>
+        public static bool TryGet(Mesh mesh, bool masked, out VgMeshData data, out string reason)
+        {
             data = null;
             if (mesh == null)
             {
@@ -40,7 +51,7 @@ namespace LoogaSoft.VirtualGeometry
                 return TryRead(mesh, registration, out data, out reason);
             }
 #if UNITY_EDITOR
-            return VgMeshCache.TryGet(mesh, out data, out reason);
+            return VgMeshCache.TryGet(mesh, masked, out data, out reason);
 #else
             reason = $"This build has no virtual geometry for '{mesh.name}'. A scene of the build must use the mesh " +
                 "with virtual geometry materials.";

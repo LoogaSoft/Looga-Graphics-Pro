@@ -237,6 +237,50 @@ namespace LoogaSoft.Shadows
         }
     }
 
+    /// <summary>
+    /// The pages to fill of a fill view with a GPU-owned page table (<see cref="LoogaShadowCasterViews.PageMasks"/>). A
+    /// static caster must draw into the view only when its texel box touches a page to fill. The page of a world
+    /// position: tile texel x = dot(RowX.xyz, position) + RowX.w (y with RowY), window page = floor(texel / PageTexels),
+    /// global page = FirstPage + window page. The window has WindowPages pages on each axis. The bits of the pages to fill
+    /// are in PageMasks word Word + (global page y and 31), bit (global page x and 31). A page to fill can fill only a rect
+    /// of its texels: <see cref="LoogaShadowCasterViews.PageRects"/> at slot Level * 1024 + (global page y and 31) * 32 +
+    /// (global page x and 31) holds x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 (page texels, end exclusive).
+    /// </summary>
+    public readonly struct LoogaShadowPageMask
+    {
+        /// <summary>The texels on each axis of one page.</summary>
+        public const int PageTexels = LoogaShadowPageStatistics.PageTexels;
+
+        /// <summary>The level of the pages.</summary>
+        public readonly int Level;
+
+        /// <summary>The first word of the level's pages to fill in <see cref="LoogaShadowCasterViews.PageMasks"/>.</summary>
+        public readonly int Word;
+
+        /// <summary>The global page of the first window page.</summary>
+        public readonly Vector2Int FirstPage;
+
+        /// <summary>The window pages on each axis (at most 32).</summary>
+        public readonly int WindowPages;
+
+        /// <summary>World position to tile texel x (dot with xyz, plus w).</summary>
+        public readonly Vector4 RowX;
+
+        /// <summary>World position to tile texel y (dot with xyz, plus w).</summary>
+        public readonly Vector4 RowY;
+
+        internal LoogaShadowPageMask(int level, int word, Vector2Int firstPage, int windowPages, Vector4 rowX,
+            Vector4 rowY)
+        {
+            Level = level;
+            Word = word;
+            FirstPage = firstPage;
+            WindowPages = windowPages;
+            RowX = rowX;
+            RowY = rowY;
+        }
+    }
+
     /// <summary>The shadow views of one camera frame. The values are valid only during the calls of that frame.</summary>
     public sealed class LoogaShadowCasterViews
     {
@@ -245,6 +289,8 @@ namespace LoogaSoft.Shadows
         private static readonly int MaximumPlanes = MaximumViews * ShadowSplitData.maximumCullingPlaneCount;
 
         private readonly LoogaShadowCasterView[] _views = new LoogaShadowCasterView[MaximumViews];
+        private readonly LoogaShadowPageMask[] _pageMasks = new LoogaShadowPageMask[MaximumViews];
+        private readonly bool[] _hasPageMask = new bool[MaximumViews];
         private readonly Plane[] _planes = new Plane[MaximumPlanes];
         private int _planeCount;
 
@@ -276,6 +322,29 @@ namespace LoogaSoft.Shadows
         /// </summary>
         public bool PageWrites { get; private set; }
 
+        /// <summary>
+        /// The page masks of a GPU-owned page table (structured buffer of uint), or null. Only views with
+        /// <see cref="TryGetPageMask"/> use them.
+        /// </summary>
+        public GraphicsBuffer PageMasks { get; private set; }
+
+        /// <summary>
+        /// The texel rect that each page to fill fills (structured buffer of uint, see <see cref="LoogaShadowPageMask"/>),
+        /// or null when <see cref="PageMasks"/> is null.
+        /// </summary>
+        public GraphicsBuffer PageRects { get; private set; }
+
+        /// <summary>
+        /// Gets the pages to fill of a fill view. False when the view has no page mask: the caster then draws every
+        /// caster inside the view's planes.
+        /// </summary>
+        public bool TryGetPageMask(int view, out LoogaShadowPageMask mask)
+        {
+            bool valid = view >= 0 && view < Count && _hasPageMask[view] && PageMasks != null && PageRects != null;
+            mask = valid ? _pageMasks[view] : default;
+            return valid;
+        }
+
         /// <summary>The culling planes of all views.</summary>
         public ReadOnlySpan<Plane> Planes => _planes.AsSpan(0, _planeCount);
 
@@ -290,8 +359,23 @@ namespace LoogaSoft.Shadows
             LightDirection = light != null ? -light.transform.forward.normalized : Vector3.up;
             DepthBias = depthBias;
             PageWrites = pageWrites;
+            PageMasks = null;
+            PageRects = null;
+            Array.Clear(_hasPageMask, 0, _hasPageMask.Length);
             Count = 0;
             _planeCount = 0;
+        }
+
+        // The pages to fill of a fill view (a GPU-owned page table).
+        internal void SetPageMask(int view, GraphicsBuffer masks, GraphicsBuffer rects, in LoogaShadowPageMask mask)
+        {
+            if (view < 0 || view >= Count || masks == null || rects == null)
+                return;
+
+            PageMasks = masks;
+            PageRects = rects;
+            _pageMasks[view] = mask;
+            _hasPageMask[view] = true;
         }
 
         // Returns the view index, or -1 when the frame has no room for the view.

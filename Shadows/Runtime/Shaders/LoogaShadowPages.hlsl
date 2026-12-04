@@ -17,6 +17,7 @@
 #define LOOGA_SHADOW_LEVEL_CAPACITY 10
 #endif
 #define LOOGA_PAGE_LEVEL_COUNT LOOGA_SHADOW_LEVEL_CAPACITY
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
 // xy: global texel of the level's local texel (0, 0). The values are whole numbers. z: 1 when the level has pages this
 // frame (a level without pages draws all its casters into its atlas tile, for example in the frame of a level jump).

@@ -22,9 +22,10 @@ struct VgVisibilityVaryings
 VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
     uint entry = _VgList * _VgMaxVisible + instanceId;
-    uint2 visible = _VgVisible.Load2(entry * 8u);
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
+    VgApplyCard(instance, visible.z);
     uint clusterTriangle = vertexId / 3u;
     uint corner = vertexId % 3u;
     // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
@@ -59,6 +60,8 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
 //   (nointerpolation).
 // - Fragment: clip() the pixels that the material cuts away, then return VgMaskedVisibilityOutput (visibility) or
 //   nothing (shadow). Use the same clip as the mesh passes of the material, so both paths cut the same pixels.
+// - Clip only while the masked switch of the material is on. An opaque material in an instance with a masked material
+//   draws through these passes too (VgScene), and must keep all its pixels there.
 // - The clusters of a masked instance always take the hardware raster.
 // The bin of this draw (a property of the draw).
 uint _VgMaskedBin;
@@ -82,7 +85,7 @@ struct VgMaskedCorner
 VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewer)
 {
     uint entry = _VgList * _VgMaxVisible + instanceId;
-    uint2 visible = _VgVisible.Load2(entry * 8u);
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(entry));
     VgMaskedCorner c;
     c.instanceSlot = visible.x;
     c.clusterId = visible.y;

@@ -22,6 +22,110 @@ namespace LoogaSoft.VirtualGeometry
                 data.PositionStep;
         }
 
+        /// <summary>The corner of a brick of a voxel cluster from the cluster grid minimum, in voxels.</summary>
+        public static Vector3Int BrickCorner(VgMeshData data, in VgCluster cluster, int brick)
+        {
+            uint word = data.Triangles[cluster.TriangleStart + brick * VgMeshData.BrickHeaderWords];
+            return new Vector3Int((int)(word & 1023u), (int)(word >> 10 & 1023u), (int)(word >> 20 & 1023u));
+        }
+
+        /// <summary>
+        /// The rank of an occupied voxel of a voxel cluster (its index among the occupied voxels, see
+        /// <see cref="VgMeshData"/>): the local vertex for <see cref="TryGetAttribute"/> and the index for
+        /// <see cref="Voxel"/>. The voxel is in voxels from the cluster grid minimum. False for an empty voxel or a voxel
+        /// outside the bricks.
+        /// </summary>
+        public static bool TryGetVoxelRank(VgMeshData data, in VgCluster cluster, Vector3Int voxel, out int rank)
+        {
+            rank = -1;
+            if (!cluster.IsBrick) return false;
+
+            const int Size = VgMeshData.BrickSize;
+            for (int brick = 0; brick < cluster.BrickCount; brick++)
+            {
+                Vector3Int cell = voxel - BrickCorner(data, cluster, brick);
+                if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= Size || cell.y >= Size || cell.z >= Size) continue;
+
+                long header = cluster.TriangleStart + (long)brick * VgMeshData.BrickHeaderWords;
+                int index = cell.x + Size * (cell.y + Size * cell.z);
+                uint word = data.Triangles[header + 2 + index / 32];
+                if ((word >> (index % 32) & 1u) == 0) continue;
+
+                rank = (int)data.Triangles[header + 1] + CountBits(word & ((1u << (index % 32)) - 1u));
+                for (int before = 0; before < index / 32; before++)
+                {
+                    rank += CountBits(data.Triangles[header + 2 + before]);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>The voxel coordinates (in voxels from the cluster grid minimum) of the voxel of a rank.</summary>
+        public static Vector3Int VoxelCoordinates(VgMeshData data, in VgCluster cluster, int rank)
+        {
+            const int Size = VgMeshData.BrickSize;
+            for (int brick = cluster.BrickCount - 1; brick >= 0; brick--)
+            {
+                long header = cluster.TriangleStart + (long)brick * VgMeshData.BrickHeaderWords;
+                int local = rank - (int)data.Triangles[header + 1];
+                if (local < 0) continue;
+
+                for (int word = 0; word < VgMeshData.BrickMaskWords; word++)
+                {
+                    uint bits = data.Triangles[header + 2 + word];
+                    int count = CountBits(bits);
+                    if (local >= count)
+                    {
+                        local -= count;
+                        continue;
+                    }
+                    for (int bit = 0; bit < 32; bit++)
+                    {
+                        if ((bits >> bit & 1u) == 0 || local-- > 0) continue;
+
+                        int index = word * 32 + bit;
+                        return BrickCorner(data, cluster, brick) +
+                            new Vector3Int(index % Size, index / Size % Size, index / (Size * Size));
+                    }
+                }
+                break;
+            }
+            throw new System.ArgumentOutOfRangeException(nameof(rank));
+        }
+
+        /// <summary>
+        /// The area density (<see cref="VgMeshData.DecodeVoxelDensity"/>, without the material alpha) and the material
+        /// slot of a brick voxel.
+        /// </summary>
+        public static void Voxel(VgMeshData data, in VgCluster cluster, int rank, out float density, out int material)
+        {
+            uint value = data.Triangles[cluster.VoxelWordStart + rank];
+            density = VgMeshData.DecodeVoxelDensity(value);
+            material = (int)(value >> 8 & 31u);
+        }
+
+        /// <summary>
+        /// The normal agreement (0 to 1) and the UV0 spread (0 when at most 2^-16) of a brick voxel (see
+        /// <see cref="VgMeshData"/>).
+        /// </summary>
+        public static void VoxelShape(VgMeshData data, in VgCluster cluster, int rank, out float agreement,
+            out float uvSpread)
+        {
+            uint value = data.Triangles[cluster.VoxelWordStart + rank];
+            agreement = (value >> 13 & 255u) / 255f;
+            uint code = value >> 21 & 255u;
+            uvSpread = code == 0u ? 0f : Mathf.Pow(2f, code / 8f - 16f);
+        }
+
+        /// <summary>The object-space box of a voxel (in voxels from the cluster grid minimum) of a voxel cluster.</summary>
+        public static Bounds VoxelBounds(VgMeshData data, in VgCluster cluster, Vector3Int voxel)
+        {
+            float edge = data.PositionStep * cluster.VoxelSteps;
+            Vector3 min = (Vector3)cluster.GridMin * data.PositionStep + (Vector3)voxel * edge;
+            return new Bounds(min + Vector3.one * (edge * 0.5f), Vector3.one * edge);
+        }
+
         /// <summary>The three local vertex indices and the material slot of a cluster triangle.</summary>
         public static void Triangle(VgMeshData data, in VgCluster cluster, int triangle, out int a, out int b, out int c,
             out int material)
@@ -166,6 +270,16 @@ namespace LoogaSoft.VirtualGeometry
         private static uint UnorderedFloat(uint code)
         {
             return (code & 0x80000000u) != 0 ? code & 0x7FFFFFFFu : ~code;
+        }
+
+        private static int CountBits(uint value)
+        {
+            int count = 0;
+            for (; value != 0; value &= value - 1)
+            {
+                count++;
+            }
+            return count;
         }
 
         private static int TrailingZeros(uint value)

@@ -16,9 +16,12 @@ namespace LoogaSoft.VirtualGeometry
     /// of its class, so vertices of one class have equal positions and meshoptimizer welds them. Vertices of one class
     /// with other attributes or other materials are attribute seams. The permissive mode can collapse across seams;
     /// classes at a material border are protected, so a material border stays a border. The error metric holds the
-    /// positions and the color (weight 1), not the normals: the cut follows the geometric error that a group carries up,
-    /// and positions only gave the fewest triangles at 1 px with no visible loss (stage M step 3, normal weights 0 to
-    /// 0.5 measured). The native library ships for Windows x64 only
+    /// positions and the attributes of <see cref="ClusterAttributeLayout"/> with the weights of Unreal Nanite (UE 5.8
+    /// FCluster::SimplifyTriangles, USER 12-02): Nanite scales the positions so that the mean triangle of the group is
+    /// 0.25 long and weights the normal 1, the color 0.0625 and each UV channel 1 / (128 x its mean UV triangle size);
+    /// here the positions stay absolute, so each weight is 4 x the mean triangle size times the Nanite weight. The error
+    /// that a group carries up holds the attribute error too. (Stage M step 3 had positions and the color only.) Not
+    /// taken: the tangent weights and the forced seams of mirrored UVs. The native library ships for Windows x64 only
     /// (<see cref="IsSupported"/>). Burst calls it directly. All scratch lists use the persistent allocator and are
     /// disposed. Stock meshoptimizer checks a collapse for flips only. Then it can fold two triangles onto the same three
     /// vertices (a flap), and it can join two locked border vertices with a new edge that reaches across a concave group
@@ -41,8 +44,15 @@ namespace LoogaSoft.VirtualGeometry
         private const byte VertexLock = 1;
         private const byte VertexProtect = 2;
 
-        // The color as the former simplifier weighted it against the geometry.
-        private const float ColorWeight = 1f;
+        // The attribute weights of Unreal Nanite against positions scaled to a mean triangle size of NaniteTriangleSize.
+        private const float NaniteTriangleSize = 0.25f;
+        private const float NaniteNormalWeight = 1f;
+        private const float NaniteColorWeight = 0.0625f;
+        private const float NaniteUvWeightScale = 1f / 128f;
+        // The smallest mean UV triangle size (UE THRESH_UVS_ARE_SAME).
+        private const float MinimumUvSize = 1f / 1024f;
+        // meshoptimizer takes at most this many attributes.
+        public const int MaximumAttributes = 32;
 
         // 0: not checked, 1: the library loads, -1: it does not.
         private static int s_Loadable;
@@ -97,6 +107,107 @@ namespace LoogaSoft.VirtualGeometry
             ulong attributeStride, float* attributeWeights, ulong attributeCount, byte* vertexLock,
             ulong targetIndexCount, float targetError, uint options, float* resultError);
 
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern unsafe ulong meshopt_simplify(uint* destination, uint* indices, ulong indexCount,
+            float* positions, ulong vertexCount, ulong positionStride, ulong targetIndexCount, float targetError,
+            uint options, float* resultError);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern unsafe ulong meshopt_simplifySloppy(uint* destination, uint* indices, ulong indexCount,
+            float* positions, ulong vertexCount, ulong positionStride, byte* vertexLock, ulong targetIndexCount,
+            float targetError, float* resultError);
+
+        // meshopt_SimplifyPrune: components that the error reaches vanish.
+        private const uint Prune = 1u << 3;
+
+        /// <summary>
+        /// Simplifies a whole mesh with no topology limits (no locked vertices, no strict topology): small pieces
+        /// vanish (prune). With <paramref name="sloppy"/>, vertex clustering instead (it also closes holes and joins
+        /// pieces). For the area-preserving levels of assembly parts (<see cref="VgPartLevels"/>). Returns the result
+        /// triangles (indices into the same positions).
+        /// </summary>
+        public static unsafe int[] SimplifyFree(float3[] positions, int[] indices, int targetTriangles, bool sloppy)
+        {
+            var result = new uint[indices.Length];
+            ulong count;
+            fixed (float3* points = positions)
+            fixed (int* source = indices)
+            fixed (uint* destination = result)
+            {
+                ulong target = (ulong)Math.Max(1, targetTriangles) * 3;
+                count = sloppy ?
+                    meshopt_simplifySloppy(destination, (uint*)source, (ulong)indices.Length, (float*)points,
+                        (ulong)positions.Length, (ulong)sizeof(float3), null, target, float.MaxValue, null) :
+                    meshopt_simplify(destination, (uint*)source, (ulong)indices.Length, (float*)points,
+                        (ulong)positions.Length, (ulong)sizeof(float3), target, float.MaxValue, ErrorAbsolute | Prune,
+                        null);
+            }
+            var triangles = new int[(int)count];
+            for (int index = 0; index < triangles.Length; index++)
+            {
+                triangles[index] = (int)result[index];
+            }
+            return triangles;
+        }
+
+        // The Nanite attribute weights of a group (see the remarks): 4 x its mean triangle size x the Nanite weight; a UV
+        // channel divides by 128 x its mean UV triangle size. Not scaled (the quadric simplifier): the Nanite weights.
+        private static unsafe void AttributeWeights(in UnsafeList<int> indices, in ClusterWeldView weld,
+            in NativeArray<float> attributes, in ClusterAttributeLayout layout, int stride, float* weights,
+            bool scaled = true)
+        {
+            int triangles = indices.Length / 3;
+            float area = 0f;
+            float* uvArea = stackalloc float[ClusterAttributeLayout.MaximumUvChannels];
+            for (int channel = 0; channel < ClusterAttributeLayout.MaximumUvChannels; channel++)
+            {
+                uvArea[channel] = 0f;
+            }
+            for (int corner = 0; corner + 2 < indices.Length; corner += 3)
+            {
+                int a = indices[corner];
+                int b = indices[corner + 1];
+                int c = indices[corner + 2];
+                float3 pa = weld.Positions[weld.ClassOf[a]];
+                area += 0.5f * math.length(math.cross(weld.Positions[weld.ClassOf[b]] - pa,
+                    weld.Positions[weld.ClassOf[c]] - pa));
+                for (int channel = 0; channel < layout.UvCount; channel++)
+                {
+                    int offset = layout.FirstUv + 2 * channel;
+                    var uvA = new float2(attributes[a * layout.Stride + offset], attributes[a * layout.Stride + offset + 1]);
+                    float2 edge1 = new float2(attributes[b * layout.Stride + offset],
+                        attributes[b * layout.Stride + offset + 1]) - uvA;
+                    float2 edge2 = new float2(attributes[c * layout.Stride + offset],
+                        attributes[c * layout.Stride + offset + 1]) - uvA;
+                    uvArea[channel] += 0.5f * math.abs(edge1.x * edge2.y - edge1.y * edge2.x);
+                }
+            }
+            float scale = !scaled ? 1f : triangles > 0 ? math.sqrt(area / triangles) / NaniteTriangleSize : 0f;
+            for (int attribute = 0; attribute < stride; attribute++)
+            {
+                weights[attribute] = 0f;
+            }
+            for (int axis = 0; axis < 3 && layout.Normal >= 0; axis++)
+            {
+                if (layout.Normal + axis < stride) weights[layout.Normal + axis] = NaniteNormalWeight * scale;
+            }
+            for (int axis = 0; axis < 4 && layout.Color >= 0; axis++)
+            {
+                if (layout.Color + axis < stride) weights[layout.Color + axis] = NaniteColorWeight * scale;
+            }
+            for (int channel = 0; channel < layout.UvCount; channel++)
+            {
+                float uvSize = math.max(triangles > 0 ? math.sqrt(uvArea[channel] / triangles) : 0f, MinimumUvSize);
+                float weight = NaniteUvWeightScale / uvSize * scale;
+                int offset = layout.FirstUv + 2 * channel;
+                if (offset + 1 < stride)
+                {
+                    weights[offset] = weight;
+                    weights[offset + 1] = weight;
+                }
+            }
+        }
+
         // Attempts of one group. Each failed attempt locks more vertices.
         private const int MaximumAttempts = 4;
 
@@ -114,21 +225,49 @@ namespace LoogaSoft.VirtualGeometry
         /// <param name="indices">Source vertex indices, three for each triangle. Replaced by the result.</param>
         /// <param name="targetTriangles">The triangle count to stop at.</param>
         /// <param name="weld">The position classes of the source vertices.</param>
-        /// <param name="attributes">Source vertex attributes (the color), or an empty array.</param>
+        /// <param name="attributes">
+        /// Source vertex attributes, <paramref name="layout"/>.Stride for each vertex, or an empty array.
+        /// </param>
+        /// <param name="layout">Where the normal, the color and the UV channels are in each vertex of the attributes.</param>
         /// <param name="locked">One entry for each class. Not zero for a locked class.</param>
         /// <param name="levelEdges">The class edges of all clusters of the level, sorted, each key once.</param>
+        /// <param name="simplifyMeshBorders">
+        /// True: only the open edges between two locked classes (the group borders) must stay the same, so the mesh
+        /// border (for example leaf outlines, whose classes the caller does not lock) can simplify.
+        /// </param>
         /// <param name="materials">The material slot of each triangle. Replaced by the slots of the result.</param>
-        public static unsafe bool Simplify(ref UnsafeList<int> indices, int targetTriangles, in ClusterWeldView weld,
-            in NativeArray<float4> attributes, in NativeArray<byte> locked, in NativeArray<long> levelEdges,
-            ref UnsafeList<int> materials)
+        /// <param name="prune">True: pieces of the group vanish when the error reaches them (Preserve Area).</param>
+        /// <param name="errorLimit">The largest simplification error (absolute), where the simplification stops.</param>
+        public static bool Simplify(ref UnsafeList<int> indices, int targetTriangles, in ClusterWeldView weld,
+            in NativeArray<float> attributes, in ClusterAttributeLayout layout, in NativeArray<byte> locked,
+            in NativeArray<long> levelEdges, bool simplifyMeshBorders, ref UnsafeList<int> materials, bool prune = false,
+            float errorLimit = float.MaxValue)
         {
-            bool hasColors = attributes.Length > 0;
-            int stride = hasColors ? 4 : 0;
+            return Simplify(ref indices, targetTriangles, weld, attributes, layout, locked, levelEdges,
+                simplifyMeshBorders, ref materials, prune, errorLimit, true, out _);
+        }
+
+        /// <summary>
+        /// Simplifies as <see cref="Simplify(ref UnsafeList{int}, int, in ClusterWeldView, in NativeArray{float},
+        /// in ClusterAttributeLayout, in NativeArray{byte}, in NativeArray{long}, bool, ref UnsafeList{int}, bool,
+        /// float)"/> and gives the error
+        /// that meshoptimizer reports for the kept result (absolute, as its quadric error; a pruned piece adds its
+        /// component error, about its radius). Without strict topology, holes can close: only for triangles that touch
+        /// no locked class (the result checks still run).
+        /// </summary>
+        public static unsafe bool Simplify(ref UnsafeList<int> indices, int targetTriangles, in ClusterWeldView weld,
+            in NativeArray<float> attributes, in ClusterAttributeLayout layout, in NativeArray<byte> locked,
+            in NativeArray<long> levelEdges, bool simplifyMeshBorders, ref UnsafeList<int> materials, bool prune,
+            float errorLimit, bool strictTopology, out float resultError)
+        {
+            resultError = 0f;
+            int stride = attributes.Length > 0 ? math.min(layout.Stride, MaximumAttributes) : 0;
             int cornerCount = indices.Length;
             var inputEdges = new UnsafeList<long>(cornerCount + 1, Allocator.Persistent);
             var inputOpen = new UnsafeList<EdgeUse>(64, Allocator.Persistent);
             ClassEdges(indices, weld, ref inputEdges);
             OpenEdges(inputEdges, ref inputOpen);
+            if (simplifyMeshBorders) KeepLockedEdges(ref inputOpen, locked);
 
             // One local vertex for each source vertex and material slot.
             var localOf = new UnsafeHashMap<long, int>(cornerCount, Allocator.Persistent);
@@ -175,13 +314,9 @@ namespace LoogaSoft.VirtualGeometry
                 int vertex = sourceOf[local];
                 int positionClass = weld.ClassOf[vertex];
                 positions.Add(weld.Positions[positionClass]);
-                if (hasColors)
+                for (int attribute = 0; attribute < stride; attribute++)
                 {
-                    float4 color = attributes[vertex];
-                    values.Add(color.x);
-                    values.Add(color.y);
-                    values.Add(color.z);
-                    values.Add(color.w);
+                    values.Add(attributes[vertex * layout.Stride + attribute]);
                 }
                 byte flag = locked[positionClass] != 0 ? VertexLock : (byte)0;
                 if (materialBorder.Contains(positionClass))
@@ -190,7 +325,8 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 flags.Add(flag);
             }
-            float* weights = stackalloc float[4] { ColorWeight, ColorWeight, ColorWeight, ColorWeight };
+            float* weights = stackalloc float[MaximumAttributes];
+            if (stride > 0) AttributeWeights(indices, weld, attributes, layout, stride, weights);
 
             // The destination needs room for the whole input (meshoptimizer.h).
             var result = new UnsafeList<uint>(cornerCount, Allocator.Persistent);
@@ -201,11 +337,14 @@ namespace LoogaSoft.VirtualGeometry
             bool kept = false;
             for (int attempt = 0; attempt < MaximumAttempts && !kept; attempt++)
             {
+                float attemptError = 0f;
                 int resultCount = (int)meshopt_simplifyWithAttributes(result.Ptr, localIndices.Ptr,
                     (ulong)cornerCount, (float*)positions.Ptr, (ulong)vertexCount, (ulong)sizeof(float3),
                     stride > 0 ? values.Ptr : null, (ulong)(stride * sizeof(float)), stride > 0 ? weights : null,
-                    (ulong)stride, flags.Ptr, (ulong)(math.max(1, targetTriangles) * 3), float.MaxValue,
-                    ErrorAbsolute | Permissive | StrictTopology, null);
+                    (ulong)stride, flags.Ptr, (ulong)(math.max(1, targetTriangles) * 3), errorLimit,
+                    ErrorAbsolute | Permissive | (strictTopology ? StrictTopology : 0u) | (prune ? Prune : 0u),
+                    &attemptError);
+                resultError = attemptError;
 
                 indices.Clear();
                 materials.Clear();
@@ -227,6 +366,7 @@ namespace LoogaSoft.VirtualGeometry
                 bool onlyFlaps = RemoveRepeats(ref indices, ref materials, weld, ref failed);
                 ClassEdges(indices, weld, ref outputEdges);
                 OpenEdges(outputEdges, ref outputOpen);
+                if (simplifyMeshBorders) KeepLockedEdges(ref outputOpen, locked);
                 bool sameOpen = SameOpenEdges(inputOpen, outputOpen);
                 // Removed flaps are no failure when the surface is right without them.
                 if (onlyFlaps && sameOpen)
@@ -255,6 +395,238 @@ namespace LoogaSoft.VirtualGeometry
             inputEdges.Dispose();
             return kept;
         }
+
+        #region Quadric
+        /// <summary>
+        /// Simplifies with <see cref="ClusterQuadricSimplifier"/> (the Unreal Nanite method), with the same result checks
+        /// and lock retries as <see cref="Simplify(ref UnsafeList{int}, int, in ClusterWeldView, in NativeArray{float},
+        /// in ClusterAttributeLayout, in NativeArray{byte}, in NativeArray{long}, bool, ref UnsafeList{int}, bool,
+        /// float)"/>. Moved positions become new classes and changed vertices become new vertices in the room of the
+        /// group (block: vertex start, vertex count, class start, class count). The result indexes these new vertices.
+        /// </summary>
+        /// <param name="attributes">The attributes of all vertices. New vertices write theirs after the source vertices.</param>
+        /// <param name="vertexOrigin">Gets the vertex that each new vertex comes from.</param>
+        /// <param name="newVertices">The new vertices that the result uses.</param>
+        /// <param name="newClasses">The new classes that the result uses.</param>
+        /// <param name="resultError">The simplifier error of the last attempt (the largest collapse error).</param>
+        /// <returns>False when no attempt keeps the group surface, or when the room of the group is too small.</returns>
+        public static unsafe bool SimplifyQuadric(ref UnsafeList<int> indices, int targetTriangles, in ClusterWeldView weld,
+            NativeArray<float> attributes, in ClusterAttributeLayout layout, in NativeArray<byte> locked,
+            in NativeArray<long> levelEdges, bool simplifyMeshBorders, ref UnsafeList<int> materials, bool preserveArea,
+            int4 block, NativeArray<int> vertexOrigin, out int newVertices, out int newClasses, out float resultError)
+        {
+            newVertices = 0;
+            newClasses = 0;
+            resultError = 0f;
+            int stride = attributes.Length > 0 ? layout.Stride : 0;
+            int cornerCount = indices.Length;
+            var inputEdges = new UnsafeList<long>(cornerCount + 1, Allocator.Persistent);
+            var inputOpen = new UnsafeList<EdgeUse>(64, Allocator.Persistent);
+            ClassEdges(indices, weld, ref inputEdges);
+            OpenEdges(inputEdges, ref inputOpen);
+            if (simplifyMeshBorders) KeepLockedEdges(ref inputOpen, locked);
+
+            // One local position for each class, one local vertex for each source vertex and material slot.
+            var positionOf = new UnsafeHashMap<int, int>(cornerCount, Allocator.Persistent);
+            var classOfPosition = new UnsafeList<int>(cornerCount, Allocator.Persistent);
+            var localOf = new UnsafeHashMap<long, int>(cornerCount, Allocator.Persistent);
+            var sourceOf = new UnsafeList<int>(cornerCount, Allocator.Persistent);
+            var localPosition = new UnsafeList<int>(cornerCount, Allocator.Persistent);
+            var localIndices = new UnsafeList<int>(cornerCount, Allocator.Persistent);
+            var sourceMaterials = new UnsafeList<int>(cornerCount / 3 + 1, Allocator.Persistent);
+            sourceMaterials.AddRange(materials);
+            for (int corner = 0; corner < cornerCount; corner++)
+            {
+                int vertex = indices[corner];
+                int positionClass = weld.ClassOf[vertex];
+                if (!positionOf.TryGetValue(positionClass, out int position))
+                {
+                    position = classOfPosition.Length;
+                    positionOf.Add(positionClass, position);
+                    classOfPosition.Add(positionClass);
+                }
+                long key = (long)materials[corner / 3] << 32 | (uint)vertex;
+                if (!localOf.TryGetValue(key, out int local))
+                {
+                    local = sourceOf.Length;
+                    localOf.Add(key, local);
+                    sourceOf.Add(vertex);
+                    localPosition.Add(position);
+                }
+                localIndices.Add(local);
+            }
+
+            var settings = new ClusterQuadricSettings
+            {
+                Layout = layout,
+                StrictTopology = true,
+                PreserveArea = preserveArea
+            };
+            float* weights = stackalloc float[MaximumAttributes];
+            int weighted = math.min(stride, MaximumAttributes);
+            if (weighted > 0) AttributeWeights(indices, weld, attributes, layout, weighted, weights, false);
+            for (int attribute = 0; attribute < stride; attribute++)
+            {
+                settings.Weights.Add(attribute < weighted ? weights[attribute] : 0f);
+            }
+
+            var retryLocked = new UnsafeHashSet<int>(16, Allocator.Persistent);
+            var common = new UnsafeHashSet<int>(16, Allocator.Persistent);
+            var outputEdges = new UnsafeList<long>(cornerCount + 1, Allocator.Persistent);
+            var outputOpen = new UnsafeList<EdgeUse>(inputOpen.Length + 1, Allocator.Persistent);
+            var failed = new UnsafeList<long>(16, Allocator.Persistent);
+            var newClassOf = new UnsafeList<int>(classOfPosition.Length + 1, Allocator.Persistent);
+            var newVertexOf = new UnsafeList<int>(sourceOf.Length + 1, Allocator.Persistent);
+            bool kept = false;
+            for (int attempt = 0; attempt < MaximumAttempts && !kept; attempt++)
+            {
+                var mesh = new ClusterQuadricMesh(classOfPosition.Length, sourceOf.Length, stride, cornerCount / 3,
+                    Allocator.Persistent);
+                for (int position = 0; position < classOfPosition.Length; position++)
+                {
+                    int positionClass = classOfPosition[position];
+                    mesh.Positions.Add(weld.Positions[positionClass]);
+                    bool fixedPosition = locked[positionClass] != 0 || retryLocked.Contains(positionClass);
+                    mesh.Locked.Add((byte)(fixedPosition ? 1 : 0));
+                }
+                for (int local = 0; local < sourceOf.Length; local++)
+                {
+                    mesh.VertexPosition.Add(localPosition[local]);
+                    mesh.VertexChanged.Add(0);
+                    for (int attribute = 0; attribute < stride; attribute++)
+                    {
+                        mesh.Attributes.Add(attributes[sourceOf[local] * stride + attribute]);
+                    }
+                }
+                mesh.Indices.AddRange(localIndices);
+                mesh.Materials.AddRange(sourceMaterials);
+                resultError = ClusterQuadricSimplifier.Simplify(ref mesh, targetTriangles, settings);
+
+                bool room = AssignNew(mesh, classOfPosition, sourceOf, weld, attributes, stride, block, vertexOrigin,
+                    ref newClassOf, ref newVertexOf, out newVertices, out newClasses);
+                if (room)
+                {
+                    indices.Clear();
+                    materials.Clear();
+                    for (int corner = 0; corner < mesh.Indices.Length; corner++)
+                    {
+                        indices.Add(newVertexOf[mesh.Indices[corner]]);
+                    }
+                    materials.AddRange(mesh.Materials);
+
+                    failed.Clear();
+                    bool onlyFlaps = RemoveRepeats(ref indices, ref materials, weld, ref failed);
+                    ClassEdges(indices, weld, ref outputEdges);
+                    OpenEdges(outputEdges, ref outputOpen);
+                    if (simplifyMeshBorders) KeepLockedEdges(ref outputOpen, locked);
+                    bool sameOpen = SameOpenEdges(inputOpen, outputOpen);
+                    if (onlyFlaps && sameOpen) failed.Clear();
+                    AddCrossingEdges(outputEdges, inputEdges, levelEdges, ref failed);
+                    kept = onlyFlaps && sameOpen && failed.Length == 0;
+                }
+                mesh.Dispose();
+                if (!room) break;
+                if (kept) break;
+
+                // Lock the likely collapse sources of the failed edges and try again.
+                common.Clear();
+                CommonNeighbors(failed, inputEdges, ref common);
+                bool changed = false;
+                foreach (int positionClass in common)
+                {
+                    if (locked[positionClass] == 0 && retryLocked.Add(positionClass)) changed = true;
+                }
+                if (!changed) break;
+            }
+            if (!kept)
+            {
+                newVertices = 0;
+                newClasses = 0;
+            }
+
+            newVertexOf.Dispose();
+            newClassOf.Dispose();
+            failed.Dispose();
+            outputOpen.Dispose();
+            outputEdges.Dispose();
+            common.Dispose();
+            retryLocked.Dispose();
+            sourceMaterials.Dispose();
+            localIndices.Dispose();
+            localPosition.Dispose();
+            sourceOf.Dispose();
+            localOf.Dispose();
+            classOfPosition.Dispose();
+            positionOf.Dispose();
+            inputOpen.Dispose();
+            inputEdges.Dispose();
+            return kept;
+        }
+
+        // Gives each position of the result its class (a new class in the room when it moved) and each local vertex of
+        // the result its vertex (a new vertex in the room when it changed). False when the room is too small.
+        private static bool AssignNew(in ClusterQuadricMesh mesh, in UnsafeList<int> classOfPosition,
+            in UnsafeList<int> sourceOf, in ClusterWeldView weld, NativeArray<float> attributes, int stride, int4 block,
+            NativeArray<int> vertexOrigin, ref UnsafeList<int> newClassOf, ref UnsafeList<int> newVertexOf,
+            out int vertices, out int classes)
+        {
+            vertices = 0;
+            classes = 0;
+            // Copies of the weld arrays: they write to the same memory (the view fields are read-only).
+            NativeArray<float3> classPositions = weld.Positions;
+            NativeArray<int> classOf = weld.ClassOf;
+            newClassOf.Clear();
+            for (int position = 0; position < mesh.Positions.Length; position++)
+            {
+                newClassOf.Add(-1);
+            }
+            newVertexOf.Clear();
+            for (int local = 0; local < sourceOf.Length; local++)
+            {
+                newVertexOf.Add(-1);
+            }
+            for (int corner = 0; corner < mesh.Indices.Length; corner++)
+            {
+                int local = mesh.Indices[corner];
+                if (newVertexOf[local] >= 0) continue;
+
+                int position = mesh.VertexPosition[local];
+                int sourceClass = classOfPosition[position];
+                if (newClassOf[position] < 0)
+                {
+                    if (math.all(mesh.Positions[position] == weld.Positions[sourceClass]))
+                    {
+                        newClassOf[position] = sourceClass;
+                    }
+                    else
+                    {
+                        if (classes >= block.w) return false;
+
+                        int added = block.z + classes++;
+                        classPositions[added] = mesh.Positions[position];
+                        newClassOf[position] = added;
+                    }
+                }
+                int positionClass = newClassOf[position];
+                if (mesh.VertexChanged[local] == 0 && positionClass == weld.ClassOf[sourceOf[local]])
+                {
+                    newVertexOf[local] = sourceOf[local];
+                    continue;
+                }
+                if (vertices >= block.y) return false;
+
+                int vertex = block.x + vertices++;
+                classOf[vertex] = positionClass;
+                vertexOrigin[vertex] = sourceOf[local];
+                for (int attribute = 0; attribute < stride; attribute++)
+                {
+                    attributes[vertex * stride + attribute] = mesh.Attributes[local * stride + attribute];
+                }
+                newVertexOf[local] = vertex;
+            }
+            return true;
+        }
+        #endregion
 
         #region Result Checks
         private struct EdgeUse
@@ -308,6 +680,20 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 start = end;
             }
+        }
+
+        // Keeps the open edges whose two classes are locked (the group borders), in key order.
+        private static void KeepLockedEdges(ref UnsafeList<EdgeUse> open, in NativeArray<byte> locked)
+        {
+            int kept = 0;
+            for (int index = 0; index < open.Length; index++)
+            {
+                long key = open[index].Key;
+                if (locked[(int)(key >> 32)] == 0 || locked[(int)(key & 0xffffffff)] == 0) continue;
+
+                open[kept++] = open[index];
+            }
+            open.Resize(kept);
         }
 
         private static bool SameOpenEdges(in UnsafeList<EdgeUse> input, in UnsafeList<EdgeUse> output)
@@ -365,8 +751,25 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (failed.Length == 0) return false;
 
-            var first = new UnsafeHashSet<int>(16, Allocator.Persistent);
             var common = new UnsafeHashSet<int>(16, Allocator.Persistent);
+            CommonNeighbors(failed, inputEdges, ref common);
+            bool changed = false;
+            for (int local = 0; local < sourceOf.Length; local++)
+            {
+                if ((flags[local] & VertexLock) != 0 || !common.Contains(weld.ClassOf[sourceOf[local]])) continue;
+
+                flags[local] |= VertexLock;
+                changed = true;
+            }
+            common.Dispose();
+            return changed;
+        }
+
+        // The classes that are input neighbors of both ends of a failed edge.
+        private static void CommonNeighbors(in UnsafeList<long> failed, in UnsafeList<long> inputEdges,
+            ref UnsafeHashSet<int> common)
+        {
+            var first = new UnsafeHashSet<int>(16, Allocator.Persistent);
             for (int item = 0; item < failed.Length; item++)
             {
                 int a = (int)(failed[item] >> 32);
@@ -387,17 +790,7 @@ namespace LoogaSoft.VirtualGeometry
                     if (other >= 0 && other != a && first.Contains(other)) common.Add(other);
                 }
             }
-            bool changed = false;
-            for (int local = 0; local < sourceOf.Length; local++)
-            {
-                if ((flags[local] & VertexLock) != 0 || !common.Contains(weld.ClassOf[sourceOf[local]])) continue;
-
-                flags[local] |= VertexLock;
-                changed = true;
-            }
-            common.Dispose();
             first.Dispose();
-            return changed;
         }
 
         // Removes pairs of triangles on the same three classes with opposite winding (flaps) and adds the edges of all
@@ -502,7 +895,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // Squared distance from a point to a triangle (closest point by region, Ericson, Real-Time Collision Detection).
-        private static float PointTriangleDistanceSquared(float3 p, float3 a, float3 b, float3 c)
+        internal static float PointTriangleDistanceSquared(float3 p, float3 a, float3 b, float3 c)
         {
             float3 ab = b - a;
             float3 ac = c - a;
@@ -536,5 +929,23 @@ namespace LoogaSoft.VirtualGeometry
             float denominator = 1f / (va + vb + vc);
             return math.lengthsq(p - (a + ab * (vb * denominator) + ac * (vc * denominator)));
         }
+    }
+
+    /// <summary>
+    /// Where the simplifier attributes of one vertex are (<see cref="ClusterSimplifier"/>): <see cref="Stride"/> floats
+    /// for each vertex, the normal (3) at <see cref="Normal"/> and the color (4) at <see cref="Color"/> (-1 without), and
+    /// <see cref="UvCount"/> UV channels of 2 from <see cref="FirstUv"/>.
+    /// </summary>
+    internal struct ClusterAttributeLayout
+    {
+        public const int MaximumUvChannels = 8;
+
+        public int Stride;
+        public int Normal;
+        public int Color;
+        public int FirstUv;
+        public int UvCount;
+
+        public static ClusterAttributeLayout None => new() { Normal = -1, Color = -1, FirstUv = -1 };
     }
 }

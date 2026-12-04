@@ -1,4 +1,5 @@
 using System;
+using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Mathematics;
@@ -253,6 +254,584 @@ namespace LoogaSoft.VirtualGeometry
             }
             weights.Dispose();
             clusterOf.Dispose();
+        }
+        #endregion
+
+        #region Strict Clusters
+        // Edge weights of the strict partition (as Unreal Nanite FCluster::Split): a shared edge 4 x 65, a locality
+        // link between separate pieces 1.
+        private const int SharedEdgeWeight = 4 * 65;
+        private const int LocalityWeight = 1;
+
+        /// <summary>
+        /// Splits triangles into balanced clusters by recursive bisection of the triangle graph (shared class edges, and
+        /// locality links between separate pieces), as Unreal Nanite splits a simplified group (FGraphPartitioner
+        /// PartitionStrict): each cut aims at whole parts of (maxTriangles - 2) triangles and keeps the cut edges few.
+        /// Each cluster has at most maxTriangles triangles.
+        /// </summary>
+        /// <param name="indices">Source vertex indices, three for each triangle.</param>
+        /// <param name="materials">The material of each triangle: locality links join only triangles of one material
+        /// (FGraphPartitioner::BuildLocalityLinks with the material indices).</param>
+        /// <param name="weld">The position classes.</param>
+        /// <param name="maxTriangles">Most triangles in one cluster.</param>
+        /// <param name="clusterTriangles">Receives the triangle numbers in cluster order.</param>
+        /// <param name="clusterStart">Receives the first entry of each cluster, and the total count at the end.</param>
+        public static void StrictClusters(in UnsafeList<int> indices, in UnsafeList<int> materials,
+            in ClusterWeldView weld, int maxTriangles, ref UnsafeList<int> clusterTriangles,
+            ref UnsafeList<int> clusterStart)
+        {
+            var graph = PartitionGraph.Triangles(indices, materials, weld, indices.Length / 3);
+            // Nanite: minimum size maxTriangles - 4, target size the middle of the range.
+            PartitionStrict(graph, math.max(1, maxTriangles - 4), maxTriangles, ref clusterTriangles, ref clusterStart);
+            graph.Dispose();
+        }
+
+        /// <summary>
+        /// Groups clusters by recursive bisection of the cluster graph, as Unreal Nanite (FClusterDAG::GroupTriangleClusters,
+        /// FGraphPartitioner::PartitionStrict): groups of at most maxGroup clusters, cuts aim at (minGroup + maxGroup) / 2.
+        /// A link weighs shared edges x 16 + 4, or x 12 + 4 between clusters of one generating group (siblings), so the
+        /// group borders move between levels. Separate pieces get locality links.
+        /// </summary>
+        /// <param name="indices">Source vertex indices of all clusters.</param>
+        /// <param name="clusterIndexStart">The first entry of each cluster in the indices.</param>
+        /// <param name="clusterTriangleCount">The triangle count of each cluster.</param>
+        /// <param name="weld">The position classes.</param>
+        /// <param name="generatingGroup">The generating group of each cluster (equal for siblings), or -1.</param>
+        /// <param name="minGroup">The smallest group size of the cut target.</param>
+        /// <param name="maxGroup">Most clusters in one group.</param>
+        /// <param name="groupMembers">Receives the cluster numbers in group order.</param>
+        /// <param name="groupStart">Receives the first entry of each group, and the total count at the end.</param>
+        public static void StrictGroups(in NativeArray<int> indices, in NativeArray<int> clusterIndexStart,
+            in NativeArray<int> clusterTriangleCount, in ClusterWeldView weld, in NativeArray<int> generatingGroup,
+            int minGroup, int maxGroup, ref UnsafeList<int> groupMembers, ref UnsafeList<int> groupStart)
+        {
+            var graph = PartitionGraph.Clusters(indices, clusterIndexStart, clusterTriangleCount, weld, generatingGroup);
+            PartitionStrict(graph, minGroup, maxGroup, ref groupMembers, ref groupStart);
+            graph.Dispose();
+        }
+
+        // Recursive bisection of the graph items into parts of at most maxSize items, as Unreal Nanite
+        // (FGraphPartitioner::PartitionStrict and BisectGraph): PartitionMetis.
+        private static void PartitionStrict(in PartitionGraph graph, int minSize, int maxSize,
+            ref UnsafeList<int> members, ref UnsafeList<int> starts)
+        {
+            PartitionMetis(graph, minSize, maxSize, ref members, ref starts);
+        }
+
+        // The item graph of a strict partition (triangles or clusters): compressed rows of (neighbor, weight) and the
+        // item centroids.
+        private struct PartitionGraph : IDisposable
+        {
+            public UnsafeList<int> Start;
+            public UnsafeList<int2> Links;
+            public UnsafeList<float3> Centroids;
+            // The items in the Morton order of FGraphPartitioner::BuildLocalityLinks: the node order of the METIS graph.
+            public UnsafeList<int> Order;
+
+            public static PartitionGraph Triangles(in UnsafeList<int> indices, in UnsafeList<int> materials,
+                in ClusterWeldView weld, int count)
+            {
+                var centroids = new UnsafeList<float3>(count + 1, Allocator.Persistent);
+                float3 low = float.MaxValue, high = float.MinValue;
+                for (int triangle = 0; triangle < count; triangle++)
+                {
+                    centroids.Add(weld.Centroid(indices, triangle));
+                    for (int corner = 0; corner < 3; corner++)
+                    {
+                        low = math.min(low, weld.Position(indices[triangle * 3 + corner]));
+                        high = math.max(high, weld.Position(indices[triangle * 3 + corner]));
+                    }
+                }
+                var entries = new UnsafeList<EdgeEntry>(count * 3 + 1, Allocator.Persistent);
+                for (int triangle = 0; triangle < count; triangle++)
+                {
+                    for (int edge = 0; edge < 3; edge++)
+                    {
+                        entries.Add(new EdgeEntry { Key = TriangleEdge(indices, weld, triangle, edge), Item = triangle,
+                            Slot = edge });
+                    }
+                }
+                entries.Sort();
+                // Pairs of both directions, one for each shared edge.
+                var pairs = new UnsafeList<long>(count * 6 + 1, Allocator.Persistent);
+                for (int start = 0; start < entries.Length;)
+                {
+                    int end = start + 1;
+                    while (end < entries.Length && entries[end].Key == entries[start].Key) end++;
+                    for (int a = start; a < end; a++)
+                    {
+                        for (int b = start; b < end; b++)
+                        {
+                            if (entries[a].Item != entries[b].Item)
+                            {
+                                pairs.Add((long)entries[a].Item << 32 | (uint)entries[b].Item);
+                            }
+                        }
+                    }
+                    start = end;
+                }
+                entries.Dispose();
+                var empty = new NativeArray<int>(0, Allocator.Temp);
+                PartitionGraph graph = Build(centroids, ref pairs, SharedEdgeWeight, SharedEdgeWeight, 0, empty, materials,
+                    low, high);
+                empty.Dispose();
+                return graph;
+            }
+
+            // As Unreal Nanite: the locality centres are the box centres of the clusters (UE GroupTriangleClusters
+            // GetCenter), and an edge links two clusters only when they use it in opposite directions (UE
+            // FindAdjacentClusters).
+            public static PartitionGraph Clusters(in NativeArray<int> indices, in NativeArray<int> clusterIndexStart,
+                in NativeArray<int> clusterTriangleCount, in ClusterWeldView weld, in NativeArray<int> generatingGroup)
+            {
+                int count = clusterIndexStart.Length;
+                var centroids = new UnsafeList<float3>(count + 1, Allocator.Persistent);
+                var entries = new UnsafeList<EdgeEntry>(count * 64 + 1, Allocator.Persistent);
+                float3 allLow = float.MaxValue, allHigh = float.MinValue;
+                for (int cluster = 0; cluster < count; cluster++)
+                {
+                    int start = clusterIndexStart[cluster];
+                    int triangles = clusterTriangleCount[cluster];
+                    float3 low = float.MaxValue, high = float.MinValue;
+                    for (int triangle = 0; triangle < triangles; triangle++)
+                    {
+                        int corner = start + triangle * 3;
+                        for (int edge = 0; edge < 3; edge++)
+                        {
+                            int from = weld.ClassOf[indices[corner + edge]];
+                            int to = weld.ClassOf[indices[corner + (edge + 1) % 3]];
+                            low = math.min(low, weld.Position(indices[corner + edge]));
+                            high = math.max(high, weld.Position(indices[corner + edge]));
+                            entries.Add(new EdgeEntry
+                            {
+                                Key = ClusterWeld.EdgeKey(from, to),
+                                Item = cluster,
+                                Slot = from > to ? 1 : 0
+                            });
+                        }
+                    }
+                    centroids.Add(triangles > 0 ? 0.5f * (low + high) : float3.zero);
+                    allLow = math.min(allLow, low);
+                    allHigh = math.max(allHigh, high);
+                }
+                entries.Sort();
+                // Pairs of both directions, one for each distinct edge that two clusters share.
+                var pairs = new UnsafeList<long>(count * 16 + 1, Allocator.Persistent);
+                var onEdge = new UnsafeList<int>(8, Allocator.Persistent);
+                for (int start = 0; start < entries.Length;)
+                {
+                    int end = start + 1;
+                    while (end < entries.Length && entries[end].Key == entries[start].Key) end++;
+                    onEdge.Clear();
+                    for (int entry = start; entry < end; entry++)
+                    {
+                        // Cluster and direction.
+                        int item = entries[entry].Item * 2 + entries[entry].Slot;
+                        if (onEdge.Length == 0 || onEdge[onEdge.Length - 1] != item) onEdge.Add(item);
+                    }
+                    for (int a = 0; a < onEdge.Length; a++)
+                    {
+                        for (int b = 0; b < onEdge.Length; b++)
+                        {
+                            int first = onEdge[a] >> 1, second = onEdge[b] >> 1;
+                            if (first == second) continue;
+                            if ((onEdge[a] & 1) == (onEdge[b] & 1)) continue;
+                            pairs.Add((long)first << 32 | (uint)second);
+                        }
+                    }
+                    start = end;
+                }
+                onEdge.Dispose();
+                entries.Dispose();
+                // FClusterDAG::GroupTriangleClusters: shared edges x 16 + 4, siblings x 12 + 4. No material rule for
+                // the locality links of clusters (as Nanite).
+                var noMaterials = new UnsafeList<int>(0, Allocator.Temp);
+                PartitionGraph graph = Build(centroids, ref pairs, 16, 12, 4, generatingGroup, noMaterials, allLow,
+                    allHigh);
+                noMaterials.Dispose();
+                return graph;
+            }
+
+            // Rows from sorted pairs (one entry for each shared edge) and locality links between separate pieces
+            // (items next to each other in Morton order; only items of one material when materials is not empty).
+            // Takes the centroids and disposes the pairs.
+            private static PartitionGraph Build(UnsafeList<float3> centroids, ref UnsafeList<long> pairs, int edgeWeight,
+                int siblingWeight, int linkWeight, in NativeArray<int> siblings, in UnsafeList<int> materials,
+                float3 boundsMin, float3 boundsMax)
+            {
+                int count = centroids.Length;
+                pairs.Sort();
+                var parent = new UnsafeList<int>(count + 1, Allocator.Persistent);
+                for (int item = 0; item < count; item++)
+                {
+                    parent.Add(item);
+                }
+                for (int index = 0; index < pairs.Length; index++)
+                {
+                    Join(ref parent, (int)(pairs[index] >> 32), (int)(pairs[index] & 0xffffffff));
+                }
+                var order = BoundsMortonOrder(centroids, boundsMin, boundsMax);
+                var localityLinks = LocalityLinks(centroids, materials, ref parent, order);
+
+                var graph = new PartitionGraph
+                {
+                    Centroids = centroids,
+                    Order = order,
+                    Start = new UnsafeList<int>(count + 2, Allocator.Persistent),
+                    Links = new UnsafeList<int2>(pairs.Length + localityLinks.Length + 1, Allocator.Persistent)
+                };
+                int pairCursor = 0;
+                int localityCursor = 0;
+                for (int item = 0; item < count; item++)
+                {
+                    graph.Start.Add(graph.Links.Length);
+                    while (pairCursor < pairs.Length && (int)(pairs[pairCursor] >> 32) == item)
+                    {
+                        long key = pairs[pairCursor];
+                        int shared = 0;
+                        while (pairCursor < pairs.Length && pairs[pairCursor] == key)
+                        {
+                            shared++;
+                            pairCursor++;
+                        }
+                        int other = (int)(key & 0xffffffff);
+                        bool sibling = siblings.Length > 0 && siblings[item] >= 0 && siblings[item] == siblings[other];
+                        graph.Links.Add(new int2(other, shared * (sibling ? siblingWeight : edgeWeight) + linkWeight));
+                    }
+                    while (localityCursor < localityLinks.Length && (int)(localityLinks[localityCursor] >> 32) == item)
+                    {
+                        graph.Links.Add(new int2((int)(localityLinks[localityCursor] & 0xffffffff), LocalityWeight));
+                        localityCursor++;
+                    }
+                }
+                graph.Start.Add(graph.Links.Length);
+                localityLinks.Dispose();
+                parent.Dispose();
+                pairs.Dispose();
+                return graph;
+            }
+
+            public void Dispose()
+            {
+                Start.Dispose();
+                Links.Dispose();
+                Centroids.Dispose();
+                Order.Dispose();
+            }
+        }
+
+        // Locality links (as FGraphPartitioner::BuildLocalityLinks): in Morton order, an item of a small piece (a run of
+        // fewer than 128 items of one piece) looks up to 16 steps each way, past runs of its own piece, and links to the
+        // 5 nearest items of other pieces, both ways. With materials (one for each item, or empty), an item of another
+        // material is skipped as a run of the own piece is. The order: the items in Morton order (BoundsMortonOrder).
+        // Sorted pairs, each once.
+        private static UnsafeList<long> LocalityLinks(in UnsafeList<float3> centroids, in UnsafeList<int> materials,
+            ref UnsafeList<int> parent, in UnsafeList<int> order)
+        {
+            bool byMaterial = materials.Length == centroids.Length;
+            const int SmallRun = 128;
+            const int Steps = 16;
+            const int MaximumLinks = 5;
+            int count = centroids.Length;
+            var root = new UnsafeList<int>(count + 1, Allocator.Persistent);
+            for (int index = 0; index < count; index++)
+            {
+                root.Add(Root(ref parent, order[index]));
+            }
+            // The run of equal pieces around each sorted position: begin and end (exclusive).
+            var runs = new UnsafeList<int2>(count + 1, Allocator.Persistent);
+            runs.Resize(count);
+            for (int begin = 0; begin < count;)
+            {
+                int end = begin + 1;
+                while (end < count && root[end] == root[begin]) end++;
+                for (int index = begin; index < end; index++)
+                {
+                    runs[index] = new int2(begin, end);
+                }
+                begin = end;
+            }
+            var unique = new UnsafeHashSet<long>(count + 1, Allocator.Persistent);
+            var links = new UnsafeList<long>(count * 2 + 1, Allocator.Persistent);
+            var closest = new FixedList64Bytes<int>();
+            var distances = new FixedList64Bytes<float>();
+            for (int index = 0; index < count; index++)
+            {
+                if (runs[index].y - runs[index].x >= SmallRun) continue;
+
+                int item = order[index];
+                float3 center = centroids[item];
+                closest.Clear();
+                distances.Clear();
+                for (int direction = 0; direction < 2; direction++)
+                {
+                    int step = direction == 0 ? -1 : 1;
+                    int adjacent = index;
+                    for (int iteration = 0; iteration < Steps; iteration++)
+                    {
+                        if (adjacent + step < 0 || adjacent + step >= count) break;
+
+                        adjacent += step;
+                        int other = order[adjacent];
+                        if (root[adjacent] == root[index] || (byMaterial && materials[other] != materials[item]))
+                        {
+                            // Skip past this run (the own piece, or a piece of another material).
+                            adjacent = step > 0 ? runs[adjacent].y - 1 : runs[adjacent].x;
+                            continue;
+                        }
+                        float distance = math.distancesq(center, centroids[other]);
+                        // Insert into the sorted short list of the nearest items.
+                        int slot = distances.Length;
+                        while (slot > 0 && distances[slot - 1] > distance) slot--;
+                        if (slot >= MaximumLinks) continue;
+
+                        if (distances.Length < MaximumLinks)
+                        {
+                            distances.Add(0f);
+                            closest.Add(0);
+                        }
+                        for (int move = distances.Length - 1; move > slot; move--)
+                        {
+                            distances[move] = distances[move - 1];
+                            closest[move] = closest[move - 1];
+                        }
+                        distances[slot] = distance;
+                        closest[slot] = other;
+                    }
+                }
+                for (int link = 0; link < closest.Length; link++)
+                {
+                    long forward = (long)item << 32 | (uint)closest[link];
+                    long backward = (long)closest[link] << 32 | (uint)item;
+                    if (unique.Add(forward)) links.Add(forward);
+                    if (unique.Add(backward)) links.Add(backward);
+                }
+            }
+            links.Sort();
+            unique.Dispose();
+            runs.Dispose();
+            root.Dispose();
+            return links;
+        }
+
+        // The strict partition of Unreal Nanite (FGraphPartitioner::PartitionStrict and BisectGraph, method only): the graph
+        // in Morton order (PartitionGraph.Order) is bisected with METIS (METIS_PartGraphRecursive into two parts) until
+        // each part has at most maxSize items. For n = max(2, round(items / target)) target parts of target = (minSize +
+        // maxSize) / 2 items, the part weights are floor(n / 2) / n and the rest; UFACTOR is 200 (each side up to 1.2 x its
+        // weight) when n >= 128 or maxSize / minSize > 1, else 1; the other options are the METIS defaults. Each
+        // bisection divides the range in place: items of the first side stay in place, items of the second side swap
+        // with first-side items from the back. When both sides fit maxSize they become parts; else both sides are
+        // bisected again, the first side first.
+        private static unsafe void PartitionMetis(in PartitionGraph graph, int minSize, int maxSize,
+            ref UnsafeList<int> members, ref UnsafeList<int> starts)
+        {
+            int count = graph.Centroids.Length;
+            members.Clear();
+            starts.Clear();
+            var indexes = new UnsafeList<int>(count + 1, Allocator.Persistent);
+            var sortedTo = new UnsafeList<int>(count + 1, Allocator.Persistent);
+            sortedTo.Resize(count, NativeArrayOptions.ClearMemory);
+            for (int position = 0; position < count; position++)
+            {
+                indexes.Add(graph.Order[position]);
+                sortedTo[graph.Order[position]] = position;
+            }
+            // The root graph: rows in Morton order, links to Morton positions.
+            var root = new MetisGraph(0, count, graph.Links.Length);
+            for (int position = 0; position < count; position++)
+            {
+                root.Start.Add(root.Adjacency.Length);
+                int item = indexes[position];
+                for (int link = graph.Start[item]; link < graph.Start[item + 1]; link++)
+                {
+                    root.Adjacency.Add(sortedTo[graph.Links[link].x]);
+                    root.Weights.Add(graph.Links[link].y);
+                }
+            }
+            root.Start.Add(root.Adjacency.Length);
+            var parts = new UnsafeList<int>(count + 1, Allocator.Persistent);
+            parts.Resize(count, NativeArrayOptions.ClearMemory);
+            var swappedWith = new UnsafeList<int>(count + 1, Allocator.Persistent);
+            swappedWith.Resize(count, NativeArrayOptions.ClearMemory);
+            var ranges = new UnsafeList<int2>(count / math.max(1, minSize) + 4, Allocator.Persistent);
+            var stack = new UnsafeList<MetisGraph>(64, Allocator.Persistent);
+            stack.Add(root);
+            int target = math.max(1, (minSize + maxSize) / 2);
+            int* options = stackalloc int[ClusterMetis.OptionCount];
+            float* partWeights = stackalloc float[2];
+            while (stack.Length > 0)
+            {
+                MetisGraph current = stack[stack.Length - 1];
+                stack.RemoveAt(stack.Length - 1);
+                if (current.Count <= maxSize)
+                {
+                    if (current.Count > 0) ranges.Add(new int2(current.Offset, current.Count));
+                    current.Dispose();
+                    continue;
+                }
+                int targetParts = math.max(2, (current.Count + target / 2) / target);
+                partWeights[0] = (float)(targetParts / 2) / targetParts;
+                partWeights[1] = 1f - partWeights[0];
+                ClusterMetis.METIS_SetDefaultOptions(options);
+                bool loose = targetParts >= LooseParts || maxSize / math.max(1, minSize) > 1;
+                options[ClusterMetis.UfactorOption] = loose ? 200 : 1;
+                if (s_MetisSeed.Data != 0) options[ClusterMetis.SeedOption] = s_MetisSeed.Data;
+                int vertexCount = current.Count, constraintCount = 1, partCount = 2, edgeCut = 0;
+                int result = ClusterMetis.METIS_PartGraphRecursive(&vertexCount, &constraintCount, current.Start.Ptr,
+                    current.Adjacency.Ptr, null, null, current.Weights.Ptr, &partCount, partWeights, null, options,
+                    &edgeCut, parts.Ptr + current.Offset);
+                int sideOne = 0;
+                for (int position = current.Offset; position < current.Offset + current.Count; position++)
+                {
+                    sideOne += parts[position] == 1 ? 1 : 0;
+                }
+                // A failed call or an empty side: halves in Morton order.
+                if (result != ClusterMetis.Ok || sideOne == 0 || sideOne == current.Count)
+                {
+                    for (int position = 0; position < current.Count; position++)
+                    {
+                        parts[current.Offset + position] = position < current.Count / 2 ? 0 : 1;
+                    }
+                }
+                int front = current.Offset;
+                int back = current.Offset + current.Count - 1;
+                while (front <= back)
+                {
+                    while (front <= back && parts[front] == 0)
+                    {
+                        swappedWith[front] = front;
+                        front++;
+                    }
+                    while (front <= back && parts[back] == 1)
+                    {
+                        swappedWith[back] = back;
+                        back--;
+                    }
+                    if (front < back)
+                    {
+                        (indexes[front], indexes[back]) = (indexes[back], indexes[front]);
+                        swappedWith[front] = back;
+                        swappedWith[back] = front;
+                        front++;
+                        back--;
+                    }
+                }
+                int split = front;
+                int firstCount = split - current.Offset;
+                int secondCount = current.Offset + current.Count - split;
+                if (firstCount <= maxSize && secondCount <= maxSize)
+                {
+                    ranges.Add(new int2(current.Offset, firstCount));
+                    ranges.Add(new int2(split, secondCount));
+                    current.Dispose();
+                    continue;
+                }
+                var first = new MetisGraph(current.Offset, firstCount, current.Adjacency.Length / 2);
+                var second = new MetisGraph(split, secondCount, current.Adjacency.Length / 2);
+                for (int position = 0; position < current.Count; position++)
+                {
+                    if (position < firstCount) first.AddRow(current, swappedWith, position);
+                    else second.AddRow(current, swappedWith, position);
+                }
+                first.Start.Add(first.Adjacency.Length);
+                second.Start.Add(second.Adjacency.Length);
+                current.Dispose();
+                stack.Add(second);
+                stack.Add(first);
+            }
+            for (int range = 0; range < ranges.Length; range++)
+            {
+                starts.Add(members.Length);
+                for (int entry = ranges[range].x; entry < ranges[range].x + ranges[range].y; entry++)
+                {
+                    members.Add(indexes[entry]);
+                }
+            }
+            starts.Add(members.Length);
+            stack.Dispose();
+            ranges.Dispose();
+            swappedWith.Dispose();
+            parts.Dispose();
+            sortedTo.Dispose();
+            indexes.Dispose();
+        }
+
+        // A METIS graph of one range of the Morton-ordered items (positions Offset to Offset + Count): compressed rows
+        // (Start, Adjacency in range positions, Weights).
+        private struct MetisGraph : IDisposable
+        {
+            public int Offset;
+            public int Count;
+            public UnsafeList<int> Start;
+            public UnsafeList<int> Adjacency;
+            public UnsafeList<int> Weights;
+
+            public MetisGraph(int offset, int count, int links)
+            {
+                Offset = offset;
+                Count = count;
+                Start = new UnsafeList<int>(count + 2, Allocator.Persistent);
+                Adjacency = new UnsafeList<int>(links + 1, Allocator.Persistent);
+                Weights = new UnsafeList<int>(links + 1, Allocator.Persistent);
+            }
+
+            // Adds the row of the item now at a position of the parent range: its parent row (from the position it had
+            // before the division), links to items of this range only.
+            public void AddRow(in MetisGraph parent, in UnsafeList<int> swappedWith, int position)
+            {
+                Start.Add(Adjacency.Length);
+                int original = swappedWith[parent.Offset + position] - parent.Offset;
+                for (int link = parent.Start[original]; link < parent.Start[original + 1]; link++)
+                {
+                    int adjacent = swappedWith[parent.Offset + parent.Adjacency[link]] - Offset;
+                    if (adjacent < 0 || adjacent >= Count) continue;
+
+                    Adjacency.Add(adjacent);
+                    Weights.Add(parent.Weights[link]);
+                }
+            }
+
+            public void Dispose()
+            {
+                Start.Dispose();
+                Adjacency.Dispose();
+                Weights.Dispose();
+            }
+        }
+
+        private static int Root(ref UnsafeList<int> parent, int item)
+        {
+            while (parent[item] != item)
+            {
+                parent[item] = parent[parent[item]];
+                item = parent[item];
+            }
+            return item;
+        }
+
+        private static void Join(ref UnsafeList<int> parent, int a, int b)
+        {
+            int rootA = Root(ref parent, a);
+            int rootB = Root(ref parent, b);
+            if (rootA != rootB) parent[math.max(rootA, rootB)] = math.min(rootA, rootB);
+        }
+
+        // Loose cuts (FGraphPartitioner::BisectGraph): METIS UFACTOR 200 = each side at most 1.2 x its target weight,
+        // used while a range aims at LooseParts or more parts or when the part size range is wide.
+        private const int LooseParts = 128;
+
+        // Measurement tooling: the METIS random seed of every partition (other equal-quality partitions, to measure the
+        // spread of a build); 0 keeps the METIS default. A shared static, because Burst jobs read it.
+        private struct MetisSeedKey
+        {
+        }
+
+        private static readonly SharedStatic<int> s_MetisSeed = SharedStatic<int>.GetOrCreate<MetisSeedKey>();
+
+        public static int MetisSeedForTest
+        {
+            get => s_MetisSeed.Data;
+            set => s_MetisSeed.Data = value;
         }
         #endregion
 
@@ -534,6 +1113,32 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // Item numbers sorted by a 30-bit Morton code of the points in their bounding box.
+        // The Morton order of FGraphPartitioner::BuildLocalityLinks: each point relative to the bounds minimum, divided by
+        // the largest bounds extent (one scale for all axes), 10 bits on each axis (truncated); equal codes keep the item
+        // order.
+        private static UnsafeList<int> BoundsMortonOrder(in UnsafeList<float3> points, float3 boundsMin, float3 boundsMax)
+        {
+            var order = new UnsafeList<int>(points.Length + 1, Allocator.Persistent);
+            float extent = math.max(math.cmax(boundsMax - boundsMin), 1e-30f);
+            var keys = new UnsafeList<OrderEntry>(points.Length + 1, Allocator.Persistent);
+            for (int index = 0; index < points.Length; index++)
+            {
+                float3 local = (points[index] - boundsMin) / extent;
+                keys.Add(new OrderEntry
+                {
+                    Key = Morton((uint)(local.x * 1023f), (uint)(local.y * 1023f), (uint)(local.z * 1023f)),
+                    Item = index
+                });
+            }
+            keys.Sort();
+            for (int index = 0; index < keys.Length; index++)
+            {
+                order.Add(keys[index].Item);
+            }
+            keys.Dispose();
+            return order;
+        }
+
         private static UnsafeList<int> MortonOrder(in UnsafeList<float3> points)
         {
             var order = new UnsafeList<int>(points.Length, Allocator.Persistent);

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
@@ -8,7 +9,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 {
     public sealed class VgResolveDecodeTests
     {
-        private const string TestShaderPath =
+        internal const string TestShaderPath =
             "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Tests/Editor/LoogaVgDecodeTest.compute";
         // Unorm8 and octahedral values come from a division (and a normalization) on both sides. A GPU division is not
         // correctly rounded, so these can differ by a few units in the last place. The other encodings must be exact.
@@ -38,6 +39,34 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 int meshSlot = scene.GetMeshSlot(data);
                 CheckAttributes(shader, scene, data, meshSlot);
                 CheckTriangles(shader, scene, data, meshSlot);
+            }
+            finally
+            {
+                Array.ForEach(materials, Object.DestroyImmediate);
+            }
+        }
+
+        // A crown of cards with every vertex channel and two materials, built with voxel bricks: the voxel attributes
+        // decode as cluster vertices, and every voxel index of every brick (occupancy, rank, values) matches the CPU.
+        [Test]
+        public void GpuBricksMatchTheDecoder()
+        {
+            var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(TestShaderPath);
+            VgMeshSettings settings = VgMeshSettings.Default;
+            settings.VoxelBricks = true;
+            VgMeshData data = VgMeshBuilder.Build(MakeCrownSource(), settings);
+            Assert.That(data.HasBricks, Is.True, "bricks");
+
+            var materials = new[] { new Material(Shader.Find(VgSceneTests.TestShaderName)),
+                new Material(Shader.Find(VgSceneTests.TestShaderName)) };
+            try
+            {
+                using var scene = new VgScene { ChangeSink = null };
+                scene.Add(new VgInstance { Mesh = data, LocalToWorld = Matrix4x4.identity, Materials = materials });
+                scene.Flush();
+                int meshSlot = scene.GetMeshSlot(data);
+                CheckAttributes(shader, scene, data, meshSlot);
+                CheckBricks(shader, scene, data, meshSlot);
             }
             finally
             {
@@ -256,6 +285,89 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(materialsSeen, Is.All.True, "both material slots");
         }
 
+        private static void CheckBricks(ComputeShader shader, VgScene scene, VgMeshData data, int meshSlot)
+        {
+            int clusters = data.Clusters.Length;
+            int entries = clusters * VgMeshData.MaximumClusterBricks * VgMeshData.BrickVoxels;
+            int kernel = shader.FindKernel("VgDecodeBricks");
+            using var voxels = new GraphicsBuffer(GraphicsBuffer.Target.Structured, entries, 16);
+            using var values = new GraphicsBuffer(GraphicsBuffer.Target.Structured, entries, 16);
+            using var origins = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                clusters * VgMeshData.MaximumClusterBricks, 16);
+            voxels.SetData(new uint[entries * 4]);
+            Bind(shader, kernel, scene, meshSlot);
+            shader.SetBuffer(kernel, "_VgTestVoxels", voxels);
+            shader.SetBuffer(kernel, "_VgTestAttributes", values);
+            shader.SetBuffer(kernel, "_VgTestBrickOrigins", origins);
+            shader.Dispatch(kernel, clusters, 1, 1);
+            var gpuVoxels = new uint[entries * 4];
+            var gpuValues = new Vector4[entries];
+            var gpuOrigins = new Vector4[clusters * VgMeshData.MaximumClusterBricks];
+            voxels.GetData(gpuVoxels);
+            values.GetData(gpuValues);
+            origins.GetData(gpuOrigins);
+
+            int bricks = 0;
+            int occupied = 0;
+            var slots = new bool[2];
+            for (int cluster = 0; cluster < clusters; cluster++)
+            {
+                VgCluster record = data.Clusters[cluster];
+                if (!record.IsBrick) continue;
+
+                float edge = data.PositionStep * record.VoxelSteps;
+                for (int slot = 0; slot < record.BrickCount * VgMeshData.BrickVoxels; slot++)
+                {
+                    int brick = slot / VgMeshData.BrickVoxels;
+                    int index = slot % VgMeshData.BrickVoxels;
+                    if (index == 0)
+                    {
+                        bricks++;
+                        // The brick origin: the first voxel of the brick on the decoder grid.
+                        Vector3 origin = VgMeshDecoder.VoxelBounds(data, record, VgMeshDecoder.BrickCorner(data, record,
+                            brick)).min;
+                        Vector3 gpuOrigin = gpuOrigins[cluster * VgMeshData.MaximumClusterBricks + brick];
+                        Assert.That(Vector3.Distance(gpuOrigin, origin), Is.LessThan(1e-4f),
+                            $"cluster {cluster} brick {brick}: origin {gpuOrigin} against {origin}");
+                    }
+                    int entry = (cluster * VgMeshData.MaximumClusterBricks + brick) * VgMeshData.BrickVoxels + index;
+                    const int Size = VgMeshData.BrickSize;
+                    var coordinates = VgMeshDecoder.BrickCorner(data, record, brick) +
+                        new Vector3Int(index % Size, index / Size % Size, index / (Size * Size));
+                    string where = $"cluster {cluster} brick {brick} voxel {index}";
+                    Assert.That(gpuVoxels[entry * 4 + 2], Is.EqualTo((uint)index), where + ": index");
+                    Assert.That(gpuVoxels[entry * 4 + 3], Is.EqualTo((uint)record.BrickCount), where + ": brick count");
+                    // Brick windows can overlap (as Unreal Nanite): a voxel of another brick is empty in this brick.
+                    long header = record.TriangleStart + (long)brick * VgMeshData.BrickHeaderWords;
+                    long firstRank = data.Triangles[header + 1];
+                    long endRank = brick + 1 < record.BrickCount ?
+                        data.Triangles[header + VgMeshData.BrickHeaderWords + 1] : record.VertexCount;
+                    if (!VgMeshDecoder.TryGetVoxelRank(data, record, coordinates, out int rank) || rank < firstRank ||
+                        rank >= endRank)
+                    {
+                        Assert.That(gpuVoxels[entry * 4], Is.EqualTo(0xFFFFFFFFu), where + ": empty");
+                        continue;
+                    }
+                    occupied++;
+                    VgMeshDecoder.Voxel(data, record, rank, out float density, out int material);
+                    VgMeshDecoder.VoxelShape(data, record, rank, out float agreement, out float uvSpread);
+                    Assert.That(gpuVoxels[entry * 4], Is.EqualTo((uint)rank), where + ": rank");
+                    Assert.That(gpuVoxels[entry * 4 + 1], Is.EqualTo((uint)material), where + ": material");
+                    Vector4 gpu = gpuValues[entry];
+                    Assert.That(gpu.x, Is.EqualTo(density).Within(density * 1e-5f + RoundingTolerance), where + ": density");
+                    Assert.That(gpu.y, Is.EqualTo(agreement).Within(RoundingTolerance), where + ": agreement");
+                    Assert.That(gpu.z, Is.EqualTo(uvSpread).Within(uvSpread * 1e-5f + 1e-12f), where + ": UV spread");
+                    Assert.That(gpu.w, Is.EqualTo(edge), where + ": edge");
+                    slots[material] = true;
+                }
+            }
+            Assert.That(bricks, Is.GreaterThan(0), "bricks");
+            Assert.That(data.Clusters.Max(cluster => cluster.IsBrick ? cluster.BrickCount : 0), Is.GreaterThan(1),
+                "a voxel cluster with several bricks");
+            Assert.That(occupied, Is.GreaterThan(0), "occupied voxels");
+            Assert.That(slots, Is.All.True, "voxels of both material slots");
+        }
+
         private static void Bind(ComputeShader shader, int kernel, VgScene scene, int meshSlot)
         {
             shader.SetBuffer(kernel, "_VgMeshData", scene.MeshData);
@@ -290,6 +402,34 @@ namespace LoogaSoft.VirtualGeometry.Tests
             for (int triangle = 0; triangle < triangles; triangle++)
             {
                 source.TriangleMaterials[triangle] = source.Positions[source.Indices[triangle * 3]].x > 0f ? 1 : 0;
+            }
+            return source;
+        }
+
+        // The crown of VgBrickDagTests with a colour, UV0 and two material slots (cards alternate).
+        private static VgMeshSource MakeCrownSource()
+        {
+            VgBrickDagTests.MakeCrown(out Vector3[] positions, out Vector3[] normals, out Vector4[] uvs, out int[] indices);
+            int count = positions.Length;
+            var source = new VgMeshSource
+            {
+                Positions = positions,
+                Normals = Array.ConvertAll(normals, normal => new Vector4(normal.x, normal.y, normal.z, 1f)),
+                HasNormalW = true,
+                Colors = new Color32[count],
+                Indices = indices,
+                MaterialCount = 2,
+                TriangleMaterials = new int[indices.Length / 3]
+            };
+            for (int vertex = 0; vertex < count; vertex++)
+            {
+                source.Colors[vertex] = new Color32((byte)(vertex * 7), (byte)(vertex * 13), (byte)(vertex * 29), 255);
+            }
+            source.Uvs[0] = uvs;
+            source.UvComponents[0] = 2;
+            for (int triangle = 0; triangle < source.TriangleMaterials.Length; triangle++)
+            {
+                source.TriangleMaterials[triangle] = triangle / 2 % 2;
             }
             return source;
         }

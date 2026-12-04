@@ -58,6 +58,15 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The build settings of the rule. The error of 1 pixel is a draw setting, not a build setting.</summary>
         public static VgMeshSettings BuildSettings => VgMeshSettings.Default;
 
+        /// <summary>
+        /// The build settings for a mesh whose materials include a masked one (<see cref="VgMaterials.IsMasked"/>):
+        /// <see cref="VgMeshSettings.Masked"/>. Otherwise <see cref="BuildSettings"/>.
+        /// </summary>
+        public static VgMeshSettings GetBuildSettings(bool masked)
+        {
+            return masked ? VgMeshSettings.Masked : BuildSettings;
+        }
+
         /// <summary>Writes the rule to its project settings file.</summary>
         public void SaveSettings()
         {

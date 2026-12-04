@@ -64,6 +64,38 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(VgMeshSerializer.Write(file), Is.EqualTo(first), "the Library file");
         }
 
+        // A mesh without CPU data (Read/Write off) is read from its GPU buffers and gives the same data.
+        [Test]
+        public void AMeshWithoutCpuDataGivesTheSameBytes()
+        {
+            Mesh readable = Track(MakeGrid(Cells(), 1f, 8));
+            Mesh gpuOnly = Track(MakeGrid(Cells(), 1f, 8));
+            gpuOnly.UploadMeshData(true);
+            Assert.That(gpuOnly.isReadable, Is.False);
+            byte[] expected = VgMeshSerializer.Write(VgMeshBuilder.Build(VgMeshSource.FromMesh(readable),
+                VgMeshRule.BuildSettings));
+            byte[] actual = VgMeshSerializer.Write(VgMeshBuilder.Build(VgMeshSource.FromMesh(gpuOnly),
+                VgMeshRule.BuildSettings));
+            Assert.That(actual, Is.EqualTo(expected));
+        }
+
+        // A mesh with a masked material takes the finer position grid (VgMeshSettings.Masked), cached apart.
+        [Test]
+        public void MaskedMaterialsGetTheFinerPositionGrid()
+        {
+            Mesh mesh = Track(MakeGrid(Cells(), 1f, 7));
+            KeepKey(mesh);
+            VgMeshSource source = null;
+            _keys.Add(VgMeshCache.Key(mesh, VgMeshSettings.Masked, ref source));
+            Assert.That(VgMeshes.TryGet(mesh, false, out VgMeshData opaque, out string reason), Is.True, reason);
+            Assert.That(VgMeshes.TryGet(mesh, true, out VgMeshData masked, out reason), Is.True, reason);
+            Assert.That(masked, Is.Not.SameAs(opaque), "two variants");
+            Assert.That(masked.PositionStep, Is.LessThan(opaque.PositionStep), "finer grid");
+            Assert.That(masked.PositionStep, Is.LessThanOrEqualTo(VgMeshSettings.Masked.PositionPrecision));
+            Assert.That(VgMeshes.TryGet(mesh, false, out VgMeshData again, out _), Is.True);
+            Assert.That(again, Is.SameAs(opaque), "the opaque variant stays cached");
+        }
+
         [Test]
         public void TheSecondLookupIsACacheHit()
         {

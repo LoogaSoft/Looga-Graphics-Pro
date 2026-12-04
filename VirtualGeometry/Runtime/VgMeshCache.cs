@@ -22,8 +22,8 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshData Data;
         }
 
-        // One entry for each mesh: a changed source replaces the entry of its mesh.
-        private static readonly Dictionary<Mesh, Entry> Loaded = new();
+        // One entry for each mesh and settings variant (masked or not): a changed source replaces the entry.
+        private static readonly Dictionary<(Mesh, bool), Entry> Loaded = new();
 
         /// <summary>The number of builds in this script domain (for tests and reports).</summary>
         internal static int BuildCount { get; private set; }
@@ -34,13 +34,23 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Returns the virtual geometry of a mesh: from memory, from the Library file, or a new build.</summary>
         internal static bool TryGet(Mesh mesh, out VgMeshData data, out string reason)
         {
+            return TryGet(mesh, false, out data, out reason);
+        }
+
+        /// <summary>
+        /// Returns the virtual geometry of a mesh with the settings for masked materials or not
+        /// (<see cref="VgMeshRule.GetBuildSettings"/>).
+        /// </summary>
+        internal static bool TryGet(Mesh mesh, bool masked, out VgMeshData data, out string reason)
+        {
             data = null;
             reason = VgMeshRule.Check(mesh);
             if (reason != null) return false;
 
+            VgMeshSettings settings = VgMeshRule.GetBuildSettings(masked);
             VgMeshSource source = null;
-            Hash128 key = Key(mesh, ref source);
-            if (Loaded.TryGetValue(mesh, out Entry entry) && entry.Key == key)
+            Hash128 key = Key(mesh, settings, ref source);
+            if (Loaded.TryGetValue((mesh, masked), out Entry entry) && entry.Key == key)
             {
                 data = entry.Data;
                 return true;
@@ -58,9 +68,9 @@ namespace LoogaSoft.VirtualGeometry
                 try
                 {
                     source ??= VgMeshSource.FromMesh(mesh);
-                    data = VgMeshBuilder.Build(source, VgMeshRule.BuildSettings);
+                    data = VgMeshBuilder.Build(source, settings);
                 }
-                catch (ArgumentException exception)
+                catch (Exception exception) when (exception is ArgumentException || exception is InvalidOperationException)
                 {
                     reason = $"The virtual geometry build of '{mesh.name}' failed: {exception.Message}";
                     return false;
@@ -69,14 +79,18 @@ namespace LoogaSoft.VirtualGeometry
                 BuildSeconds += EditorApplication.timeSinceStartup - start;
                 WriteFile(key, data);
             }
-            Loaded[mesh] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, masked)] = new Entry { Key = key, Data = data };
             return true;
         }
 
         /// <summary>The content key of a mesh. Reads the mesh data only for a mesh that is not a saved asset.</summary>
         internal static Hash128 Key(Mesh mesh, ref VgMeshSource source)
         {
-            VgMeshSettings settings = VgMeshRule.BuildSettings;
+            return Key(mesh, VgMeshRule.BuildSettings, ref source);
+        }
+
+        internal static Hash128 Key(Mesh mesh, VgMeshSettings settings, ref VgMeshSource source)
+        {
             // An unsaved change is not in the dependency hash, so a dirty asset uses the hash of its data.
             if (!EditorUtility.IsDirty(mesh) &&
                 AssetDatabase.TryGetGUIDAndLocalFileIdentifier(mesh, out string guid, out long localId))
@@ -88,7 +102,7 @@ namespace LoogaSoft.VirtualGeometry
                     hash.Append("asset");
                     hash.Append(VgMeshData.FormatVersion);
                     hash.Append(VgMeshBuilder.BuildVersion);
-                    hash.Append(ref settings);
+                    VgMeshBuilder.AppendSettings(ref hash, settings);
                     hash.Append(guid);
                     hash.Append(ref localId);
                     hash.Append(dependencies.ToString());

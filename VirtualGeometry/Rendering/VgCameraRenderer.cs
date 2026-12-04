@@ -91,6 +91,22 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The cluster count of the fullest visible list (the list capacity that the frame needed).</summary>
         public int LargestList;
 
+        /// <summary>The brick count of the fullest brick list (the brick capacity that the frame needed).</summary>
+        public int LargestBrickList;
+
+        /// <summary>The capacity of each brick list in the frame.</summary>
+        public int BrickCapacity;
+
+        /// <summary>
+        /// The larger part instance count of the two passes (assembly cards in the cut), and the part instances that did
+        /// not fit their list (those parts do not draw).
+        /// </summary>
+        public int PartInstances;
+        public int DroppedPartInstances;
+
+        /// <summary>The capacity of the part instance list in the frame.</summary>
+        public int PartInstanceCapacity;
+
         /// <summary>The capacity of each visible cluster list in the frame.</summary>
         public int ListCapacity;
 
@@ -119,6 +135,12 @@ namespace LoogaSoft.VirtualGeometry
         private readonly ComputeShader _rasterShader;
         private readonly ComputeShader _classifyShader;
         private readonly bool _softwareRasterSupported;
+        // GPU timing of the parts of the visibility pass (profiler markers).
+        private static readonly ProfilingSampler SelectMainSampler = new("Looga VG Select Main");
+        private static readonly ProfilingSampler HzbBuildSampler = new("Looga VG Hi-Z Build");
+        private static readonly ProfilingSampler SelectPostSampler = new("Looga VG Select Post");
+        private static readonly ProfilingSampler HardwareBinsSampler = new("Looga VG Hardware Bins");
+        private static readonly ProfilingSampler MaskedBinsSampler = new("Looga VG Masked Bins");
         private readonly Material _material;
         // With 64-bit atomics: the hardware raster into the visibility buffer and the depth emit (null without them).
         private readonly Material _atomicMaterial;
@@ -552,9 +574,41 @@ namespace LoogaSoft.VirtualGeometry
 
             var words = new uint[VgView.StatisticsWords];
             view.Statistics.GetData(words);
-            statistics = ToStatistics(words, view.ListCapacity, view.DeferredCapacity);
+            statistics = ToStatistics(words, view.ListCapacity, view.DeferredCapacity, view.BrickCapacity,
+                view.PartInstanceCapacity);
             return true;
         }
+
+        /// <summary>
+        /// The draw arguments of the view of a camera (VgView.ArgumentLists: the cluster count of list n in word
+        /// n * 4 + 1), or null before its first frame. For tests and tools.
+        /// </summary>
+        internal GraphicsBuffer GetDrawArguments(Camera camera)
+        {
+            return camera != null && _views.TryGetValue(camera, out VgView view) ? view.DrawArguments : null;
+        }
+
+        /// <summary>The view of a camera, when the camera has drawn. For tests and tools.</summary>
+        internal bool TryGetView(Camera camera, out VgView view)
+        {
+            view = null;
+            return camera != null && _views.TryGetValue(camera, out view);
+        }
+
+        /// <summary>The select (dispatch) arguments of the view of a camera, or null. For tests and tools.</summary>
+        internal GraphicsBuffer GetSelectArguments(Camera camera)
+        {
+            return camera != null && _views.TryGetValue(camera, out VgView view) ? view.SelectArguments : null;
+        }
+
+        /// <summary>
+        /// The software raster target of the views (one 64-bit value per pixel: low word id, high word depth bits), or
+        /// null. For tests and tools.
+        /// </summary>
+        internal GraphicsBuffer RasterTarget => _frame.RasterTarget;
+
+        /// <summary>The visible cluster lists of the views (VgFrameBuffers.Visible). For tests and tools.</summary>
+        internal GraphicsBuffer Visible => _frame.Visible;
 
         /// <summary>
         /// Gets the statistics of the last completed asynchronous readback of a camera (some frames old). It does not
@@ -691,6 +745,8 @@ namespace LoogaSoft.VirtualGeometry
             view.StatisticsPending = true;
             view.RequestListCapacity = view.ListCapacity;
             view.RequestDeferredCapacity = view.DeferredCapacity;
+            view.RequestBrickCapacity = view.BrickCapacity;
+            view.RequestPartInstanceCapacity = view.PartInstanceCapacity;
             view.RequestRedrawOnOverflow = view.RedrawOnOverflow;
             view.OnStatistics ??= request => OnStatisticsReadback(view, request);
             cmd.RequestAsyncReadback(view.Statistics, view.OnStatistics);
@@ -712,13 +768,20 @@ namespace LoogaSoft.VirtualGeometry
             if (_disposed || view.IsDisposed || request.hasError) return;
 
             NativeArray<uint> words = request.GetData<uint>();
-            view.LastStatistics = ToStatistics(words.AsReadOnlySpan(), view.RequestListCapacity, view.RequestDeferredCapacity);
+            view.LastStatistics = ToStatistics(words.AsReadOnlySpan(), view.RequestListCapacity, view.RequestDeferredCapacity,
+                view.RequestBrickCapacity, view.RequestPartInstanceCapacity);
             view.HasLastStatistics = true;
             int listCapacity = view.Capacity.List;
-            view.Capacity.Update(view.LastStatistics.LargestList, view.LastStatistics.DeferredClusters);
+            int brickCapacity = view.Capacity.Bricks;
+            int deferredCapacity = view.Capacity.Deferred;
+            int partCapacity = view.Capacity.PartInstances;
+            view.Capacity.Update(view.LastStatistics.LargestList, view.LastStatistics.DeferredClusters,
+                view.LastStatistics.LargestBrickList, view.LastStatistics.PartInstances);
             // Some clusters of the overflowed fill are missing in the level cache. The grown lists fit in the next fill.
             // A view at the maximum capacity does not grow, so it does not redraw again and again.
-            if (view.RequestRedrawOnOverflow && view.LastStatistics.Overflow && view.Capacity.List > listCapacity)
+            if (view.RequestRedrawOnOverflow && view.LastStatistics.Overflow && (view.Capacity.List > listCapacity ||
+                view.Capacity.Bricks > brickCapacity || view.Capacity.Deferred > deferredCapacity ||
+                view.Capacity.PartInstances > partCapacity))
             {
                 LoogaShadowRendererFeature.InvalidateCachedShadows();
             }
@@ -744,10 +807,13 @@ namespace LoogaSoft.VirtualGeometry
             return Math.Max(1, Math.Max(initial, _tileListMinimum));
         }
 
-        private static VgViewStatistics ToStatistics(ReadOnlySpan<uint> words, int listCapacity, int deferredCapacity)
+        private static VgViewStatistics ToStatistics(ReadOnlySpan<uint> words, int listCapacity, int deferredCapacity,
+            int brickCapacity, int partCapacity)
         {
             int largest = (int)Math.Min(words[3], int.MaxValue);
             int deferred = (int)Math.Min(words[5], int.MaxValue);
+            int bricks = (int)Math.Min(words[8], int.MaxValue);
+            int parts = (int)Math.Min(Math.Max(words[9], words[10]), int.MaxValue);
             return new VgViewStatistics
             {
                 VisibleInstances = (int)words[0],
@@ -758,9 +824,15 @@ namespace LoogaSoft.VirtualGeometry
                 DeferredClusters = deferred,
                 PostClusters = (int)words[6],
                 SoftwareClusters = (int)words[7],
+                LargestBrickList = bricks,
                 ListCapacity = listCapacity,
                 DeferredCapacity = deferredCapacity,
-                Overflow = largest > listCapacity || deferred > deferredCapacity
+                BrickCapacity = brickCapacity,
+                PartInstances = parts,
+                DroppedPartInstances = (int)Math.Min(words[11], int.MaxValue),
+                PartInstanceCapacity = partCapacity,
+                Overflow = largest > listCapacity || deferred > deferredCapacity || bricks > brickCapacity ||
+                    words[11] > 0u
             };
         }
         #endregion
@@ -1025,7 +1097,9 @@ namespace LoogaSoft.VirtualGeometry
                 Occlusion = Occlusion,
                 VisibilityBuffer = UsesVisibilityBuffer,
                 ListCapacity = _capacity.List,
-                DeferredCapacity = _capacity.Deferred
+                DeferredCapacity = _capacity.Deferred,
+                BrickCapacity = _capacity.Bricks,
+                PartInstanceCapacity = _capacity.PartInstances
             };
         }
 
@@ -1159,7 +1233,10 @@ namespace LoogaSoft.VirtualGeometry
                 RenderTargetIdentifier visibility = buffer ? new RenderTargetIdentifier(pass.Owner._placeholderTexture) :
                     pass.Visibility;
                 pass.View.SetVisibilitySource(pass.Parameters);
-                pass.View.RecordMain(cmd, scene, pass.Parameters);
+                using (new ProfilingScope(cmd, SelectMainSampler))
+                {
+                    pass.View.RecordMain(cmd, scene, pass.Parameters);
+                }
                 pass.View.BindForDraws(cmd, scene);
                 if (!buffer)
                 {
@@ -1170,10 +1247,16 @@ namespace LoogaSoft.VirtualGeometry
                 DrawPassSteps(cmd, pass, visibility, pass.Depth, scene, material, 0, VgStandaloneSteps.All);
                 // Unbind the depth before the pyramid build reads it.
                 cmd.SetRenderTarget(visibility);
-                pass.View.RecordHzb(cmd, pass.Depth, pass.Parameters);
+                using (new ProfilingScope(cmd, HzbBuildSampler))
+                {
+                    pass.View.RecordHzb(cmd, pass.Depth, pass.Parameters);
+                }
                 if (pass.Parameters.Occlusion)
                 {
-                    pass.View.RecordPost(cmd, scene, pass.Parameters);
+                    using (new ProfilingScope(cmd, SelectPostSampler))
+                    {
+                        pass.View.RecordPost(cmd, scene, pass.Parameters);
+                    }
                     pass.View.BindForDraws(cmd, scene);
                     DrawPassSteps(cmd, pass, visibility, pass.Depth, scene, material, 1, VgStandaloneSteps.All);
                 }
@@ -1211,16 +1294,22 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     pass.View.BindVisibilityTarget(cmd, pass.Parameters);
                 }
-                for (int bin = 0; bin < VgView.HardwareLists; bin++)
+                using (new ProfilingScope(cmd, HardwareBinsSampler))
                 {
-                    int list = passIndex * VgView.PassLists + bin;
-                    cmd.DrawProceduralIndirect(Matrix4x4.identity, binMaterial, binPass, MeshTopology.Triangles,
-                        pass.View.DrawArguments, VgView.ListArgumentsOffset(list), pass.ListProperties[list]);
+                    for (int bin = 0; bin < VgView.HardwareLists; bin++)
+                    {
+                        int list = passIndex * VgView.PassLists + bin;
+                        cmd.DrawProceduralIndirect(Matrix4x4.identity, binMaterial, binPass, MeshTopology.Triangles,
+                            pass.View.DrawArguments, VgView.ListArgumentsOffset(list), pass.ListProperties[list]);
+                    }
                 }
                 if (scene.MaskedBinCount > 0)
                 {
-                    DrawMaskedBins(cmd, scene, owner._maskedProperties, VgScene.MaskedVisibilityPassName,
-                        pass.View.DrawArguments, VgView.ListCount + passIndex);
+                    using (new ProfilingScope(cmd, MaskedBinsSampler))
+                    {
+                        DrawMaskedBins(cmd, scene, owner._maskedProperties, VgScene.MaskedVisibilityPassName,
+                            pass.View.DrawArguments, VgView.ListCount + passIndex);
+                    }
                 }
                 if (buffer)
                 {

@@ -43,9 +43,17 @@ namespace LoogaSoft.VirtualGeometry.Tests
         [Test]
         public void VisibleEntriesOfTheLargestListsFitThePixelId()
         {
-            // A visibility pixel keeps (entry + 1) << 7 | triangle in 32 bits (LoogaVgData.hlsl).
-            long lastEntry = (long)VgView.ListCount * VgCameraRenderer.MaximumListCapacity - 1;
-            Assert.That((lastEntry + 1) << 7, Is.LessThanOrEqualTo(uint.MaxValue));
+            // A triangle pixel keeps (entry of all triangle lists + 1) << 7 | triangle below 2^31; a brick pixel keeps
+            // 1 << 31 | pass << 30 | (entry of its brick list + 1) << 7 | brick (LoogaVgData.hlsl VgBrickPixelId).
+            long lastEntry = VgFrameBuffers.MaximumListEntries - 1;
+            Assert.That(((lastEntry + 1) << 7) | 127, Is.LessThan(1L << 31), "triangle ids");
+            Assert.That((long)VgView.ListCount * VgCameraRenderer.MaximumListCapacity,
+                Is.LessThanOrEqualTo(VgFrameBuffers.MaximumListEntries), "all lists of the largest capacity");
+            long brickEntry = VgFrameBuffers.MaximumBrickCapacity - 1;
+            Assert.That(((brickEntry + 1) << 7) | 127, Is.LessThan(1L << 30), "brick ids below the pass bit");
+            // The byte address of the last entry (two words each) stays below 2^32.
+            long entries = (long)VgFrameBuffers.MaximumListEntries + 2L * VgFrameBuffers.MaximumBrickCapacity;
+            Assert.That(entries * 8, Is.LessThan(1L << 32), "byte addresses of all lists");
         }
 
         [Test]

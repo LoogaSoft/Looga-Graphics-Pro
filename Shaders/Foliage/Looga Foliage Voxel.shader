@@ -1,0 +1,216 @@
+Shader "LoogaSoft/Foliage Voxel"
+{
+    Properties
+    {
+        _RvtGroundParams ("RVT Ground (Color, Normal, Distance, Height Offset)", Vector) = (0,0,1,0)
+        [MainTexture] _BaseMap ("Albedo & Alpha", 2D) = "white" {}
+        [MainColor] _BaseColor ("Color", Color) = (1, 1, 1, 1)
+        _Saturation ("Saturation", Range(0.0, 1.5)) = 1.0
+        [ToggleUI] _RegionGrade ("Region Grade (Vegetation Grade Field shades)", Float) = 0
+        _LeafVariation ("Leaf Variation: hue (deg), saturation, value, clump size (m)", Vector) = (0, 0, 0, 3)
+        [NoScaleOffset] _GlowMap ("Glow Map (R)", 2D) = "black" {}
+        [HDR] _GlowColor ("Glow Color", Color) = (1, 1, 1, 1)
+        _GlowParams ("Glow: intensity, world noise scale (1/m), pulse speed, minimum share", Vector) = (0, 0.05, 0.15, 0.2)
+        [Enum(Opaque, 0, Transparent, 1)] _Surface ("Surface Type", Float) = 0.0
+        _Cull ("Render Face", Float) = 0.0
+        [Enum(Mirror, 0, Flip, 1)] _BackfaceNormalMode ("Backface Normals", Float) = 1.0
+        [ToggleUI] _AlphaClip ("Alpha Clipping", Float) = 1.0
+        [ToggleUI] _ReceiveShadows ("Receive Shadows", Float) = 1.0
+        [HideInInspector] _Blend ("__blend", Float) = 0.0
+        [HideInInspector] _SrcBlend ("__src", Float) = 1.0
+        [HideInInspector] _DstBlend ("__dst", Float) = 0.0
+        [HideInInspector] _SrcBlendAlpha ("__srcA", Float) = 1.0
+        [HideInInspector] _DstBlendAlpha ("__dstA", Float) = 0.0
+        [HideInInspector] _ZWrite ("__zw", Float) = 1.0
+        [HideInInspector] _AlphaToMask ("__alphaToMask", Float) = 0.0
+        [HideInInspector] _QueueOffset ("Queue Offset", Float) = 0.0
+        _Cutoff ("Alpha Cutoff", Range(0.0, 1.0)) = 0.5
+        _BumpMap ("Normal Map", 2D) = "bump" {}
+        _BumpScale ("Normal Scale", Float) = 1.0
+        _Smoothness ("Smoothness", Range(0, 1)) = 0.1
+        [NoScaleOffset] _MaskMap ("Mask Map (G occlusion, A smoothness)", 2D) = "white" {}
+
+        _OrenNayarSigma ("Oren-Nayar Sigma", Range(0, 90)) = 30.0
+        _MinnaertK ("Minnaert k", Range(0, 2)) = 0.7
+        _OverwatchWrap ("Overwatch Wrap", Range(0, 0.5)) = 0.08
+        _ArkaneBandCount ("Arkane Band Count", Range(1, 8)) = 3.0
+        _ArkaneBandFeather ("Arkane Band Feather", Range(0.01, 0.5)) = 0.15
+        [Enum(GGX, 0, Beckmann Approx., 1, Phong, 2)] _MinnaertIndirectSpecularModel ("Minnaert Indirect", Float) = 1.0
+        [Enum(GGX, 0, Beckmann Approx., 1, Phong, 2)] _OrenNayarIndirectSpecularModel ("Oren-Nayar Indirect", Float) = 0.0
+
+        [Toggle(_USE_SSSS)] _UseSSSS ("Enable SSSS", Float) = 1.0
+        _SubsurfaceColor ("Subsurface Color", Color) = (0.6, 0.8, 0.2, 1.0)
+        _AmbientScatterStrength ("Ambient Scatter Strength", Range(0.0, 5.0)) = 1.0
+        _ScatterWidth ("Scatter Width", Range(0.1, 5.0)) = 1.5
+        _ThicknessMap ("Thickness Map (Black=Glow, White=Solid)", 2D) = "black" {}
+        _TransmissionStrength ("Transmission Strength", Range(0.0, 5.0)) = 1.0
+        _TransmissionShadowSoftness ("Transmission Shadow Softness", Range(0.0, 1.0)) = 0.5
+        [Toggle(_USE_BACKLIGHTING)] _UseBacklighting ("Enable Backlighting", Float) = 1.0
+        _BacklightRimPower ("Backlight Rim Tightness", Range(1.0, 16.0)) = 4.0
+        _BacklightDistortion ("Backlight Distortion", Range(0.0, 1.0)) = 0.2
+
+        // Canopy depth, off by default. The default source is an ellipsoid crown in object space meters.
+        _CanopyDepth ("Canopy Depth: amount, unused, core transmission, source (0 crown, 1 vertex)", Vector) = (0, 0.85, 0.3, 0)
+        _CanopyShape ("Canopy Shape: core size, underside shade, unused, vertex channel", Vector) = (0.5, 0.5, 0, 0)
+        _CanopyCrown ("Canopy Crown: center xyz, radius (Looga Instancing fits it)", Vector) = (0, 4, 0, 3)
+        _CanopyCrownSize ("Canopy Crown: half height (Looga Instancing fits it)", Vector) = (3, 0, 0, 0)
+        _CrownNormals ("Crown Normals (0 leaf normals, 1 round crown)", Range(0, 1)) = 0
+        [ToggleUI] _CrownNormalsBaked ("Crown Normals Baked (mesh UV3, LoogaCrownNormalBaker)", Float) = 0
+
+        _WindParams ("Wind: amplitude, speed, height, base", Vector) = (0.25, 1.5, 5, 0)
+        _WindDirection ("Wind: local X, Z", Vector) = (1, 0, 0, 0)
+        _WindTime ("Wind Time (-1 uses game time)", Float) = -1
+        _BranchWind ("Branch: amplitude, frequency, height phase", Vector) = (0, 2, 3, 0)
+        _LeafWind ("Leaf: amplitude, frequency", Vector) = (0.05, 5, 0, 0)
+        [ToggleUI] _VertexWindMask ("Vertex RGB stiffness masks", Float) = 0
+        _InteractionParams ("Interaction: maximum local displacement", Vector) = (0, 0, 0, 0)
+        _GroundParams ("Ground: tint, normal, conformance limit, blend height", Vector) = (0, 0, 0, 1)
+        [HideInInspector] _LoogaInstanceData ("Instance custom data", Vector) = (0, 0, 0, 0)
+        [Toggle(_LOOGA_WIND_SKELETON)] _WindSkeletonOn ("Wind Skeleton", Float) = 0
+        [NoScaleOffset] _WindSkeleton ("Wind Skeleton Texture", 2D) = "black" {}
+        _WindSkeletonGrid ("Skeleton: grid width, grid height, elements, reach (m)", Vector) = (1, 1, 0, 0)
+        _WindSkeletonAngle ("Skeleton: maximum angle of levels 0-3 (rad)", Vector) = (0.02, 0.05, 0.15, 0.25)
+        _WindSkeletonFrequency ("Skeleton: frequency of levels 0-3", Vector) = (1, 1.5, 2.2, 3)
+        _WindSkeletonParams ("Skeleton: bend length, cross share, bend power, anchor height (m)", Vector) = (1, 0.3, 2, 0)
+
+        [Toggle(_LOOGA_COVERING)] _Covering ("Covering", Float) = 0.0
+        _CoveringStrength ("Covering: layer 1, layer 2, edge sharpness, texture scale", Vector) = (1, 1, 4, 1)
+        _CoveringTint0 ("Covering Layer 1 Tint (A: recolor)", Color) = (1, 1, 1, 0)
+        _CoveringTint1 ("Covering Layer 2 Tint (A: recolor)", Color) = (1, 1, 1, 0)
+        _GlobalGridScale ("Global Grid Scale", Float) = 0.1
+        _GlobalHueVar ("Global Hue Var (X: Min, Y: Max)", Vector) = (0, 0, 0, 0)
+        _GlobalSatVar ("Global Sat Var (X: Min, Y: Max)", Vector) = (0, 0, 0, 0)
+        _GlobalLumVar ("Global Lum Var (X: Min, Y: Max)", Vector) = (0, 0, 0, 0)
+
+        _LocalNoiseScale ("Local Noise Scale", Float) = 1.0
+        [Enum(Blocky, 0, Smooth, 1, Wavy, 2)] _LocalNoiseType ("Local Noise Type", Int) = 1
+        _LocalHueVar ("Local Hue Var (X: Min, Y: Max)", Vector) = (0, 0, 0, 0)
+        _LocalSatVar ("Local Sat Var (X: Min, Y: Max)", Vector) = (0, 0, 0, 0)
+        _LocalLumVar ("Local Lum Var (X: Min, Y: Max)", Vector) = (0, 0, 0, 0)
+
+        [ToggleOff] _SpecularHighlights("Specular Highlights", Float) = 1.0
+        [ToggleOff] _EnvironmentReflections("Environment Reflections", Float) = 1.0
+        // Voxel data (InstanceVoxelAsset.ApplyTo). The other values are a copy of the leaf material.
+        [NoScaleOffset] _VoxelAlbedo ("Voxel Albedo", 3D) = "black" {}
+        [NoScaleOffset] _VoxelDensity ("Voxel Density", 3D) = "black" {}
+        [NoScaleOffset] _VoxelNormal ("Voxel Normal and Transmission", 3D) = "black" {}
+        [NoScaleOffset] _VoxelSurface ("Voxel Occlusion, Smoothness, Leaf Share", 3D) = "white" {}
+        _VoxelGridMin ("Voxel Grid: minimum xyz, levels", Vector) = (-1, 0, -1, 1)
+        _VoxelGridSize ("Voxel Grid: size xyz, voxel size", Vector) = (2, 2, 2, 0.1)
+        _VoxelParams ("Voxel: extinction of density 1 (per meter), shadow threshold scale", Vector) = (10, 0.55, 0, 0)
+    }
+    // A tree as baked voxels in a box (LoogaFoliageVoxel.hlsl) for the far LOD of Looga Instancing.
+    // The box draws its back faces, so the march also works when the camera is inside the box.
+    // No motion vector pass: the voxels are static, so the camera motion vectors come from the depth.
+    SubShader
+    {
+        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaInstanceAppearance"="Data" "Queue" = "AlphaTest" }
+        Cull Front
+
+        HLSLINCLUDE
+        #pragma target 4.5
+        #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+        #define LOOGA_FOLIAGE_THIN_LEAF 1
+        #define LOOGA_FOLIAGE_GRADE 1
+        #define LOOGA_FOLIAGE_LEAF_VARIATION 1
+        #define LOOGA_FOLIAGE_EXTRA_CBUFFER_FIELDS float4 _VoxelGridMin; float4 _VoxelGridSize; float4 _VoxelParams;
+        #include "LoogaFoliageCore.hlsl"
+        ENDHLSL
+
+        Pass
+        {
+            Name "GBuffer"
+            Tags { "LightMode" = "UniversalGBuffer" }
+            ZWrite On
+            ZTest LEqual
+            Stencil
+            {
+                Ref 96
+                Comp Always
+                Pass Replace
+                WriteMask 96
+            }
+
+            HLSLPROGRAM
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #pragma vertex LoogaVoxelVertex
+            #pragma fragment LoogaVoxelGBufferFragment
+            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile_fragment _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
+            #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
+            #pragma multi_compile_fragment _ SHADOWS_SHADOWMASK
+            #pragma multi_compile_fragment _ _RENDER_PASS_ENABLED
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #pragma multi_compile_fragment _ _DBUFFER_MRT1 _DBUFFER_MRT2 _DBUFFER_MRT3
+            #pragma dynamic_branch_local_fragment _ _RECEIVE_SHADOWS_OFF
+            #pragma dynamic_branch_local_fragment _ _SPECULARHIGHLIGHTS_OFF
+            #pragma dynamic_branch_local_fragment _ _ENVIRONMENTREFLECTIONS_OFF
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/RenderingLayers.hlsl"
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ProbeVolumeVariants.hlsl"
+            #pragma require cubearray
+            #define LOOGA_DISABLE_MODEL_REFLECTIONS 1
+            #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
+            #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
+            #define LOOGA_VOXEL_GBUFFER 1
+            #include "LoogaFoliageVoxel.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+
+            HLSLPROGRAM
+            #pragma multi_compile_instancing
+            #pragma vertex LoogaVoxelShadowVertex
+            #pragma fragment LoogaVoxelShadowFragment
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+            #define LOOGA_VOXEL_SHADOW 1
+            #include "LoogaFoliageVoxel.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "LoogaShadowPages"
+            Tags { "LightMode" = "LoogaShadowPages" }
+            ZWrite Off
+            ZTest Always
+            ColorMask 0
+
+            HLSLPROGRAM
+            #pragma multi_compile_instancing
+            #pragma vertex LoogaVoxelShadowVertex
+            #pragma fragment LoogaVoxelShadowPageFragment
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+            #define LOOGA_SHADOW_PAGE_WRITE 1
+            #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+            #define LOOGA_VOXEL_SHADOW 1
+            #include "LoogaFoliageVoxel.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "DepthOnly"
+            Tags { "LightMode" = "DepthOnly" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask R
+
+            HLSLPROGRAM
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ LOD_FADE_CROSSFADE
+            #pragma vertex LoogaVoxelVertex
+            #pragma fragment LoogaVoxelDepthFragment
+            #define LOOGA_VOXEL_DEPTH 1
+            #include "LoogaFoliageVoxel.hlsl"
+            ENDHLSL
+        }
+    }
+}

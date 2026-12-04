@@ -66,11 +66,16 @@ void VgClassifyTiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, u
 
     if (all(id.xy < _VgClassifySize.xy))
     {
-        uint visibility = VgLoadVisibility(id.xy).x;
+        uint2 pixel = VgLoadVisibility(id.xy);
+        uint visibility = pixel.x;
         if (visibility != 0u)
         {
-            uint2 visible = _VgVisible.Load2(((visibility >> 7) - 1u) * 8u);
-            uint bin = VgMaterialBin(VgInstanceMaterialSet(visible.x), VgTriangleMaterialSlot(visible.y, visibility & 127u));
+            // A brick pixel takes the material slot of its voxel.
+            bool brick = VgIsBrickId(visibility);
+            uint2 visible = _VgVisible.Load2(VgEntryAddress(brick ? VgBrickIdEntry(visibility) : (visibility >> 7) - 1u));
+            uint slot = brick ? VgBrickPixelMaterialSlot(visible, VgBrickIdBrick(visibility), id.xy, asfloat(pixel.y)) :
+                VgTriangleMaterialSlot(visible.y, visibility & 127u);
+            uint bin = VgMaterialBin(VgInstanceMaterialSet(visible.x), slot);
             if (bin < VG_MAX_BINS)
             {
                 InterlockedOr(VgTileMask[bin >> 5], 1u << (bin & 31u));

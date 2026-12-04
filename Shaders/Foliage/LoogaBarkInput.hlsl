@@ -101,13 +101,13 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
 {
     float2 uv1 = input.uv * _BarkLayer1UV.xy + _BarkLayer1UV.zw;
     float2 uv2 = input.uv * _Layer2UV.xy + _Layer2UV.zw;
-    half4 albedo1 = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, uv1) * _BaseColor;
-    if (_AlphaClip > 0.5) clip(albedo1.a - _Cutoff);
-    half4 albedo2 = SAMPLE_TEXTURE2D(_Layer2Map, sampler_BaseMap, uv2);
-    half4 mask1 = SAMPLE_TEXTURE2D(_MaskMap, sampler_MaskMap, uv1);
-    half4 mask2 = SAMPLE_TEXTURE2D(_Layer2MaskMap, sampler_MaskMap, uv2);
-    half3 normal1 = UnpackNormalScale(SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, uv1), _BumpScale);
-    half3 normal2 = UnpackNormalScale(SAMPLE_TEXTURE2D(_Layer2BumpMap, sampler_BumpMap, uv2), _BumpScale);
+    half4 albedo1 = LOOGA_FOLIAGE_SAMPLE(_BaseMap, sampler_BaseMap, uv1, _BarkLayer1UV.xy) * _BaseColor;
+    if (_AlphaClip > 0.5) LOOGA_FOLIAGE_CLIP(albedo1.a - _Cutoff);
+    half4 albedo2 = LOOGA_FOLIAGE_SAMPLE(_Layer2Map, sampler_BaseMap, uv2, _Layer2UV.xy);
+    half4 mask1 = LOOGA_FOLIAGE_SAMPLE(_MaskMap, sampler_MaskMap, uv1, _BarkLayer1UV.xy);
+    half4 mask2 = LOOGA_FOLIAGE_SAMPLE(_Layer2MaskMap, sampler_MaskMap, uv2, _Layer2UV.xy);
+    half3 normal1 = UnpackNormalScale(LOOGA_FOLIAGE_SAMPLE(_BumpMap, sampler_BumpMap, uv1, _BarkLayer1UV.xy), _BumpScale);
+    half3 normal2 = UnpackNormalScale(LOOGA_FOLIAGE_SAMPLE(_Layer2BumpMap, sampler_BumpMap, uv2, _Layer2UV.xy), _BumpScale);
 
     half4 vertexColor = (half4)saturate(input.vertexColor);
     half phase = saturate(pow(max(vertexColor.r * (half)_LayerBlend.x, 0.0h), (half)_LayerBlend.y));
@@ -117,7 +117,8 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
     half3 normalTS = normalize(lerp(normal1, normal2, blend));
     half4 mask = lerp(mask1, mask2, blend);
 
-    half holdBack = saturate(SAMPLE_TEXTURE2D(_SurfaceMaskMap, sampler_MaskMap, input.uv * _SurfaceMaskUV.xy).b *
+    half holdBack = saturate(LOOGA_FOLIAGE_SAMPLE(_SurfaceMaskMap, sampler_MaskMap, input.uv * _SurfaceMaskUV.xy,
+        _SurfaceMaskUV.xy).b *
         (half)_SurfaceMaskUV.z);
     half surface = saturate(pow(max(mask.b * (half)_SurfaceLayer.x, 0.0h), (half)_SurfaceLayer.y) * (1.0h - holdBack) *
         (1.0h - vertexColor.r));
@@ -132,12 +133,12 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
     if (_TopLayerColor.a > 0.0)
     {
         float2 topUV = input.uv * _TopLayerUV.xy + _TopLayerUV.zw;
-        half4 top = SAMPLE_TEXTURE2D(_TopLayerMap, sampler_BaseMap, topUV);
-        half3 topNormal = UnpackNormalScale(SAMPLE_TEXTURE2D(_TopLayerNormalMap, sampler_BumpMap, topUV),
+        half4 top = LOOGA_FOLIAGE_SAMPLE(_TopLayerMap, sampler_BaseMap, topUV, _TopLayerUV.xy);
+        half3 topNormal = UnpackNormalScale(LOOGA_FOLIAGE_SAMPLE(_TopLayerNormalMap, sampler_BumpMap, topUV, _TopLayerUV.xy),
             (half)_TopLayerMask.w);
         // The layer keeps the slope of the surface below it (whiteout blend), as the Unreal top layer does.
         topNormal = normalize(half3(normalTS.xy + topNormal.xy, normalTS.z * topNormal.z));
-        float3 bitangentWS = input.tangentWS.w * GetOddNegativeScale() * cross(input.normalWS, input.tangentWS.xyz);
+        float3 bitangentWS = input.tangentWS.w * LOOGA_FOLIAGE_ODD_NEGATIVE_SCALE * cross(input.normalWS, input.tangentWS.xyz);
         half3 pixelNormalWS = (half3)normalize(normalTS.x * input.tangentWS.xyz + normalTS.y * bitangentWS +
             normalTS.z * input.normalWS);
         half up = saturate(0.5h * (half)_TopLayerUp.x * pixelNormalWS.y + (half)_TopLayerUp.y);
@@ -165,7 +166,7 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
     surfaceData.smoothness = smoothness * _BaseSmoothnessScale;
     surfaceData.specularF0 = kDielectricSpec.rgb;
 #if defined(_USE_BACKLIGHTING)
-    half thickness = SAMPLE_TEXTURE2D(_ThicknessMap, sampler_BaseMap, uv1).r;
+    half thickness = LOOGA_FOLIAGE_SAMPLE(_ThicknessMap, sampler_BaseMap, uv1, _BarkLayer1UV.xy).r;
     surfaceData.transmission = (1.0 - thickness) * _TransmissionStrength;
 #else
     surfaceData.transmission = 0.0;
@@ -175,9 +176,9 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
 #else
 LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
 {
-    half4 texel = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv);
+    half4 texel = LOOGA_FOLIAGE_SAMPLE(_BaseMap, sampler_BaseMap, input.uv, 1.0);
     half4 albedo = texel * _BaseColor;
-    if (_AlphaClip > 0.5) clip(albedo.a - _Cutoff);
+    if (_AlphaClip > 0.5) LOOGA_FOLIAGE_CLIP(albedo.a - _Cutoff);
 
     LoogaFoliageSurface surface;
 #if defined(LOOGA_FOLIAGE_GRADE)
@@ -185,31 +186,31 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
 #else
     surface.albedo = LoogaBarkColor(texel.rgb, -1);
 #endif
-    surface.normalTS = UnpackNormalScale(SAMPLE_TEXTURE2D(_BumpMap, sampler_BumpMap, input.uv), _BumpScale);
+    surface.normalTS = UnpackNormalScale(LOOGA_FOLIAGE_SAMPLE(_BumpMap, sampler_BumpMap, input.uv, 1.0), _BumpScale);
     surface.metallic = 0.0;
     surface.occlusion = 1.0;
     surface.smoothness = 0.5;
     surface.specularF0 = kDielectricSpec.rgb;
 #if defined(_SPECULAR_SETUP)
-    half4 specGlossSample = SAMPLE_TEXTURE2D(_SpecGlossMap, sampler_BaseMap, input.uv);
-    half4 occlusionSample = SAMPLE_TEXTURE2D(_OcclusionMap, sampler_BaseMap, input.uv);
+    half4 specGlossSample = LOOGA_FOLIAGE_SAMPLE(_SpecGlossMap, sampler_BaseMap, input.uv, 1.0);
+    half4 occlusionSample = LOOGA_FOLIAGE_SAMPLE(_OcclusionMap, sampler_BaseMap, input.uv, 1.0);
     surface.specularF0 = specGlossSample.rgb * _SpecColor.rgb;
     surface.occlusion = lerp(1.0, occlusionSample.g, _OcclusionStrength);
     surface.smoothness = (_SmoothnessTextureChannel == 1.0) ? (albedo.a * _BaseSmoothnessScale) : (specGlossSample.a * _BaseSmoothnessScale);
 #elif defined(_USE_MASK_MAP)
-    half4 maskSample = SAMPLE_TEXTURE2D(_MaskMap, sampler_MaskMap, input.uv);
+    half4 maskSample = LOOGA_FOLIAGE_SAMPLE(_MaskMap, sampler_MaskMap, input.uv, 1.0);
     surface.metallic = maskSample.r;
     surface.occlusion = maskSample.g;
     surface.smoothness = maskSample.a * _BaseSmoothnessScale;
 #else
-    half4 metallicSample = SAMPLE_TEXTURE2D(_MetallicGlossMap, sampler_BaseMap, input.uv);
+    half4 metallicSample = LOOGA_FOLIAGE_SAMPLE(_MetallicGlossMap, sampler_BaseMap, input.uv, 1.0);
     surface.metallic = metallicSample.r * _Metallic;
-    half4 occlusionSample = SAMPLE_TEXTURE2D(_OcclusionMap, sampler_BaseMap, input.uv);
+    half4 occlusionSample = LOOGA_FOLIAGE_SAMPLE(_OcclusionMap, sampler_BaseMap, input.uv, 1.0);
     surface.occlusion = lerp(1.0, occlusionSample.g, _OcclusionStrength);
     surface.smoothness = (_SmoothnessTextureChannel == 1.0) ? (albedo.a * _BaseSmoothnessScale) : (metallicSample.a * _BaseSmoothnessScale);
 #endif
 #if defined(_USE_BACKLIGHTING)
-    half thickness = SAMPLE_TEXTURE2D(_ThicknessMap, sampler_BaseMap, input.uv).r;
+    half thickness = LOOGA_FOLIAGE_SAMPLE(_ThicknessMap, sampler_BaseMap, input.uv, 1.0).r;
     surface.transmission = (1.0 - thickness) * _TransmissionStrength;
 #else
     surface.transmission = 0.0;

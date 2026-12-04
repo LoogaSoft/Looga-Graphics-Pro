@@ -468,10 +468,11 @@ namespace LoogaSoft.Shadows
         /// The planned pages of a level in a frame with the GPU-owned table (<see cref="LoogaShadowGpuPages.PlanLevel"/>).
         /// Returns their bounds in level texels (empty: none).
         /// </summary>
-        public RectInt PlanGpuLevel(Camera camera, int level, bool refillAll, RectInt changed, bool all)
+        public RectInt PlanGpuLevel(Camera camera, int level, bool refillAll, RectInt changed,
+            ReadOnlySpan<RectInt> changedRects, bool all)
         {
             return _states.TryGetValue(camera, out CameraState state) && state.Gpu != null
-                ? state.Gpu.PlanLevel(level, refillAll, changed, all)
+                ? state.Gpu.PlanLevel(level, refillAll, changed, changedRects, all)
                 : default;
         }
 
@@ -1041,7 +1042,7 @@ namespace LoogaSoft.Shadows
                 cmd.SetComputeTextureParam(_shader, _copyKernel, PoolOutputId, state.Pool);
                 cmd.SetComputeTextureParam(_shader, _copyKernel, CopySourceId, scratchDepth);
                 cmd.SetComputeBufferParam(_shader, _copyKernel, CopiesId, state.Gpu.Fills);
-                cmd.SetComputeBufferParam(_shader, _copyKernel, RegionsId, state.Gpu.Fills);
+                cmd.SetComputeBufferParam(_shader, _copyKernel, RegionsId, state.Gpu.FillRegions);
                 cmd.SetComputeBufferParam(_shader, _copyKernel, GpuCountersId, state.Gpu.Counters);
                 cmd.SetComputeVectorParam(_shader, LoogaShadowShaderIds.AtlasSize, atlasSize);
                 cmd.SetComputeVectorParam(_shader, CopySourceDataId, new Vector4(0f, 0f, clear ? 1f : 0f, 1f));

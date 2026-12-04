@@ -34,6 +34,9 @@ StructuredBuffer<uint4> _VgInstanceRows;
 // The shadow normal bias of URP ApplyShadowBias (VgScene.UrpShadowBiasFlag): also a corner that faces away from the light
 // gets the normal inset.
 #define VG_SHADOW_URP_BIAS 32u
+// Each masked material of the instance has a software alpha pass (VgScene.MaskedSoftwareFlag): its small clusters take
+// the software raster of the camera views, with the alpha test of their material (LoogaVgRaster.compute).
+#define VG_MASKED_SOFTWARE 64u
 
 // The normal inset of a shadow caster corner (a negative distance along the normal). facing: dot of the light direction
 // and the normal. The default leaves a corner that faces away from the light without inset (NdotL already darkens it,
@@ -184,6 +187,7 @@ VgClusterRecord VgLoadCluster(uint clusterId)
     cluster.vertexCount = row6.z;
     cluster.triangleStart = row6.w;
     cluster.triangleCount = row7.x;
+    // Bits 0 to 7 the level, bits 8 to 31 the card index + 1 of an assembly card cluster (VgCluster.Level).
     cluster.level = row7.y;
     cluster.materialMask = row7.z;
     cluster.positionStep = asfloat(row7.w);
@@ -317,6 +321,352 @@ uint VgTriangleMaterialSlot(uint clusterId, uint clusterTriangle)
         slot = VgReadBits(_VgMeshRows[row + 6u].w, bit, materialBits);
     }
     return slot;
+}
+
+// Voxel clusters (VgCluster.IsBrick, VgMeshData, as Unreal Nanite voxel clusters): a cluster without triangles that
+// holds 1 to VG_MAX_CLUSTER_BRICKS bricks (packing bits 5 to 11 = count - 1) of 4 x 4 x 4 voxels, each voxel a whole
+// number of grid steps on a side (the position start holds it, VgVoxelEdge). Its vertex count is the number of occupied voxels of all bricks; their
+// attributes are cluster vertex attributes (VgReadAttribute with local = the voxel rank). From the triangle start:
+// VG_BRICK_HEADER_WORDS words for each brick (its corner from the grid minimum in voxels: bits 0 to 9 x, 10 to 19 y, 20
+// to 29 z; the rank of its first voxel; one 64-bit mask: bit i % 32 of word i / 32 for voxel index i = x + 4 y + 16 z), then
+// one word for each occupied voxel, brick by brick in index order. VgMeshDecoder.BrickCorner, TryGetVoxelRank,
+// VoxelCoordinates, Voxel and VoxelShape are the CPU reference. The CPU checks the headers against the voxel counts
+// before upload (VgMeshData.FindDamage); the GPU still caps what it reads from them.
+#define VG_BRICK_SIZE 4u
+#define VG_BRICK_VOXELS 64u
+#define VG_BRICK_MASK_WORDS 2u
+#define VG_BRICK_HEADER_WORDS 4u
+#define VG_MAX_CLUSTER_BRICKS 128u
+#define VG_MAX_VOXEL_STEPS (1u << 20)
+
+// The values of one occupied voxel (the voxel word).
+struct VgVoxel
+{
+    // The source area in the voxel divided by the voxel edge squared (the raster draws every occupied voxel solid).
+    float density;
+    uint materialSlot;
+    // 1 when all leaf normals of the voxel are on the axis of its normal, 0 for all directions.
+    float agreement;
+    // The area-weighted standard deviation of UV0 in the voxel (0 when at most 2^-16).
+    float uvSpread;
+};
+
+bool VgIsBrick(VgClusterRecord cluster)
+{
+    return cluster.triangleCount == 0u && cluster.vertexCount > 0u;
+}
+
+// An assembly card reference (VgCluster.IsCardReference): a record without vertices and triangles. The card draws its
+// part, placed by the card corners (VgMeshData.Assembly).
+bool VgIsCardReference(VgClusterRecord cluster)
+{
+    return cluster.triangleCount == 0u && cluster.vertexCount == 0u;
+}
+
+// The card record of an assembly card (VgScene.WriteCardRecords): VG_CARD_RECORD_ROWS rows of four words in
+// _VgMeshData. The GPU copy of a card reference keeps the first word of its record in positionStart.
+// Row 0: x = the mesh slot of the part (VG_DEAD_MESH: no part), y = the corner channels (bit 0 normals, bit 1 colours,
+// bit 2 + n UV channel n). Row 1: corner 0 position, w = the card scale (VgAssemblyData.CardScales). Rows 2 and 3:
+// edge 1 (corner 1 - corner 0) and edge 2 (corner 2 - corner 0). Row 4: the unit card normal. Rows 5 to 7: the corner
+// normals. Row 8: the corner colours (xyz, RGBA8). Rows 9 + 3 * channel + corner: the corner values of UV channel 0 to 3.
+#define VG_CARD_RECORD_ROWS 21u
+#define VG_CARD_NORMALS 1u
+#define VG_CARD_COLORS 2u
+#define VG_CARD_UV0 4u
+
+struct VgCard
+{
+    uint partMesh;
+    uint channels;
+    float3 origin;
+    float scale;
+    float3 edge1;
+    float3 edge2;
+    float3 normal;
+};
+
+VgCard VgLoadCard(uint recordWord)
+{
+    uint row = recordWord / 4u;
+    uint4 row0 = _VgMeshRows[row];
+    float4 row1 = asfloat(_VgMeshRows[row + 1u]);
+    VgCard card;
+    card.partMesh = row0.x;
+    card.channels = row0.y;
+    card.origin = row1.xyz;
+    card.scale = row1.w;
+    card.edge1 = asfloat(_VgMeshRows[row + 2u].xyz);
+    card.edge2 = asfloat(_VgMeshRows[row + 3u].xyz);
+    card.normal = asfloat(_VgMeshRows[row + 4u].xyz);
+    return card;
+}
+
+// The affine map from card space (x, y = the weights of corners 1 and 2, z along the card normal) to object space.
+float4x4 VgCardToObject(VgCard card)
+{
+    return float4x4(card.edge1.x, card.edge2.x, card.normal.x, card.origin.x,
+        card.edge1.y, card.edge2.y, card.normal.y, card.origin.y,
+        card.edge1.z, card.edge2.z, card.normal.z, card.origin.z,
+        0.0, 0.0, 0.0, 1.0);
+}
+
+// Places an assembly part cluster: the card transform of its visible entry (card = the card record word + 1, 0 = no
+// card) goes into the object to world matrix of this instance copy. The world to object matrix stays the instance's:
+// part normals come from the card corners in instance object space. A card map is never mirrored (its z axis is the
+// unit card normal).
+void VgApplyCard(inout VgInstanceRecord instance, uint card)
+{
+    [branch]
+    if (card != 0u)
+    {
+        instance.objectToWorld = mul(instance.objectToWorld, VgCardToObject(VgLoadCard(card - 1u)));
+    }
+}
+
+// The voxel edge of a brick in object space.
+float VgVoxelEdge(VgClusterRecord cluster)
+{
+    // A voxel cluster keeps its voxel edge in grid steps in its position start (VgCluster.VoxelSteps).
+    return cluster.positionStep * (float)clamp(cluster.positionStart, 1u, VG_MAX_VOXEL_STEPS);
+}
+
+// The bricks of a voxel cluster (1 to VG_MAX_CLUSTER_BRICKS).
+uint VgBrickCount(VgClusterRecord cluster)
+{
+    return ((cluster.packing >> 5) & 127u) + 1u;
+}
+
+// One brick of a voxel cluster: the object-space corner of its voxel (0, 0, 0), the rank of its first voxel and its
+// 64-bit occupancy mask (x = voxel indices 0 to 31, y = 32 to 63).
+struct VgBrick
+{
+    float3 origin;
+    uint firstRank;
+    uint2 mask;
+};
+
+// A brick of a voxel cluster (one load of its header), the brick index capped to the brick count.
+VgBrick VgLoadBrick(VgClusterRecord cluster, uint brick)
+{
+    brick = min(brick, VgBrickCount(cluster) - 1u);
+    uint4 header = _VgMeshData.Load4((cluster.triangleStart + brick * VG_BRICK_HEADER_WORDS) * 4u);
+    uint3 corner = uint3(header.x & 1023u, (header.x >> 10) & 1023u, (header.x >> 20) & 1023u);
+    VgBrick result;
+    result.origin = (float3)cluster.gridMin * cluster.positionStep + (float3)corner * VgVoxelEdge(cluster);
+    result.firstRank = header.y;
+    result.mask = header.zw;
+    return result;
+}
+
+// The object-space box of a brick: its cube, clipped to the box of the occupied voxels of its cluster.
+void VgBrickBox(VgClusterRecord cluster, VgBrick brick, out float3 center, out float3 extent)
+{
+    float3 low = max(brick.origin, cluster.boxCenter - cluster.boxExtent);
+    float3 high = min(brick.origin + (float)VG_BRICK_SIZE * VgVoxelEdge(cluster), cluster.boxCenter + cluster.boxExtent);
+    high = max(high, low);
+    center = (low + high) * 0.5;
+    extent = (high - low) * 0.5;
+}
+
+// The voxel index of voxel coordinates (each 0 to 3).
+uint VgVoxelIndex(uint3 voxel)
+{
+    return voxel.x + VG_BRICK_SIZE * (voxel.y + VG_BRICK_SIZE * voxel.z);
+}
+
+// True when the voxel of an index (0 to 63) is occupied.
+bool VgMaskOccupied(uint2 mask, uint index)
+{
+    return (((index < 32u ? mask.x : mask.y) >> (index & 31u)) & 1u) != 0u;
+}
+
+// The rank of an occupied voxel (its local vertex): the set mask bits before its bit.
+uint VgMaskRank(uint2 mask, uint index)
+{
+    index = min(index, VG_BRICK_VOXELS - 1u);
+    uint below = (1u << (index & 31u)) - 1u;
+    return index < 32u ? countbits(mask.x & below) : countbits(mask.x) + countbits(mask.y & below);
+}
+
+// The rank in its voxel cluster of an occupied voxel of a brick.
+uint VgBrickRank(VgBrick brick, uint index)
+{
+    return brick.firstRank + VgMaskRank(brick.mask, index);
+}
+
+// The values of an occupied voxel from its rank in its voxel cluster.
+VgVoxel VgLoadVoxel(VgClusterRecord cluster, uint rank)
+{
+    uint maximum = VgBrickCount(cluster) * VG_BRICK_VOXELS;
+    rank = min(rank, max(min(cluster.vertexCount, maximum), 1u) - 1u);
+    uint value = _VgMeshData.Load((cluster.triangleStart + VgBrickCount(cluster) * VG_BRICK_HEADER_WORDS + rank) * 4u);
+    VgVoxel voxel;
+    // Codes 1 to 255 = 2^-10 to 2^6 on a log scale (VgMeshData.DecodeVoxelDensity).
+    voxel.density = exp2((float)(max(value & 255u, 1u) - 1u) * (16.0 / 254.0) - 10.0);
+    voxel.materialSlot = (value >> 8) & 31u;
+    voxel.agreement = (float)((value >> 13) & 255u) / 255.0;
+    uint spread = (value >> 21) & 255u;
+    voxel.uvSpread = spread == 0u ? 0.0 : exp2((float)spread / 8.0 - 16.0);
+    return voxel;
+}
+
+// The layout of the visible lists (VgFrameBuffers): the triangle lists of _VgMaxVisible entries each, then from list
+// _VgFirstBrickList the brick lists of _VgMaxBricks entries each.
+uint _VgMaxVisible;
+uint _VgMaxBricks;
+uint _VgFirstBrickList;
+
+// A layout without a first brick list (0: not set, for example while the C# side of a change still compiles) is one
+// capacity for all lists, so the lists cannot overlap.
+bool VgUniformLists()
+{
+    return _VgFirstBrickList == 0u;
+}
+
+// The global entry of the first entry of a list.
+uint VgListStart(uint list)
+{
+    return VgUniformLists() || list < _VgFirstBrickList ? list * _VgMaxVisible :
+        _VgFirstBrickList * _VgMaxVisible + (list - _VgFirstBrickList) * _VgMaxBricks;
+}
+
+// The capacity of a list.
+uint VgListCapacity(uint list)
+{
+    return VgUniformLists() || list < _VgFirstBrickList ? _VgMaxVisible : _VgMaxBricks;
+}
+
+// The words of a visible list entry (VgFrameBuffers.TriangleEntryWords and BrickEntryWords). A triangle list entry is the
+// instance slot, the VgClusterId and the card record word + 1 of an assembly part cluster (0 = no card, VgLoadCard). A
+// brick list entry is the instance slot and the VgClusterId.
+#define VG_TRIANGLE_ENTRY_WORDS 3u
+#define VG_BRICK_ENTRY_WORDS 2u
+
+// The byte address of a global entry in the visible lists.
+uint VgEntryAddress(uint entry)
+{
+    if (VgUniformLists()) return entry * VG_TRIANGLE_ENTRY_WORDS * 4u;
+
+    uint triangleEntries = _VgFirstBrickList * _VgMaxVisible;
+    return entry < triangleEntries ? entry * VG_TRIANGLE_ENTRY_WORDS * 4u :
+        (triangleEntries * VG_TRIANGLE_ENTRY_WORDS + (entry - triangleEntries) * VG_BRICK_ENTRY_WORDS) * 4u;
+}
+
+// The list of a global entry.
+uint VgEntryList(uint entry)
+{
+    if (VgUniformLists()) return entry / max(_VgMaxVisible, 1u);
+
+    uint triangleEntries = _VgFirstBrickList * _VgMaxVisible;
+    return entry < triangleEntries ? entry / max(_VgMaxVisible, 1u) :
+        _VgFirstBrickList + (entry - triangleEntries) / max(_VgMaxBricks, 1u);
+}
+
+// The brick list of the main pass of a camera view (VgFrameBuffers.BrickList: 8 opaque and 2 masked lists before it);
+// the post pass list follows. The resolve and the tile classification read camera views only.
+#define VG_CAMERA_BRICK_LIST 10u
+
+// True for the visibility id of a brick pixel (bit 31).
+bool VgIsBrickId(uint id)
+{
+    return (id & 0x80000000u) != 0u;
+}
+
+// The visibility id of a brick pixel of a camera view: 0x80000000 | pass << 30 | (entry + 1) << 7 | brick, with the entry
+// of the voxel cluster in the brick list of the pass (below VgFrameBuffers.MaximumBrickCapacity = 2^23 - 1) and the brick
+// in the cluster. As Nanite keeps the visible cluster and its brick in its pixel id, the id keeps no voxel;
+// VgBrickPixelVoxel finds the voxel.
+uint VgBrickPixelId(uint rasterPass, uint entry, uint brick)
+{
+    return 0x80000000u | (min(rasterPass, 1u) << 30) | ((entry + 1u) << 7) | (brick & 127u);
+}
+
+// The global entry in the visible lists of a brick pixel id of a camera view.
+uint VgBrickIdEntry(uint id)
+{
+    return VgListStart(VG_CAMERA_BRICK_LIST + ((id >> 30) & 1u)) + ((id & 0x3FFFFFFFu) >> 7) - 1u;
+}
+
+// The brick in its voxel cluster of a brick pixel id.
+uint VgBrickIdBrick(uint id)
+{
+    return id & 127u;
+}
+
+// The jittered inverse view projection and the size (xy) of the raster that wrote the brick pixels (VgView).
+float4x4 _VgBrickInverseViewProj;
+float4 _VgBrickRasterSize;
+
+// How far past the entry face of its voxel a brick pixel looks for the voxel, in voxels.
+#define VG_BRICK_VOXEL_NUDGE 0.05
+
+// The voxel index in its brick of a brick pixel. The depth is where the pixel ray of the brick raster enters the solid
+// voxel where it stops (VgMarchBrick), so the voxel is the first occupied voxel from a point a little past that entry.
+// Near a voxel edge the point can fall into an empty neighbour: the search then follows the ray for at most 3 voxels.
+uint VgBrickPixelVoxel(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick, uint2 pixel, float depth)
+{
+    float2 ndc = float2((pixel.x + 0.5) / _VgBrickRasterSize.x * 2.0 - 1.0,
+        1.0 - (pixel.y + 0.5) / _VgBrickRasterSize.y * 2.0);
+    float4 nearH = mul(_VgBrickInverseViewProj, float4(ndc, 1.0, 1.0));
+    float4 hitH = mul(_VgBrickInverseViewProj, float4(ndc, depth, 1.0));
+    float3 nearWS = nearH.xyz / nearH.w;
+    float3 hitWS = hitH.xyz / hitH.w;
+    // The ray in grid units of the brick (one unit = one voxel).
+    float edge = VgVoxelEdge(cluster);
+    float3 start = (mul(instance.worldToObject, float4(hitWS, 1.0)).xyz - brick.origin) / edge;
+    float3 direction = mul((float3x3)instance.worldToObject, hitWS - nearWS);
+    direction *= rsqrt(max(dot(direction, direction), 1e-20));
+    float3 position = start + direction * VG_BRICK_VOXEL_NUDGE;
+    int3 voxel = clamp((int3)floor(position), 0, (int)VG_BRICK_SIZE - 1);
+    uint found = VgVoxelIndex((uint3)voxel);
+    int3 stepVoxel = int3(direction.x >= 0.0 ? 1 : -1, direction.y >= 0.0 ? 1 : -1, direction.z >= 0.0 ? 1 : -1);
+    float3 inverse = 1.0 / (abs(direction) > 1e-12 ? direction : (direction >= 0.0 ? 1e-12 : -1e-12));
+    float3 tMax = ((float3)voxel + (float3)max(stepVoxel, 0) - position) * inverse;
+    float3 tDelta = abs(inverse);
+    uint2 mask = brick.mask;
+    [loop]
+    for (uint stepIndex = 0u; stepIndex < 3u; stepIndex++)
+    {
+        if (any(voxel < 0) || any(voxel >= (int)VG_BRICK_SIZE)) break;
+
+        uint index = VgVoxelIndex((uint3)voxel);
+        if (VgMaskOccupied(mask, index)) return index;
+
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z)
+        {
+            voxel.x += stepVoxel.x;
+            tMax.x += tDelta.x;
+        }
+        else if (tMax.y <= tMax.z)
+        {
+            voxel.y += stepVoxel.y;
+            tMax.y += tDelta.y;
+        }
+        else
+        {
+            voxel.z += stepVoxel.z;
+            tMax.z += tDelta.z;
+        }
+    }
+    return found;
+}
+
+// The material slot of a brick pixel (visible = instance slot, VgClusterId; brick = VgBrickIdBrick): the slot of its
+// voxel.
+uint VgBrickPixelMaterialSlot(uint2 visible, uint brickIndex, uint2 pixel, float depth)
+{
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    VgBrick brick = VgLoadBrick(cluster, brickIndex);
+    uint voxelIndex = VgBrickPixelVoxel(VgLoadInstance(visible.x), cluster, brick, pixel, depth);
+    return VgLoadVoxel(cluster, VgBrickRank(brick, voxelIndex)).materialSlot;
+}
+
+// The object-space center of a voxel of a brick.
+float3 VgVoxelCenter(VgClusterRecord cluster, VgBrick brick, uint voxelIndex)
+{
+    uint3 voxel = uint3(voxelIndex % VG_BRICK_SIZE, (voxelIndex / VG_BRICK_SIZE) % VG_BRICK_SIZE,
+        voxelIndex / (VG_BRICK_SIZE * VG_BRICK_SIZE));
+    return brick.origin + ((float3)voxel + 0.5) * VgVoxelEdge(cluster);
 }
 
 // The material bin of each material slot (VgScene.MaterialBins): VG_MATERIAL_SET_WORDS words for each material set.
@@ -554,6 +904,70 @@ float4 VgMissingVertexInput(uint meshSlot, VgMeshEntry mesh, uint clusterIndex, 
     return value;
 }
 
+// The corner weights of a part vertex: its card-space position holds the weights of corners 1 and 2.
+float3 VgCardWeights(float3 partPosition)
+{
+    return float3(1.0 - partPosition.x - partPosition.y, partPosition.x, partPosition.y);
+}
+
+// The three corner rows of a card channel from a record row, blended with the corner weights.
+float4 VgCardBlend(uint recordWord, uint row, float3 weights)
+{
+    uint first = recordWord / 4u + row;
+    return asfloat(_VgMeshRows[first]) * weights.x + asfloat(_VgMeshRows[first + 1u]) * weights.y +
+        asfloat(_VgMeshRows[first + 2u]) * weights.z;
+}
+
+float4 VgCardColor(uint packed)
+{
+    return float4(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u, packed >> 24) / 255.0;
+}
+
+// The vertex input of a part vertex placed by a card, as a mesh draw of the assembly source gives it (VgFindVertexInput
+// and VgMissingVertexInput): the card corner values blended with the vertex weights, the part UV as UV0 xy, a missing UV
+// channel from the nearest lower UV channel of the card, and the defaults of a missing channel.
+float4 VgCardVertexInput(uint recordWord, uint channels, uint channel, float3 weights, float2 partUv0)
+{
+    bool normals = (channels & VG_CARD_NORMALS) != 0u;
+    float4 value = 0.0;
+    [branch]
+    if (channel == VG_CHANNEL_NORMAL)
+    {
+        float3 normal = VgCardBlend(recordWord, 5u, weights).xyz;
+        value = normals ? float4(normal * rsqrt(max(dot(normal, normal), 1e-20)), 1.0) : float4(0.0, 0.0, 1.0, 0.0);
+    }
+    else if (channel == VG_CHANNEL_NORMAL_W)
+    {
+        value = normals ? float4(VgCardBlend(recordWord, 5u, weights).w, 0.0, 0.0, 1.0) : 0.0;
+    }
+    else if (channel == VG_CHANNEL_COLOR)
+    {
+        uint3 packed = _VgMeshRows[recordWord / 4u + 8u].xyz;
+        value = (channels & VG_CARD_COLORS) == 0u ? 1.0 :
+            VgCardColor(packed.x) * weights.x + VgCardColor(packed.y) * weights.y + VgCardColor(packed.z) * weights.z;
+    }
+    else if (channel >= VG_CHANNEL_UV0)
+    {
+        // Three explicit steps down to UV0, which a part always has.
+        uint uv = min(channel - VG_CHANNEL_UV0, 3u);
+        if (uv == 3u && (channels & (VG_CARD_UV0 << 3u)) == 0u) uv = 2u;
+        if (uv == 2u && (channels & (VG_CARD_UV0 << 2u)) == 0u) uv = 1u;
+        if (uv == 1u && (channels & (VG_CARD_UV0 << 1u)) == 0u) uv = 0u;
+        float4 blend = VgCardBlend(recordWord, 9u + 3u * uv, weights);
+        bool cardUv0 = (channels & VG_CARD_UV0) != 0u;
+        value = uv > 0u ? blend : float4(partUv0, cardUv0 ? blend.zw : float2(0.0, 1.0));
+    }
+    return value;
+}
+
+// The object-space normal of a part vertex for the shadow bias: the card corner normals blended, or 0 without normals
+// (a mesh without normals gets no normal inset).
+float3 VgCardNormalOS(uint recordWord, uint channels, float3 partPosition)
+{
+    return (channels & VG_CARD_NORMALS) != 0u ?
+        VgCardVertexInput(recordWord, channels, VG_CHANNEL_NORMAL, VgCardWeights(partPosition), 0.0).xyz : 0.0;
+}
+
 // The value of a vertex channel of a cluster vertex (VgMeshDecoder.TryGetAttribute). A normal is a unit vector, a
 // color is 0 to 1 for each component. Components that the channel does not have are 0.
 float4 VgReadAttribute(VgClusterRecord cluster, VgAttributeLayout layout, uint local)
@@ -617,9 +1031,11 @@ uint VgDispatchEntry(uint2 group, uint rowWidth)
     return group.y * rowWidth + group.x;
 }
 
-// The visible cluster lists of a view: list * _VgMaxVisible + entry, two words each (instance slot, VgClusterId).
-// The visibility id of a pixel is (list entry + 1) << 7 | cluster triangle; 0 means no virtual geometry.
-uint _VgMaxVisible;
+// (_VgMaxVisible is declared above with the brick id helpers.)
+// The visible cluster lists of a view: VgListStart(list) + entry, two words each (instance slot, VgClusterId).
+// The visibility id of a pixel is (list entry + 1) << 7 | cluster triangle (below 2^31, VgFrameBuffers caps the list
+// entries to 2^24 - 1), or for a brick of a voxel cluster VgBrickPixelId (0x80000000 | pass << 30 | (entry in the brick
+// list of the pass + 1) << 7 | brick; a brick list holds fewer than 2^23 entries); 0 means no virtual geometry.
 
 // The visibility of the camera view (VgCameraRenderer): for each pixel the visibility id and the device depth bits.
 // With 64-bit atomics both are in one buffer, one 64-bit value for each pixel (x = id, y = depth); without them in a

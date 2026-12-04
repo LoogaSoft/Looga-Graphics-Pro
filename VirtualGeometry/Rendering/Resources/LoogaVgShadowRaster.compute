@@ -81,14 +81,14 @@ uint ClearArguments()
 }
 
 // The entry of the group in the software list. False for a group past the list.
-bool LoadSoftwareCluster(uint2 group, out uint2 visible)
+bool LoadSoftwareCluster(uint2 group, out uint3 visible)
 {
     visible = 0u;
     uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), _VgMaxVisible);
     uint entry = VgDispatchEntry(group, _VgSelectArguments.Load(_VgRasterDispatchOffset));
     if (entry >= count) return false;
 
-    visible = _VgVisible.Load2((_VgRasterList * _VgMaxVisible + entry) * 8u);
+    visible = _VgVisible.Load3(VgEntryAddress(_VgRasterList * _VgMaxVisible + entry));
     return true;
 }
 
@@ -254,17 +254,21 @@ groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
 [numthreads(128, 1, 1)]
 void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
-    uint2 visible;
+    uint3 visible;
     // The same for the whole group, so no thread misses the barrier.
     if (!LoadSoftwareCluster(group.xy, visible)) return;
 
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
+    uint card = visible.z;
+    VgApplyCard(instance, card);
+    uint cardChannels = card != 0u ? VgLoadCard(card - 1u).channels : 0u;
     bool alongLight = (instance.flags & VG_SHADOW_ALONG_LIGHT) != 0u;
-    // The normal layout once for the cluster (the hardware pass finds it for each vertex).
+    // The normal layout once for the cluster (the hardware pass finds it for each vertex). A part takes its normals
+    // from the card corners.
     VgAttributeLayout layout = (VgAttributeLayout)0;
     [branch]
-    if (!alongLight)
+    if (!alongLight && card == 0u)
     {
         VgMeshEntry mesh = VgLoadMesh(instance.mesh);
         layout = VgFindAttribute(instance.mesh, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS,
@@ -275,7 +279,8 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
     for (uint local = thread; local < vertexCount; local += 128u)
     {
-        float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
+        float3 positionOS = VgClusterPosition(cluster, local);
+        float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
         float3 biased;
         [branch]
         if (alongLight)
@@ -285,7 +290,9 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         else
         {
             // The world normal as the VgShadowCaster pass gives it (SafeNormalize of the inverse transpose).
-            float3 normalWS = mul(VgReadAttribute(cluster, layout, local).xyz, (float3x3)instance.worldToObject);
+            float3 normalOS = card != 0u ? VgCardNormalOS(card - 1u, cardChannels, positionOS) :
+                VgReadAttribute(cluster, layout, local).xyz;
+            float3 normalWS = mul(normalOS, (float3x3)instance.worldToObject);
             normalWS *= rsqrt(max(1.175494351e-38, dot(normalWS, normalWS)));
             float inset = VgShadowNormalInset(instance.flags, dot(light, normalWS), _VgShadowBias.y);
             biased = positionWS + light * _VgShadowBias.x + normalWS * inset;

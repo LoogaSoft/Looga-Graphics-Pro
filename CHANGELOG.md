@@ -2,6 +2,275 @@
 
 ## Unreleased
 
+- Virtual geometry Nanite-method builder (Stage N). `ClusterSimplifierKind.Quadric` is the default of
+  `ClusterDagSettings.Default` (`VgMeshBuilder.BuildVersion` 12: all cached data builds again);
+  `ClusterSimplifierKind.Meshoptimizer` stays available. Written from the published method and checked against Unreal
+  5.8 Nanite build data; no Unreal code.
+  - `VgMeshBuilder.ComputeSourceHash` includes the simplifier (as the data hash did), so `VgMeshData.SourceHash`
+    equals it for every simplifier; meshoptimizer hashes keep their form. Quadric builds take about 4 to 5 times
+    longer than meshoptimizer builds (1 M triangles: 12.6 s vs 2.3 s).
+  - Looga Instancing: the check that virtual geometry data belongs to a mesh compares the mesh bounds with the bounds
+    of the level 0 clusters (the source). Quadric levels place merged vertices at their optimal positions (as Nanite),
+    up to their error outside the source bounds; the old check refused such data (Kubera: 7 rock prototypes).
+  - Simplifier (`ClusterQuadricSimplifier`): memoryless, area-weighted plane and attribute quadrics with wedges, as
+    UE FMeshSimplifier: optimal positions (volume-constrained solve), the attribute terms of all wedges pooled and
+    divided once by the summed area, edge quadrics on open edges and seams, error limited to the changed area,
+    degree and inversion penalties. Collapses that join or change locked group-border edges are refused (no link
+    condition). On identical input its errors equal UE's (12 standalone groups at levels 0-2: 0.99-1.02).
+  - Partition: METIS 5.2.1 with GKlib 8bd6bad, built from source (Apache 2.0) as `Plugins/Windows/x86_64/
+    metis_looga.dll` (Windows x64 editor; `ClusterMetis`, Burst-callable; licenses and build notes in `Plugins/`).
+    Level 0 clusters, cluster groups (8-32 clusters) and group splits use recursive two-way METIS bisection in
+    Morton order as UE FGraphPartitioner (UFACTOR 200 for loose cuts, else 1). Graph rules as UE: shared edges x 16
+    (siblings x 12) + 4, locality links weight 1 between islands, box-centre locality for clusters, cluster edges
+    only between opposite directions; triangle locality links only within one material.
+  - Locks, spheres and voxel decision as UE: Nanite lock rules, Ritter cluster and group spheres; a group takes
+    voxels when its voxel size (0.75 sqrt(area / (0.75 x the cluster vertex sum)), at least the child error, grown in
+    10 % steps until the voxels fit) is below its triangle error.
+  - Voxel bricks as UE: bricks packed as UE VoxelsToBricks (each brick starts at the lowest voxel left in its 4^3
+    block); brick corners in voxels, 10 bits per axis (`BrickFormatVersion` 6, `MaximumBrickOffset` 1023;
+    `VgMeshBuilder.BuildVersion` 11: cached data builds again). Extra root voxel levels (UE ExtraVoxelLevels 2): a
+    root voxel cluster with more than 64, then 32 bricks reduces again. Each triangle group that takes voxels has
+    its own voxel set and parent (UE ReduceGroup); meshoptimizer builds keep the shared set of one voxel size. A
+    level of 2 to 32 clusters is one group: with triangle and voxel clusters it voxelizes all of them together, with
+    voxel clusters only it is one voxel group (UE ReduceMesh).
+  - Measurement tooling (editor builds): `ClusterDagBuilder.RecordVoxelDecisions` (one row per voxel decision) and
+    `ClusterDagBuilder.MetisSeedForTest` (the METIS seed, to measure the spread of other equal-quality partitions).
+- Virtual geometry voxel clusters (as Unreal Nanite voxel clusters, USER 12-02): a voxel cluster holds up to 128 bricks
+  of 4 x 4 x 4 voxels (`VgMeshData.MaximumClusterBricks`), brick data format 4. Each brick has a header of 4 words in
+  the cluster stream (corner from the cluster grid minimum in bricks, first voxel rank, 64-bit mask); `VgCluster.BrickCount`,
+  `VoxelWordStart`, `VgMeshDecoder.BrickCorner`. The builder splits the parent bricks of a group into Morton runs of at
+  most 128 bricks; voxel groups hold 8 to 32 voxel clusters. GPU: the brick raster runs one group for each voxel
+  cluster and one thread for each brick; brick pixel ids keep the brick (`VgBrickPixelId`, brick lists hold at most
+  2^23 - 1 entries); the shadow casters draw a box for each brick. Formats 2 and 3 are refused and build again.
+- Virtual geometry brick parent levels as Unreal Nanite voxel clusters (UE 5.8 `GroupVoxelClusters` / `ReduceGroup`,
+  USER 12-02): bricks of a level group from their generating group (runs of at most 32), and groups below 8 bricks merge
+  with Morton neighbours. Each group takes sparse parent bricks: the voxel edge starts at the Nanite size (at least the
+  child error and the largest member edge) and doubles until the parent voxels are at most 0.75 x the member voxels
+  (or the edge reaches the group box); one brick when the box fits one brick, else one brick for each touched tile.
+  Replaces one parent brick per cell, which grew its edge until all members fit (fine bricks under very coarse parents).
+- Virtual geometry voxel bricks are 4 x 4 x 4 voxels (as Unreal Nanite; USER 12-02), not 8 x 8 x 8:
+  `VgMeshData.BrickSize` 4, one 64-bit occupancy mask (2 words), voxel index x + 4 y + 16 z. Brick data format 3
+  (`BrickFormatVersion`); the reader refuses format 2. Builds with `VoxelBricks` hash the brick format, so brick data
+  builds again; data without bricks keeps its hash and bytes. Shaders: `VgBrickMask`, `VgMaskOccupied` and
+  `VgMaskRank` replace the slice reads (the march loads the mask once; at most 12 march steps).
+- Virtual geometry voxel brick rule aligned with Unreal Nanite (UE 5.8 `FClusterDAG::ReduceGroup`, USER 12-02): each
+  triangle group targets voxels per vertex (1.5: twice Nanite's 0.75, because our voxel sizes are powers of two and
+  Nanite grows in 10 % steps), starts at 0.75 x sqrt(area / target voxels) (at least the child error), and doubles until
+  its counted occupied voxels fit (`VoxelSizeJob`, parallel); it takes voxels when that size is below its triangle error.
+  Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
+  the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
+  large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry rigid-part assemblies (stage F L2, as Unreal Nanite assemblies): `VgRigidParts.Find(source,
+  tolerance)` finds repeated pieces of a merged mesh (same topology and UV0, least-squares affine fit within the
+  tolerance, no mirror, normals within 1 deg through the inverse transpose, other channels equal or constant on each
+  copy) and returns a `VgAssemblySource` with `RigidParts` (`VgRigidPart`, part frame at the vertex centroid) and
+  `Instances` (`VgPartInstance`: 3 x 4 transform, replaced source triangles, constant channel values).
+  `VgMeshBuilder.BuildAssembly` builds them: each part its own hierarchy with Preserve Area, then the mesh with one
+  reference cluster per instance holding the part root placed by its transform, and one Preserve Area hierarchy above
+  (voxel bricks with `VoxelBricks`). `VgAssemblyData` gets `InstanceTransforms`, `PartConstants`, `InstanceColors`,
+  `InstanceUvs` and `IsRigid` (card arrays hold the instance part and error scale). CPU only: no GPU record yet.
+  Preserve Area changes (USER 12-02): free pieces first collapse; pieces vanish only up to that collapse error (at
+  least the smallest piece), smallest first; the border moves at most the group error; the group error is the error
+  that meshoptimizer reports (`ClusterSimplifier.Simplify` overload with `errorLimit` and `resultError`), as Nanite.
+  Free pieces (no locked class) simplify without the strict topology patch (USER 12-02, as Nanite): holes and open
+  tube ends can close, so bark twigs and branch tubes shrink instead of stalling (`strictTopology` parameter).
+- Virtual geometry Preserve Area cluster levels (stage F L1, as the Unreal Nanite "Preserve Area" option for foliage):
+  new build input `ClusterPreserveArea` (`ClusterDagBuilder.Build(..., preserveArea)`, internal
+  `VgMeshBuilder.Build(source, settings, preserveArea)`). Each group simplifies its mesh border too; pieces that touch
+  the locked group border simplify without prune, free pieces with prune (meshoptimizer `meshopt_SimplifyPrune`). Then
+  the unlocked open border moves out in each triangle plane (mitred corners, fixed-slope Newton steps on area, at most
+  the group radius) until the group has its area again. The group error (see the L2 entry above: meshoptimizer's
+  error, bounded prune) adds the largest move. Moved points are new vertices in per-group reserved room (`VertexCapacity`, default
+  3 x the source vertices; unused room goes back after each level; a group without room simplifies without the move).
+  `ClusterDag.ExtraVertexOrigins` / `ExtraVertexPositions`; `VgMeshBuilder` appends them (all values of the origin,
+  own position) before encoding. Builds without the input are byte-identical to before.
+- Looga Lighting leaf contact shadow distance fade: `_LoogaLeafContactShadowFade` (x fade start, y end, camera distance
+  in meters) fades the screen-space contact shadow of the thin leaves out with distance, and the march does not run past
+  the end. y = 0 (unset) keeps the old behavior. The Looga Terrain procedural grass sets it (Contact Shadow Distance).
+- Virtual geometry assembly part levels (USER U-F23, as Nanite "Preserve Area"): above its cluster levels each part
+  gets area-preserving levels down to one triangle (`VgPartLevels`, internal): meshoptimizer edge collapse with prune
+  and no locks, vertex clustering when that makes no progress (reversed fold-over triangles dropped), then the outline
+  moves out (bounded by the part size) until the level has the source leaf area; the error is the area-weighted mean
+  distance over the samples where the shapes differ. The card-edge locks stay only on the cluster levels, which now end
+  at one root cluster. Moved outline vertices take the UV0 of their origin vertex plus the offset through the card UV
+  map. `ClusterAssemblyInput.RootLevels` / `RootLevelErrors` (fixed levels above the roots); `ClusterSimplifier.SimplifyFree`.
+- Virtual geometry assembly card levels (USER 12-02): above the cards, merge levels (all cards, each with the part cut
+  at `VgMeshBuilder.AssemblyMergeError` = 1/6 of a card edge, doubled per level), then `AssemblyCardLevels` halving
+  levels (half of the cards, part roots enlarged; error adds the outline growth), then bricks. `ClusterCards` level
+  shapes (`LevelTriangleStart`, `LevelTriangles`, `LevelHalves`, `LevelErrors`, `LevelOfVertex`) and
+  `ClusterDagBuilder` `ReduceCardLevels`; card references start at error 0; progress and brick budget count a level-0
+  card stand-in with its whole part; each group has output room for the next shapes of its cards.
+  A group that moves its cards keeps triangles (bricks come after the card levels, USER 12-02); card levels write each
+  card whole in one cluster where it fits (a larger card spans clusters, and the groups that hold one card join);
+  merge levels after the first halve the triangles of a card like a cluster level (cuts of the part hierarchy); while
+  a group has merge steps left its halving cards wait. A part with area-preserving levels makes no cluster levels
+  above level 0 (one error measure).
+- Virtual geometry assemblies (build, CPU only; the renderer does not draw them yet): `VgMeshBuilder.BuildAssembly`
+  builds each part of a `VgAssemblySource` once in card space and the mesh from the part roots placed by the cards
+  (corner-blended channels); each card is one level-0 cluster that starts at the part root error times the card scale.
+  After the build the card clusters are references without geometry (`VgCluster.IsCardReference`, card in `Level` bits
+  8 to 31: `VgCluster.Card`, `LevelIndex`), the parts and the card table are in `VgMeshData.Assembly`
+  (`VgAssemblyData`). `ClusterAssemblyInput` (fixed level-0 card clusters with seeded errors, `SimplifyMeshBorders`,
+  `LockedVertices`, `RootTriangles`) and `ClusterSimplifier.Simplify(..., simplifyMeshBorders, ...)` (only open edges
+  between locked classes must stay). `VgCluster.IsBrick` and `VgIsBrick` (HLSL) now also need vertices;
+  `VgIsCardReference` added. Tests `VgAssemblyBuildTests`.
+- Virtual geometry leaf cutout (editor, `VirtualGeometry/Editor/LeafCutout`): `VgLeafCutout.Build` turns the
+  alpha-masked leaf cards of a mesh into opaque leaf geometry as an assembly source (`VgAssemblySource`: parts in card
+  space, one per card footprint, and cards). `VgLeafMask` reads a texture alpha through the GPU, `VgLeafOutline` traces
+  the alpha outline inside a card triangle (marching squares, cut at the card edges, simplified),
+  `VgPolygonTriangulator` triangulates outlines with holes. `VgMeshSource.AcquireReadable` / `ReleaseReadable` give a
+  readable copy of a mesh with Read/Write off. Tests `VgLeafCutoutTests`.
+- Virtual geometry raster bins (as Nanite's raster bins): when a frame has alpha passes, `VgView.BinList` sorts the
+  software list and the brick list of a camera pass by raster bin (`LoogaVgRaster.compute` `VgRasterBinStart`,
+  `VgRasterBinCount`, `VgRasterBinPrefix`, `VgRasterBinScatter`; raster bin 0 for material slots without an alpha pass,
+  1 + n for the n-th alpha bin, from the cluster material slot mask), and each alpha pass dispatches only its raster bin
+  (was: every alpha pass ran over the whole list). The large brick list is built per raster bin. `_VgRasterBinned` = 0
+  keeps the old path.
+- Virtual geometry brick ids (as the Nanite visibility id keeps only the visible cluster): a brick pixel keeps
+  `0x80000000 | pass << 30 | (entry + 1)` (was `(entry + 1) << 9 | voxel`, 2^21 entries); the resolve and the tile
+  classification find the voxel from the pixel ray and the depth (`VgBrickPixelVoxel`, with `_VgBrickInverseViewProj`
+  and `_VgBrickRasterSize` of the raster). Brick lists have their own capacity (`VgFrameBuffers.BrickCapacity`, up to
+  `MaximumBrickCapacity` = 2^23; `VgCapacity.Bricks`; statistics word 8; `VgViewStatistics.LargestBrickList`,
+  `BrickCapacity`); the deferred list can also grow to 2^23. Shaders address lists with `VgListStart`,
+  `VgListCapacity` and `VgEntryList` (`_VgMaxBricks`, `_VgFirstBrickList`; 0 = one capacity for all lists).
+- Virtual geometry hybrid brick raster (as Nanite splits small and large raster work): `VgRasterBricks` runs one thread
+  per brick and draws bricks of at most 32 pixels; larger bricks go to a list (`_VgBrickLarge`, built in the dispatch
+  of all bins and reused by the alpha passes) that `VgRasterLargeBricks` draws with one group each
+  (`VgBrickLargeArgs` writes its dispatch). Forest test overlook 79 -> 51 ms.
+
+- Virtual geometry brick levels: the triangle groups of one level that switch to bricks share one set of bricks per
+  power-of-two voxel edge (fuller bricks), and bricks merge as an octree: each level the bricks below the largest edge
+  of the level coarsen to twice their edge and merge by parent cell; when all share one edge and fit one brick at up
+  to twice the parent edge, they merge into it. Each level halves the voxel resolution.
+
+- Virtual geometry brick switch (as Nanite foliage: pixel-sized voxels where triangles get sub-pixel): a triangle group
+  also takes its brick when the mean edge of its simplified triangles is below the triangle error, and the brick of a
+  triangle group refines to voxels of the size of the group triangles (at most 2 voxels per triangle; was: the finest
+  edge with at most half a voxel per triangle, the halving budget).
+
+- Virtual geometry brick merge: a parent brick takes at least the voxel edge of its largest child, and a larger edge
+  only when the group box does not fit one brick (was: at least twice the child edge at every level). Far trees now
+  end in one brick at the size they need (test trees: root voxels 4 m instead of 16-64 m; one brick per part at a 6 m
+  error instead of 20-70).
+
+- Virtual geometry small masked triangles in the software raster (as Nanite): an instance whose masked materials each
+  have a software alpha pass (`VgView.TryGetBrickAlpha`: the `VgBrickAlpha` texture and `VgBrickCutoff` tags) gets
+  `VgScene.MaskedSoftwareFlag` (`VG_MASKED_SOFTWARE`); in camera views its small clusters take the software list
+  instead of the masked hardware list (shadow views keep the masked list). `VgView` dispatches the software triangle
+  raster once for the bins without an alpha pass and once for each bin with one (shared with the brick raster,
+  `DispatchAlphaPasses`); the triangles of an alpha bin pass the alpha test of their material per pixel (UV0 with the
+  texture _ST, mip of the texel footprint). Forest test (50k trees, VG from 150 m): camera GPU inside 37.6 -> 19.9 ms,
+  overlook 234 -> 97 ms. GPU profiler samples (Select Main / Post, Hardware Bins, Masked Bins, Triangle Software Raster,
+  Brick Raster, Hi-Z Build) inside the visibility pass.
+
+- Virtual geometry voxel brick shadows: the brick march is shared (`LoogaVgBrickMarch.hlsl`: `VgMarchBrick`,
+  `VgLoadBrickLayouts`, `VgBrickAlphaShare`; `_VgBrickBin` is an int, -1 = every bin without brick alpha) by the camera
+  brick raster and the new brick casters (`LoogaVgShadowBricks.hlsl`, passes `VgShadowBricks` for the atlas and
+  `VgShadowPagesBricks` for the virtual shadow pages): one draw instance for each brick of the shadow brick list, the
+  light-facing faces of its occupied box, and each texel marches the light ray through the brick (depth of the first
+  solid voxel, caster bias along the light). `VgShadowCaster` draws the brick list after the masked bins and
+  in `DrawShadowPages`, once for the bins without brick alpha and once for each bin with brick alpha
+  (`VgView.PrepareBrickBins`, `BrickBinFlags`, `BrickAlphaPasses`, `BrickList`). The brick lists draw 36 vertices.
+
+- Virtual geometry solid voxels (stage F step 3, as Unreal Nanite voxels): a voxel word stores the area density (source
+  area / voxel edge squared, not capped; codes 1 to 255 = 2^-10 to 2^6 on a log scale, `VgMeshData.EncodeVoxelDensity` /
+  `DecodeVoxelDensity`, `ClusterVoxelizer` `BrickVoxel.Density`). A voxel is solid or empty, the same from every
+  direction (`VgVoxelSolid`, `LoogaVgData.hlsl`): solid when its area times the share of the material alpha that passes
+  is at least one voxel face (Nanite's ray-hit share with a surface through the centre at one half). The march stops in
+  the first solid voxel (no noise), so a far canopy occludes. The brick alpha test takes four taps on a rotated grid over
+  the voxel UV spread, two mips below the spread mip, and its alpha share is the share of the taps that pass.
+  `LoogaSoft/Bark` voxels take the light rule of a closed surface (`LOOGA_FOLIAGE_VG_CLOSED_SURFACE`: Lambert sphere
+  mean light, not two-sided leaves). The temporary brick diagnosis switches of `VgCameraRenderer` are removed.
+- Virtual geometry brick raster (`LoogaVgRaster.compute` `VgRasterBricks`, recorded by `VgView.RecordRaster` while the
+  scene has bricks, software raster only): one group for each brick of the brick list, one thread per pixel of its
+  screen rectangle (at most 32 x 32), a ray-box entry and a DDA over the 8^3 grid (at most 24 voxels); the pixel takes
+  the first solid voxel along the ray; InterlockedMax of depth and the brick id into the software raster target. The merge draw also runs
+  when only bricks wrote the target. The tile classification and the resolve skip brick pixels for now; the debug view
+  draws them purple. `VgCameraRenderer.GetSelectArguments` and `RasterTarget` (internal, tests). Masked materials on bricks:
+  a material whose shader names its alpha texture with the SubShader tag `VgBrickAlpha` (`VgView.BrickAlphaTag`;
+  `LoogaSoft/Foliage`: `_BaseMap`) and is masked gets its own brick raster pass: its voxels take the mean alpha of that
+  texture (with its _ST) at the voxel UV0 (as Nanite runs the material of masked voxels). The first pass draws the voxels of all other bins without alpha.
+- Virtual geometry selection: voxel bricks go to their own lists (camera view 10 main, 11 post; shadow view 5), after
+  the masked lists, as brick raster dispatch counts (select arguments 60 main, 72 post; `VgView.BrickDispatchOffset`);
+  they never take the triangle lists. The views make the brick lists (and the masked lists) only while the scene holds a
+  mesh with bricks (`VgScene.BrickMeshCount`). The merge draws move after the 12 list arguments
+  (`VgView.ArgumentLists`). Pixel ids: triangle ids stay below 2^31 (`VgFrameBuffers.MaximumListEntries` = 2^24 - 1, so
+  `MaximumListCapacity` is about half of before, 2.1 M per list); a brick pixel id is 0x80000000 | pass << 30 |
+  (entry + 1) << 9 | voxel index.
+- Virtual geometry data format 2: voxel bricks (`VgCluster.IsBrick`, a cluster with 0 triangles). A brick is a grid of
+  8 cubed voxels: an occupancy mask, the vertex attributes of each occupied voxel (as cluster vertices), and a coverage,
+  material slot, normal agreement and UV0 spread for each voxel (the voxel normal is the main axis of its leaf normals,
+  so two-sided cards count the same from both sides; `VgMeshDecoder.VoxelShape`). Bricks hold geometry only; the renderer runs the material at the voxel attributes,
+  as Unreal Nanite voxels. `VgMeshDecoder.TryGetVoxelRank`, `VoxelCoordinates`, `Voxel` and `VoxelBounds` are the CPU
+  reference; `FindDamage` checks the masks, voxel sizes and material slots. Data without bricks keeps format 1 (same
+  bytes and hashes, no rebuild); readers take formats 1 and 2.
+- Virtual geometry voxel brick build (`VgMeshSettings.VoxelBricks`, off by default until the renderer draws bricks):
+  each cluster group takes as its parent the simplified triangles or one brick of its triangles, whichever has the
+  smaller error; with bricks the triangle error includes the surface area that the simplification loses (square root
+  of the lost area), so groups of thinning cards take bricks. Bricks merge by position (8 to a group, at least twice
+  the voxel edge) up to one root. `ClusterVoxelizer` clips each triangle to the voxels (exact area, mean vertex values
+  at the area centre, majority material). `ClusterDagBuilder.Build(..., ClusterBrickInput)`; `Cluster.IsBrick` and the
+  voxel fields; `ClusterDag.Voxels`, `VoxelValues`. The settings hash covers `VoxelBricks` only while it is on, so
+  existing data keeps its hash (checked: equal hashes before and after).
+- `VgMeshSource.FromMesh` reads a mesh without CPU data (Read/Write off, for example after the editor loads it again)
+  through a temporary copy of its GPU buffers. Before, the build threw; the Library cache now gives a reason for a
+  build that fails.
+- Virtual geometry data of meshes with masked materials (leaf cards) uses a 4 times finer position grid
+  (`VgMeshSettings.Masked`, 1/8192; about 3 to 4 percent more data): on the default grid, overlapping and crossing cards
+  change their depth order at some edge pixels. `VgMeshes.TryGet(mesh, masked, ...)`, `VgMeshRule.GetBuildSettings`;
+  the Library cache keeps both variants; the player table build takes the masked variant when any renderer uses the
+  mesh with a masked material; Looga Instancing asks for it from the prototype materials. `VgMaterials.IsMasked` and
+  `AnyMasked` (moved from `VgScene.IsMasked`, which stays) let Instancing and the editor check materials.
+- Looga lighting thin-leaf mark (GBuffer1 G): bit 7 turns on the leaf contact shadow, bits 0 to 6 hold the strength
+  (127 steps; before 255). `PackLoogaThinLeafStrength(strength, contactShadow)` is new; the one-argument form keeps
+  the contact shadow (the Looga Terrain procedural grass, unchanged). `UnpackLoogaThinLeaf` reads both. The foliage
+  virtual geometry resolve marks its leaves without the contact shadow, as the SSSSProfile marker of their meshes.
+- Virtual geometry instances can mix masked and opaque materials (for example a tree mesh with bark and leaf cards):
+  such an instance draws all its clusters with the masked passes, and the bin of each opaque material in it also
+  draws the masked lists (`VgScene.MaskedBinCount` counts it). The opaque material needs both masked passes, and the
+  masked passes clip only while the masked switch of the material is on (rule in `LoogaVgVisibility.hlsl`;
+  `LoogaLitVgMasked.hlsl` now checks `_AlphaClip`). Before, `VgScene.Add` refused such an instance.
+- Virtual geometry passes for `LoogaSoft/Foliage` and `LoogaSoft/Bark`: `VgResolve` (new
+  `Shaders/Foliage/LoogaFoliageVgResolvePass.hlsl`) rebuilds the vertex values of a mesh pixel (canopy depth, crown
+  direction, leaf variation and color variation at the three corners, interpolated) and runs the body of the G-buffer
+  pass (new `LoogaFoliageGBuffer.hlsl`, shared with the mesh pass). Thin leaves take the GBuffer1 G mark
+  (`PackLoogaThinLeafStrength`), because virtual geometry draws no `SSSSProfile` pass. The masked visibility, shadow
+  and page passes (`LoogaFoliageVgMaskedPass.hlsl`) clip as the mesh passes. Bark with backlighting or SSSS stays on
+  meshes (`VgUnsupportedKeywords`). The foliage surface functions sample through `LOOGA_FOLIAGE_SAMPLE`, clip through
+  `LOOGA_FOLIAGE_CLIP` and take `LOOGA_FOLIAGE_ODD_NEGATIVE_SCALE` (`LoogaFoliageSampling.hlsl`), so the resolve can
+  sample with the UV steps of the pixel; `VegetationCoverSampleLayer` takes the UV scale. Both shaders now include
+  `DOTS.hlsl` and their input file in each pass (not in `HLSLINCLUDE`), so the virtual geometry passes have no DOTS
+  instancing variants. New helpers with explicit inputs: `LoogaFoliageCrownNormalAt`, `LoogaFoliageLeafVariationAt`,
+  `LoogaFoliageGradeShadeAt`. Mesh pixels stay the same (measured within the run noise).
+- Instancing virtual geometry carries the per-instance data of shaders with the tag `LoogaInstanceAppearance = Data`:
+  `InstanceAppearance.Custom` goes to `VgInstance.CustomData` (`_LoogaInstanceData` in the foliage resolve), also on
+  `UpdateAppearance` (new `IInstanceVirtualGeometrySink.SetCustomData`). Such materials no longer keep their meshes; a
+  `Vegetation` appearance still does. A Looga foliage material that reads the canopy crown fitted to each part (canopy
+  depth from the crown, or crown normals that are not baked) keeps its meshes. Deforming prototypes (wind) still keep
+  their meshes.
+- Instancing voxel assets (first part of a voxel far LOD for trees): `InstanceVoxelAsset` keeps the baked voxels of a
+  tree. Its 3D textures hold the extinction, colour, leaf axis and surface values in a few levels. `InstanceVoxelBaker`
+  bakes the asset from the first LOD of a prefab. The bake takes area samples on each triangle, drops leaf samples
+  below the alpha cutoff and uses BC compression (about 2.5 bytes for each voxel). It darkens the inner crown by its
+  sky visibility (`SelfShadow`), keeps the main axis of the two-sided leaves and their agreement, and moves bark
+  samples into the bark (`BarkInset`) so trunks keep their width. New shader `LoogaSoft/Foliage Voxel` draws an asset
+  in one box per instance: a ray march with a stochastic coverage threshold (stable for TAA), the thin-leaf foliage
+  G-buffer (leaf axis turned to the viewer like a two-sided leaf, light of the leaf spread), depth, and the
+  ShadowCaster and Looga shadow page passes (`ShadowThresholdScale` for fuller shadows). Looga Foliage materials can
+  add constant-buffer fields through `LOOGA_FOLIAGE_EXTRA_CBUFFER_FIELDS`. No LOD tool uses the asset yet.
+- Looga Shadows partial page fills (GPU-owned page table): a resident page whose only change is in this frame's changed
+  caster regions fills only the texels of those regions. The other pages that fill (new pages, refills, a new grid, a
+  carried frame, the page check) fill whole. `LoogaShadowCasterCache` keeps up to 64 changed regions for each level
+  (before: one rect around all regions). `LoogaShadowGpuPages.PageRects` gives the texel rect of each page to fill and
+  `FillRegions` the copy region of each fill (`Shaders/LoogaShadowPageRects.hlsl`). The scene caster cull, the
+  Instancing fill views (`InstanceShadowSplits.SetViewCull` parameter `fillPageRects`) and the virtual geometry fill
+  views draw a caster only over these texels.
+- Virtual geometry shadow fill views with a GPU-owned page table select only the instances and clusters above the pages
+  to fill (`LoogaShadowCasterViews.TryGetPageMask`, `PageMasks`, `PageRects`, `LoogaShadowPageMask`). Before, a fill
+  view drew every cluster inside its rect. A moving camera in a forest of 50,000 trees (12,000 on virtual geometry): VG
+  page writes 71 ms to 0.04 ms for each frame.
+- Instancing renderers publish up to 8 separate changed static caster regions for each publication (before: one region
+  around all changes), so changes far apart do not redraw the cached shadows between them.
 - Looga Shadows caster audit (**LoogaSoft > Graphics Pro > Shadows > Caster Audit**): the report lists the shadow
   casters on the compatibility path of the virtual shadow pages (shaders without a `LoogaShadowPages` pass) by shader,
   with renderers, Looga Instancing instances and triangles (`LoogaShadowCasterAuditResult.CompatibilityCasters`). They

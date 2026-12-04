@@ -109,6 +109,74 @@ Shader "Hidden/Looga/Virtual Geometry"
             ENDHLSL
         }
 
+        // Voxel brick casters of the Looga Shadows views (VgShadowCaster, LoogaVgShadowBricks.hlsl): one draw instance for
+        // each brick of the brick list; each texel of the light-facing box faces marches the light ray through the brick
+        // and writes the depth of the voxel where it stops. VgShadowCaster draws the list once (occupied voxels are solid,
+        // as Unreal Nanite voxels).
+        Pass
+        {
+            Name "VgShadowBricks"
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgShadowBricksVertex
+            #pragma fragment VgShadowBricksFragment
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowBricks.hlsl"
+
+            VgShadowBrickVaryings VgShadowBricksVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+            {
+                return VgShadowBrickVertex(vertexId, instanceId);
+            }
+
+            float VgShadowBricksFragment(VgShadowBrickVaryings input) : SV_Depth
+            {
+                float4 positionCS;
+                if (!VgShadowBrickHit(input, positionCS)) discard;
+
+                return positionCS.z / positionCS.w;
+            }
+            ENDHLSL
+        }
+
+        // Voxel brick casters of the Looga Shadows static pages (VgShadowCaster.DrawShadowPages): the casters of
+        // VgShadowBricks with the page write transforms of LoogaShadowPageWrite.hlsl. The bias is the constant part of
+        // the hardware depth bias (a voxel has no slope).
+        Pass
+        {
+            Name "VgShadowPagesBricks"
+            ZWrite Off
+            ZTest Always
+            ColorMask 0
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgShadowPagesBricksVertex
+            #pragma fragment VgShadowPagesBricksFragment
+            #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowBricks.hlsl"
+
+            VgShadowBrickVaryings VgShadowPagesBricksVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+            {
+                LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
+                return VgShadowBrickVertex(vertexId, instanceId);
+            }
+
+            void VgShadowPagesBricksFragment(VgShadowBrickVaryings input)
+            {
+                LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
+                float4 positionCS;
+                if (!VgShadowBrickHit(input, positionCS)) return;
+
+                float depth = positionCS.z / positionCS.w;
+                float bias = _LoogaPageWriteDepthBias.x * asfloat(asuint(depth) & 0x7F800000u) * 1.1920929e-7;
+                LoogaShadowPageWrite(float4(input.positionCS.xy, depth, 1.0), bias);
+            }
+            ENDHLSL
+        }
+
         // Shadow software raster merge (VgShadowCaster, LoogaVgShadowRaster.compute): one quad for each listed bin of the
         // view writes the depth of its block where a caster is, with the depth test against the hardware casters. Looga
         // Shadows sets the tile viewport; the depth bias is 0 during the merge (the depths already carry it).
@@ -258,9 +326,11 @@ Shader "Hidden/Looga/Virtual Geometry"
                 if (visibility.x == 0u) discard;
 
                 depth = asfloat(visibility.y);
+                // Brick pixels (bit 31): one colour in every debug view until the views know bricks.
+                if ((visibility.x & 0x80000000u) != 0u) return half4(0.75h, 0.2h, 0.9h, 1.0h);
                 uint entry = (visibility.x >> 7) - 1u;
                 uint clusterTriangle = visibility.x & 127u;
-                uint2 visible = _VgVisible.Load2(entry * 8u);
+                uint2 visible = _VgVisible.Load2(VgEntryAddress(entry));
                 uint key;
                 if (_VgDebugView == 5)
                 {
@@ -280,7 +350,7 @@ Shader "Hidden/Looga/Virtual Geometry"
                 }
                 if (_VgDebugView == 2)
                 {
-                    key = VgLoadCluster(visible.y).level * 977u + 3u;
+                    key = (VgLoadCluster(visible.y).level & 255u) * 977u + 3u;
                 }
                 else
                 {

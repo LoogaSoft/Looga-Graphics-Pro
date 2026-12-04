@@ -13,8 +13,13 @@ namespace LoogaSoft.Instancing
         internal const string VirtualGeometryMaskedVisibilityPass = VgMaterials.MaskedVisibilityPassName;
         internal const string VirtualGeometryMaskedShadowPass = VgMaterials.MaskedShadowPassName;
 
-        // Materials with this tag read per-instance data, which virtual geometry instances do not have.
+        // Materials with this tag read per-instance data. Virtual geometry instances carry only the Data channel
+        // (_LoogaInstanceData as VgInstance.CustomData).
         private const string InstanceAppearanceTag = "LoogaInstanceAppearance";
+        private const string InstanceAppearanceData = "Data";
+        private static readonly int CanopyDepthId = Shader.PropertyToID("_CanopyDepth");
+        private static readonly int CrownNormalsId = Shader.PropertyToID("_CrownNormals");
+        private static readonly int CrownNormalsBakedId = Shader.PropertyToID("_CrownNormalsBaked");
 
         /// <summary>True for a material pass that only virtual geometry draws (the instance renderer never draws it).
         /// </summary>
@@ -47,7 +52,8 @@ namespace LoogaSoft.Instancing
                 RenderingLayers = renderingLayers;
             }
 
-            internal VgInstance CreateInstance(Matrix4x4 transform, int layer, bool castShadows)
+            // customData: the per-instance material data (InstanceAppearance.Custom, _LoogaInstanceData).
+            internal VgInstance CreateInstance(Matrix4x4 transform, int layer, bool castShadows, Vector4 customData)
             {
                 return new VgInstance
                 {
@@ -57,7 +63,8 @@ namespace LoogaSoft.Instancing
                     CastShadows = castShadows && CastShadows,
                     ShadowBiasAlongLight = ShadowBiasAlongLight,
                     Layer = layer,
-                    RenderingLayerMask = RenderingLayers
+                    RenderingLayerMask = RenderingLayers,
+                    CustomData = customData
                 };
             }
         }
@@ -172,10 +179,17 @@ namespace LoogaSoft.Instancing
                 {
                     reason = VgMaterials.Issue(material);
                     if (reason != null) return false;
-                    if (!string.IsNullOrEmpty(InstanceShaderInspection.GetTag(material, InstanceAppearanceTag)))
+                    string appearance = InstanceShaderInspection.GetTag(material, InstanceAppearanceTag);
+                    if (!string.IsNullOrEmpty(appearance) && appearance != InstanceAppearanceData)
                     {
-                        reason = $"Material '{material.name}' reads per-instance data ({InstanceAppearanceTag}). " +
-                            "Virtual geometry instances do not have it.";
+                        reason = $"Material '{material.name}' reads per-instance data ({InstanceAppearanceTag} = " +
+                            $"{appearance}). Virtual geometry instances carry only {InstanceAppearanceData}.";
+                        return false;
+                    }
+                    if (UsesFittedCrown(material))
+                    {
+                        reason = $"Material '{material.name}' uses the canopy crown that Looga Instancing fits to each " +
+                            "part. Virtual geometry instances do not have it.";
                         return false;
                     }
                 }
@@ -185,7 +199,7 @@ namespace LoogaSoft.Instancing
             for (int index = 0; index < renderers.Count; index++)
             {
                 RendererParts renderer = renderers[index];
-                if (!TryGetData(asset, renderer.Mesh, out VgMeshData data, out reason)) return false;
+                if (!TryGetData(asset, renderer.Mesh, renderer.Materials, out VgMeshData data, out reason)) return false;
                 if (renderer.Materials.Length != data.MaterialCount)
                 {
                     string source = asset != null ? asset.name : renderer.Mesh.name;
@@ -205,6 +219,20 @@ namespace LoogaSoft.Instancing
             parts = result;
             reason = null;
             return true;
+        }
+
+        // True when a Looga foliage material reads the canopy crown (_CanopyCrown) that the instance renderer fits to the
+        // submesh of each part: canopy depth from the crown (amount above 0, source 0), or crown normals that are not
+        // baked. The virtual geometry resolve reads the material value only (LoogaFoliageVgResolvePass.hlsl).
+        private static bool UsesFittedCrown(Material material)
+        {
+            if (!material.HasVector(CanopyDepthId)) return false;
+
+            Vector4 depth = material.GetVector(CanopyDepthId);
+            bool crownDepth = depth.x > 0f && depth.w < 0.5f;
+            bool crownNormals = material.HasFloat(CrownNormalsId) && material.GetFloat(CrownNormalsId) > 0f &&
+                !(material.HasFloat(CrownNormalsBakedId) && material.GetFloat(CrownNormalsBakedId) > 0.5f);
+            return crownDepth || crownNormals;
         }
 
         // The LOD0 parts of the first mesh level, grouped by mesh renderer (one part for each submesh).
@@ -239,10 +267,12 @@ namespace LoogaSoft.Instancing
             return reason == null;
         }
 
-        private static bool TryGetData(VgMeshAsset asset, Mesh mesh, out VgMeshData data, out string reason)
+        // The automatic data takes the finer position grid when a material is masked (VgMeshSettings.Masked).
+        private static bool TryGetData(VgMeshAsset asset, Mesh mesh, Material[] materials, out VgMeshData data,
+            out string reason)
         {
             reason = null;
-            if (asset == null) return VgMeshes.TryGet(mesh, out data, out reason);
+            if (asset == null) return VgMeshes.TryGet(mesh, VgMaterials.AnyMasked(materials), out data, out reason);
 
             data = asset.Data;
             if (data != null && data.Clusters != null && data.Clusters.Length > 0) return true;
@@ -254,9 +284,28 @@ namespace LoogaSoft.Instancing
         // The baked positions are on a grid, so the bounds can differ by some grid steps and a small part of the size.
         private static bool BoundsMatch(VgMeshData data, Bounds bounds)
         {
+            Bounds source = SourceBounds(data);
             float tolerance = bounds.size.magnitude * 0.01f + data.PositionStep * 4f + 0.001f;
-            return (data.Bounds.min - bounds.min).magnitude <= tolerance &&
-                (data.Bounds.max - bounds.max).magnitude <= tolerance;
+            return (source.min - bounds.min).magnitude <= tolerance && (source.max - bounds.max).magnitude <= tolerance;
+        }
+
+        // The bounds of the level 0 triangle clusters: the source mesh. Coarser levels can reach out of them by up to
+        // their error (the quadric builder places merged vertices at their optimal positions, as Unreal Nanite). Data
+        // without level 0 triangles gives its own bounds.
+        private static Bounds SourceBounds(VgMeshData data)
+        {
+            var bounds = new Bounds();
+            bool any = false;
+            foreach (VgCluster cluster in data.Clusters)
+            {
+                if (cluster.LevelIndex != 0 || cluster.TriangleCount == 0) continue;
+
+                var box = new Bounds(cluster.BoxCenter, cluster.BoxExtent * 2f);
+                if (any) bounds.Encapsulate(box);
+                else bounds = box;
+                any = true;
+            }
+            return any ? bounds : data.Bounds;
         }
     }
 }

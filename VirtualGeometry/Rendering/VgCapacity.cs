@@ -4,8 +4,8 @@ using UnityEngine;
 namespace LoogaSoft.VirtualGeometry
 {
     /// <summary>
-    /// The capacities of a set of cluster lists (the visible lists and the deferred list). The lists start at the initial
-    /// capacity and grow at once when a frame needs more. They shrink when the largest need of
+    /// The capacities of a set of cluster lists (the visible lists, the brick lists and the deferred list). The lists
+    /// start at the initial capacity and grow at once when a frame needs more. They shrink when the largest need of
     /// <see cref="ShrinkFrames"/> frames is at most a quarter of the capacity, to at least twice that need and never
     /// below the minimum capacity. Both changes apply in the next frame.
     /// </summary>
@@ -20,6 +20,8 @@ namespace LoogaSoft.VirtualGeometry
         private int _maximum;
         private int _peakList;
         private int _peakDeferred;
+        private int _peakBricks;
+        private int _peakParts;
         private int _peakStartFrame;
         private bool _reportedLimit;
 
@@ -32,6 +34,8 @@ namespace LoogaSoft.VirtualGeometry
             _minimum = Math.Clamp(minimum, 64, _initial);
             List = _initial;
             Deferred = _initial;
+            Bricks = _initial;
+            PartInstances = _initial;
             // The low-use period starts now, not at frame 0.
             RestartPeaks();
         }
@@ -41,6 +45,19 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The capacity of the deferred list in the next frame.</summary>
         public int Deferred { get; private set; }
+
+        /// <summary>
+        /// The capacity of each brick list in the next frame. Brick pixel ids have room for more entries than triangle
+        /// pixel ids, so the brick lists and the deferred list (which also holds bricks) grow to
+        /// <see cref="VgFrameBuffers.MaximumBrickCapacity"/>.
+        /// </summary>
+        public int Bricks { get; private set; }
+
+        /// <summary>
+        /// The capacity of the part instance list of an assembly pass in the next frame (LoogaVgCull.compute
+        /// VgSelectParts). Part instances are not in pixel ids, so it grows as far as the brick lists.
+        /// </summary>
+        public int PartInstances { get; private set; }
 
         /// <summary>The first capacity. A change restarts the lists at this capacity.</summary>
         public int Initial
@@ -55,6 +72,8 @@ namespace LoogaSoft.VirtualGeometry
                 _minimum = Math.Min(_minimum, capacity);
                 List = capacity;
                 Deferred = capacity;
+                Bricks = capacity;
+                PartInstances = capacity;
                 RestartPeaks();
             }
         }
@@ -84,24 +103,35 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        /// <summary>Takes the needs of one frame (from a readback): the fullest list and the deferred count.</summary>
-        public void Update(int largestList, int deferredClusters)
+        /// <summary>
+        /// Takes the needs of one frame (from a readback): the fullest triangle list, the deferred count, the fullest
+        /// brick list and the larger part instance count of the two passes.
+        /// </summary>
+        public void Update(int largestList, int deferredClusters, int largestBricks = 0, int partInstances = 0)
         {
             _peakList = Math.Max(_peakList, largestList);
             _peakDeferred = Math.Max(_peakDeferred, deferredClusters);
+            _peakBricks = Math.Max(_peakBricks, largestBricks);
+            _peakParts = Math.Max(_peakParts, partInstances);
+            int brickMaximum = Math.Max(_maximum, VgFrameBuffers.MaximumBrickCapacity);
             int list = Grow(List, largestList, _maximum);
-            int deferred = Grow(Deferred, deferredClusters, _maximum);
-            if ((largestList > _maximum || deferredClusters > _maximum) && !_reportedLimit)
+            int deferred = Grow(Deferred, deferredClusters, brickMaximum);
+            int bricks = Grow(Bricks, largestBricks, brickMaximum);
+            int parts = Grow(PartInstances, partInstances, brickMaximum);
+            if ((largestList > _maximum || deferredClusters > brickMaximum || largestBricks > brickMaximum ||
+                partInstances > brickMaximum) && !_reportedLimit)
             {
                 Debug.LogWarning($"Looga virtual geometry: the {_name} need {Math.Max(largestList, deferredClusters)} " +
-                    $"entries, more than the maximum capacity ({_maximum}). Some clusters do not draw. " +
-                    "Increase the maximum capacity or the error limit.");
+                    $"cluster and {largestBricks} brick entries, more than the maximum capacity ({_maximum} clusters, " +
+                    $"{brickMaximum} bricks and deferred clusters). Some clusters do not draw.");
                 _reportedLimit = true;
             }
-            if (list != List || deferred != Deferred)
+            if (list != List || deferred != Deferred || bricks != Bricks || parts != PartInstances)
             {
                 List = list;
                 Deferred = deferred;
+                Bricks = bricks;
+                PartInstances = parts;
                 RestartPeaks();
                 return;
             }
@@ -109,6 +139,8 @@ namespace LoogaSoft.VirtualGeometry
 
             List = Shrink(List, _peakList, _minimum);
             Deferred = Shrink(Deferred, _peakDeferred, _minimum);
+            Bricks = Shrink(Bricks, _peakBricks, _minimum);
+            PartInstances = Shrink(PartInstances, _peakParts, _minimum);
             RestartPeaks();
         }
 
@@ -139,6 +171,8 @@ namespace LoogaSoft.VirtualGeometry
         {
             _peakList = 0;
             _peakDeferred = 0;
+            _peakBricks = 0;
+            _peakParts = 0;
             _peakStartFrame = Time.renderedFrameCount;
         }
 

@@ -13,8 +13,9 @@ float3 _LightDirection;
 // The clip position of a caster corner. The bias is ApplyShadowBias of URP, except that by default a surface turned away
 // from the light gets no normal inset (VgShadowNormalInset). With VG_SHADOW_ALONG_LIGHT the vertex moves along the light
 // only: split normals on hard edges then keep the copies of an edge together.
+// card: the card record word + 1 of an assembly part cluster (its normals come from the card corners), else 0.
 float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, uint clusterId, uint local,
-    float3 positionWS)
+    float3 positionWS, uint card)
 {
     float3 lightDirectionWS = _LightDirection;
     float3 biased;
@@ -26,10 +27,19 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
     {
         // The world normal as TransformObjectToWorldNormal gives it (inverse transpose, normalized). A mesh without
         // normals gets no normal inset.
-        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-        uint clusterIndex = clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
-        VgAttributeLayout layout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
-        float3 normalOS = VgReadAttribute(cluster, layout, local).xyz;
+        float3 normalOS;
+        [branch]
+        if (card != 0u)
+        {
+            normalOS = VgCardNormalOS(card - 1u, VgLoadCard(card - 1u).channels, VgClusterPosition(cluster, local));
+        }
+        else
+        {
+            VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+            uint clusterIndex = clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
+            VgAttributeLayout layout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
+            normalOS = VgReadAttribute(cluster, layout, local).xyz;
+        }
         float3 normalWS = SafeNormalize(mul(normalOS, (float3x3)instance.worldToObject));
         float inset = VgShadowNormalInset(instance.flags, dot(lightDirectionWS, normalWS), _ShadowBias.y);
         biased = positionWS + lightDirectionWS * _ShadowBias.x + normalWS * inset;
@@ -41,9 +51,10 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
 // vertices for each cluster triangle.
 float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
 {
-    uint2 visible = _VgVisible.Load2((_VgList * _VgMaxVisible + instanceId) * 8u);
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(_VgList * _VgMaxVisible + instanceId));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
+    VgApplyCard(instance, visible.z);
     uint clusterTriangle = vertexId / 3u;
     uint corner = vertexId % 3u;
     // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
@@ -62,14 +73,15 @@ float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
     corner = VgTwoSidedCorner(instance, cluster, locals, corner, float4(_LightDirection, 0.0));
     uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
     float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
-    return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS);
+    return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS, visible.z);
 }
 
 // The corner of a masked shadow caster draw (pass "VgShadowCasterMasked", rules in LoogaVgVisibility.hlsl).
 VgMaskedCorner VgLoadMaskedShadowCorner(uint vertexId, uint instanceId)
 {
     VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId, float4(_LightDirection, 0.0));
-    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.positionWS);
+    // Masked lists hold no assembly parts (LoogaVgCull.compute).
+    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.positionWS, 0u);
     return c;
 }
 

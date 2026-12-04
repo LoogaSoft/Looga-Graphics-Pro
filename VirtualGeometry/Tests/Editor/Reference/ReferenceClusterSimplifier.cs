@@ -8,7 +8,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
     /// <summary>
     /// Managed reference of <see cref="ClusterSimplifier"/>: the same meshoptimizer call through a managed P/Invoke. The
     /// group input, the locks and the result mapping are independent of the Burst code, so the parity test checks the
-    /// Burst weld, partitioner, locks and vertex mapping. Materials are not part of the reference builder.
+    /// Burst weld, partitioner, locks and vertex mapping. Materials and UVs are not part of the reference builder; the
+    /// normal and the color have the Unreal Nanite weights of the Burst simplifier (4 x the mean triangle size x 1 and
+    /// x 0.0625).
     /// </summary>
     internal static class ReferenceClusterSimplifier
     {
@@ -16,7 +18,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private const uint Permissive = 1u << 5;
         private const uint StrictTopology = 1u << 28;
         private const byte VertexLock = 1;
-        private const float ColorWeight = 1f;
+        private const float NaniteTriangleSize = 0.25f;
+        private const float NaniteNormalWeight = 1f;
+        private const float NaniteColorWeight = 0.0625f;
 
         [DllImport("meshoptimizer_looga", CallingConvention = CallingConvention.Cdecl)]
         private static extern ulong meshopt_simplifyWithAttributes(uint[] destination, uint[] indices, ulong indexCount,
@@ -31,10 +35,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
         /// <param name="indices">Source vertex indices, three for each triangle. Replaced by the result.</param>
         /// <param name="targetTriangles">The triangle count to stop at.</param>
         /// <param name="weld">The position classes of the source vertices.</param>
+        /// <param name="normals">Source vertex normals. Can be null.</param>
         /// <param name="attributes">Source vertex attributes (the color). Can be null.</param>
         /// <param name="locked">Locked classes.</param>
         public static bool Simplify(List<int> indices, int targetTriangles, ReferenceClusterWeld weld,
-            Vector4[] attributes, HashSet<int> locked)
+            Vector3[] normals, Vector4[] attributes, HashSet<int> locked)
         {
             Dictionary<long, int> inputEdges = OpenEdges(indices, weld);
             var localOf = new Dictionary<int, int>();
@@ -51,7 +56,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 localIndices[corner] = (uint)local;
             }
 
-            int stride = attributes != null ? 4 : 0;
+            int stride = (normals != null ? 3 : 0) + (attributes != null ? 4 : 0);
             var positions = new float[sources.Count * 3];
             var values = new List<float>(sources.Count * stride);
             var flags = new byte[sources.Count];
@@ -62,6 +67,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 positions[local * 3] = position.x;
                 positions[local * 3 + 1] = position.y;
                 positions[local * 3 + 2] = position.z;
+                if (normals != null)
+                {
+                    Vector3 normal = normals[sources[local]];
+                    values.AddRange(new[] { normal.x, normal.y, normal.z });
+                }
                 if (attributes != null)
                 {
                     Vector4 color = attributes[sources[local]];
@@ -69,8 +79,26 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 }
                 flags[local] = locked.Contains(positionClass) ? VertexLock : (byte)0;
             }
+            float area = 0f;
+            for (int corner = 0; corner + 2 < indices.Count; corner += 3)
+            {
+                Vector3 a = weld.Positions[weld.ClassOf[indices[corner]]];
+                Vector3 b = weld.Positions[weld.ClassOf[indices[corner + 1]]];
+                Vector3 c = weld.Positions[weld.ClassOf[indices[corner + 2]]];
+                area += 0.5f * Vector3.Cross(b - a, c - a).magnitude;
+            }
+            float scale = indices.Count >= 3 ? Mathf.Sqrt(area / (indices.Count / 3)) / NaniteTriangleSize : 0f;
             var weights = new List<float>();
-            if (attributes != null) weights.AddRange(new[] { ColorWeight, ColorWeight, ColorWeight, ColorWeight });
+            if (normals != null) weights.AddRange(new[] { 1f, 1f, 1f });
+            for (int index = 0; index < weights.Count; index++)
+            {
+                weights[index] = NaniteNormalWeight * scale;
+            }
+            if (attributes != null)
+            {
+                float color = NaniteColorWeight * scale;
+                weights.AddRange(new[] { color, color, color, color });
+            }
 
             var result = new uint[localIndices.Length];
             int count = (int)meshopt_simplifyWithAttributes(result, localIndices, (ulong)localIndices.Length, positions,

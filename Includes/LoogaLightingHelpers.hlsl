@@ -124,9 +124,27 @@ half3 PackLoogaGBufferSpecular(half metallic, half3 specularF0)
 // Returns the GBuffer1 G value that marks a thin leaf. Metallic workflow materials do not use GBuffer1 G and B.
 // A Looga material can write this value instead of drawing the SSSSProfile marker pass. The Looga lighting pass then
 // lights the pixel with the leaf transmission. GBuffer3 alpha must hold the strength times the leaf geometry term.
+// The 8 bits: bit 7 turns on the leaf contact shadow (_LoogaLeafContactShadows), bits 0 to 6 hold the strength in 127
+// steps of LOOGA_THIN_LEAF_STRENGTH_RANGE (UnpackLoogaThinLeaf). A strength below one step writes 0: no thin leaf.
+// The Looga foliage virtual geometry resolve writes no contact shadow, as the SSSSProfile marker of its meshes.
+half PackLoogaThinLeafStrength(half transmissionStrength, bool contactShadow)
+{
+    uint level = (uint)round(saturate(transmissionStrength / LOOGA_THIN_LEAF_STRENGTH_RANGE) * 127.0);
+    return level == 0u ? 0.0h : (half)((level + (contactShadow ? 128u : 0u)) / 255.0);
+}
+
+// The thin leaf mark with the leaf contact shadow (the Looga Terrain procedural grass).
 half PackLoogaThinLeafStrength(half transmissionStrength)
 {
-    return saturate(transmissionStrength / LOOGA_THIN_LEAF_STRENGTH_RANGE);
+    return PackLoogaThinLeafStrength(transmissionStrength, true);
+}
+
+// Reads a GBuffer1 G value of PackLoogaThinLeafStrength: the strength (0 for no thin leaf) and the contact shadow bit.
+half UnpackLoogaThinLeaf(half packed, out bool contactShadow)
+{
+    uint code = (uint)round(saturate(packed) * 255.0h);
+    contactShadow = code >= 128u;
+    return (half)(code & 127u) * (half)(LOOGA_THIN_LEAF_STRENGTH_RANGE / 127.0);
 }
 
 // Returns the GBuffer1 B value that holds the main light occlusion of a canopy above the pixel, for example the grass

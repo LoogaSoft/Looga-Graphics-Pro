@@ -16,10 +16,14 @@
 //   to other triangles, other instances or the sky. Use the analytic derivatives of VgResolvePixel (positionDx,
 //   positionDy) and of VgAttribute (dx, dy) with SampleGrad.
 // - Write every G-buffer target of the contract.
+// - Voxel bricks (VgResolvePixel.isBrick): the pixel is one voxel. The three corners are the voxel (weights 1, 0, 0), so
+//   VgResolveAttribute returns the voxel values; the position comes from the depth; the normal is the leaf axis of the
+//   voxel turned to the viewer (a card has an axis, not a side); UV derivatives come from the voxel UV spread. Corner
+//   positions: VgResolvePositionOS (bricks store no positions). VgResolveVoxel gives the coverage, agreement and spread.
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
-// The visible cluster lists of the camera view (instance slot, VgClusterId for each entry). VgCameraRenderer binds them
+// The visible cluster lists of the camera view (VgEntryAddress: instance slot, VgClusterId, card + 1). VgCameraRenderer binds them
 // and the visibility (VgLoadVisibility, LoogaVgData.hlsl).
 ByteAddressBuffer _VgVisible;
 // VgCameraViewer.
@@ -91,6 +95,17 @@ struct VgResolvePixel
     float3 positionWS;
     float3 positionDx;
     float3 positionDy;
+    // An assembly part pixel: the card record word + 1 (0 = no card), its corner channels (VgLoadCard) and the map from
+    // card space to object space (identity without a card). meshSlot, mesh and clusterIndex are then those of the part.
+    uint card;
+    uint cardChannels;
+    float4x4 cardToObject;
+    // A voxel brick pixel: its voxel index and values.
+    bool isBrick;
+    uint voxelIndex;
+    // A brick pixel: the object-space center of its voxel.
+    float3 voxelCenter;
+    VgVoxel voxel;
 };
 
 // A value interpolated over the triangle, with its change for one pixel step to the right and down.
@@ -141,6 +156,83 @@ VgAttribute VgInterpolate(VgResolvePixel p, float4 a, float4 b, float4 c)
     return attribute;
 }
 
+// The world position at a pixel center and a device depth (the inverse of the camera view projection).
+float3 VgScreenToWorld(float2 pixel, float depth)
+{
+    float2 ndc = float2(pixel.x / _ScaledScreenParams.x * 2.0 - 1.0, 1.0 - pixel.y / _ScaledScreenParams.y * 2.0);
+    float4 world = mul(UNITY_MATRIX_I_VP, float4(ndc, depth, 1.0));
+    return world.xyz / world.w;
+}
+
+// The object-space position of a corner of the pixel: a cluster vertex (a part vertex placed by its card), or the voxel
+// center of a brick.
+float3 VgResolvePositionOS(VgResolvePixel p, uint local)
+{
+    if (p.isBrick) return p.voxelCenter;
+
+    float3 position = VgClusterPosition(p.cluster, local);
+    return p.card != 0u ? mul(p.cardToObject, float4(position, 1.0)).xyz : position;
+}
+
+// The vertex input of a part vertex of a card pixel (VgCardVertexInput): the card corners blended with its weights.
+float4 VgResolveCardInput(VgResolvePixel p, uint channel, uint local)
+{
+    float2 uv0 = 0.0;
+    if (channel >= VG_CHANNEL_UV0)
+    {
+        VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_UV0);
+        uv0 = VgReadAttribute(p.cluster, layout, local).xy;
+    }
+    return VgCardVertexInput(p.card - 1u, p.cardChannels, channel, VgCardWeights(VgClusterPosition(p.cluster, local)),
+        uv0);
+}
+
+// The object-space normal of a corner of a non-brick pixel, with the layout of the mesh normal channel.
+float3 VgResolveCornerNormalOS(VgResolvePixel p, VgAttributeLayout layout, uint local)
+{
+    return p.card != 0u ? VgResolveCardInput(p, VG_CHANNEL_NORMAL, local).xyz :
+        VgReadAttribute(p.cluster, layout, local).xyz;
+}
+
+// A brick pixel (VgLoadResolvePixel): the voxel (from the pixel ray, VgBrickPixelVoxel) as all three corners, the
+// position from the depth, its steps from the next pixels at the same depth.
+bool VgLoadBrickPixel(float2 pixel, uint2 visibility, inout VgResolvePixel p)
+{
+    p.isBrick = true;
+    p.cardToObject = float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    p.visibleEntry = VgBrickIdEntry(visibility.x);
+    p.depth = asfloat(visibility.y);
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(p.visibleEntry));
+    p.instanceSlot = visible.x;
+    p.clusterId = visible.y;
+    p.cluster = VgLoadCluster(p.clusterId);
+    p.instance = VgLoadInstance(p.instanceSlot);
+    VgBrick brick = VgLoadBrick(p.cluster, VgBrickIdBrick(visibility.x));
+    p.voxelIndex = VgBrickPixelVoxel(p.instance, p.cluster, brick, (uint2)pixel, p.depth);
+    p.voxelCenter = VgVoxelCenter(p.cluster, brick, p.voxelIndex);
+    uint rank = VgBrickRank(brick, p.voxelIndex);
+    p.voxel = VgLoadVoxel(p.cluster, rank);
+    p.materialSlot = p.voxel.materialSlot;
+    if (_VgResolveMode != VG_RESOLVE_FULL_SCREEN &&
+        VgMaterialBin(VgInstanceMaterialSet(p.instanceSlot), p.materialSlot) != _VgResolveBin)
+    {
+        return false;
+    }
+
+    p.meshSlot = p.instance.mesh;
+    p.mesh = VgLoadMesh(p.meshSlot);
+    p.clusterIndex = p.clusterId - p.mesh.clusterStart / VG_CLUSTER_WORDS;
+    p.locals = uint3(rank, rank, rank);
+    p.cornerWS0 = mul(p.instance.objectToWorld, float4(p.voxelCenter, 1.0)).xyz;
+    p.cornerWS1 = p.cornerWS0;
+    p.cornerWS2 = p.cornerWS0;
+    p.weights = float3(1.0, 0.0, 0.0);
+    p.positionWS = VgScreenToWorld(pixel, p.depth);
+    p.positionDx = VgScreenToWorld(pixel + float2(1.0, 0.0), p.depth) - p.positionWS;
+    p.positionDy = VgScreenToWorld(pixel + float2(0.0, 1.0), p.depth) - p.positionWS;
+    return true;
+}
+
 // Loads the visible triangle of a pixel and computes its weights and world position. False when no virtual geometry
 // covers the pixel. pixel is SV_POSITION.xy (the pixel center).
 bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
@@ -148,13 +240,16 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
     p = (VgResolvePixel)0;
     uint2 visibility = VgLoadVisibility((uint2)pixel);
     if (visibility.x == 0u) return false;
+    if (VgIsBrickId(visibility.x)) return VgLoadBrickPixel(pixel, visibility, p);
 
     p.visibleEntry = (visibility.x >> 7) - 1u;
     p.clusterTriangle = visibility.x & 127u;
     p.depth = asfloat(visibility.y);
-    uint2 visible = _VgVisible.Load2(p.visibleEntry * 8u);
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(p.visibleEntry));
     p.instanceSlot = visible.x;
     p.clusterId = visible.y;
+    p.card = visible.z;
+    // A part cluster carries the slot of its part (VgMeshBuilder.BuildAssembly).
     p.materialSlot = VgTriangleMaterialSlot(p.clusterId, p.clusterTriangle);
     // Another bin shades this pixel: skip it before the full record loads.
     if (_VgResolveMode != VG_RESOLVE_FULL_SCREEN &&
@@ -166,14 +261,23 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
     p.instance = VgLoadInstance(p.instanceSlot);
     p.cluster = VgLoadCluster(p.clusterId);
     p.meshSlot = p.instance.mesh;
+    p.cardToObject = float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    [branch]
+    if (p.card != 0u)
+    {
+        VgCard card = VgLoadCard(p.card - 1u);
+        p.cardChannels = card.channels;
+        p.cardToObject = VgCardToObject(card);
+        p.meshSlot = card.partMesh;
+    }
     p.mesh = VgLoadMesh(p.meshSlot);
     p.clusterIndex = p.clusterId - p.mesh.clusterStart / VG_CLUSTER_WORDS;
     p.locals = VgClusterTriangle(p.cluster, p.clusterTriangle);
 
     // The weights do not depend on the corner order, so a mirrored instance needs no corner swap here.
-    p.cornerWS0 = mul(p.instance.objectToWorld, float4(VgClusterPosition(p.cluster, p.locals.x), 1.0)).xyz;
-    p.cornerWS1 = mul(p.instance.objectToWorld, float4(VgClusterPosition(p.cluster, p.locals.y), 1.0)).xyz;
-    p.cornerWS2 = mul(p.instance.objectToWorld, float4(VgClusterPosition(p.cluster, p.locals.z), 1.0)).xyz;
+    p.cornerWS0 = mul(p.instance.objectToWorld, float4(VgResolvePositionOS(p, p.locals.x), 1.0)).xyz;
+    p.cornerWS1 = mul(p.instance.objectToWorld, float4(VgResolvePositionOS(p, p.locals.y), 1.0)).xyz;
+    p.cornerWS2 = mul(p.instance.objectToWorld, float4(VgResolvePositionOS(p, p.locals.z), 1.0)).xyz;
     // The same view-projection matrix (with the TAA jitter) as the visibility raster.
     VgBarycentricDerivatives(TransformWorldToHClip(p.cornerWS0), TransformWorldToHClip(p.cornerWS1),
         TransformWorldToHClip(p.cornerWS2), pixel, _ScaledScreenParams.xy, p.weights, p.weightsDx, p.weightsDy);
@@ -189,7 +293,26 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
 // VgResolveNormalWS for the world normal. The value is what a mesh draw gives the vertex input, so both paths look the
 // same: a missing UV channel reads the nearest lower UV channel, a channel with fewer components has w = 1, and a
 // missing channel gets the default of VgMissingVertexInput (for example white for the color).
+VgAttribute VgResolveMeshAttribute(VgResolvePixel p, uint channel);
+
 VgAttribute VgResolveAttribute(VgResolvePixel p, uint channel)
+{
+    VgAttribute attribute;
+    [branch]
+    if (p.card != 0u)
+    {
+        attribute = VgInterpolate(p, VgResolveCardInput(p, channel, p.locals.x),
+            VgResolveCardInput(p, channel, p.locals.y), VgResolveCardInput(p, channel, p.locals.z));
+    }
+    else
+    {
+        attribute = VgResolveMeshAttribute(p, channel);
+    }
+    return attribute;
+}
+
+// VgResolveAttribute of a cluster vertex or brick voxel (no card).
+VgAttribute VgResolveMeshAttribute(VgResolvePixel p, uint channel)
 {
     VgAttributeLayout layout = VgFindVertexInput(p.meshSlot, p.mesh, p.clusterIndex, channel);
     if (!layout.found)
@@ -198,13 +321,48 @@ VgAttribute VgResolveAttribute(VgResolvePixel p, uint channel)
         missing.value = VgMissingVertexInput(p.meshSlot, p.mesh, p.clusterIndex, channel);
         return missing;
     }
-    return VgInterpolate(p, VgReadAttribute(p.cluster, layout, p.locals.x), VgReadAttribute(p.cluster, layout, p.locals.y),
-        VgReadAttribute(p.cluster, layout, p.locals.z));
+    VgAttribute attribute = VgInterpolate(p, VgReadAttribute(p.cluster, layout, p.locals.x),
+        VgReadAttribute(p.cluster, layout, p.locals.y), VgReadAttribute(p.cluster, layout, p.locals.z));
+    if (p.isBrick && channel >= VG_CHANNEL_UV0)
+    {
+        // The UVs that one voxel covers (at most about one pixel): its UV spread, as a footprint on both axes.
+        attribute.dx = float4(p.voxel.uvSpread, 0.0, 0.0, 0.0);
+        attribute.dy = float4(0.0, p.voxel.uvSpread, 0.0, 0.0);
+    }
+    return attribute;
+}
+
+// True for a voxel brick pixel, with its voxel values (coverage, material slot, agreement, UV spread).
+bool VgResolveIsBrick(VgResolvePixel p)
+{
+    return p.isBrick;
+}
+
+VgVoxel VgResolveVoxel(VgResolvePixel p)
+{
+    return p.voxel;
+}
+
+// The leaf axis of a brick voxel in world space, turned to the viewer (a two-sided card has an axis, not a side).
+float3 VgResolveBrickNormalWS(VgResolvePixel p)
+{
+    VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_NORMAL);
+    float3 axis = layout.found ? SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.x).xyz,
+        (float3x3)p.instance.worldToObject)) : float3(0.0, 1.0, 0.0);
+    float3 toViewer = VgCameraViewer().w > 0.5 ? VgCameraViewer().xyz - p.positionWS : VgCameraViewer().xyz;
+    return dot(axis, toViewer) >= 0.0 ? axis : -axis;
 }
 
 // True when the mesh of the pixel has the vertex channel.
 bool VgResolveHasAttribute(VgResolvePixel p, uint channel)
 {
+    if (p.card != 0u)
+    {
+        return channel == VG_CHANNEL_NORMAL || channel == VG_CHANNEL_NORMAL_W ? (p.cardChannels & VG_CARD_NORMALS) != 0u :
+            channel == VG_CHANNEL_COLOR ? (p.cardChannels & VG_CARD_COLORS) != 0u :
+            channel == VG_CHANNEL_UV0 || (channel > VG_CHANNEL_UV0 &&
+            (p.cardChannels & (VG_CARD_UV0 << (channel - VG_CHANNEL_UV0))) != 0u);
+    }
     return VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, channel).found;
 }
 
@@ -219,7 +377,8 @@ float4 VgResolveCustomData(VgResolvePixel p)
 // shows back faces (VgScene.IsTwoSided).
 bool VgResolveFrontFace(VgResolvePixel p)
 {
-    return (p.instance.flags & VG_TWO_SIDED) == 0u ||
+    // A brick voxel normal already faces the viewer.
+    return p.isBrick || (p.instance.flags & VG_TWO_SIDED) == 0u ||
         !VgFacesAwayWS(p.cornerWS0, p.cornerWS1, p.cornerWS2, p.instance.flags, VgCameraViewer());
 }
 
@@ -227,12 +386,21 @@ bool VgResolveFrontFace(VgResolvePixel p)
 // which a mesh pass computes from ddx and ddy of the normal).
 VgAttribute VgResolveNormal(VgResolvePixel p)
 {
-    VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_NORMAL);
-    float3x3 worldToObject = (float3x3)p.instance.worldToObject;
-    float3 normal0 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.x).xyz, worldToObject));
-    float3 normal1 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.y).xyz, worldToObject));
-    float3 normal2 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.z).xyz, worldToObject));
-    return VgInterpolate(p, float4(normal0, 0.0), float4(normal1, 0.0), float4(normal2, 0.0));
+    VgAttribute normal = (VgAttribute)0;
+    if (p.isBrick)
+    {
+        normal.value = float4(VgResolveBrickNormalWS(p), 0.0);
+    }
+    else
+    {
+        VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_NORMAL);
+        float3x3 worldToObject = (float3x3)p.instance.worldToObject;
+        float3 normal0 = SafeNormalize(mul(VgResolveCornerNormalOS(p, layout, p.locals.x), worldToObject));
+        float3 normal1 = SafeNormalize(mul(VgResolveCornerNormalOS(p, layout, p.locals.y), worldToObject));
+        float3 normal2 = SafeNormalize(mul(VgResolveCornerNormalOS(p, layout, p.locals.z), worldToObject));
+        normal = VgInterpolate(p, float4(normal0, 0.0), float4(normal1, 0.0), float4(normal2, 0.0));
+    }
+    return normal;
 }
 
 // A world tangent frame for normal maps from the triangle itself, as the implicit tangents of Nanite (virtual geometry
@@ -246,7 +414,13 @@ float4 VgResolveTriangleTangent(VgResolvePixel p, uint uvChannel, float3 normalW
     float2 uv1 = 0.0;
     float2 uv2 = 0.0;
     VgAttributeLayout layout = VgFindVertexInput(p.meshSlot, p.mesh, p.clusterIndex, uvChannel);
-    if (layout.found)
+    if (p.card != 0u)
+    {
+        uv0 = VgResolveCardInput(p, uvChannel, p.locals.x).xy;
+        uv1 = VgResolveCardInput(p, uvChannel, p.locals.y).xy;
+        uv2 = VgResolveCardInput(p, uvChannel, p.locals.z).xy;
+    }
+    else if (layout.found)
     {
         uv0 = VgReadAttribute(p.cluster, layout, p.locals.x).xy;
         uv1 = VgReadAttribute(p.cluster, layout, p.locals.y).xy;
@@ -277,12 +451,21 @@ float4 VgResolveTriangleTangent(VgResolvePixel p, uint uvChannel, float3 normalW
 // then the weights interpolate them. The result is not normalized again.
 float3 VgResolveNormalWS(VgResolvePixel p)
 {
-    VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_NORMAL);
-    float3x3 worldToObject = (float3x3)p.instance.worldToObject;
-    float3 normal0 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.x).xyz, worldToObject));
-    float3 normal1 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.y).xyz, worldToObject));
-    float3 normal2 = SafeNormalize(mul(VgReadAttribute(p.cluster, layout, p.locals.z).xyz, worldToObject));
-    return normal0 * p.weights.x + normal1 * p.weights.y + normal2 * p.weights.z;
+    float3 normal;
+    if (p.isBrick)
+    {
+        normal = VgResolveBrickNormalWS(p);
+    }
+    else
+    {
+        VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_NORMAL);
+        float3x3 worldToObject = (float3x3)p.instance.worldToObject;
+        float3 normal0 = SafeNormalize(mul(VgResolveCornerNormalOS(p, layout, p.locals.x), worldToObject));
+        float3 normal1 = SafeNormalize(mul(VgResolveCornerNormalOS(p, layout, p.locals.y), worldToObject));
+        float3 normal2 = SafeNormalize(mul(VgResolveCornerNormalOS(p, layout, p.locals.z), worldToObject));
+        normal = normal0 * p.weights.x + normal1 * p.weights.y + normal2 * p.weights.z;
+    }
+    return normal;
 }
 
 // A small integer hash for the debug colors.
@@ -299,11 +482,11 @@ half3 VgHashColor(uint key)
 // red post pass).
 half3 VgResolveDebugColor(VgResolvePixel p, int view)
 {
-    uint list = p.visibleEntry / _VgMaxVisible;
+    uint list = VgEntryList(p.visibleEntry);
     if (view == 5) return list % 4u == 3u ? half3(0.15h, 0.35h, 0.95h) : half3(0.95h, 0.55h, 0.1h);
     if (view == 6) return list >= 4u ? half3(0.9h, 0.1h, 0.1h) : half3(0.1h, 0.8h, 0.15h);
 
-    uint key = view == 1 ? p.instanceSlot * 7919u + p.clusterIndex : view == 2 ? p.cluster.level * 977u + 3u :
+    uint key = view == 1 ? p.instanceSlot * 7919u + p.clusterIndex : view == 2 ? (p.cluster.level & 255u) * 977u + 3u :
         view == 3 ? p.instanceSlot : p.clusterIndex * 131u + p.clusterTriangle;
     return VgHashColor(key);
 }
