@@ -153,6 +153,20 @@ namespace LoogaSoft.VirtualGeometry
         private UnsafeList<int> _wedgeParent;
         private UnsafeList<double> _wedgeArea;
         private UnsafeList<float> _wedgeAttributes;
+        // The adjacent triangles of each wedge in index order: members _wedgeStart[wedge] to _wedgeStart[wedge + 1].
+        private UnsafeList<int> _wedgeStart;
+        private UnsafeList<int> _wedgeMembers;
+        // The plane and the attribute gradients of each adjacent triangle, relative to the origin of the evaluation. A
+        // high-valence position has many triangles and wedges: each wedge loop reads only its own members.
+        private UnsafeList<TriangleQuadric> _adjacentPlane;
+        private UnsafeList<double4> _adjacentGradient;
+        // Lookups of one evaluation, empty between evaluations: the slot of each triangle in _adjacent (-1: none), the
+        // first adjacent triangle of each vertex, and the neighbor sides of each position (bit 0: p0, bit 1: p1).
+        private UnsafeList<int> _triangleSlot;
+        private UnsafeHashMap<int, int> _vertexSlot;
+        private UnsafeList<byte> _neighborSides;
+        // The number of corners at each position.
+        private UnsafeList<int> _cornerCount;
         private UnsafeList<int> _neighbors0;
         private UnsafeList<int> _neighbors1;
             private UnsafeList<EdgeCount> _lockedEdges;
@@ -244,6 +258,8 @@ namespace LoogaSoft.VirtualGeometry
             _positionMoved = new UnsafeList<byte>(positionCount + 1, Allocator.Persistent);
             _firstCorner = new UnsafeList<int>(positionCount + 1, Allocator.Persistent);
             _firstEnd = new UnsafeList<int>(positionCount + 1, Allocator.Persistent);
+            _cornerCount = new UnsafeList<int>(positionCount + 1, Allocator.Persistent);
+            _neighborSides = new UnsafeList<byte>(positionCount + 1, Allocator.Persistent);
             for (int position = 0; position < positionCount; position++)
             {
                 _positions.Add((mesh.Positions[position] - _origin) * _scale);
@@ -251,6 +267,8 @@ namespace LoogaSoft.VirtualGeometry
                 _positionMoved.Add(0);
                 _firstCorner.Add(-1);
                 _firstEnd.Add(-1);
+                _cornerCount.Add(0);
+                _neighborSides.Add(0);
             }
 
             _nextCorner = new UnsafeList<int>(cornerCount + 1, Allocator.Persistent);
@@ -259,11 +277,13 @@ namespace LoogaSoft.VirtualGeometry
             _previousCorner.Resize(cornerCount);
             _triangleRemoved = new UnsafeList<byte>(triangleCount + 1, Allocator.Persistent);
             _triangleMirror = new UnsafeList<uint>(triangleCount + 1, Allocator.Persistent);
+            _triangleSlot = new UnsafeList<int>(triangleCount + 1, Allocator.Persistent);
             _remainingTriangles = triangleCount;
             for (int triangle = 0; triangle < triangleCount; triangle++)
             {
                 _triangleRemoved.Add(0);
                 _triangleMirror.Add(MirrorBits(triangle));
+                _triangleSlot.Add(-1);
                 for (int side = 0; side < 3; side++)
                 {
                     int corner = triangle * 3 + side;
@@ -310,6 +330,11 @@ namespace LoogaSoft.VirtualGeometry
             _wedgeParent = new UnsafeList<int>(64, Allocator.Persistent);
             _wedgeArea = new UnsafeList<double>(16, Allocator.Persistent);
             _wedgeAttributes = new UnsafeList<float>(16 * math.max(1, _stride), Allocator.Persistent);
+            _wedgeStart = new UnsafeList<int>(17, Allocator.Persistent);
+            _wedgeMembers = new UnsafeList<int>(64, Allocator.Persistent);
+            _adjacentPlane = new UnsafeList<TriangleQuadric>(64, Allocator.Persistent);
+            _adjacentGradient = new UnsafeList<double4>(64 * math.max(1, _stride), Allocator.Persistent);
+            _vertexSlot = new UnsafeHashMap<int, int>(64, Allocator.Persistent);
             _neighbors0 = new UnsafeList<int>(32, Allocator.Persistent);
             _neighbors1 = new UnsafeList<int>(32, Allocator.Persistent);
             _lockedEdges = new UnsafeList<EdgeCount>(16, Allocator.Persistent);
@@ -410,6 +435,7 @@ namespace LoogaSoft.VirtualGeometry
             int wedges = BuildWedges(p0, p1);
             _wedgeAttributes.Resize(math.max(1, wedges * _stride), NativeArrayOptions.ClearMemory);
             float3 origin = _positions[p0];
+            PrepareQuadrics(origin);
             float3 position;
             if (locked0 || locked1)
             {
@@ -460,21 +486,26 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     degree++;
                     int triangle = corner / 3;
-                    int slot = _adjacent.IndexOf(triangle);
+                    int slot = _triangleSlot[triangle];
                     if (slot < 0)
                     {
                         slot = _adjacent.Length;
+                        _triangleSlot[triangle] = slot;
                         _adjacent.Add(triangle);
                         _adjacentFlags.Add(0);
                     }
                     _adjacentFlags[slot] |= 1 << (corner % 3 + side * 3);
                 }
             }
+            for (int index = 0; index < _adjacent.Length; index++)
+            {
+                _triangleSlot[_adjacent[index]] = -1;
+            }
             return degree;
         }
 
-        // Wedges: adjacent triangles that share a vertex at p0 or at p1. Fills _wedgeOf (for each adjacent triangle)
-        // and _wedgeArea. Returns the wedge count.
+        // Wedges: adjacent triangles that share a vertex at p0 or at p1. Fills _wedgeOf (for each adjacent triangle),
+        // _wedgeArea and the wedge members. Returns the wedge count.
         private int BuildWedges(int p0, int p1)
         {
             int count = _adjacent.Length;
@@ -483,6 +514,9 @@ namespace LoogaSoft.VirtualGeometry
             {
                 _wedgeParent.Add(index);
             }
+            // Each triangle joins the first triangle with the same vertex. A vertex is at one position, so all its
+            // corners in the adjacent triangles are at p0 or p1.
+            _vertexSlot.Clear();
             for (int index = 0; index < count; index++)
             {
                 int triangle = _adjacent[index];
@@ -491,14 +525,8 @@ namespace LoogaSoft.VirtualGeometry
                     if ((_adjacentFlags[index] & (9 << side)) == 0) continue;
 
                     int vertex = _mesh.Indices[triangle * 3 + side];
-                    for (int other = 0; other < index; other++)
-                    {
-                        int otherTriangle = _adjacent[other];
-                        for (int otherSide = 0; otherSide < 3; otherSide++)
-                        {
-                            if (_mesh.Indices[otherTriangle * 3 + otherSide] == vertex) Union(index, other);
-                        }
-                    }
+                    if (_vertexSlot.TryGetValue(vertex, out int first)) Union(index, first);
+                    else _vertexSlot.Add(vertex, index);
                 }
             }
             _wedgeOf.Clear();
@@ -524,7 +552,49 @@ namespace LoogaSoft.VirtualGeometry
                 _wedgeArea[_wedgeOf[index]] += TriangleArea(_positions[CornerPosition(triangle * 3)],
                     _positions[CornerPosition(triangle * 3 + 1)], _positions[CornerPosition(triangle * 3 + 2)]);
             }
+            // The members of each wedge in index order (a counting sort), so each wedge sums in the same order as a
+            // pass over all adjacent triangles.
+            _wedgeStart.Clear();
+            _wedgeStart.Resize(wedges + 1, NativeArrayOptions.ClearMemory);
+            for (int index = 0; index < count; index++)
+            {
+                _wedgeStart[_wedgeOf[index] + 1]++;
+            }
+            for (int wedge = 0; wedge < wedges; wedge++)
+            {
+                _wedgeStart[wedge + 1] += _wedgeStart[wedge];
+            }
+            _wedgeMembers.Resize(count);
+            for (int index = 0; index < count; index++)
+            {
+                int wedge = _wedgeOf[index];
+                _wedgeMembers[_wedgeStart[wedge]] = index;
+                _wedgeStart[wedge]++;
+            }
+            // Each start moved to the next start: move them back.
+            for (int wedge = wedges; wedge > 0; wedge--)
+            {
+                _wedgeStart[wedge] = _wedgeStart[wedge - 1];
+            }
+            _wedgeStart[0] = 0;
             return wedges;
+        }
+
+        // The plane and the attribute gradients of each adjacent triangle, relative to the origin.
+        private void PrepareQuadrics(float3 origin)
+        {
+            int count = _adjacent.Length;
+            _adjacentPlane.Resize(count);
+            _adjacentGradient.Resize(math.max(1, count * _stride));
+            for (int index = 0; index < count; index++)
+            {
+                int triangle = _adjacent[index];
+                _adjacentPlane[index] = Plane(triangle, origin);
+                for (int attribute = 0; attribute < _stride; attribute++)
+                {
+                    _adjacentGradient[index * _stride + attribute] = Gradient(triangle, attribute, origin);
+                }
+            }
         }
 
         private int Root(int index)
@@ -610,14 +680,14 @@ namespace LoogaSoft.VirtualGeometry
             double pooledArea = 0;
             for (int wedge = 0; wedge < wedges; wedge++)
             {
+                int first = _wedgeStart[wedge];
+                int last = _wedgeStart[wedge + 1];
                 double area = 0;
                 double3x3 wedgeMatrix = double3x3.zero;
                 double3 wedgeLinear = double3.zero;
-                for (int index = 0; index < _adjacent.Length; index++)
+                for (int member = first; member < last; member++)
                 {
-                    if (_wedgeOf[index] != wedge) continue;
-
-                    TriangleQuadric plane = Plane(_adjacent[index], origin);
+                    TriangleQuadric plane = _adjacentPlane[_wedgeMembers[member]];
                     if (plane.Area <= 0) continue;
 
                     area += plane.Area;
@@ -632,14 +702,13 @@ namespace LoogaSoft.VirtualGeometry
                     double3 cross = double3.zero;
                     double3 q = double3.zero;
                     double r = 0;
-                    for (int index = 0; index < _adjacent.Length; index++)
+                    for (int member = first; member < last; member++)
                     {
-                        if (_wedgeOf[index] != wedge) continue;
-
-                        TriangleQuadric plane = Plane(_adjacent[index], origin);
+                        int index = _wedgeMembers[member];
+                        TriangleQuadric plane = _adjacentPlane[index];
                         if (plane.Area <= 0) continue;
 
-                        double4 g = Gradient(_adjacent[index], attribute, origin);
+                        double4 g = _adjacentGradient[index * _stride + attribute];
                         gradients += plane.Area * Outer(g.xyz, g.xyz);
                         cross += plane.Area * g.w * g.xyz;
                         q += plane.Area * g.xyz;
@@ -812,11 +881,11 @@ namespace LoogaSoft.VirtualGeometry
         {
             double3 point = (double3)(position - origin);
             double error = 0, area = 0;
-            for (int index = 0; index < _adjacent.Length; index++)
+            int first = _wedgeStart[wedge];
+            int last = _wedgeStart[wedge + 1];
+            for (int member = first; member < last; member++)
             {
-                if (_wedgeOf[index] != wedge) continue;
-
-                TriangleQuadric plane = Plane(_adjacent[index], origin);
+                TriangleQuadric plane = _adjacentPlane[_wedgeMembers[member]];
                 if (plane.Area <= 0) continue;
 
                 double distance = math.dot(plane.Normal, point) + plane.Offset;
@@ -826,14 +895,13 @@ namespace LoogaSoft.VirtualGeometry
             for (int attribute = 0; attribute < _stride && area > 0; attribute++)
             {
                 double sum = 0, squares = 0;
-                for (int index = 0; index < _adjacent.Length; index++)
+                for (int member = first; member < last; member++)
                 {
-                    if (_wedgeOf[index] != wedge) continue;
-
-                    TriangleQuadric plane = Plane(_adjacent[index], origin);
+                    int index = _wedgeMembers[member];
+                    TriangleQuadric plane = _adjacentPlane[index];
                     if (plane.Area <= 0) continue;
 
-                    double4 g = Gradient(_adjacent[index], attribute, origin);
+                    double4 g = _adjacentGradient[index * _stride + attribute];
                     double value = math.dot(g.xyz, point) + g.w;
                     sum += plane.Area * value;
                     squares += plane.Area * value * value;
@@ -940,13 +1008,17 @@ namespace LoogaSoft.VirtualGeometry
             int v = _mesh.Indices[triangle * 3 + next];
             int pu = _mesh.VertexPosition[u];
             int pv = _mesh.VertexPosition[v];
+            // The opposite edges (pv to pu), found from the position with fewer corners: a high-valence position has
+            // many corners.
             bool positional = false;
-            for (int corner = _firstCorner[pv]; corner >= 0; corner = _nextCorner[corner])
+            bool fromEnd = _cornerCount[pv] <= _cornerCount[pu];
+            for (int corner = _firstCorner[fromEnd ? pv : pu]; corner >= 0; corner = _nextCorner[corner])
             {
+                int edgeCorner = fromEnd ? corner : NextCorner(NextCorner(corner));
                 int otherTriangle = corner / 3;
-                int x = _mesh.Indices[corner];
-                int y = _mesh.Indices[NextCorner(corner)];
-                if (_mesh.VertexPosition[y] != pu) continue;
+                int x = _mesh.Indices[edgeCorner];
+                int y = _mesh.Indices[NextCorner(edgeCorner)];
+                if (_mesh.VertexPosition[x] != pv || _mesh.VertexPosition[y] != pu) continue;
 
                 if (x == v && y == u && _mesh.Materials[otherTriangle] == _mesh.Materials[triangle] &&
                     _triangleMirror[otherTriangle] == _triangleMirror[triangle])
@@ -1028,22 +1100,41 @@ namespace LoogaSoft.VirtualGeometry
                     int position = CornerPosition(triangle * 3 + corner);
                     if (position == p0 || position == p1) continue;
 
-                    if (has0 && !_neighbors0.Contains(position)) _neighbors0.Add(position);
-                    if (has1 && !_neighbors1.Contains(position)) _neighbors1.Add(position);
+                    int sides = _neighborSides[position];
+                    if (has0 && (sides & 1) == 0)
+                    {
+                        _neighbors0.Add(position);
+                        sides |= 1;
+                    }
+                    if (has1 && (sides & 2) == 0)
+                    {
+                        _neighbors1.Add(position);
+                        sides |= 2;
+                    }
+                    _neighborSides[position] = (byte)sides;
                 }
+            }
+            bool conflict = false;
+            for (int index = 0; index < _neighbors0.Length && locked1 && !conflict; index++)
+            {
+                int position = _neighbors0[index];
+                bool shared = (_neighborSides[position] & 2) != 0;
+                if (!shared && _mesh.Locked[position] != 0) conflict = true;
+            }
+            for (int index = 0; index < _neighbors1.Length && locked0 && !conflict; index++)
+            {
+                int position = _neighbors1[index];
+                if ((_neighborSides[position] & 1) == 0 && _mesh.Locked[position] != 0) conflict = true;
             }
             for (int index = 0; index < _neighbors0.Length; index++)
             {
-                int position = _neighbors0[index];
-                bool shared = _neighbors1.Contains(position);
-                if (!shared && locked1 && _mesh.Locked[position] != 0) return true;
+                _neighborSides[_neighbors0[index]] = 0;
             }
-            for (int index = 0; index < _neighbors1.Length && locked0; index++)
+            for (int index = 0; index < _neighbors1.Length; index++)
             {
-                int position = _neighbors1[index];
-                if (!_neighbors0.Contains(position) && _mesh.Locked[position] != 0) return true;
+                _neighborSides[_neighbors1[index]] = 0;
             }
-            return locked1 && ChangesLockedEdges(p0, p1);
+            return conflict || (locked1 && ChangesLockedEdges(p0, p1));
         }
 
         // True when moving p0 onto the locked p1 changes how many triangles use an edge between two locked positions.
@@ -1423,6 +1514,7 @@ namespace LoogaSoft.VirtualGeometry
             _previousCorner[corner] = -1;
             if (first >= 0) _previousCorner[first] = corner;
             _firstCorner[position] = corner;
+            _cornerCount[position]++;
         }
 
         private void UnlinkCorner(int corner, int position)
@@ -1434,6 +1526,7 @@ namespace LoogaSoft.VirtualGeometry
             if (next >= 0) _previousCorner[next] = previous;
             _nextCorner[corner] = -1;
             _previousCorner[corner] = -1;
+            _cornerCount[position]--;
         }
 
         private void AddPair(int a, int b)
@@ -1585,6 +1678,14 @@ namespace LoogaSoft.VirtualGeometry
             _wedgeParent.Dispose();
             _wedgeArea.Dispose();
             _wedgeAttributes.Dispose();
+            _wedgeStart.Dispose();
+            _wedgeMembers.Dispose();
+            _adjacentPlane.Dispose();
+            _adjacentGradient.Dispose();
+            _triangleSlot.Dispose();
+            _vertexSlot.Dispose();
+            _neighborSides.Dispose();
+            _cornerCount.Dispose();
             _neighbors0.Dispose();
             _neighbors1.Dispose();
             _lockedEdges.Dispose();

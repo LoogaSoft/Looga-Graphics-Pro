@@ -254,7 +254,6 @@ namespace LoogaSoft.Instancing
                     int index = renderer.Register(prototype);
                     var matrix = root.transform.localToWorldMatrix;
                     var handle = renderer.Add(index, matrix);
-                    renderer.Flush();
                     var group = root.GetComponent<LODGroup>();
                     var entry = new Entry { Root = root, Renderer = renderer, Handle = handle, Matrix = matrix,
                         Parts = parts, Group = group, Lods = group ? group.GetLODs() : null,
@@ -276,6 +275,12 @@ namespace LoogaSoft.Instancing
                 {
                     Diagnostic = (Diagnostic == null ? "" : Diagnostic + "\n") + root.name + ": " + exception.Message;
                 }
+            }
+            // One flush for all roots. A flush after each root sorted every population again, so a rebuild took
+            // time that grew with the root count times the instance count (2,883 roots: 0.4 s).
+            foreach (var renderer in _renderers.Values)
+            {
+                renderer.Flush();
             }
             if (_waitingForSceneLoad)
             {

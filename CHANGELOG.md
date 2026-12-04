@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Looga Instancing: `SceneInstanceProvider.Rebuild` flushes each renderer once after all roots. A flush after each root
+  uploaded and sorted every population again, so a rebuild took time that grew with the root count times the instance
+  count (Kubera World, 2,883 roots: scene load step 0.9 -> 0.35 s).
 - Virtual geometry Nanite-method builder (Stage N). `ClusterSimplifierKind.Quadric` is the default of
   `ClusterDagSettings.Default` (`VgMeshBuilder.BuildVersion` 12: all cached data builds again);
   `ClusterSimplifierKind.Meshoptimizer` stays available. Written from the published method and checked against Unreal
@@ -17,6 +20,10 @@
     divided once by the summed area, edge quadrics on open edges and seams, error limited to the changed area,
     degree and inversion penalties. Collapses that join or change locked group-border edges are refused (no link
     condition). On identical input its errors equal UE's (12 standalone groups at levels 0-2: 0.99-1.02).
+  - Simplifier speed: each wedge reads only its own triangles, the planes and attribute gradients are calculated once
+    for each evaluation, and the wedge, slot, neighbor and opposite-edge lookups are no longer quadratic in the
+    valence. The data is byte-identical. Kubera meshes build 1.6 to 3.4 times faster (Dam concrete, 1,339 triangles
+    with positions of valence 117: 1.51 s to 0.49 s; Medium_tree_var4, 31 k triangles: 4.0 s to 2.3 s).
   - Partition: METIS 5.2.1 with GKlib 8bd6bad, built from source (Apache 2.0) as `Plugins/Windows/x86_64/
     metis_looga.dll` (Windows x64 editor; `ClusterMetis`, Burst-callable; licenses and build notes in `Plugins/`).
     Level 0 clusters, cluster groups (8-32 clusters) and group splits use recursive two-way METIS bisection in
