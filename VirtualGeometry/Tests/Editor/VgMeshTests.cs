@@ -96,6 +96,72 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void LargeClustersSplitInHalvesAsNanite()
+        {
+            VgMeshSource source = MakeFlatSource(24);
+            VgMeshData data = VgMeshBuilder.Build(source, VgMeshSettings.Default);
+            // Each encoded cluster decodes to the split hierarchy, with at most MaximumClusterVertices vertices.
+            CheckVertices(data, source, VgMeshSettings.Default);
+            Assert.That(data.FindDamage(), Is.Null, "damage");
+
+            ClusterDag whole = BuildWholeDag(source, VgMeshSettings.Default);
+            ClusterDag split = BuildDag(source, VgMeshSettings.Default);
+            Assert.That(split.Clusters.Length, Is.GreaterThan(whole.Clusters.Length), "split clusters");
+            // Each cluster is itself or two halves in a row: the first and the second half of its triangles, with its
+            // group, errors and error spheres.
+            var first = new int[whole.Clusters.Length + 1];
+            int cursor = 0;
+            for (int index = 0; index < whole.Clusters.Length; index++)
+            {
+                first[index] = cursor;
+                Cluster cluster = whole.Clusters[index];
+                Cluster firstHalf = split.Clusters[cursor];
+                Assert.That(firstHalf.IndexStart, Is.EqualTo(cluster.IndexStart), $"cluster {index}: start");
+                int halves = firstHalf.TriangleCount == cluster.TriangleCount ? 1 : 2;
+                for (int half = 0; half < halves; half++)
+                {
+                    Cluster part = split.Clusters[cursor + half];
+                    Assert.That(part.Group, Is.EqualTo(cluster.Group), $"cluster {index}: group");
+                    Assert.That(part.Level, Is.EqualTo(cluster.Level), $"cluster {index}: level");
+                    Assert.That(part.LodError, Is.EqualTo(cluster.LodError), $"cluster {index}: error");
+                    Assert.That(part.ParentError, Is.EqualTo(cluster.ParentError), $"cluster {index}: parent error");
+                    Assert.That(part.LodBounds, Is.EqualTo(cluster.LodBounds), $"cluster {index}: error sphere");
+                    Assert.That(part.ParentBounds, Is.EqualTo(cluster.ParentBounds), $"cluster {index}: parent sphere");
+                }
+                if (halves == 2)
+                {
+                    Cluster secondHalf = split.Clusters[cursor + 1];
+                    Assert.That(firstHalf.TriangleCount, Is.EqualTo(cluster.TriangleCount / 2), $"cluster {index}: half");
+                    Assert.That(secondHalf.IndexStart, Is.EqualTo(cluster.IndexStart + firstHalf.TriangleCount * 3),
+                        $"cluster {index}: second start");
+                    Assert.That(secondHalf.TriangleCount, Is.EqualTo(cluster.TriangleCount - firstHalf.TriangleCount),
+                        $"cluster {index}: second half");
+                }
+                cursor += halves;
+            }
+            first[whole.Clusters.Length] = cursor;
+            Assert.That(cursor, Is.EqualTo(split.Clusters.Length), "clusters");
+            // The groups: the same groups, each child range over the halves of its children, each split member counted
+            // twice.
+            Assert.That(split.Groups.Length, Is.EqualTo(whole.Groups.Length), "groups");
+            var members = new int[split.Groups.Length];
+            foreach (Cluster cluster in split.Clusters)
+            {
+                if (cluster.Group >= 0) members[cluster.Group]++;
+            }
+            for (int group = 0; group < split.Groups.Length; group++)
+            {
+                ClusterGroup before = whole.Groups[group];
+                ClusterGroup after = split.Groups[group];
+                Assert.That(after.ClusterCount, Is.EqualTo(members[group]), $"group {group}: members");
+                Assert.That(after.FirstChild, Is.EqualTo(first[before.FirstChild]), $"group {group}: first child");
+                Assert.That(after.ChildCount,
+                    Is.EqualTo(first[before.FirstChild + before.ChildCount] - first[before.FirstChild]),
+                    $"group {group}: children");
+            }
+        }
+
+        [Test]
         public void BuildIsDeterministic()
         {
             VgMeshSource source = MakeRockSource(4, 1f);
@@ -415,8 +481,45 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return source;
         }
 
-        // The hierarchy that VgMeshBuilder builds for the source (the build is deterministic).
+        // A flat-shaded grid: each triangle has its own three vertices with the face normal, so a cluster of 128
+        // triangles has 384 vertices (above VgMeshData.MaximumClusterVertices). Normal w and colors as the rock source
+        // (CheckAttributes reads them).
+        private static VgMeshSource MakeFlatSource(int n)
+        {
+            ClusterDagTests.MakeGrid(n, false, out Vector3[] positions, out _, out int[] indices);
+            var source = new VgMeshSource
+            {
+                Positions = new Vector3[indices.Length],
+                Normals = new Vector4[indices.Length],
+                HasNormalW = true,
+                Colors = new Color32[indices.Length],
+                Indices = new int[indices.Length]
+            };
+            for (int corner = 0; corner < indices.Length; corner++)
+            {
+                int first = corner - corner % 3;
+                Vector3 normal = Vector3.Cross(positions[indices[first + 1]] - positions[indices[first]],
+                    positions[indices[first + 2]] - positions[indices[first]]).normalized;
+                source.Positions[corner] = positions[indices[corner]];
+                source.Normals[corner] = new Vector4(normal.x, normal.y, normal.z, 1f);
+                source.Colors[corner] = new Color32((byte)(corner * 7), (byte)(corner * 13), (byte)(corner * 29), 255);
+                source.Indices[corner] = corner;
+            }
+            return source;
+        }
+
+        // The hierarchy that VgMeshBuilder builds for the source (the build is deterministic), with its large clusters
+        // split as the builder splits them before the encode.
         private static ClusterDag BuildDag(VgMeshSource source, VgMeshSettings settings)
+        {
+            ClusterDag dag = BuildWholeDag(source, settings);
+            VgMeshBuilder.SplitLargeClusters(dag, source.Positions,
+                settings.Clusters.Simplifier == ClusterSimplifierKind.Quadric);
+            return dag;
+        }
+
+        // The hierarchy before the split of large clusters.
+        private static ClusterDag BuildWholeDag(VgMeshSource source, VgMeshSettings settings)
         {
             Vector3[] normals = null;
             if (source.Normals != null)

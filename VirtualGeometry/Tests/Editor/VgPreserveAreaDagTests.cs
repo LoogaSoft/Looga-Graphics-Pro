@@ -135,6 +135,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
             ClusterDag dag = ClusterDagBuilder.Build(positions, null, null, indices, null, settings.Clusters, null, null,
                 null, preserve);
             Assert.That(dag.ExtraVertexOrigins.Length, Is.GreaterThan(0), "new vertices");
+            // The builder splits clusters above the vertex cap before the encode.
+            VgMeshBuilder.SplitLargeClusters(dag, positions, false);
             Vector3[] expanded = Expanded(positions, dag);
             int[] order = VgMeshBuilder.ClusterOrder(dag);
             Assert.That(data.Clusters.Length, Is.EqualTo(dag.Clusters.Length), "clusters");

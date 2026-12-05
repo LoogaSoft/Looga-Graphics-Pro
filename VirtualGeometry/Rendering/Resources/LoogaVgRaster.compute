@@ -310,6 +310,8 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     if (thread >= cluster.triangleCount) return;
 
     uint3 locals = VgClusterTriangle(cluster, thread);
+    // A corner past the shared vertices (data above the cap) draws nothing.
+    if (max(locals.x, max(locals.y, locals.z)) >= vertexCount) return;
     if ((VgSharedValid[locals.x] & VgSharedValid[locals.y] & VgSharedValid[locals.z]) == 0u) return;
 
     // The alpha passes (VgView.DispatchAlphaPasses): the dispatch of all bins skips the triangles of bins with an alpha

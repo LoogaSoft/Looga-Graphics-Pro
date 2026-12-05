@@ -119,8 +119,12 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Most material slots of one mesh.</summary>
         public const int MaximumMaterials = 32;
 
-        /// <summary>Most vertices of one cluster of triangles (9-bit local indices).</summary>
-        public const int MaximumClusterVertices = 512;
+        /// <summary>
+        /// Most vertices of one cluster of triangles, as Unreal Nanite (8-bit local indices). The software raster keeps
+        /// the vertices of a cluster in group shared memory (VG_CLUSTER_VERTICES in LoogaVgRasterCommon.hlsl). The
+        /// builder splits a larger cluster in two (VgMeshBuilder.SplitLargeClusters).
+        /// </summary>
+        public const int MaximumClusterVertices = 256;
 
         /// <summary>The most clusters of one mesh (VG_MAX_MESH_CLUSTERS in LoogaVgData.hlsl).</summary>
         public const int MaximumClusters = 1 << 20;

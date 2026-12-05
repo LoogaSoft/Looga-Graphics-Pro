@@ -5,8 +5,9 @@
 // LoogaVgShadowRaster.compute for the shadow views): vertices on the 1/256 pixel grid (8 subpixel bits), integer edge
 // functions at pixel centers and the D3D top-left rule, as the hardware raster.
 
-// The largest vertex list of a cluster (VgMeshData.MaximumClusterVertices).
-#define VG_CLUSTER_VERTICES 512u
+// The largest vertex list of a cluster (VgMeshData.MaximumClusterVertices, as Unreal Nanite). The software rasters keep
+// the vertices of a cluster in group shared memory: 16 bytes for each vertex.
+#define VG_CLUSTER_VERTICES 256u
 // The largest software triangle in pixels on each axis. The selection caps the cluster rectangle at this size, so the
 // fixed-point edge values (8 subpixel bits, relative to the triangle box) fit in 32 bits.
 #define VG_SOFTWARE_MAX_PIXELS 64

@@ -156,7 +156,8 @@ namespace LoogaSoft.VirtualGeometry
         // 11: voxels go into bricks as Unreal Nanite packs them (a brick starts at any voxel).
         // 12: the Nanite-method builder (ClusterSimplifierKind.Quadric) is the default.
         // 13: a triangle lists its partition graph neighbors in its edge order (as Unreal Nanite).
-        public const int BuildVersion = 13;
+        // 14: a cluster has at most 256 vertices (as Unreal Nanite): larger clusters split in two (SplitLargeClusters).
+        public const int BuildVersion = 14;
 
         // The UV channels of a source that exist (xy), for the attribute error of the simplification (as Unreal Nanite),
         // or null without any.
@@ -1322,6 +1323,7 @@ namespace LoogaSoft.VirtualGeometry
                 ComponentCount = componentCount,
                 RangeStride = VgMeshData.RangeStrideOf(componentCount)
             };
+            SplitLargeClusters(dag, source.Positions, settings.Clusters.Simplifier == ClusterSimplifierKind.Quadric);
             Encode(source, dag, data, voxelVertexStart, voxelShapes);
             return data;
         }
@@ -1856,6 +1858,166 @@ namespace LoogaSoft.VirtualGeometry
         }
         #endregion
 
+        #region Cluster Split
+        /// <summary>
+        /// Splits each cluster of triangles with more than <see cref="VgMeshData.MaximumClusterVertices"/> vertices into
+        /// the first and the second half of its triangles, as Unreal Nanite does before it encodes its clusters. Both
+        /// halves keep the group, the errors and the error spheres of the cluster, so every cut stays the same; each half
+        /// has the bounds of its own triangles. A half follows the other, so each group's child range grows by its split
+        /// children and each group counts its split members twice. Returns true when it split a cluster.
+        /// </summary>
+        /// <param name="dag">The hierarchy. Its clusters and groups are replaced when a cluster splits.</param>
+        /// <param name="positions">
+        /// The vertex positions. An index past them is a new vertex of the hierarchy
+        /// (<see cref="ClusterDag.ExtraVertexPositions"/>).
+        /// </param>
+        /// <param name="ritter">The sphere centre of a half: Ritter's centre (quadric builds) or the box centre.</param>
+        internal static bool SplitLargeClusters(ClusterDag dag, Vector3[] positions, bool ritter)
+        {
+            int count = dag.Clusters.Length;
+            var split = new bool[count];
+            int splits = 0;
+            var vertices = new HashSet<int>();
+            for (int index = 0; index < count; index++)
+            {
+                Cluster cluster = dag.Clusters[index];
+                // A voxel cluster holds voxels; a card cluster of an assembly has no triangles.
+                if (cluster.IsBrick || cluster.TriangleCount < 2) continue;
+
+                vertices.Clear();
+                for (int corner = 0; corner < cluster.TriangleCount * 3; corner++)
+                {
+                    vertices.Add(dag.Indices[cluster.IndexStart + corner]);
+                }
+                if (vertices.Count <= VgMeshData.MaximumClusterVertices) continue;
+
+                split[index] = true;
+                splits++;
+            }
+            if (splits == 0) return false;
+
+            // The new index of each cluster.
+            var first = new int[count + 1];
+            var clusters = new Cluster[count + splits];
+            int cursor = 0;
+            for (int index = 0; index < count; index++)
+            {
+                first[index] = cursor;
+                Cluster cluster = dag.Clusters[index];
+                if (!split[index])
+                {
+                    clusters[cursor++] = cluster;
+                    continue;
+                }
+                // Each half has at most 64 triangles, so at most 192 vertices.
+                int half = cluster.TriangleCount / 2;
+                Cluster firstHalf = cluster;
+                firstHalf.TriangleCount = half;
+                SetHalfBounds(ref firstHalf, dag, positions, ritter);
+                Cluster secondHalf = cluster;
+                secondHalf.IndexStart = cluster.IndexStart + half * 3;
+                secondHalf.TriangleCount = cluster.TriangleCount - half;
+                SetHalfBounds(ref secondHalf, dag, positions, ritter);
+                clusters[cursor++] = firstHalf;
+                clusters[cursor++] = secondHalf;
+            }
+            first[count] = cursor;
+
+            var groups = (ClusterGroup[])dag.Groups.Clone();
+            for (int group = 0; group < groups.Length; group++)
+            {
+                ClusterGroup data = dag.Groups[group];
+                int start = Math.Min(data.FirstChild, count);
+                int end = Math.Min(data.FirstChild + data.ChildCount, count);
+                groups[group].FirstChild = first[start];
+                groups[group].ChildCount = first[end] - first[start];
+            }
+            for (int index = 0; index < count; index++)
+            {
+                int group = dag.Clusters[index].Group;
+                if (split[index] && group >= 0) groups[group].ClusterCount++;
+            }
+            dag.Clusters = clusters;
+            dag.Groups = groups;
+            return true;
+        }
+
+        // The sphere and the box of the triangles of a cluster half (the cluster's other values stay).
+        private static void SetHalfBounds(ref Cluster cluster, ClusterDag dag, Vector3[] positions, bool ritter)
+        {
+            int start = cluster.IndexStart;
+            int corners = cluster.TriangleCount * 3;
+            Vector3 minimum = HalfPosition(dag, positions, dag.Indices[start]);
+            Vector3 maximum = minimum;
+            for (int corner = 0; corner < corners; corner++)
+            {
+                Vector3 point = HalfPosition(dag, positions, dag.Indices[start + corner]);
+                minimum = Vector3.Min(minimum, point);
+                maximum = Vector3.Max(maximum, point);
+            }
+            Vector3 center = ritter ? RitterCenter(dag, positions, start, corners) : (minimum + maximum) * 0.5f;
+            float radius = 0f;
+            for (int corner = 0; corner < corners; corner++)
+            {
+                radius = Mathf.Max(radius, Vector3.Distance(HalfPosition(dag, positions, dag.Indices[start + corner]),
+                    center));
+            }
+            cluster.Bounds = new Vector4(center.x, center.y, center.z, radius);
+            var box = new Bounds();
+            box.SetMinMax(minimum, maximum);
+            cluster.Box = box;
+        }
+
+        // Ritter's bounding sphere centre of the corners (as the cluster spheres of ClusterDagBuilder, UE FSphere3f from
+        // points): the two extreme points on the axis with the largest spread, then grown to each point outside.
+        private static Vector3 RitterCenter(ClusterDag dag, Vector3[] positions, int start, int corners)
+        {
+            Vector3 firstPoint = HalfPosition(dag, positions, dag.Indices[start]);
+            Vector3 low = firstPoint, high = firstPoint;
+            Vector3 lowX = firstPoint, lowY = firstPoint, lowZ = firstPoint;
+            Vector3 highX = firstPoint, highY = firstPoint, highZ = firstPoint;
+            for (int corner = 0; corner < corners; corner++)
+            {
+                Vector3 point = HalfPosition(dag, positions, dag.Indices[start + corner]);
+                if (point.x < low.x) { low.x = point.x; lowX = point; }
+                if (point.y < low.y) { low.y = point.y; lowY = point; }
+                if (point.z < low.z) { low.z = point.z; lowZ = point; }
+                if (point.x > high.x) { high.x = point.x; highX = point; }
+                if (point.y > high.y) { high.y = point.y; highY = point; }
+                if (point.z > high.z) { high.z = point.z; highZ = point; }
+            }
+            Vector3 a = lowX, b = highX;
+            if ((highY - lowY).sqrMagnitude > (b - a).sqrMagnitude)
+            {
+                a = lowY;
+                b = highY;
+            }
+            if ((highZ - lowZ).sqrMagnitude > (b - a).sqrMagnitude)
+            {
+                a = lowZ;
+                b = highZ;
+            }
+            Vector3 center = 0.5f * (a + b);
+            float radius = 0.5f * Vector3.Distance(a, b);
+            for (int corner = 0; corner < corners; corner++)
+            {
+                Vector3 point = HalfPosition(dag, positions, dag.Indices[start + corner]);
+                float distance = Vector3.Distance(point, center);
+                if (distance <= radius) continue;
+
+                float t = 0.5f + 0.5f * (radius / distance);
+                center = point + (center - point) * t;
+                radius = 0.5f * (radius + distance);
+            }
+            return center;
+        }
+
+        private static Vector3 HalfPosition(ClusterDag dag, Vector3[] positions, int vertex)
+        {
+            return vertex < positions.Length ? positions[vertex] : dag.ExtraVertexPositions[vertex - positions.Length];
+        }
+        #endregion
+
         #region Encode
         private static void Encode(VgMeshSource source, ClusterDag dag, VgMeshData data, int voxelVertexStart,
             uint[] voxelShapes)
@@ -1925,7 +2087,8 @@ namespace LoogaSoft.VirtualGeometry
                     // A voxel cluster holds its voxels as vertices (FindBrickDamage limits them).
                     if (vertices > VgMeshData.MaximumClusterVertices && !dag.Clusters[cluster].IsBrick)
                     {
-                        throw new InvalidOperationException("A cluster has more than 512 vertices.");
+                        throw new InvalidOperationException(
+                            $"A cluster has more than {VgMeshData.MaximumClusterVertices} vertices.");
                     }
                     int3 extent = gridMax[cluster] - gridMin[cluster];
                     int attributeBits = 0;
