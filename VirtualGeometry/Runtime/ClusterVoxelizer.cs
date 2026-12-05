@@ -51,6 +51,20 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _channels;
         private readonly int _materials;
 
+        /// <summary>
+        /// Scratch of the task that owns the voxelizer, reused for each voxel: the triangles of one coverage ray query
+        /// (<see cref="ClusterCoverageRays"/>). A Temp allocation in a job stays until the job ends (overflow until the
+        /// editor frame ends), so a list for each voxel query grew a build by gigabytes (12-05).
+        /// </summary>
+        public NativeList<int> RayItems;
+
+        /// <summary>Scratch: the voxels and their values of one written brick.</summary>
+        public NativeList<BrickVoxel> WrittenVoxels;
+        public NativeList<float4> WrittenValues;
+
+        /// <summary>Scratch: the values of one point (one float4 for each channel).</summary>
+        public NativeArray<float4> PointValues;
+
         /// <summary>The corner of voxel (0, 0, 0) in object space. A multiple of <see cref="Edge"/>.</summary>
         public float3 Origin { get; private set; }
 
@@ -65,6 +79,10 @@ namespace LoogaSoft.VirtualGeometry
             _area = new NativeArray<float>(Voxels, allocator);
             _materialArea = new NativeArray<float>(Voxels * _materials, allocator);
             _values = new NativeArray<float4>(Voxels * math.max(1, _channels), allocator);
+            RayItems = new NativeList<int>(256, allocator);
+            WrittenVoxels = new NativeList<BrickVoxel>(Voxels, allocator);
+            WrittenValues = new NativeList<float4>(Voxels * math.max(1, _channels), allocator);
+            PointValues = new NativeArray<float4>(math.max(1, _channels), allocator);
             Origin = float3.zero;
             Edge = 1f;
         }
@@ -235,6 +253,10 @@ namespace LoogaSoft.VirtualGeometry
             if (_area.IsCreated) _area.Dispose();
             if (_materialArea.IsCreated) _materialArea.Dispose();
             if (_values.IsCreated) _values.Dispose();
+            if (RayItems.IsCreated) RayItems.Dispose();
+            if (WrittenVoxels.IsCreated) WrittenVoxels.Dispose();
+            if (WrittenValues.IsCreated) WrittenValues.Dispose();
+            if (PointValues.IsCreated) PointValues.Dispose();
         }
 
         private void AddPart(int voxel, float area, float2 barycentric, NativeArray<float4> vertexValues, int a, int b,

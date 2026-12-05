@@ -1400,7 +1400,9 @@ namespace LoogaSoft.VirtualGeometry
                 RangeStride = VgMeshData.RangeStrideOf(componentCount)
             };
             SplitLargeClusters(dag, source.Positions, settings.Clusters.Simplifier == ClusterSimplifierKind.Quadric);
+            ClusterDagBuilder.PhaseHook?.Invoke("encode");
             Encode(source, dag, data, voxelVertexStart, voxelShapes);
+            ClusterDagBuilder.PhaseHook?.Invoke("done");
             return data;
         }
 

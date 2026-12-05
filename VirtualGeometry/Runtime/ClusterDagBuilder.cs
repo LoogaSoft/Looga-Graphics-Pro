@@ -174,7 +174,9 @@ namespace LoogaSoft.VirtualGeometry
             var cardData = new CardData(cards);
             BrickData brickData = bricks != null ? new BrickData(bricks, positions.Length + extraVertices) : null;
             // The coverage rays of the voxels hit the source triangles (as the Nanite ray tracing scene of the leaves).
+            PhaseHook?.Invoke("ray scene");
             brickData?.BuildScene(source.Positions, source.Indices, normals);
+            PhaseHook?.Invoke("level 0");
             try
             {
                 return Build(source, cardData, settings, brickData, assembly, preserveArea, positions.Length);
@@ -350,6 +352,9 @@ namespace LoogaSoft.VirtualGeometry
                     // Root levels replace the cluster levels: one error measure for all levels above level 0.
                     if (assembly?.RootLevels != null && assembly.RootLevels.Length > 0) break;
 
+                    PhaseHook?.Invoke($"level {level + 1} ({current.Count} clusters" + (bricks == null ? ")" :
+                        $"; voxels {bricks.Voxels.Length}/{bricks.Voxels.Capacity}, values {bricks.VoxelValues.Length}/" +
+                        $"{bricks.VoxelValues.Capacity}, extras {bricks.ExtraCenters.Length}/{bricks.ExtraCenters.Capacity})"));
                     var next = new List<int>();
                     if (!BuildLevel(current, level, weld, source, cards, settings, bricks, locked, groupOfClass,
                         dagIndices, dagMaterials, clusters, groups, next, simplifyMeshBorders, fixedClasses, openClasses,
@@ -370,6 +375,7 @@ namespace LoogaSoft.VirtualGeometry
                     AddRootLevels(assembly, weld, settings, ref level, current, dagIndices, dagMaterials, clusters,
                         groups);
                 }
+                PhaseHook?.Invoke("compact");
                 area?.Compact(dagIndices, weld, source.Attributes, source.Layout.Stride);
             }
             finally
@@ -4117,6 +4123,13 @@ namespace LoogaSoft.VirtualGeometry
         // size, voxel count, took voxels (1 or 0), share of the group triangles with material slot 0.
         public static List<float[]> RecordVoxelDecisions;
 
+        /// <summary>
+        /// Measurement tooling: called with the name of each build phase as it starts (setup, level 0, each level, the
+        /// compaction, the encode of VgMeshBuilder), so a memory sampler can match its samples to the phases. Null when
+        /// unused.
+        /// </summary>
+        public static Action<string> PhaseHook;
+
         // Measurement tooling: the METIS random seed of every partition (ClusterPartitioner.MetisSeedForTest), to
         // measure the spread of other equal-quality partitions. 0 keeps the METIS default.
         public static int MetisSeedForTest
@@ -4276,7 +4289,7 @@ namespace LoogaSoft.VirtualGeometry
                     if (!voxelizer.Occupied(voxel)) continue;
 
                     float3 low = voxelizer.VoxelMin(voxel);
-                    coverage += rays.Coverage(scene, low, edge, (int3)math.round(low / edge));
+                    coverage += rays.Coverage(scene, low, edge, (int3)math.round(low / edge), ref voxelizer.RayItems);
                 }
                 count = (int)math.ceil(coverage);
                 start = end;
@@ -4436,7 +4449,7 @@ namespace LoogaSoft.VirtualGeometry
                     float span = math.cmax(task.BoxMax - task.BoxMin);
                     for (int step = 0; step < VoxelSearchSteps && edge < span; step++)
                     {
-                        if (CountVoxelCoverage(task, edge, ref pairs) <= task.Budget) break;
+                        if (CountVoxelCoverage(ref voxelizer, task, edge, ref pairs) <= task.Budget) break;
 
                         edge = GrowEdge(edge, MinimumEdge);
                     }
@@ -4736,7 +4749,8 @@ namespace LoogaSoft.VirtualGeometry
 
             // The voxels that the coverage pruning keeps for the parent voxels of the member voxels at an edge: the
             // coverage sum of the parent voxels, rounded up.
-            private int CountVoxelCoverage(in BrickTask task, float edge, ref NativeList<VoxelPair> pairs)
+            private int CountVoxelCoverage(ref ClusterVoxelizer voxelizer, in BrickTask task, float edge,
+                ref NativeList<VoxelPair> pairs)
             {
                 CollectVoxelPairs(task, edge, 1, ref pairs);
                 float coverage = 0f;
@@ -4745,7 +4759,7 @@ namespace LoogaSoft.VirtualGeometry
                     if (index > 0 && math.all(pairs[index].Tile == pairs[index - 1].Tile)) continue;
 
                     float3 low = (float3)pairs[index].Tile * edge;
-                    coverage += Rays.Coverage(Scene, low, edge, pairs[index].Tile);
+                    coverage += Rays.Coverage(Scene, low, edge, pairs[index].Tile, ref voxelizer.RayItems);
                 }
                 return (int)math.ceil(coverage);
             }
@@ -4757,8 +4771,11 @@ namespace LoogaSoft.VirtualGeometry
                 int tile = collected.TileOrigins.Length;
                 collected.TileOrigins.Add(voxelizer.Origin);
                 collected.Edge = voxelizer.Edge;
-                var voxels = new NativeList<BrickVoxel>(VgMeshData.BrickVoxels, Allocator.Temp);
-                var values = new NativeList<float4>(VgMeshData.BrickVoxels * math.max(1, Channels), Allocator.Temp);
+                // The task's scratch lists (a Temp allocation for each brick stays until the job ends).
+                NativeList<BrickVoxel> voxels = voxelizer.WrittenVoxels;
+                NativeList<float4> values = voxelizer.WrittenValues;
+                voxels.Clear();
+                values.Clear();
                 int count = voxelizer.Write(voxels, values);
                 for (int item = 0; item < count; item++)
                 {
@@ -4766,7 +4783,7 @@ namespace LoogaSoft.VirtualGeometry
                     collected.TotalArea += voxel.Area;
                     float3 low = voxelizer.VoxelMin(voxel.Index);
                     var cell = (int3)math.round(low / voxelizer.Edge);
-                    ClusterVoxelSample sample = Rays.Sample(Scene, low, voxelizer.Edge, cell);
+                    ClusterVoxelSample sample = Rays.Sample(Scene, low, voxelizer.Edge, cell, ref voxelizer.RayItems);
                     if (!(sample.Coverage > 0f)) continue;
 
                     collected.Cells.Add(cell);
@@ -4779,8 +4796,6 @@ namespace LoogaSoft.VirtualGeometry
                         collected.Values.Add(values[item * Channels + channel]);
                     }
                 }
-                values.Dispose();
-                voxels.Dispose();
             }
 
             // Writes the kept voxels in bricks (PackBricks) at the task output range. Kept voxels are solid
@@ -4985,14 +5000,15 @@ namespace LoogaSoft.VirtualGeometry
                     else
                     {
                         float3 low = voxelizer.VoxelMin(voxel);
-                        ClusterVoxelSample sample = Rays.Sample(Scene, low, edge, (int3)math.round(low / edge));
+                        ClusterVoxelSample sample = Rays.Sample(Scene, low, edge, (int3)math.round(low / edge),
+                            ref voxelizer.RayItems);
                         if (sample.HitItem < 0) return;
 
                         triangle = Scene.Triangles[sample.HitItem];
                         barycentric = sample.Barycentric;
                     }
 
-                    var values = new NativeArray<float4>(math.max(1, Channels), Allocator.Temp);
+                    NativeArray<float4> values = voxelizer.PointValues;
                     int a = SourceIndices[triangle * 3];
                     int b = SourceIndices[triangle * 3 + 1];
                     int c = SourceIndices[triangle * 3 + 2];
@@ -5004,7 +5020,6 @@ namespace LoogaSoft.VirtualGeometry
                             barycentric.y * VertexValues[c * Channels + channel];
                     }
                     voxelizer.AddPoint(voxelCentre, 1e-4f * edge * edge, SourceMaterials[triangle], values, 0);
-                    values.Dispose();
                     return;
                 }
             }

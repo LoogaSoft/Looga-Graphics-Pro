@@ -498,6 +498,18 @@ namespace LoogaSoft.VirtualGeometry
         public float Coverage(in ClusterRayScene scene, float3 voxelMin, float edge, int3 cell)
         {
             var items = new NativeList<int>(64, Allocator.Temp);
+            float coverage = Coverage(scene, voxelMin, edge, cell, ref items);
+            items.Dispose();
+            return coverage;
+        }
+
+        /// <summary>
+        /// <see cref="Coverage(in ClusterRayScene, float3, float, int3)"/> with a scratch list for the triangles of the
+        /// query (cleared here), so a loop over voxels allocates nothing.
+        /// </summary>
+        public float Coverage(in ClusterRayScene scene, float3 voxelMin, float edge, int3 cell, ref NativeList<int> items)
+        {
+            items.Clear();
             scene.QueryBox(voxelMin, voxelMin + edge, ref items);
             float coverage = 0f;
             if (items.Length > 0)
@@ -514,7 +526,6 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 coverage = hits / (float)Rays;
             }
-            items.Dispose();
             return coverage;
         }
 
@@ -524,8 +535,21 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public ClusterVoxelSample Sample(in ClusterRayScene scene, float3 voxelMin, float edge, int3 cell)
         {
-            var sample = new ClusterVoxelSample { HitItem = -1 };
             var items = new NativeList<int>(64, Allocator.Temp);
+            ClusterVoxelSample sample = Sample(scene, voxelMin, edge, cell, ref items);
+            items.Dispose();
+            return sample;
+        }
+
+        /// <summary>
+        /// <see cref="Sample(in ClusterRayScene, float3, float, int3)"/> with a scratch list for the triangles of the query
+        /// (cleared here), so a loop over voxels allocates nothing.
+        /// </summary>
+        public ClusterVoxelSample Sample(in ClusterRayScene scene, float3 voxelMin, float edge, int3 cell,
+            ref NativeList<int> items)
+        {
+            var sample = new ClusterVoxelSample { HitItem = -1 };
+            items.Clear();
             scene.QueryBox(voxelMin, voxelMin + edge, ref items);
             if (items.Length > 0)
             {
@@ -548,7 +572,6 @@ namespace LoogaSoft.VirtualGeometry
                 sample.Coverage = hits / (float)Rays;
                 sample.Ndf = sample.Ndf * (1f / Rays);
             }
-            items.Dispose();
             return sample;
         }
     }
