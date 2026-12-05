@@ -176,6 +176,15 @@
   Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
   the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
   large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry card builds with the quadric simplifier (the Stage N default): the card lookups by vertex
+  (`KeepCardsTogether`, `NextCardTriangles`, and in the simplify job the whole-card writer, the card level lookup and
+  `TriangleCard`) follow a new vertex of a quadric or Preserve Area level to its source vertex (`SourceVertexOf`,
+  through the vertex origins), as a simplification joins vertices only along edges. The card data covers the source
+  vertices only, so card assemblies crashed with IndexOutOfRange (Jungle Tree Detailed 2: `KeepCardsTogether`). The
+  card-tree assemblies of Oak Big, Jungle Tree Detailed 2 and Jungle Tree 1 Dense build again; Burst and Mono agree.
+  Tests: `VgPreserveAreaTests` reads the new vertices of a build (`ClusterDag.ExtraVertexPositions`) in its cut area,
+  and its two checks of separate cards without card levels use the meshoptimizer simplifier (the quadric simplifier
+  reduces separate pieces itself, as Nanite).
 - Virtual geometry masked routing by material slot (as Unreal Nanite rasterizes each material bin on its own path): a
   cluster of a masked instance takes the masked lists only when one of its own material slots is masked; clusters of
   opaque slots take the opaque lists (hardware bins, software raster). The material set table gets one more word, the

@@ -702,7 +702,8 @@ namespace LoogaSoft.VirtualGeometry
             generatingGroup.Dispose();
             if (cards.LevelGeometry)
             {
-                KeepCardsTogether(cards, dagIndices, clusterIndexStart, clusterTriangleCount, groupMembers, groupStart);
+                KeepCardsTogether(cards, dagIndices, clusterIndexStart, clusterTriangleCount, groupMembers, groupStart,
+                    area != null ? area.VertexOrigin : default);
             }
             var levelEdges = new NativeList<long>(levelTriangles * 2 + 1, Allocator.Persistent);
             new LockJob
@@ -764,7 +765,7 @@ namespace LoogaSoft.VirtualGeometry
                     if (cards.LevelGeometry)
                     {
                         offset += NextCardTriangles(cards, dagIndices, clusterIndexStart[cluster],
-                            clusterTriangleCount[cluster], groupCards);
+                            clusterTriangleCount[cluster], groupCards, vertexOrigin);
                     }
                 }
             }
@@ -1257,7 +1258,7 @@ namespace LoogaSoft.VirtualGeometry
         // spans several clusters), so each group holds whole cards and can move them to their next level.
         private static void KeepCardsTogether(in CardData cards, NativeList<int> dagIndices,
             NativeArray<int> clusterIndexStart, NativeArray<int> clusterTriangleCount, NativeList<int> groupMembers,
-            NativeList<int> groupStart)
+            NativeList<int> groupStart, NativeArray<int> vertexOrigin)
         {
             int groupCount = groupStart.Length - 1;
             var parent = new int[groupCount];
@@ -1274,7 +1275,8 @@ namespace LoogaSoft.VirtualGeometry
                     int cluster = groupMembers[member];
                     for (int triangle = 0; triangle < clusterTriangleCount[cluster]; triangle++)
                     {
-                        int card = cards.CardOfVertex[dagIndices[clusterIndexStart[cluster] + triangle * 3]];
+                        int card = CardOf(cards.CardOfVertex, vertexOrigin,
+                            dagIndices[clusterIndexStart[cluster] + triangle * 3]);
                         if (card < 0) continue;
 
                         if (!groupOfCard.TryGetValue(card, out int other))
@@ -1319,6 +1321,31 @@ namespace LoogaSoft.VirtualGeometry
             groupStart.Add(groupMembers.Length);
         }
 
+        // The most origin steps from a new vertex to a source vertex (one for each level at most).
+        private const int MaximumOriginSteps = 64;
+
+        // The source vertex of a vertex, for the card data, which covers the source vertices only: a new vertex of a
+        // quadric or Preserve Area level gives its origin (VertexOrigin), which can be a new vertex of a finer level. A
+        // simplification joins vertices only along edges, so a new vertex is on the card of its origin. -1 when the chain
+        // does not reach a source vertex.
+        private static int SourceVertexOf(int vertex, int sourceVertices, NativeArray<int> vertexOrigin)
+        {
+            for (int step = 0; step < MaximumOriginSteps && vertex >= sourceVertices; step++)
+            {
+                if (vertex >= vertexOrigin.Length) return -1;
+
+                vertex = vertexOrigin[vertex];
+            }
+            return vertex >= 0 && vertex < sourceVertices ? vertex : -1;
+        }
+
+        // The card of a vertex (cardOfVertex covers the source vertices), or -1.
+        private static int CardOf(NativeArray<int> cardOfVertex, NativeArray<int> vertexOrigin, int vertex)
+        {
+            int source = SourceVertexOf(vertex, cardOfVertex.Length, vertexOrigin);
+            return source >= 0 ? cardOfVertex[source] : -1;
+        }
+
         private static int RootGroup(int[] parent, int group)
         {
             while (parent[group] != group)
@@ -1331,17 +1358,18 @@ namespace LoogaSoft.VirtualGeometry
 
         // The triangles of the next level shapes of the cards of a cluster that the group has not counted yet (cards).
         private static int NextCardTriangles(in CardData cards, NativeList<int> dagIndices, int indexStart,
-            int triangleCount, HashSet<int> counted)
+            int triangleCount, HashSet<int> counted, NativeArray<int> vertexOrigin)
         {
             int stride = cards.Levels + 1;
             int triangles = 0;
             for (int triangle = 0; triangle < triangleCount; triangle++)
             {
-                int vertex = dagIndices[indexStart + triangle * 3];
-                int card = cards.CardOfVertex[vertex];
+                int vertex = SourceVertexOf(dagIndices[indexStart + triangle * 3], cards.CardOfVertex.Length,
+                    vertexOrigin);
+                int card = vertex >= 0 ? cards.CardOfVertex[vertex] : -1;
                 if (card < 0 || !counted.Add(card)) continue;
 
-                int level = cards.LevelOfVertex[vertex];
+                int level = vertex < cards.LevelOfVertex.Length ? cards.LevelOfVertex[vertex] : -1;
                 if (level < 0 || level >= cards.Levels) continue;
 
                 int entry = card * stride + level + 1;
@@ -3220,9 +3248,9 @@ namespace LoogaSoft.VirtualGeometry
                 int filled = 0;
                 for (int start = 0; start < triangles;)
                 {
-                    int card = CardOfVertex[merged[start * 3]];
+                    int card = VertexCard(merged[start * 3]);
                     int end = start + 1;
-                    while (end < triangles && CardOfVertex[merged[end * 3]] == card) end++;
+                    while (end < triangles && VertexCard(merged[end * 3]) == card) end++;
                     if (filled > 0 && filled + (end - start) > largest)
                     {
                         clusterStart.Add(clusterTriangles.Length);
@@ -3278,7 +3306,7 @@ namespace LoogaSoft.VirtualGeometry
                     {
                         cards.Add(card);
                         counts.Add(0);
-                        levels.Add(CardLevelOfVertex[merged[triangle * 3]]);
+                        levels.Add(VertexCardLevel(merged[triangle * 3]));
                         cardMaterials.Add(materials[triangle]);
                         slot = cards.Length - 1;
                     }
@@ -3902,11 +3930,24 @@ namespace LoogaSoft.VirtualGeometry
             // The card of a triangle whose three vertices are on one card, or -1.
             private int TriangleCard(in UnsafeList<int> indices, int triangle)
             {
-                int card = CardOfVertex[indices[triangle * 3]];
+                int card = VertexCard(indices[triangle * 3]);
                 if (card < 0) return -1;
 
-                return CardOfVertex[indices[triangle * 3 + 1]] == card && CardOfVertex[indices[triangle * 3 + 2]] == card ?
+                return VertexCard(indices[triangle * 3 + 1]) == card && VertexCard(indices[triangle * 3 + 2]) == card ?
                     card : -1;
+            }
+
+            // The card of a vertex; a new vertex of a quadric or Preserve Area level takes the card of its origin.
+            private int VertexCard(int vertex)
+            {
+                return CardOf(CardOfVertex, VertexOrigin, vertex);
+            }
+
+            // The card level of a vertex (CardLevelOfVertex), through its origin as VertexCard, or -1.
+            private int VertexCardLevel(int vertex)
+            {
+                int source = SourceVertexOf(vertex, CardOfVertex.Length, VertexOrigin);
+                return source >= 0 && source < CardLevelOfVertex.Length ? CardLevelOfVertex[source] : -1;
             }
 
             private static int IndexOf(in UnsafeList<int> list, int value)

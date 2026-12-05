@@ -37,9 +37,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
         [Test]
         public void CardCloudWithoutCardsDoesNotReduce()
         {
-            // The control: the same cloud without the card levels keeps almost all of its triangles.
+            // The control: the same cloud without the card levels keeps almost all of its triangles. Meshoptimizer only:
+            // the quadric simplifier (the default, as Unreal Nanite) also reduces separate pieces.
             MakeCardCloud(2048, out Vector3[] positions, out int[] indices);
-            ClusterDag dag = ClusterDagBuilder.Build(positions, null, null, indices, null, ClusterDagSettings.Default);
+            ClusterDagSettings settings = ClusterDagSettings.Default;
+            settings.Simplifier = ClusterSimplifierKind.Meshoptimizer;
+            ClusterDag dag = ClusterDagBuilder.Build(positions, null, null, indices, null, settings);
             int fewest = int.MaxValue;
             foreach (float error in CutErrors(dag))
             {
@@ -73,10 +76,14 @@ namespace LoogaSoft.VirtualGeometry.Tests
             {
                 source.Normals[vertex] = new Vector4(0f, 1f, 0f, 0f);
             }
-            VgMeshSettings settings = VgMeshSettings.Default;
+            // Meshoptimizer: its plain build keeps the separate cards, so the card levels add levels. The quadric
+            // simplifier reduces separate pieces itself (CardCloudKeepsItsAreaWhileTheCardsHalve covers its card levels).
+            VgMeshSettings plainSettings = VgMeshSettings.Default;
+            plainSettings.Clusters.Simplifier = ClusterSimplifierKind.Meshoptimizer;
+            VgMeshSettings settings = plainSettings;
             settings.PreserveArea = true;
             VgMeshData data = VgMeshBuilder.Build(source, settings);
-            VgMeshData plain = VgMeshBuilder.Build(source, VgMeshSettings.Default);
+            VgMeshData plain = VgMeshBuilder.Build(source, plainSettings);
             Assert.That(data.LevelCount, Is.GreaterThan(plain.LevelCount), "card levels");
             Assert.That(VgMeshBuilder.Build(source, settings).SourceHash, Is.EqualTo(data.SourceHash), "deterministic hash");
         }
@@ -155,9 +162,13 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return new List<float>(errors);
         }
 
-        // A uniform cut: the clusters whose own error is within the error and whose parent error is not.
-        private static float CutArea(ClusterDag dag, Vector3[] positions, float error, out int triangles)
+        // A uniform cut: the clusters whose own error is within the error and whose parent error is not. The positions
+        // are the source positions; the new vertices of the build (quadric or Preserve Area levels) follow them.
+        private static float CutArea(ClusterDag dag, Vector3[] sourcePositions, float error, out int triangles)
         {
+            var positions = new Vector3[sourcePositions.Length + dag.ExtraVertexPositions.Length];
+            sourcePositions.CopyTo(positions, 0);
+            dag.ExtraVertexPositions.CopyTo(positions, sourcePositions.Length);
             float area = 0f;
             triangles = 0;
             foreach (Cluster cluster in dag.Clusters)
