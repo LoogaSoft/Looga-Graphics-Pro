@@ -48,6 +48,10 @@ struct Varyings
     #if defined(_LOOGA_VERTEX_CAVITY)
         half cavity : TEXCOORD7;
     #endif
+    #if defined(_LOOGA_IMPASTO)
+        // Position relative to the camera, for precise screen derivatives far from the world origin.
+        float3 positionRWS : TEXCOORD8;
+    #endif
 };
 
 TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
@@ -70,6 +74,9 @@ Varyings Vert(Attributes input)
     VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
     output.positionCS = vertexInput.positionCS;
     output.positionWS = vertexInput.positionWS;
+    #if defined(_LOOGA_IMPASTO)
+        output.positionRWS = vertexInput.positionWS - GetCameraPositionWS();
+    #endif
     output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
     output.normalWS = normalInput.normalWS;
     output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
@@ -94,10 +101,10 @@ LoogaGBufferOutput LoogaLitGBufferFragment(Varyings input, bool isFrontFace)
         float3 impastoNormal = NormalizeNormalPerPixel(input.normalWS);
         impastoNormal = (!isFrontFace && _BackfaceNormalMode > 0.5) ? -impastoNormal : impastoNormal;
         float3 impastoPosition = input.positionWS;
-        float impastoLod = LoogaImpastoMaterialLod(LoogaImpastoStrokePosition(impastoPosition));
+        float impastoLod = LoogaImpastoMaterialLod(input.positionRWS);
         #if defined(_LOOGA_IMPASTO_PARALLAX)
             // The paint displaces the material's textures, so every later sample uses the shifted UV.
-            float2x3 impastoUvGradients = LoogaImpastoUvGradients(input.positionWS, input.uv, impastoNormal);
+            float2x3 impastoUvGradients = LoogaImpastoUvGradients(input.positionRWS, input.uv, impastoNormal);
             float3 impastoOffset = LoogaImpastoParallaxOffset(impastoPosition, impastoNormal, impastoLod);
             input.uv += mul(impastoUvGradients, impastoOffset);
             impastoPosition += impastoOffset;

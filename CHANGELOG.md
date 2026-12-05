@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Shaders far from the world origin: foliage voxel shadows, material impasto (Looga Lit G-buffer and forward;
+  `_LOOGA_IMPASTO` now compiles for both stages), `LoogaSoft/Crystal` and the screen-space shadow resolve take
+  derivatives and position differences from a camera-relative position. `LoogaImpastoMaterialLod` and
+  `LoogaImpastoUvGradients` take the camera-relative position. The shadow resolve reconstructs it from depth without
+  the camera translation (`LoogaReconstructRelativePosition`). At x ~6000 m the world position steps by ~0.5 mm,
+  about one pixel near the camera, so the old derivatives were noise.
 - Looga Instancing: `SceneInstanceProvider.Rebuild` flushes each renderer once after all roots. A flush after each root
   uploaded and sorted every population again, so a rebuild took time that grew with the root count times the instance
   count (Kubera World, 2,883 roots: scene load step 0.9 -> 0.35 s).

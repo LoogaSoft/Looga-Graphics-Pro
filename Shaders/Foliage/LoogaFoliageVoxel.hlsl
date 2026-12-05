@@ -100,6 +100,9 @@ struct LoogaVoxelVaryings
 {
     float4 positionCS : SV_POSITION;
     float3 positionWS : TEXCOORD0;
+    // Position relative to the camera. Far from the world origin the world position steps by about half a millimeter,
+    // so its screen derivatives are noise for a small texel.
+    float3 positionRWS : TEXCOORD1;
     UNITY_VERTEX_INPUT_INSTANCE_ID
 };
 
@@ -109,6 +112,7 @@ LoogaVoxelVaryings LoogaVoxelVertex(LoogaVoxelAttributes input)
     LoogaVoxelVaryings output = (LoogaVoxelVaryings)0;
     UNITY_TRANSFER_INSTANCE_ID(input, output);
     output.positionWS = TransformObjectToWorld(input.positionOS.xyz);
+    output.positionRWS = output.positionWS - GetCameraPositionWS();
     output.positionCS = TransformWorldToHClip(output.positionWS);
     return output;
 }
@@ -271,8 +275,8 @@ float3 LoogaVoxelLightTravelWS()
 bool LoogaVoxelShadowDepth(LoogaVoxelVaryings input, float2 texel, out float3 hitWS)
 {
     float3 travelWS = LoogaVoxelLightTravelWS();
-    float3 stepX = ddx(input.positionWS);
-    float3 stepY = ddy(input.positionWS);
+    float3 stepX = ddx(input.positionRWS);
+    float3 stepY = ddy(input.positionRWS);
     stepX -= travelWS * dot(stepX, travelWS);
     stepY -= travelWS * dot(stepY, travelWS);
     float level = LoogaVoxelLevel(max(length(stepX), length(stepY)));

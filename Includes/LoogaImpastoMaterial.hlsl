@@ -27,21 +27,25 @@ float3 LoogaImpastoStrokePosition(float3 positionWS)
     return TransformWorldToObject(positionWS) * LoogaImpastoObjectScale() / max(_ImpastoTileSize, 0.01);
 }
 
-float LoogaImpastoMaterialLod(float3 strokePosition)
+// The derivatives come from positionRWS, the position relative to the camera. Far from the world origin the world
+// position steps by about half a millimeter, as much as one pixel near the camera covers, so its derivatives are noise.
+float LoogaImpastoMaterialLod(float3 positionRWS)
 {
-    float3 dx = ddx(strokePosition);
-    float3 dy = ddy(strokePosition);
+    float3 strokeScale = LoogaImpastoObjectScale() / max(_ImpastoTileSize, 0.01);
+    float3 dx = mul((float3x3)GetWorldToObjectMatrix(), ddx(positionRWS)) * strokeScale;
+    float3 dy = mul((float3x3)GetWorldToObjectMatrix(), ddy(positionRWS)) * strokeScale;
     float texels = _ImpastoStrokeMap_TexelSize.z;
     float footprint = max(dot(dx, dx), dot(dy, dy)) * texels * texels;
     return max(0.5 * log2(max(footprint, 1e-8)), 0.0);
 }
 
 // Gradients of the mesh UV along the surface (cotangent frame), so a surface offset converts to a UV offset
-// without relying on mesh tangents. Rows are the gradients of u and v.
-float2x3 LoogaImpastoUvGradients(float3 positionWS, float2 uv, float3 normalWS)
+// without relying on mesh tangents. Rows are the gradients of u and v. positionRWS is the position relative to the
+// camera.
+float2x3 LoogaImpastoUvGradients(float3 positionRWS, float2 uv, float3 normalWS)
 {
-    float3 dp1 = ddx(positionWS);
-    float3 dp2 = ddy(positionWS);
+    float3 dp1 = ddx(positionRWS);
+    float3 dp2 = ddy(positionRWS);
     float2 duv1 = ddx(uv);
     float2 duv2 = ddy(uv);
     float3 dp2perp = cross(dp2, normalWS);

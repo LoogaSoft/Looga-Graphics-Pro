@@ -66,21 +66,32 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
         #endif
         }
 
+        // The position relative to the camera. It skips the camera translation, so it keeps full precision far
+        // from the world origin. There the world position steps by about half a millimeter, as much as one pixel
+        // near the camera covers. Take position differences and derivatives from this position.
+        float3 LoogaReconstructRelativePosition(float2 uv, float deviceDepth)
+        {
+            float4 positionVS = mul(UNITY_MATRIX_I_P, ComputeClipSpacePosition(uv, deviceDepth));
+            return mul((float3x3)UNITY_MATRIX_I_V, positionVS.xyz / positionVS.w);
+        }
+
         float3 LoogaReconstructWorldPosition(float2 uv, float deviceDepth)
         {
-            return ComputeWorldSpacePosition(uv, deviceDepth, UNITY_MATRIX_I_VP);
+            return LoogaReconstructRelativePosition(uv, deviceDepth) + _WorldSpaceCameraPos;
         }
 
         // Returns the change of the receiver position across one depth texel along texelOffset. It uses the
         // nearer of the two neighbours, so the result stays on one surface at silhouettes. Unlike ddx and ddy,
         // it does not depend on how the 2x2 pixel quads fall on the screen. On grass, quad derivatives changed
         // with each camera move and made the receiver plane, and so the penumbra, flicker.
-        float3 LoogaPositionDerivative(float2 uv, float3 positionWS, float2 texelOffset)
+        float3 LoogaPositionDerivative(float2 uv, float3 positionRWS, float2 texelOffset)
         {
             float2 forwardUv = uv + texelOffset;
             float2 backwardUv = uv - texelOffset;
-            float3 forward = LoogaReconstructWorldPosition(forwardUv, SampleLoogaShadowDepth(forwardUv)) - positionWS;
-            float3 backward = positionWS - LoogaReconstructWorldPosition(backwardUv, SampleLoogaShadowDepth(backwardUv));
+            float3 forward =
+                LoogaReconstructRelativePosition(forwardUv, SampleLoogaShadowDepth(forwardUv)) - positionRWS;
+            float3 backward =
+                positionRWS - LoogaReconstructRelativePosition(backwardUv, SampleLoogaShadowDepth(backwardUv));
             return dot(forward, forward) < dot(backward, backward) ? forward : backward;
         }
 
@@ -106,18 +117,19 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 : normalWS;
         }
 
-        float3 LoogaReconstructNormalFromDepth(float3 positionWS)
+        float3 LoogaReconstructNormalFromDepth(float3 positionRWS)
         {
             return LoogaNormalFromPositionDerivatives(
-                positionWS,
-                ddx(positionWS),
-                ddy(positionWS));
+                positionRWS + _WorldSpaceCameraPos,
+                ddx(positionRWS),
+                ddy(positionRWS));
         }
 
-        float3 LoogaResolveSurfaceNormal(float2 uv, float3 positionWS)
+        // positionRWS is the position relative to the camera (LoogaReconstructRelativePosition).
+        float3 LoogaResolveSurfaceNormal(float2 uv, float3 positionRWS)
         {
             if (_LoogaNormalsSource == 1)
-                return LoogaReconstructNormalFromDepth(positionWS);
+                return LoogaReconstructNormalFromDepth(positionRWS);
 
             float2 normalUv = ClampAndScaleUVForBilinear(
                 UnityStereoTransformScreenSpaceTex(uv),
@@ -903,12 +915,13 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
         LoogaShadowEvaluation LoogaEvaluateScreen(float2 uv, out float3 positionWS, out float3 normalWS, out float deviceDepth)
         {
             deviceDepth = SampleLoogaShadowDepth(uv);
-            positionWS = LoogaReconstructWorldPosition(uv, deviceDepth);
+            float3 positionRWS = LoogaReconstructRelativePosition(uv, deviceDepth);
+            positionWS = positionRWS + _WorldSpaceCameraPos;
             float3 positionDerivativeX = LoogaPositionDerivative(
-                uv, positionWS, float2(_LoogaShadowDepthTexture_TexelSize.x, 0.0));
+                uv, positionRWS, float2(_LoogaShadowDepthTexture_TexelSize.x, 0.0));
             float3 positionDerivativeY = LoogaPositionDerivative(
-                uv, positionWS, float2(0.0, _LoogaShadowDepthTexture_TexelSize.y));
-            normalWS = LoogaResolveSurfaceNormal(uv, positionWS);
+                uv, positionRWS, float2(0.0, _LoogaShadowDepthTexture_TexelSize.y));
+            normalWS = LoogaResolveSurfaceNormal(uv, positionRWS);
             float3 biasNormalWS = LoogaNormalFromPositionDerivatives(
                 positionWS,
                 positionDerivativeX,
@@ -990,11 +1003,12 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             if (LoogaIsSky(deviceDepth))
                 return half4(1.0, 0.0, 0.0, 1.0);
 
-            float3 positionWS = LoogaReconstructWorldPosition(uv, deviceDepth);
+            float3 positionRWS = LoogaReconstructRelativePosition(uv, deviceDepth);
+            float3 positionWS = positionRWS + _WorldSpaceCameraPos;
             float3 positionDerivativeX = LoogaPositionDerivative(
-                uv, positionWS, float2(_LoogaShadowDepthTexture_TexelSize.x, 0.0));
+                uv, positionRWS, float2(_LoogaShadowDepthTexture_TexelSize.x, 0.0));
             float3 positionDerivativeY = LoogaPositionDerivative(
-                uv, positionWS, float2(0.0, _LoogaShadowDepthTexture_TexelSize.y));
+                uv, positionRWS, float2(0.0, _LoogaShadowDepthTexture_TexelSize.y));
 
             float3 biasNormalWS = LoogaNormalFromPositionDerivatives(
                 positionWS,
@@ -1095,15 +1109,16 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             if (uniformShadow)
                 return half4(centerData, 1.0);
 
-            float3 centerPosition = LoogaReconstructWorldPosition(centerUv, centerDeviceDepth);
+            // The denoise uses only position differences, so all its positions are relative to the camera.
+            float3 centerPosition = LoogaReconstructRelativePosition(centerUv, centerDeviceDepth);
             // Reconstruct the pixel footprint at the center depth. Screen-space
             // derivatives span both surfaces at silhouettes and would otherwise
             // relax the bilateral depth rejection exactly where it must be strict.
             // The footprint is one pixel of the filtered texture, which may be half resolution.
-            float3 footprintPositionX = LoogaReconstructWorldPosition(
+            float3 footprintPositionX = LoogaReconstructRelativePosition(
                 saturate(centerUv + float2(_BlitTexture_TexelSize.x, 0.0)),
                 centerDeviceDepth);
-            float3 footprintPositionY = LoogaReconstructWorldPosition(
+            float3 footprintPositionY = LoogaReconstructRelativePosition(
                 saturate(centerUv + float2(0.0, _BlitTexture_TexelSize.y)),
                 centerDeviceDepth);
             float receiverFootprint = max(
@@ -1136,7 +1151,7 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
                 if (LoogaIsSky(sampleDeviceDepth))
                     continue;
 
-                float3 samplePosition = LoogaReconstructWorldPosition(sampleUv, sampleDeviceDepth);
+                float3 samplePosition = LoogaReconstructRelativePosition(sampleUv, sampleDeviceDepth);
                 float3 sampleNormal = LoogaResolveSurfaceNormal(
                     sampleUv,
                     samplePosition);
@@ -1310,12 +1325,12 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
             if (LoogaIsSky(deviceDepth))
                 return half4(0.0, 0.0, 0.0, 1.0);
 
-            float3 positionWS = LoogaReconstructWorldPosition(
+            float3 positionRWS = LoogaReconstructRelativePosition(
                 input.texcoord,
                 deviceDepth);
             float3 normalWS = LoogaResolveSurfaceNormal(
                 input.texcoord,
-                positionWS);
+                positionRWS);
             return half4(normalWS * 0.5 + 0.5, 1.0);
         }
 

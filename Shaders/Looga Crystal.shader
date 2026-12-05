@@ -97,6 +97,8 @@ Shader "LoogaSoft/Crystal"
                 float3 viewDirTS    : TEXCOORD4;
                 float4 screenPos    : TEXCOORD5;
                 float3 positionWS   : TEXCOORD6;
+                // Position relative to the camera, for precise screen derivatives far from the world origin.
+                float3 positionRWS  : TEXCOORD7;
             };
 
             TEXTURE2D(_BumpMap);  SAMPLER(sampler_BumpMap);
@@ -123,6 +125,7 @@ Shader "LoogaSoft/Crystal"
 
                 output.positionCS = vertexInput.positionCS;
                 output.positionWS = vertexInput.positionWS;
+                output.positionRWS = vertexInput.positionWS - GetCameraPositionWS();
                 output.uv = input.uv;
                 output.normalWS = normalInput.normalWS;
                 output.tangentWS = float4(normalInput.tangentWS, input.tangentOS.w);
@@ -163,7 +166,7 @@ Shader "LoogaSoft/Crystal"
                 float fresnelMask = pow(NoV, _CoreDensity);
 
                 float normalChange = length(fwidth(normalWS));
-                float pixelWorldSize = length(fwidth(input.positionWS));
+                float pixelWorldSize = length(fwidth(input.positionRWS));
                 float edgeDelta = normalChange / max(pixelWorldSize, 0.0001);
                 float geometricFaceMask = 1.0 - saturate(edgeDelta * 0.1 * _EdgeSharpness);
                 float finalCoreMask = lerp(fresnelMask, geometricFaceMask, _ThicknessInfluence);
