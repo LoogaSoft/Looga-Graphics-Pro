@@ -4,6 +4,12 @@
 #define LOOGA_SHADER_GRAPH_LIGHTING_PASS 1
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMasterLighting.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/ShaderGraph/LoogaShaderGraphCommon.hlsl"
+#if defined(_SURFACE_TYPE_TRANSPARENT)
+    // Transparents apply the Looga Atmosphere height fog and aerial perspective themselves. The atmosphere fog pass
+    // covers opaques before the transparents draw.
+    #include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaAtmosphereCommon.hlsl"
+    #include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaAtmosphereFog.hlsl"
+#endif
 
 void InitializeLoogaGraphForwardInput(Varyings input, SurfaceDescription surfaceDescription, out InputData inputData)
 {
@@ -144,6 +150,7 @@ void frag(PackedVaryings packedInput, out half4 outColor : SV_Target0
     color = MixFog(color, inputData.fogCoord);
 
     #if defined(_SURFACE_TYPE_TRANSPARENT)
+        color = ApplyLoogaAtmosphereFog(color, input.positionWS);
         const bool isTransparent = true;
     #else
         const bool isTransparent = false;

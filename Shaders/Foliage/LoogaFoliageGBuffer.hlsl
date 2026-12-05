@@ -32,9 +32,9 @@ LoogaGBufferOutput LoogaFoliageGBuffer(FoliageVaryings input, bool isFrontFace)
     half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(input.uv);
     half3 bakedGI;
     half4 shadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
-    half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, surface.occlusion) +
-        LOOGA_FOLIAGE_EMISSION(surface, input, bakedGI);
+    LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+    half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, surface.occlusion);
+    half3 emission = LOOGA_FOLIAGE_EMISSION(surface, input, bakedGI);
 
     LoogaGBufferOutput output;
     output.GBuffer0 = half4(surface.albedo, PackLoogaMaterialFlags(GetLoogaCommonMaterialFlags()));
@@ -42,17 +42,18 @@ LoogaGBufferOutput LoogaFoliageGBuffer(FoliageVaryings input, bool isFrontFace)
     // Sky and bounce light that passes through the leaf from behind it.
     half3 backBakedGI;
     half4 backShadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(input, -normalWS, perceptualRoughness, modelParameters, backBakedGI, backShadowMask);
+    LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, -normalWS, perceptualRoughness, modelParameters, backBakedGI,
+        backShadowMask);
     ambientDiffuse += EvaluateLoogaLeafAmbientTransmission(surface.albedo * surface.transmission, backBakedGI,
         surface.occlusion);
     // The deferred pass has no leaf normal, so the leaf geometry term of the main light goes into the alpha.
-    output.GBuffer3 = half4(ambientDiffuse,
-        surface.transmission * LoogaLeafTransmissionGeometry(visibleLeafNormalWS, _MainLightPosition.xyz));
+    half lightingAlpha = surface.transmission * LoogaLeafTransmissionGeometry(visibleLeafNormalWS, _MainLightPosition.xyz);
 #elif defined(_USE_BACKLIGHTING)
-    output.GBuffer3 = half4(ambientDiffuse, surface.transmission);
+    half lightingAlpha = surface.transmission;
 #else
-    output.GBuffer3 = half4(ambientDiffuse, 0);
+    half lightingAlpha = 0.0h;
 #endif
+    output.GBuffer3 = PackLoogaGBufferLighting(emission, ambientDiffuse, lightingAlpha, input.positionWS, normalWS);
     output.GBuffer1 = half4(PackLoogaGBufferSpecular(surface.metallic, surface.specularF0), surface.occlusion);
 #if defined(LOOGA_FOLIAGE_VG_RESOLVE) && defined(LOOGA_FOLIAGE_THIN_LEAF) && defined(_USE_BACKLIGHTING)
     output.GBuffer1.g = PackLoogaThinLeafStrength(_TransmissionStrength, false);

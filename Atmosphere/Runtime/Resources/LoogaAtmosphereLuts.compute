@@ -1,0 +1,149 @@
+// Sky atmosphere lookup textures (Hillaire 2020). The renderer feature dispatches the transmittance and multiple
+// scattering kernels when the atmosphere settings change, and the sky view kernel once for each camera.
+#pragma kernel TransmittanceLut
+#pragma kernel MultipleScatteringLut
+#pragma kernel SkyViewLut
+#pragma kernel AerialPerspectiveLut
+#pragma kernel DistantSkyLight
+
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaAtmosphereCommon.hlsl"
+
+RWTexture2D<float4> _LoogaAtmosphereOutput;
+RWTexture3D<float4> _LoogaAtmosphereVolumeOutput;
+RWStructuredBuffer<float4> _LoogaAtmosphereDistantSkyLightOutput;
+// World directions to the far plane at the viewport corners (bottom left, bottom right, top left, top right).
+float4 _LoogaAtmosphereFrustumCorner0;
+float4 _LoogaAtmosphereFrustumCorner1;
+float4 _LoogaAtmosphereFrustumCorner2;
+float4 _LoogaAtmosphereFrustumCorner3;
+// x = slice count, y = slice length in km, z = start depth in km, w = samples for each slice.
+float4 _LoogaAtmosphereVolumeParams;
+// x = view distance scale of the aerial perspective, y = altitude of the distant sky light in km.
+float4 _LoogaAtmosphereVolumeParams2;
+// x = output width, y = output height, z = camera height above the planet centre in km, w = unused.
+float4 _LoogaAtmosphereOutputParams;
+
+[numthreads(8, 8, 1)]
+void TransmittanceLut(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_LoogaAtmosphereOutputParams.xy)) return;
+
+    float2 uv = (float2(id.xy) + 0.5) / _LoogaAtmosphereOutputParams.xy;
+    float viewHeight;
+    float viewZenithCos;
+    LoogaTransmittanceLutParams(uv, viewHeight, viewZenithCos);
+
+    float3 origin = float3(0.0, viewHeight, 0.0);
+    float3 direction = float3(sqrt(saturate(1.0 - viewZenithCos * viewZenithCos)), viewZenithCos, 0.0);
+    float3 opticalDepth = GetLoogaAtmosphereOpticalDepth(origin, direction, _LoogaAtmosphereSampling.x);
+    _LoogaAtmosphereOutput[id.xy] = float4(exp(-opticalDepth), 1.0);
+}
+
+// Second order isotropic scattering from two rays (up and down) with a 5-term power series for the higher orders.
+// This is the default quality of the reference method. It needs the transmittance LUT.
+[numthreads(8, 8, 1)]
+void MultipleScatteringLut(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_LoogaAtmosphereOutputParams.xy)) return;
+
+    float2 uv = (float2(id.xy) + 0.5) / _LoogaAtmosphereOutputParams.xy;
+    float sunZenithCos = uv.x * 2.0 - 1.0;
+    float3 sunDirection = float3(sqrt(saturate(1.0 - sunZenithCos * sunZenithCos)), sunZenithCos, 0.0);
+    float viewHeight = LOOGA_ATMOSPHERE_BOTTOM + uv.y * (LOOGA_ATMOSPHERE_TOP - LOOGA_ATMOSPHERE_BOTTOM);
+    float3 origin = float3(0.0, viewHeight, 0.0);
+
+    LoogaAtmosphereRayResult up = IntegrateLoogaAtmosphereRay(
+        origin, float3(0.0, 1.0, 0.0), sunDirection, _LoogaAtmosphereSampling.y, true, false, false, 0.0);
+    LoogaAtmosphereRayResult down = IntegrateLoogaAtmosphereRay(
+        origin, float3(0.0, -1.0, 0.0), sunDirection, _LoogaAtmosphereSampling.y, true, false, false, 0.0);
+
+    // The sphere integral of the luminance gives the illuminance. The isotropic phase turns it back into luminance.
+    float3 integratedIlluminance = (4.0 * PI / 2.0) * (up.luminance + down.luminance);
+    float3 multiScatteringAsOne = 0.5 * (up.multiScatteringAsOne + down.multiScatteringAsOne);
+    float3 inScatteredLuminance = integratedIlluminance / (4.0 * PI);
+
+    float3 m2 = multiScatteringAsOne * multiScatteringAsOne;
+    float3 series = 1.0 + multiScatteringAsOne + m2 + multiScatteringAsOne * m2 + m2 * m2;
+    _LoogaAtmosphereOutput[id.xy] = float4(inScatteredLuminance * series * _LoogaAtmosphereAbsorptionTent.y, 1.0);
+}
+
+// Sky luminance around one camera. It needs the transmittance and multiple scattering LUTs.
+[numthreads(8, 8, 1)]
+void SkyViewLut(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_LoogaAtmosphereOutputParams.xy)) return;
+
+    float2 uv = (float2(id.xy) + 0.5) / _LoogaAtmosphereOutputParams.xy;
+    float viewHeight = _LoogaAtmosphereOutputParams.z;
+    float3 direction = LoogaSkyViewLutDirection(viewHeight, uv);
+    float3 origin = float3(0.0, viewHeight, 0.0);
+
+    LoogaAtmosphereRayResult result = IntegrateLoogaAtmosphereRay(
+        origin, direction, _LoogaAtmosphereSunDirection.xyz, 0.0, false, true, true, 0.0);
+    _LoogaAtmosphereOutput[id.xy] = float4(result.luminance, 1.0);
+}
+
+// Aerial perspective camera volume (Unreal method): froxels over the view frustum with a squared depth
+// distribution. rgb = in-scattered luminance in Unity light units, a = mean transmittance.
+[numthreads(4, 4, 4)]
+void AerialPerspectiveLut(uint3 id : SV_DispatchThreadID)
+{
+    uint3 size = uint3(_LoogaAtmosphereOutputParams.xy, _LoogaAtmosphereVolumeParams.x);
+    if (any(id >= size)) return;
+
+    float2 uv = (float2(id.xy) + 0.5) / float2(size.xy);
+    float3 corner = lerp(lerp(_LoogaAtmosphereFrustumCorner0.xyz, _LoogaAtmosphereFrustumCorner1.xyz, uv.x),
+        lerp(_LoogaAtmosphereFrustumCorner2.xyz, _LoogaAtmosphereFrustumCorner3.xyz, uv.x), uv.y);
+    float3 direction = normalize(corner);
+
+    float sliceCount = _LoogaAtmosphereVolumeParams.x;
+    float slice = (id.z + 0.5) / sliceCount;
+    slice = slice * slice * sliceCount;
+    float distanceKm = slice * _LoogaAtmosphereVolumeParams.y * _LoogaAtmosphereVolumeParams2.x;
+
+    float viewHeight = _LoogaAtmosphereOutputParams.z;
+    float3 origin = float3(0.0, viewHeight, 0.0) + _LoogaAtmosphereVolumeParams.z * direction;
+    float sampleCount = max(1.0, (id.z + 1.0) * _LoogaAtmosphereVolumeParams.w);
+    LoogaAtmosphereRayResult result = IntegrateLoogaAtmosphereRay(
+        origin, direction, _LoogaAtmosphereSunDirection.xyz, sampleCount, false, true, true, distanceKm);
+
+    // The sky luminance factor does not scale the aerial perspective (Unreal).
+    float3 luminance = PI * _LoogaAtmosphereSunIlluminance.rgb * result.luminance;
+    float transmittance = dot(result.transmittance, 1.0 / 3.0);
+    _LoogaAtmosphereVolumeOutput[id] = float4(luminance, transmittance);
+}
+
+// Mean sky luminance at a fixed altitude (the Unreal distant sky light): the sky light of the height fog.
+// One group of 64 threads, one direction each on a Fibonacci sphere. 10 samples and the uniform phase, as Unreal.
+groupshared float3 DistantSums[64];
+
+[numthreads(64, 1, 1)]
+void DistantSkyLight(uint3 id : SV_GroupThreadID)
+{
+    float index = id.x + 0.5;
+    float cosTheta = 1.0 - 2.0 * index / 64.0;
+    float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
+    float phi = index * 2.39996323;
+    float3 direction = float3(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi));
+    float3 origin = float3(0.0, LOOGA_ATMOSPHERE_BOTTOM + _LoogaAtmosphereVolumeParams2.y, 0.0);
+    LoogaAtmosphereRayResult result = IntegrateLoogaAtmosphereRay(
+        origin, direction, _LoogaAtmosphereSunDirection.xyz, 10.0, false, false, true, 0.0);
+
+    DistantSums[id.x] = result.luminance;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (id.x < stride)
+        {
+            DistantSums[id.x] += DistantSums[id.x + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (id.x == 0u)
+    {
+        float3 meanLuminance = DistantSums[0] / 64.0;
+        _LoogaAtmosphereDistantSkyLightOutput[0] = float4(
+            PI * _LoogaAtmosphereSunIlluminance.rgb * meanLuminance * _LoogaAtmosphereSkyLuminanceFactor.rgb, 1.0);
+    }
+}

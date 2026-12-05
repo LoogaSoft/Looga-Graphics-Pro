@@ -26,6 +26,7 @@ namespace LoogaSoft.Lighting.Tests
         [TearDown]
         public void TearDown()
         {
+            _kernels?.Dispose();
             foreach (Object item in _objects)
             {
                 if (item is RenderTexture target) target.Release();
@@ -121,6 +122,64 @@ namespace LoogaSoft.Lighting.Tests
                     Assert.That(float.IsFinite(texel[channel]) && texel[channel] >= 0f, Is.True);
                 }
             }
+        }
+
+        [Test]
+        public void StandardBloomCarriesTheUnrealShareOfTheLight()
+        {
+            // A point of light in the middle of a wide source: the widest Gaussian stays inside the texture.
+            const int width = 512, height = 256;
+            const float intensity = 0.675f;
+            var pixels = new Color[width * height];
+            for (int y = 127; y < 129; y++)
+            {
+                for (int x = 255; x < 257; x++) pixels[y * width + x] = new Color(1000f, 1000f, 1000f);
+            }
+
+            var source = new Texture2D(width, height, GraphicsFormat.R32G32B32A32_SFloat, TextureCreationFlags.None);
+            _objects.Add(source);
+            source.SetPixels(pixels);
+            source.Apply();
+
+            int levelCount = LoogaBloomKernels.GetLevelCount(width, height, LoogaBloomKernels.StandardLevelCount);
+            var down = new RenderTargetIdentifier[levelCount];
+            var blur = new RenderTargetIdentifier[levelCount];
+            var output = new RenderTargetIdentifier[levelCount];
+            RenderTexture result = null;
+            for (int level = 0; level < levelCount; level++)
+            {
+                Vector2Int size = LoogaBloomKernels.GetLevelSize(width, height, level);
+                down[level] = CreateTarget(size);
+                blur[level] = CreateTarget(size);
+                RenderTexture target = CreateTarget(size);
+                output[level] = target;
+                if (level == 0) result = target;
+            }
+
+            var commandBuffer = new CommandBuffer { name = "Looga standard bloom test" };
+            var sourceSize = new Vector2Int(width, height);
+            _kernels.DispatchDownsample(commandBuffer, source, sourceSize, down, levelCount,
+                new LoogaBloomSettings(0f, 0.5f, 0.7f, true));
+            _kernels.DispatchStandard(commandBuffer, sourceSize, down, blur, output, levelCount, intensity, 1f);
+            Graphics.ExecuteCommandBuffer(commandBuffer);
+            commandBuffer.Release();
+
+            // Each level 0 texel covers four source texels. Every Gaussian keeps the light of its level.
+            float input = 4f * 1000f;
+            float bloom = 0f;
+            foreach (Vector4 texel in Read(result)) bloom += texel.x * 4f;
+            float expected = input * LoogaBloomKernels.GetStandardGain(levelCount, intensity);
+            Assert.That(levelCount, Is.EqualTo(LoogaBloomKernels.StandardLevelCount));
+            Assert.That(bloom, Is.EqualTo(expected).Within(expected * 0.05f), "bloom light against the Unreal share");
+        }
+
+        [Test]
+        public void StandardRadiusFollowsUnreal()
+        {
+            // 1280 texels at level 0 (a 2560 source): Bloom 1 is 0.3 % x 4 of the width, as a diameter.
+            Assert.That(LoogaBloomKernels.GetStandardRadius(1280, 0, 1f).x, Is.EqualTo(7.68f).Within(1e-3f));
+            // Level 5 (40 texels): 64 % x 4 would be 51 texels; Unreal clamps the radius at 31.
+            Assert.That(LoogaBloomKernels.GetStandardRadius(40, 5, 1f), Is.EqualTo(new Vector2(31f, 31f)));
         }
 
         private static Color[] Fill(Color color)

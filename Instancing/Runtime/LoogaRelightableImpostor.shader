@@ -45,6 +45,7 @@ Shader "Looga/Instancing/Relightable Impostor"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/LODCrossFade.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/MotionVectorsCommon.hlsl"
+        #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaSkyVisibility.hlsl"
 
         TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
         TEXTURE2D(_NormalAtlas); SAMPLER(sampler_NormalAtlas);
@@ -192,7 +193,7 @@ Shader "Looga/Instancing/Relightable Impostor"
             {
                 Light mainLight = GetMainLight(TransformWorldToShadowCoord(input.positionWS));
                 float diffuse = saturate(dot(normalWS, mainLight.direction));
-                float3 ambient = SampleSH(normalWS) * mask.b;
+                float3 ambient = SampleSH(normalWS) * mask.b * GetLoogaSkyVisibility(input.positionWS, (half3)normalWS);
                 color = albedo.rgb * (ambient + mainLight.color * diffuse * mainLight.shadowAttenuation);
             }
             color += albedo.rgb * mask.a;
@@ -260,7 +261,7 @@ Shader "Looga/Instancing/Relightable Impostor"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaModelParameters.hlsl"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
 
-            // The fields that LOOGA_SAMPLE_BAKED_LIGHTING reads. Impostors have no lightmap UVs.
+            // The fields that LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING reads. Impostors have no lightmap UVs.
             struct ImpostorLightingInput
             {
                 float4 positionCS;
@@ -297,14 +298,16 @@ Shader "Looga/Instancing/Relightable Impostor"
                 half4 modelParameters = GetDefaultLoogaModelParameters();
                 half3 bakedGI;
                 half4 shadowMask;
-                LOOGA_SAMPLE_BAKED_LIGHTING(lighting, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+                LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(lighting, normalWS, perceptualRoughness, modelParameters, bakedGI,
+                    shadowMask);
                 half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
 
                 LoogaGBufferOutput output;
                 output.GBuffer0 = half4(surfaceAlbedo, PackLoogaMaterialFlags(GetLoogaCommonMaterialFlags()));
                 output.GBuffer1 = half4(PackLoogaGBufferSpecular(metallic, specularF0), occlusion);
                 output.GBuffer2 = half4(PackGBufferNormal(normalWS), smoothness);
-                output.GBuffer3 = half4(surfaceAlbedo * mask.a + ambientDiffuse, 0.0h);
+                output.GBuffer3 = PackLoogaGBufferLighting(surfaceAlbedo * mask.a, ambientDiffuse, 0.0h, input.positionWS,
+                    normalWS);
                 FillLoogaGBufferExtraOutputs(output, input.positionCS.z, shadowMask);
                 return output;
             }

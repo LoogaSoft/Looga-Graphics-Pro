@@ -9,7 +9,9 @@ namespace LoogaSoft.PostProcessing
 {
     /// <summary>
     /// Renders the effects of the Looga Post Processing volume override.
-    /// Bloom runs before URP post-processing in linear HDR. Tonemapping, with local exposure, runs after URP
+    /// The exposure (manual or auto histogram) runs first, before URP post-processing. The bloom composite applies it
+    /// to the image, so URP post-processing and its color grading see the exposed image, as in Unreal. Bloom runs
+    /// before URP post-processing in linear HDR. Tonemapping, with local exposure, runs after URP
     /// post-processing.
     /// Each pass runs only when the blended volume settings enable it and the camera has post-processing on.
     /// In the editor, the feature also applies the per-user Scene view anti-aliasing settings.
@@ -21,6 +23,7 @@ namespace LoogaSoft.PostProcessing
         private const string BloomComputeName = "LoogaBloom";
         private const string BloomFFTComputeName = "LoogaBloomFFT";
         private const string LocalExposureComputeName = "LoogaLocalExposure";
+        private const string ExposureComputeName = "LoogaExposure";
         private const string BloomCompositeShaderPath = "Hidden/LoogaSoft/BloomComposite";
         private const string TonemapShaderPath = "Hidden/LoogaSoft/Tonemapper";
 
@@ -28,6 +31,7 @@ namespace LoogaSoft.PostProcessing
         [SerializeField, HideInInspector] private ComputeShader _bloomCompute;
         [SerializeField, HideInInspector] private ComputeShader _bloomFFTCompute;
         [SerializeField, HideInInspector] private ComputeShader _localExposureCompute;
+        [SerializeField, HideInInspector] private ComputeShader _exposureCompute;
         [SerializeField, HideInInspector] private Shader _bloomCompositeShader;
         [SerializeField, HideInInspector] private Shader _tonemapShader;
 
@@ -35,6 +39,7 @@ namespace LoogaSoft.PostProcessing
         private LoogaBloomFFT _bloomFFT;
         private Material _bloomCompositeMaterial;
         private Material _tonemapMaterial;
+        private LoogaExposurePass _exposurePass;
         private LoogaBloomPass _bloomPass;
         private LoogaTonemapPass _tonemapPass;
 
@@ -53,6 +58,7 @@ namespace LoogaSoft.PostProcessing
             AssignEditorAssets();
 #endif
             name = FeatureDisplayName;
+            _exposurePass ??= new LoogaExposurePass();
             _bloomPass ??= new LoogaBloomPass();
             _tonemapPass ??= new LoogaTonemapPass();
         }
@@ -70,15 +76,27 @@ namespace LoogaSoft.PostProcessing
             LoogaPostProcessing settings = VolumeManager.instance.stack?.GetComponent<LoogaPostProcessing>();
             if (settings == null) return;
 
-            if (settings.IsBloomActive() && EnsureBloomResources())
+            bool bloom = settings.IsBloomActive() && EnsureBloomResources();
+            bool tonemap = settings.IsTonemapActive() &&
+                EnsureMaterial(ref _tonemapMaterial, ref _tonemapShader, TonemapShaderPath);
+            if (!bloom && !tonemap) return;
+
+            // Enqueued first: the bloom runs at the same event and reads the exposure.
+            _exposurePass ??= new LoogaExposurePass();
+            _exposurePass.Setup(SystemInfo.supportsComputeShaders ? _exposureCompute : null, settings,
+                renderingData.cameraData.camera);
+            renderer.EnqueuePass(_exposurePass);
+
+            // The bloom composite also applies the exposure before URP post-processing, so it runs without bloom too.
+            if (EnsureMaterial(ref _bloomCompositeMaterial, ref _bloomCompositeShader, BloomCompositeShaderPath))
             {
                 _bloomPass ??= new LoogaBloomPass();
-                _bloomPass.Setup(_bloomKernels, settings.IsFFTBloom() ? EnsureBloomFFT() : null,
+                _bloomPass.Setup(bloom ? _bloomKernels : null, bloom && settings.IsFFTBloom() ? EnsureBloomFFT() : null,
                     _bloomCompositeMaterial, settings);
                 renderer.EnqueuePass(_bloomPass);
             }
 
-            if (settings.IsTonemapActive() && EnsureMaterial(ref _tonemapMaterial, ref _tonemapShader, TonemapShaderPath))
+            if (tonemap)
             {
                 _tonemapPass ??= new LoogaTonemapPass();
                 _tonemapPass.Setup(_tonemapMaterial, settings,
@@ -87,14 +105,27 @@ namespace LoogaSoft.PostProcessing
             }
         }
 
+        /// <summary>
+        /// The exposure buffer of a camera (float4; [0].x = the exposure multiplier of the scene values, y = the
+        /// target, z = the metered average luminance in cd/m2), for diagnostics and effects that need the exposure on
+        /// the GPU. Null before the camera's first frame with Looga post-processing.
+        /// </summary>
+        public GraphicsBuffer GetExposureBuffer(Camera camera)
+        {
+            return _exposurePass?.GetBuffer(camera);
+        }
+
         protected override void Dispose(bool disposing)
         {
             CoreUtils.Destroy(_bloomCompositeMaterial);
             CoreUtils.Destroy(_tonemapMaterial);
             _bloomCompositeMaterial = null;
             _tonemapMaterial = null;
+            _bloomKernels?.Dispose();
             _bloomKernels = null;
             _bloomFFT = null;
+            _exposurePass?.Dispose();
+            _exposurePass = null;
             _bloomPass?.Dispose();
             _bloomPass = null;
             _tonemapPass = null;
@@ -107,6 +138,7 @@ namespace LoogaSoft.PostProcessing
             if (_bloomCompute == null || !SystemInfo.supportsComputeShaders) return false;
             if (_bloomKernels == null || _bloomKernels.Compute != _bloomCompute)
             {
+                _bloomKernels?.Dispose();
                 _bloomKernels = new LoogaBloomKernels(_bloomCompute);
             }
             return EnsureMaterial(ref _bloomCompositeMaterial, ref _bloomCompositeShader, BloomCompositeShaderPath);
@@ -146,6 +178,7 @@ namespace LoogaSoft.PostProcessing
             changed |= AssignComputeShader(ref _bloomCompute, BloomComputeName);
             changed |= AssignComputeShader(ref _bloomFFTCompute, BloomFFTComputeName);
             changed |= AssignComputeShader(ref _localExposureCompute, LocalExposureComputeName);
+            changed |= AssignComputeShader(ref _exposureCompute, ExposureComputeName);
             changed |= AssignShader(ref _bloomCompositeShader, BloomCompositeShaderPath);
             changed |= AssignShader(ref _tonemapShader, TonemapShaderPath);
             if (changed) EditorUtility.SetDirty(this);

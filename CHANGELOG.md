@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Sky visibility in the deferred lighting pass (as Unreal applies sky occlusion in its deferred sky pass): Looga
+  G-buffer passes write their baked diffuse light without the sky visibility (`LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING`,
+  `PackLoogaGBufferLighting`) and the Looga lighting pass multiplies GBuffer3 by it once per pixel, at the G-buffer
+  normal; the sky reflection reuses that value. Overlapping foliage fragments paid the read many times per pixel. A
+  fragment with emission still applies it in the G-buffer (the lighting pass cannot split emission from the baked
+  light). GBuffer3 alpha stores -1 - alpha for the pixels that the lighting pass occludes
+  (`UnpackLoogaGBufferLightingAlpha`); passes that do not opt in are unchanged. `LoogaLightingFeature` sets
+  `_LoogaDeferredSkyVisibility` per camera: 1 when the lighting pass runs and the camera color has a signed half or
+  float alpha, else the G-buffer passes apply the visibility as before. `LOOGA_SAMPLE_BAKED_LIGHTING` (forward passes)
+  is unchanged; `FinalizeLoogaBakedGI` is replaced by `FinalizeLoogaUnoccludedBakedGI`. Converted: Looga Lit (and its
+  virtual geometry resolve), Lit Lite, Lit Detail, Skin, foliage G-buffer (and resolve), foliage voxel, relightable
+  impostor, Shader Graph G-buffer pass. Canopy + cave sky visibility cost at 2560 x 1440 (RTX 5080, editor), G-buffer
+  + lighting evaluation: forest views ~0.25 ms -> ~0.03 ms, open land ~0.12 ms -> ~0.04 ms; images unchanged within
+  capture noise. `Looga/Terrain/Vegetation Lit` (the URP Lit fallback in `Shaders/Foliage/Resources`) now also gets the
+  sky visibility in its G-buffer pass (it had none before).
 - Canopy sky occlusion (Instancing `Canopy/`, `CanopySkyOcclusion` component): the share of the sky that a point
   under or inside tree crowns sees (the role of Unreal sky occlusion by distance field AO or Lumen; written from the
   Unreal 5.8 method, no Unreal code). The field reads the CPU placements of all instance renderers
@@ -32,6 +47,10 @@
   library: 69 ms once. Triangle coverage sampling runs in Burst jobs (chunks of 2048 triangles in parallel, each with
   its own voxel grid, then summed): Kubera, all 44 profiles 31.7 s -> 0.8 s (sampling 31.0 s -> 0.55 s; alpha
   readbacks 0.24-0.53 s, mesh reads 0.03 s); profiles equal to the C# build within float summation order.
+- Local exposure pivot: the Unreal pivot, middle gray x the eye adaptation compensation, replaces the frame mean
+  (`_LoogaLocalExposureFrameMean` and its kernel are removed). New Middle Grey Bias (stops, Unreal
+  LocalExposureMiddleGreyBias). The editor shows the local exposure settings in the Exposure section for Manual and
+  Auto Histogram.
 
 - Shaders far from the world origin: foliage voxel shadows, material impasto (Looga Lit G-buffer and forward;
   `_LOOGA_IMPASTO` now compiles for both stages), `LoogaSoft/Crystal` and the screen-space shadow resolve take
@@ -39,6 +58,56 @@
   `LoogaImpastoUvGradients` take the camera-relative position. The shadow resolve reconstructs it from depth without
   the camera translation (`LoogaReconstructRelativePosition`). At x ~6000 m the world position steps by ~0.5 mm,
   about one pixel near the camera, so the old derivatives were noise.
+- Looga Atmosphere (new subsystem, `Atmosphere/`, assembly `LoogaSoft.Atmosphere.Runtime`): physically based sky
+  with the Hillaire 2020 method (the Unreal Sky Atmosphere method; written from the paper and checked against Unreal
+  5.8 renders, no Unreal code). `LoogaSkyAtmosphere` (scene component, Unreal default coefficients),
+  `LoogaAtmosphereRendererFeature` (transmittance 256 x 64, multiple scattering 32 x 32 and sky view 192 x 104 LUTs,
+  Unreal sample counts), `Looga/Sky Atmosphere` skybox shader with a sun disk, and `LoogaDirectionalLight` (lux,
+  sun colour from the atmosphere transmittance at ground level). Lux to Unity intensity: 1 / (pi x 1.2 x 2^13), the
+  luminance exposed at EV100 13. `LoogaCloudLayer`: 2D cloud layer in the sky (the HDRP Cloud Layer method) with
+  sun self-shadow, atmosphere fade and wind; without a map it generates a tileable Perlin-Worley map (512, mips).
+  `LoogaSkyLight`: real-time sky light (the Unreal Sky Light Real Time Capture): the sky without the sun disk is
+  captured (128 cube, time-sliced over 2 frames), projected to SH into `RenderSettings.ambientProbe` (async readback,
+  the scene ambient intensity divided out) and GGX-prefiltered into URP's sky reflection (`_GlossyEnvironmentCubeMap`,
+  rebound after URP's per-camera setup). Lower hemisphere Black (Unreal) or Lit Ground (HDRP Physically Based Sky).
+  Within 8.5 % of Unreal 5.8 grey cards with GI off. `LoogaHeightFog`: the Unreal Exponential Height Fog (two
+  layers, analytic integral, start and cutoff distance, max opacity, sun glow, the sky as fog light from the distant
+  sky light, inscattering cubemap and Sky Light Capture In-Scattering). The renderer feature computes the aerial
+  perspective volume (32 x 32 x 16 over 96 km, the Unreal camera volume) and applies height fog and aerial
+  perspective to opaques in one full-screen pass after the skybox. Transparent shaders use `ApplyLoogaAtmosphereFog`
+  (`Shaders/LoogaAtmosphereFog.hlsl`); transparent Looga Shader Graph materials apply it in their forward pass.
+  Without an active `LoogaSkyAtmosphere` nothing changes (the feature turns the fog globals off).
+- Looga Atmosphere, Unreal volumetric effects (written from the Unreal 5.8 method, no Unreal code):
+  - Volumetric fog (`LoogaHeightFog` Volumetric Fog, off by default): froxel grid (Unreal High: 16 px, 64 slices,
+    depth distribution 32), Halton jitter with history (weight 0.9), sun with Looga Shadows or URP cascades, sky light
+    SH, energy-conserving integration; applied with the height fog and aerial perspective.
+  - Local fog volumes (`LoogaLocalFogVolume`): the Unreal Local Fog Volume (radial and height density, analytic
+    integral), sorted back to front, up to 64 per camera, also injected into the volumetric fog.
+  - Light shafts (`LoogaDirectionalLight` Light Shaft Occlusion / Bloom, off by default): the Unreal screen-space
+    method (half size, 3 radial blur passes of 12 samples). Bloom Follows Haze (not Unreal, default on): a surface gets
+    the shaft bloom times the haze opacity in front of it, so clear air near the camera shows no shafts.
+- Post-processing:
+  - Bloom mode Standard (Unreal): the Unreal Gaussian bloom (6 levels, Unreal sizes and tints, plain-average
+    downsample, added to the image; Intensity = Unreal Bloom Intensity 0.675).
+  - Auto exposure (`LoogaPostProcessing` Exposure Mode Auto Histogram; Manual keeps Pre Exposure): the Unreal histogram
+    eye adaptation (64 buckets of the half-size scene colour before bloom, low / high percent trim, linear then
+    exponential adaptation at Speed Up / Down, min / max EV100, exposure compensation and curve). Unreal defaults of a
+    new project. Brightness values are EV100 of the Looga lighting unit (a scene value of 1 = 1.2 x 2^13 cd/m2). Each
+    camera keeps its own history. The bloom composite applies the exposure before URP post-processing (also without
+    bloom), so URP color grading sees the exposed image, as in Unreal; the bloom threshold reads it on the GPU
+    (`LoogaExposureData`); `LoogaPostProcessingFeature.GetExposureBuffer(camera)` returns it. Cost 0.016 ms at
+    2560 x 1440.
+- Local exposure: Highlight / Shadow Threshold and Threshold Strength (the Unreal 5.8 local exposure thresholds): the
+  part of a region's offset from the frame average within the threshold keeps its contrast. Defaults (0, 1) give the
+  previous result.
+- Interior Fill (`LoogaPostProcessing`, Exposure section; readability, not physical): the deferred lighting pass adds a
+  fill light in sky-occluded interiors (sky visibility volume) while the viewer's eye is adapted to brighter light
+  (adapted EV100 between Fill Off and Fill Full), so players inside a dark interior stay visible from daylight while
+  the view from inside does not change. `LoogaExposurePass` binds the last frame's exposure of each camera globally.
+- Sky visibility volume (`LoogaSkyVisibility`, `Includes/LoogaSkyVisibility.hlsl`): a region of open air can tell the
+  Looga lit shaders how much sky it sees (the role of sky occlusion in Unreal). The shared baked GI path
+  (`FinalizeLoogaBakedGI`) multiplies the sky ambient by it, and `EvaluateGlobalLoogaIndirect` limits the reflection
+  occlusion to it. Emission and lights do not change. Looga Terrain caves set it.
 - Looga Instancing: `SceneInstanceProvider.Rebuild` flushes each renderer once after all roots. A flush after each root
   uploaded and sorted every population again, so a rebuild took time that grew with the root count times the instance
   count (Kubera World, 2,883 roots: scene load step 0.9 -> 0.35 s).

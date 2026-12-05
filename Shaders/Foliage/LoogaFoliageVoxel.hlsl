@@ -195,11 +195,12 @@ LoogaGBufferOutput LoogaVoxelGBufferFragment(LoogaVoxelVaryings input, out float
     half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(float2(0, 0));
     half3 bakedGI;
     half4 shadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(shading, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+    LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(shading, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
     half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
     half3 backBakedGI;
     half4 backShadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(shading, -normalWS, perceptualRoughness, modelParameters, backBakedGI, backShadowMask);
+    LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(shading, -normalWS, perceptualRoughness, modelParameters, backBakedGI,
+        backShadowMask);
     ambientDiffuse += EvaluateLoogaLeafAmbientTransmission(surfaceAlbedo * transmission, backBakedGI, occlusion);
 
     // Normal spread: the stored axis length is 0.5 + 0.5 * agreement (1 = leaves on one axis, 0 = all directions).
@@ -217,7 +218,9 @@ LoogaGBufferOutput LoogaVoxelGBufferFragment(LoogaVoxelVaryings input, out float
     output.GBuffer1 = half4(PackLoogaGBufferSpecular(metallic, specularF0), occlusion);
     output.GBuffer2 = half4(PackGBufferNormal(normalWS), smoothness);
     // The deferred pass has no leaf normal, so the leaf geometry term of the main light goes into the alpha.
-    output.GBuffer3 = half4(ambientDiffuse, transmission * LoogaLeafTransmissionGeometry(visibleNormalWS, _MainLightPosition.xyz));
+    output.GBuffer3 = PackLoogaGBufferLighting(0.0h, ambientDiffuse,
+        transmission * LoogaLeafTransmissionGeometry(visibleNormalWS, _MainLightPosition.xyz), shading.positionWS,
+        normalWS);
     FillLoogaGBufferExtraOutputs(output, depth, shadowMask);
     return output;
 }

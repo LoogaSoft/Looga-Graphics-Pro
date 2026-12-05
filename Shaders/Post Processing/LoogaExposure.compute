@@ -1,0 +1,161 @@
+// Looga auto exposure (the Unreal histogram eye adaptation method). LoogaExposurePass dispatches the kernels in this
+// order:
+// 1. Histogram (auto mode only): a 64-bucket histogram of the log luminance of the camera colour before bloom, read
+//    at half size. Each sample splits its weight between its two nearest buckets.
+// 2. Adapt: removes the darkest and brightest percentiles, averages the rest, sets the target exposure, moves the
+//    exposure toward it over time, writes the exposure buffer and clears the histogram for the next frame. In
+//    manual mode it writes the manual exposure.
+// Luminance is in cd/m2: scene value x _Params0.x (the Looga unit, LoogaExposurePass.NitsPerSceneUnit).
+#pragma kernel Histogram
+#pragma kernel Adapt
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+
+#define BUCKET_COUNT 64
+// Groupshared and global sums are fixed point. A 16 x 16 group adds at most 256 samples of weight 1 to a bucket,
+// and a 4K frame at half size adds about 2.1 million, so the sums stay far below 2^32.
+#define FIXED_SCALE 1024.0
+
+Texture2D<float4> _Source;
+SamplerState sampler_LinearClamp;
+RWStructuredBuffer<uint> _HistogramBuffer;
+// [0] x = exposure multiplier of the scene values, y = target multiplier, z = average luminance (cd/m2),
+// w = exposure compensation multiplier.
+RWStructuredBuffer<float4> _ExposureBuffer;
+
+// x = cd/m2 per scene value, y = histogram scale (1 / log2 range), z = histogram bias, w = luminance minimum (cd/m2).
+float4 _Params0;
+// xy = source width, height; zw = samples across, down (half size).
+float4 _SourceSize;
+// x = low fraction, y = high fraction, z = smallest average luminance, w = largest average luminance.
+float4 _Params1;
+// x = speed up, y = speed down, z = exponential slope up, w = exponential slope down (all per second).
+float4 _Params2;
+// x = delta time (s), y = force target (1 = jump), z = exponential transition distance (stops),
+// w = exposure compensation multiplier (settings).
+float4 _Params3;
+// x = manual (1) or auto (0), y = manual exposure multiplier, z = compensation curve on (1), w = unused.
+float4 _Params4;
+// Exposure compensation curve: 64 multipliers over EV100 _CurveRange.x .. _CurveRange.y, four per element.
+float4 _CompensationCurve[BUCKET_COUNT / 4];
+float4 _CurveRange;
+
+groupshared uint gs_Buckets[BUCKET_COUNT];
+
+// Unreal r.AutoExposure.LuminanceMethod 0: uniform weights.
+float MeteringLuminance(float3 color)
+{
+    return max(dot(color, (1.0 / 3.0).xxx) * _Params0.x, _Params0.w);
+}
+
+[numthreads(16, 16, 1)]
+void Histogram(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    if (index < BUCKET_COUNT) gs_Buckets[index] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (all(id < (uint2)_SourceSize.zw))
+    {
+        // A bilinear tap at the centre of 2 x 2 pixels: the half-size image that Unreal meters.
+        float2 uv = (2.0 * id + 1.0) / _SourceSize.xy;
+        float3 color = _Source.SampleLevel(sampler_LinearClamp, uv, 0).rgb;
+        float position = saturate(log2(MeteringLuminance(color)) * _Params0.y + _Params0.z) * (BUCKET_COUNT - 1);
+        uint bucket0 = (uint)position;
+        uint bucket1 = min(bucket0 + 1, BUCKET_COUNT - 1);
+        float weight1 = frac(position);
+        // Unreal r.EyeAdaptation.BlackHistogramBucketInfluence 0: the darkest bucket does not count.
+        float weight0 = bucket0 == 0 ? 0.0 : 1.0 - weight1;
+        InterlockedAdd(gs_Buckets[bucket0], (uint)(weight0 * FIXED_SCALE + 0.5));
+        InterlockedAdd(gs_Buckets[bucket1], (uint)(weight1 * FIXED_SCALE + 0.5));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index < BUCKET_COUNT && gs_Buckets[index] != 0) InterlockedAdd(_HistogramBuffer[index], gs_Buckets[index]);
+}
+
+// Mean log2 luminance after the low and high fractions of the weight are removed (Unreal
+// ComputeAverageLuminanceWithoutOutlier). Returns false when the histogram is empty.
+bool TrimmedAverageLogLuminance(out float averageLog)
+{
+    float sum = 0.0;
+    [loop] for (uint i = 0; i < BUCKET_COUNT; i++) sum += gs_Buckets[i];
+
+    float minFraction = sum * _Params1.x;
+    float maxFraction = sum * _Params1.y;
+    float2 total = 0.0;
+    [loop] for (uint bucket = 0; bucket < BUCKET_COUNT; bucket++)
+    {
+        float value = gs_Buckets[bucket];
+        float removed = min(value, minFraction);
+        value -= removed;
+        minFraction -= removed;
+        maxFraction -= removed;
+        value = min(value, maxFraction);
+        maxFraction -= value;
+        float logLuminance = ((float)bucket / (BUCKET_COUNT - 1) - _Params0.z) / _Params0.y;
+        total += float2(logLuminance, 1.0) * value;
+    }
+
+    averageLog = total.y > 0.0 ? total.x / total.y : 0.0;
+    return total.y > 0.0;
+}
+
+float CompensationCurve(float ev100)
+{
+    if (_Params4.z < 0.5) return 1.0;
+    float position = saturate((ev100 - _CurveRange.x) / (_CurveRange.y - _CurveRange.x)) * (BUCKET_COUNT - 1);
+    uint sample0 = (uint)position;
+    uint sample1 = min(sample0 + 1, BUCKET_COUNT - 1);
+    float value0 = _CompensationCurve[sample0 / 4][sample0 % 4];
+    float value1 = _CompensationCurve[sample1 / 4][sample1 % 4];
+    return lerp(value0, value1, frac(position));
+}
+
+// Unreal ComputeEyeAdaptation: linear in stops while far from the target, exponential within the transition distance.
+// Exposures here are white points (average luminance / 0.18).
+float AdaptExposure(float oldExposure, float targetExposure)
+{
+    float logTarget = log2(targetExposure);
+    float logOld = log2(oldExposure);
+    float logDifference = logTarget - logOld;
+    bool up = logDifference > 0.0;
+    float speed = up ? _Params2.x : _Params2.y;
+    float slope = up ? _Params2.z : _Params2.w;
+    float deltaTime = _Params3.x;
+
+    float exponential = logOld + logDifference * (1.0 - exp2(-deltaTime * speed)) * slope;
+    float offset = deltaTime * speed;
+    float linearStep = up ? min(logTarget, logOld + offset) : max(logTarget, logOld - offset);
+    float adapted = exp2(abs(logDifference) > _Params3.z ? linearStep : exponential);
+    return lerp(adapted, targetExposure, _Params3.y);
+}
+
+[numthreads(BUCKET_COUNT, 1, 1)]
+void Adapt(uint index : SV_GroupIndex)
+{
+    gs_Buckets[index] = _HistogramBuffer[index];
+    GroupMemoryBarrierWithGroupSync();
+    // The next frame's histogram starts empty.
+    _HistogramBuffer[index] = 0;
+    if (index != 0) return;
+
+    float4 previous = _ExposureBuffer[0];
+    if (_Params4.x > 0.5)
+    {
+        _ExposureBuffer[0] = float4(_Params4.y, _Params4.y, previous.z, 1.0);
+        return;
+    }
+
+    float averageLog;
+    float averageLuminance = TrimmedAverageLogLuminance(averageLog) ? exp2(averageLog) : _Params1.z / 0.18;
+    float targetExposure = clamp(averageLuminance, _Params1.z, _Params1.w) / 0.18;
+    float compensation = _Params3.w * CompensationCurve(log2(averageLuminance / 0.18));
+
+    // The previous multiplier holds the previous compensation; dividing it out gives the previous white point.
+    float previousScale = previous.x / _Params0.x;
+    float oldExposure = previousScale > 0.0 && _Params3.y < 0.5 ? compensation / previousScale : targetExposure;
+    float exposure = clamp(AdaptExposure(oldExposure, targetExposure), _Params1.z / 0.18, _Params1.w / 0.18);
+
+    _ExposureBuffer[0] = float4(_Params0.x * compensation / max(exposure, 1e-4),
+        _Params0.x * compensation / max(targetExposure, 1e-4), averageLuminance, compensation);
+}

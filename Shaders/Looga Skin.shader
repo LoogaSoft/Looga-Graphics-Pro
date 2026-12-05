@@ -241,7 +241,7 @@ Shader "LoogaSoft/Skin"
                 half4 modelParameters = LOOGA_SAMPLE_MODEL_PARAMETERS(input.uv);
                 half3 bakedGI;
                 half4 shadowMask;
-                LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+                LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
                 half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
 
                 uint loogaFlags = GetLoogaCommonMaterialFlags();
@@ -250,9 +250,9 @@ Shader "LoogaSoft/Skin"
                 #if defined(_USE_BACKLIGHTING)
                     half thickness = SAMPLE_TEXTURE2D(_ThicknessMap, sampler_BaseMap, input.uv).r;
                     half transmissionMask = (1.0 - thickness) * _TransmissionStrength;
-                    outGBuffer.GBuffer3 = half4(emission + ambientDiffuse, transmissionMask);
+                    outGBuffer.GBuffer3 = PackLoogaGBufferLighting(emission, ambientDiffuse, transmissionMask, input.positionWS, normalWS);
                 #else
-                    outGBuffer.GBuffer3 = half4(emission + ambientDiffuse, 0.0);
+                    outGBuffer.GBuffer3 = PackLoogaGBufferLighting(emission, ambientDiffuse, 0.0h, input.positionWS, normalWS);
                 #endif
 
                 outGBuffer.GBuffer0 = half4(albedo.rgb, PackLoogaMaterialFlags(loogaFlags));

@@ -18,13 +18,19 @@ Shader "Hidden/LoogaSoft/Tonemapper"
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile_local_fragment _ _LOOGA_LOCAL_EXPOSURE
+            // The exposure is a structured buffer.
+            #pragma target 4.5
             
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
             #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
 
             int _TonemapMode;
-            float _PreExposure;
+            // [0].x = exposure multiplier, manual or auto (LoogaExposurePass).
+            StructuredBuffer<float4> _LoogaExposure;
+            // 1 when no earlier pass applied the exposure (the bloom composite normally applies it before URP
+            // post-processing).
+            float _LoogaExposurePending;
             float _PostExposure;
             
             float _BlackPoint;
@@ -44,27 +50,42 @@ Shader "Hidden/LoogaSoft/Tonemapper"
             TEXTURE3D(_LoogaLocalExposureGrid);
             // Plain blur of the tiles' mean normalized log luminance.
             TEXTURE2D(_LoogaLocalExposureBlurred);
-            // 1 x 1: the frame's mean normalized log luminance.
-            TEXTURE2D(_LoogaLocalExposureFrameMean);
-            // x: log2 luminance at the centre of the bins, z: half the log2 range of the bins, w: bin count.
+            // x: log2 luminance at the centre of the bins, y: log2 pivot without the eye adaptation compensation,
+            // z: half the log2 range of the bins, w: bin count.
             float4 _LoogaLocalExposureLuminance;
             // x: contrast above the pivot, y: contrast below it, z: detail contrast, w: blend toward the plain blur.
             float4 _LoogaLocalExposureParams;
             // xy: screen UV to grid UV.
             float4 _LoogaLocalExposureGridScale;
+            // x: highlight threshold, y: shadow threshold (stops), z: highlight, w: shadow threshold strength.
+            float4 _LoogaLocalExposureThresholds;
+
+            // Unreal CalculateLogLocalExposure threshold: the part of the base offset within the threshold keeps its
+            // contrast; only the part beyond it is scaled. A strength below 1 fades the threshold out over
+            // 1 / (1 - strength) stops beyond it.
+            float LoogaThresholdedBaseOffset(float baseOffset, float contrast)
+            {
+                bool above = baseOffset > 0.0;
+                float threshold = above ? _LoogaLocalExposureThresholds.x : _LoogaLocalExposureThresholds.y;
+                float strength = above ? _LoogaLocalExposureThresholds.z : _LoogaLocalExposureThresholds.w;
+                float beyond = above ? max(0.0, baseOffset - threshold) : min(0.0, baseOffset + threshold);
+                float fade = strength >= 0.999 ? 0.0 :
+                    smoothstep(threshold, threshold + 1.0 / (1.0 - strength), abs(baseOffset));
+                float kept = (baseOffset - beyond) * (1.0 - fade);
+                return kept + (baseOffset - kept) * contrast;
+            }
 
             // Local exposure (as in Unreal Engine). The grid gives each pixel the mean log luminance of nearby pixels
             // with a similar luminance, so the local base follows edges. The base's distance from the pivot is
             // scaled by the contrast above or below the pivot, and the pixel's detail around the base by the detail
-            // contrast. The pivot is the frame's geometric mean luminance, so the compression keeps the frame's
-            // overall brightness; the exposure itself does not change.
+            // contrast. The pivot is Unreal's middle gray: 0.18 x the eye adaptation compensation x 2^Middle Gray Bias.
+            // A region that the exposure leaves below middle gray is lifted toward it, at once and per region.
             float3 ApplyLocalExposure(float3 color, float2 uv)
             {
                 float center = _LoogaLocalExposureLuminance.x;
                 float halfRange = _LoogaLocalExposureLuminance.z;
                 float bins = _LoogaLocalExposureLuminance.w;
-                float frameMean = LOAD_TEXTURE2D(_LoogaLocalExposureFrameMean, int2(0, 0)).r;
-                float pivot = center + (frameMean * 2.0 - 1.0) * halfRange;
+                float pivot = _LoogaLocalExposureLuminance.y + log2(max(_LoogaExposure[0].w, 1e-6));
                 float logLuminance = log2(max(Luminance(color), 1e-6));
                 float value = saturate((logLuminance - center + halfRange) / (2.0 * halfRange));
 
@@ -78,7 +99,8 @@ Shader "Hidden/LoogaSoft/Tonemapper"
 
                 float baseOffset = baseLog - pivot;
                 float contrast = baseOffset > 0.0 ? _LoogaLocalExposureParams.x : _LoogaLocalExposureParams.y;
-                float adjustedLog = pivot + baseOffset * contrast + (logLuminance - baseLog) * _LoogaLocalExposureParams.z;
+                float adjustedLog = pivot + LoogaThresholdedBaseOffset(baseOffset, contrast) +
+                    (logLuminance - baseLog) * _LoogaLocalExposureParams.z;
                 return color * exp2(adjustedLog - logLuminance);
             }
             #endif
@@ -246,8 +268,8 @@ Shader "Hidden/LoogaSoft/Tonemapper"
                 float4 source = SAMPLE_TEXTURE2D_X(_BlitTexture, sampler_LinearClamp, input.texcoord);
                 float3 color = source.rgb;
                 
-                // 1. User exposure, local exposure, and mode-neutral middle-gray calibration.
-                color *= _PreExposure;
+                // 1. Exposure (when still pending), local exposure, and mode-neutral middle-gray calibration.
+                color *= _LoogaExposurePending > 0.5 ? _LoogaExposure[0].x : 1.0;
                 #if defined(_LOOGA_LOCAL_EXPOSURE)
                     color = ApplyLocalExposure(color, input.texcoord);
                 #endif

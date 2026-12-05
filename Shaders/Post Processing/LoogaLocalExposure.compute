@@ -4,12 +4,10 @@
 //    tile, and writes the tile's mean log luminance.
 // 2. BlurGrid: blurs the grid across neighbouring tiles and bins.
 // 3. BlurLuminance: blurs the tile means with a wide Gaussian.
-// 4. FrameMean: averages the tile means into the frame's mean log luminance, the pivot of the compression.
 // The tonemapper then reads the edge-aware local luminance of each pixel from the grid at its own luminance.
 #pragma kernel BuildGrid
 #pragma kernel BlurGrid
 #pragma kernel BlurLuminance
-#pragma kernel FrameMean
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 
@@ -25,25 +23,26 @@ RWTexture3D<float2> _GridOutput;
 Texture2D<float2> _TileMeans;
 RWTexture2D<float2> _TileMeansOutput;
 RWTexture2D<float> _BlurredOutput;
-RWTexture2D<float> _FrameMeanOutput;
 
 // Width, height of the source.
 float4 _SourceSize;
 // Tiles across, tiles down, bins.
 float4 _GridSize;
-// x: exposure scale, y: log2 luminance at the centre of the bins, z: half the log2 range of the bins.
+// x: 1 when the exposure is still pending (the source is not exposed yet), y: log2 luminance at the centre of the
+// bins, z: half the log2 range of the bins.
 float4 _LuminanceParams;
+// [0].x = exposure multiplier, manual or auto (LoogaExposurePass).
+StructuredBuffer<float4> _LoogaExposure;
 // x: Gaussian sigma of the luminance blur in tiles, y: its radius in tiles.
 float4 _BlurParams;
 
 groupshared uint gs_Sum[BIN_COUNT];
 groupshared uint gs_Weight[BIN_COUNT];
-groupshared float2 gs_Total[256];
 
 // Log luminance mapped to [0, 1] across the bins.
 float NormalizedLogLuminance(float3 color)
 {
-    float luminance = max(dot(color, float3(0.2126, 0.7152, 0.0722)) * _LuminanceParams.x, 1e-6);
+    float luminance = max(dot(color, float3(0.2126, 0.7152, 0.0722)) * (_LuminanceParams.x > 0.5 ? _LoogaExposure[0].x : 1.0), 1e-6);
     return saturate((log2(luminance) - _LuminanceParams.y + _LuminanceParams.z) / (2.0 * _LuminanceParams.z));
 }
 
@@ -137,28 +136,4 @@ void BlurLuminance(uint2 tile : SV_DispatchThreadID)
         }
     }
     _BlurredOutput[tile] = sum.y > 1e-6 ? sum.x / sum.y : 0.5;
-}
-
-// Mean normalized log luminance over every pixel of the frame, which is the log of its geometric mean luminance.
-// One group of 256 threads sums the tiles, then halves the partial sums.
-[numthreads(256, 1, 1)]
-void FrameMean(uint index : SV_GroupIndex)
-{
-    uint tilesAcross = (uint)_GridSize.x;
-    uint tileCount = tilesAcross * (uint)_GridSize.y;
-    float2 total = 0.0;
-    for (uint tile = index; tile < tileCount; tile += 256)
-        total += _TileMeans[uint2(tile % tilesAcross, tile / tilesAcross)];
-    gs_Total[index] = total;
-    GroupMemoryBarrierWithGroupSync();
-
-    for (uint stride = 128; stride > 0; stride >>= 1)
-    {
-        if (index < stride)
-            gs_Total[index] += gs_Total[index + stride];
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (index == 0)
-        _FrameMeanOutput[uint2(0, 0)] = gs_Total[0].y > 1e-6 ? gs_Total[0].x / gs_Total[0].y : 0.5;
 }

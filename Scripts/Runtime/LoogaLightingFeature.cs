@@ -151,6 +151,8 @@ namespace LoogaSoft.Lighting
         private static readonly int AdditionalLightAttenuationCurveBID =
             Shader.PropertyToID("_LoogaAdditionalLightAttenuationCurveB");
         private static readonly int GBufferNormalsAreOctID = Shader.PropertyToID("_LoogaGBufferNormalsAreOct");
+        // 1: the G-buffer passes leave the sky visibility to the lighting pass (PackLoogaGBufferLighting).
+        private static readonly int DeferredSkyVisibilityID = Shader.PropertyToID("_LoogaDeferredSkyVisibility");
         private static readonly int AdvancedMaterialDataEnabledID = Shader.PropertyToID("_LoogaAdvancedMaterialDataEnabled");
         private static readonly int SubsurfaceScatteringEnabledID = Shader.PropertyToID("_LoogaSubsurfaceScatteringEnabled");
         private static readonly int BacklightingEnabledID = Shader.PropertyToID("_LoogaBacklightingEnabled");
@@ -472,6 +474,9 @@ namespace LoogaSoft.Lighting
         {
             LoogaIndirectLightingController.EnsureGlobalsAreValid();
 
+            // The G-buffer passes of this camera apply the sky visibility themselves unless the lighting pass runs.
+            Shader.SetGlobalInteger(DeferredSkyVisibilityID, 0);
+
             if (!isActive || (renderingData.cameraData.cameraType != CameraType.Game && renderingData.cameraData.cameraType != CameraType.SceneView))
                 return;
 
@@ -487,7 +492,19 @@ namespace LoogaSoft.Lighting
             {
                 _customLightingPass.SetRenderer(renderer);
                 renderer.EnqueuePass(_customLightingPass);
+                bool deferredSkyVisibility = HasFloatAlpha(renderingData.cameraData.cameraTargetDescriptor.graphicsFormat);
+                Shader.SetGlobalInteger(DeferredSkyVisibilityID, deferredSkyVisibility ? 1 : 0);
             }
+        }
+
+        // GBuffer3 (the camera color) marks the pixels that the lighting pass must occlude with a negative alpha, so it
+        // needs a signed half or float alpha. IsFloatFormat is true only for 32-bit floats.
+        private static bool HasFloatAlpha(UnityEngine.Experimental.Rendering.GraphicsFormat format)
+        {
+            return UnityEngine.Experimental.Rendering.GraphicsFormatUtility.HasAlphaChannel(format) &&
+                UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsSignedFormat(format) &&
+                (UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsHalfFormat(format) ||
+                    UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsFloatFormat(format));
         }
 
         protected override void Dispose(bool disposing)
@@ -499,6 +516,7 @@ namespace LoogaSoft.Lighting
             Shader.SetGlobalInteger(SpecularEnergyCompensationID, 0);
             Shader.SetGlobalVector(SpecularAAParamsID, Vector4.zero);
             Shader.SetGlobalInteger(AdditionalLightAttenuationCountID, 0);
+            Shader.SetGlobalInteger(DeferredSkyVisibilityID, 0);
             if (_activeLightingMaterial != null) CoreUtils.Destroy(_activeLightingMaterial);
             if (_ssssMaterial != null) CoreUtils.Destroy(_ssssMaterial);
 
@@ -797,6 +815,8 @@ namespace LoogaSoft.Lighting
                         }
 
                         Blitter.BlitTexture(cmd, new Vector4(1,1,0,0), data.material, 0);
+                        // Later cameras without this pass keep the sky visibility in their G-buffer passes.
+                        cmd.SetGlobalInteger(DeferredSkyVisibilityID, 0);
                     });
                 }
 

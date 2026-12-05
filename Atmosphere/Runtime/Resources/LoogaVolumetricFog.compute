@@ -1,0 +1,221 @@
+// Froxel volumetric fog near the camera (the Unreal Volumetric Fog method). LoogaAtmosphereRendererFeature dispatches
+// both kernels once for each camera after the opaques, when the shadow maps of the frame are ready.
+// LightScattering: the height fog medium of each froxel, lit by the shadowed sun (Henyey-Greenstein phase) and the
+// sky light, blended with the previous frame. rgb = in-scattered light x scattering, a = extinction (per m).
+// FinalIntegration: an energy-conserving march toward the far slice. rgb = in-scattered light up to the slice,
+// a = transmittance. Light is in Unity light units.
+#pragma kernel LightScattering
+#pragma kernel FinalIntegration
+
+#pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
+#pragma multi_compile _ _LOOGA_TRANSPARENT_SHADOW_PAGES
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaTransparentShadowPages.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaLocalFogVolumes.hlsl"
+
+// World vectors from the camera to the far plane corners: bottom left, bottom right, top left, top right. The view
+// depth of these points is _LoogaVfCamera.w.
+float4 _LoogaVfCorner0;
+float4 _LoogaVfCorner1;
+float4 _LoogaVfCorner2;
+float4 _LoogaVfCorner3;
+// xyz = camera position, w = view depth of the corner points.
+float4 _LoogaVfCamera;
+// Unjittered world to clip matrix of the previous frame, without the GPU flip.
+float4x4 _LoogaVfPrevViewProjection;
+// xyz = grid size, w = 1 / grid size z.
+float4 _LoogaVfGridSize;
+// xy = grid UV of the screen edge (grid size x pixel size / screen size), zw = unused.
+float4 _LoogaVfGridUvScale;
+// x = B, y = O, z = S of slice = log2(depth B + O) S, w = 1 / near fade-in distance.
+float4 _LoogaVfGridZParams;
+// xyz = jitter of this frame inside a froxel (0 to 1), w = history weight (0 = no valid history).
+float4 _LoogaVfJitter;
+// Jitter of the supersamples when the history is missing (this and the three earlier frames).
+float4 _LoogaVfSuperJitter[4];
+// x = layer 1 density (per m), y = layer 1 falloff (per m), z = layer 1 height (m), w = extinction factor.
+float4 _LoogaVfHeightFog;
+// x = layer 2 density, y = layer 2 falloff, z = layer 2 height, w = unused.
+float4 _LoogaVfHeightFog2;
+// rgb = albedo, a = phase g.
+float4 _LoogaVfAlbedo;
+// rgb = emissive.
+float4 _LoogaVfEmissive;
+// rgb = sun colour x pi x volumetric scattering intensity, a = 1 when the sun is on.
+float4 _LoogaVfSun;
+// xyz = direction toward the sun.
+float4 _LoogaVfSunDirection;
+// Order 1 sky light SH of the ambient probe (Unity convention, x volumetric scattering intensity): xyz = L1, w = L0.
+float4 _LoogaVfSkyR;
+float4 _LoogaVfSkyG;
+float4 _LoogaVfSkyB;
+
+TEXTURE3D(_LoogaVfHistory);
+RWTexture3D<float4> _LoogaVfLightScatteringOutput;
+TEXTURE3D(_LoogaVfLightScattering);
+RWTexture3D<float4> _LoogaVfIntegratedOutput;
+
+float LoogaVfDepthFromSlice(float slice)
+{
+    return (exp2(slice / _LoogaVfGridZParams.z) - _LoogaVfGridZParams.y) / _LoogaVfGridZParams.x;
+}
+
+float LoogaVfSliceFromDepth(float depth)
+{
+    return log2(max(depth * _LoogaVfGridZParams.x + _LoogaVfGridZParams.y, 1e-6)) * _LoogaVfGridZParams.z;
+}
+
+// World position of a point in the grid. gridPosition is in froxel units (cell + offset).
+float3 LoogaVfCellPosition(float3 gridPosition, out float depth)
+{
+    float2 uv = gridPosition.xy / _LoogaVfGridSize.xy * _LoogaVfGridUvScale.xy;
+    float3 corner = lerp(lerp(_LoogaVfCorner0.xyz, _LoogaVfCorner1.xyz, uv.x),
+        lerp(_LoogaVfCorner2.xyz, _LoogaVfCorner3.xyz, uv.x), uv.y);
+    depth = LoogaVfDepthFromSlice(max(gridPosition.z, 0.0));
+    return _LoogaVfCamera.xyz + corner * (depth / _LoogaVfCamera.w);
+}
+
+float LoogaVfHeightFogDensity(float3 positionWS)
+{
+    float first = _LoogaVfHeightFog.x * exp2(-_LoogaVfHeightFog.y * (positionWS.y - _LoogaVfHeightFog.z));
+    float second = _LoogaVfHeightFog2.x * exp2(-_LoogaVfHeightFog2.y * (positionWS.y - _LoogaVfHeightFog2.z));
+    return first + second;
+}
+
+float LoogaVfPhase(float g, float cosTheta)
+{
+    float numerator = 1.0 - g * g;
+    float denominator = 1.0 + g * g + 2.0 * g * cosTheta;
+    return numerator / (4.0 * PI * denominator * sqrt(max(denominator, 1e-6)));
+}
+
+// Grid UV of a world position in the previous frame, or a negative value outside its grid.
+float3 LoogaVfHistoryUv(float3 positionWS)
+{
+    float4 clip = mul(_LoogaVfPrevViewProjection, float4(positionWS, 1.0));
+    if (clip.w <= 0.0) return -1.0;
+
+    float2 screenUv = clip.xy / clip.w * 0.5 + 0.5;
+    float2 gridUv = screenUv / _LoogaVfGridUvScale.xy;
+    float sliceUv = LoogaVfSliceFromDepth(clip.w) * _LoogaVfGridSize.w;
+    return float3(gridUv, sliceUv);
+}
+
+[numthreads(4, 4, 4)]
+void LightScattering(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_LoogaVfGridSize.xyz)) return;
+
+    float centerDepth;
+    float3 center = LoogaVfCellPosition(float3(id) + 0.5, centerDepth);
+
+    // The medium comes from the cell centre. Only the light is jittered (Unreal).
+    float extinction = max(LoogaVfHeightFogDensity(center) * _LoogaVfHeightFog.w, 0.0);
+    float3 scattering = _LoogaVfAlbedo.rgb * extinction;
+    float3 emissive = _LoogaVfEmissive.rgb;
+
+    // Local fog volumes (Unreal MaterialSetupCS): the radial and height extinctions combine through their coverages.
+    uint volumeCount = (uint)_LoogaLocalFogVolumeParams.x;
+    if (volumeCount > 0u)
+    {
+        float frontDepth, backDepth;
+        float frontDistance = length(LoogaVfCellPosition(float3(id.xy + 0.5, id.z), frontDepth) - _LoogaVfCamera.xyz);
+        float backDistance = length(LoogaVfCellPosition(float3(id.xy + 0.5, id.z + 1.0), backDepth) - _LoogaVfCamera.xyz);
+        for (uint volumeIndex = 0u; volumeIndex < volumeCount; volumeIndex++)
+        {
+            LoogaLocalFogVolumeData volume = _LoogaLocalFogVolumes[volumeIndex];
+            float startDistance = max(_LoogaLocalFogVolumeParams.y, volume.upStart.w);
+            if (backDistance < startDistance) continue;
+
+            // A soft start inside the froxel, so the start distance shows no steps.
+            float softScale = frontDistance < startDistance ?
+                (backDistance - startDistance) / max(backDistance - frontDistance, 1e-4) : 1.0;
+            float3 unitPosition = (center - volume.centerRadius.xyz) / volume.centerRadius.w;
+            float sphereFade = saturate(1.0 - length(unitPosition));
+            if (sphereFade <= 0.0) continue;
+
+            float unitHeight = dot(unitPosition, volume.upStart.xyz);
+            float heightExtinction = volume.density.y * exp(-volume.density.z * (unitHeight - volume.density.w));
+            // 0.82 is the Unreal correction that matches the analytic radial integral.
+            float radialExtinction = volume.density.x * pow(sphereFade, 0.82);
+            float factorA = exp(-heightExtinction);
+            float factorB = exp(-radialExtinction);
+            float volumeExtinction = max(0.0, -log(max(factorA - factorA * factorB + factorB, 1e-6)));
+            volumeExtinction = min(_LoogaLocalFogVolumeParams.z, volumeExtinction) * softScale;
+
+            extinction += volumeExtinction;
+            scattering += volumeExtinction * volume.albedoPhase.rgb;
+            emissive += volumeExtinction * volume.emissive.rgb;
+        }
+    }
+
+    float historyWeight = _LoogaVfJitter.w;
+    float3 historyUv = LoogaVfHistoryUv(center);
+    if (any(historyUv < 0.0) || any(historyUv > 1.0)) historyWeight = 0.0;
+
+    // A froxel without history takes four samples: the jitters of this and the three earlier frames.
+    uint sampleCount = historyWeight < 0.001 ? 4u : 1u;
+    float3 light = 0.0;
+    for (uint sampleIndex = 0u; sampleIndex < sampleCount; sampleIndex++)
+    {
+        float3 offset = sampleCount > 1u ? _LoogaVfSuperJitter[sampleIndex].xyz : _LoogaVfJitter.xyz;
+        float depth;
+        float3 positionWS = LoogaVfCellPosition(float3(id) + offset, depth);
+        float3 viewDirection = normalize(positionWS - _LoogaVfCamera.xyz);
+
+        if (_LoogaVfSun.a > 0.5)
+        {
+            float shadow = LoogaTransparentMainLightShadow(positionWS);
+            float phase = LoogaVfPhase(_LoogaVfAlbedo.a, dot(_LoogaVfSunDirection.xyz, -viewDirection));
+            light += _LoogaVfSun.rgb * shadow * phase;
+        }
+
+        // Sky light: the order 1 SH at -g x view direction (Unreal GetSkySHDiffuseSimple).
+        float4 skyNormal = float4(-_LoogaVfAlbedo.a * viewDirection, 1.0);
+        light += max(float3(dot(_LoogaVfSkyR, skyNormal), dot(_LoogaVfSkyG, skyNormal), dot(_LoogaVfSkyB, skyNormal)), 0.0);
+    }
+
+    light /= (float)sampleCount;
+    float4 result = float4(light * scattering + emissive, extinction);
+    if (historyWeight > 0.0)
+    {
+        float4 history = SAMPLE_TEXTURE3D_LOD(_LoogaVfHistory, sampler_LinearClamp, historyUv, 0);
+        result = lerp(result, history, historyWeight);
+    }
+
+    _LoogaVfLightScatteringOutput[id] = max(result, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void FinalIntegration(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_LoogaVfGridSize.xy)) return;
+
+    float depth;
+    float3 previousPosition = LoogaVfCellPosition(float3(id.xy + 0.5, 0.0), depth);
+    float3 accumulatedLight = 0.0;
+    float accumulatedTransmittance = 1.0;
+    float accumulatedDepth = 0.0;
+    uint sliceCount = (uint)_LoogaVfGridSize.z;
+    for (uint slice = 0u; slice < sliceCount; slice++)
+    {
+        uint3 cell = uint3(id.xy, slice);
+        float4 scatteringExtinction = _LoogaVfLightScattering[cell];
+        float3 position = LoogaVfCellPosition(float3(cell) + 0.5, depth);
+        float stepLength = length(position - previousPosition);
+        previousPosition = position;
+        accumulatedDepth += stepLength;
+
+        float transmittance = exp(-scatteringExtinction.a * stepLength);
+        float fadeIn = saturate(accumulatedDepth * _LoogaVfGridZParams.w);
+        // Energy-conserving integration over the slice ("Physically Based and Unified Volumetric Rendering in
+        // Frostbite").
+        float3 sliceLight = fadeIn * (scatteringExtinction.rgb - scatteringExtinction.rgb * transmittance) /
+            max(scatteringExtinction.a, 1e-5);
+        accumulatedLight += sliceLight * accumulatedTransmittance;
+        accumulatedTransmittance *= lerp(1.0, transmittance, fadeIn);
+        _LoogaVfIntegratedOutput[cell] = float4(accumulatedLight, accumulatedTransmittance);
+    }
+}

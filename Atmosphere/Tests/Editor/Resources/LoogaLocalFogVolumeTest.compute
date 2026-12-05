@@ -1,0 +1,21 @@
+// Test kernel: evaluates the local fog volume transmittance of LoogaLocalFogVolumes.hlsl for a list of rays in unit
+// sphere space (LoogaVolumetricFogTests).
+#pragma kernel EvaluateTransmittance
+
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaLocalFogVolumes.hlsl"
+
+// Two entries for each ray: xyz = start (unit space), w = length (radii); xyz = direction, w = unused.
+StructuredBuffer<float4> _LoogaTestRays;
+RWStructuredBuffer<float> _LoogaTestResult;
+uint _LoogaTestRayCount;
+
+[numthreads(8, 1, 1)]
+void EvaluateTransmittance(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _LoogaTestRayCount) return;
+
+    float4 start = _LoogaTestRays[id.x * 2u];
+    float4 direction = _LoogaTestRays[id.x * 2u + 1u];
+    _LoogaTestResult[id.x] = LoogaLocalFogVolumeTransmittance(_LoogaLocalFogVolumes[0], start.xyz,
+        normalize(direction.xyz), start.w);
+}

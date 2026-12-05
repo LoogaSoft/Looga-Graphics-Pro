@@ -2,9 +2,12 @@
 // 1. Prefilter: camera color -> level 0 at half size. 13-tap filter with a Karis average and the threshold curve.
 // 2. Downsample: level i - 1 -> level i. 13-tap filter (Jimenez, "Next Generation Post Processing in Call of Duty").
 // 3. Upsample: from the smallest level to level 0. 9-tap tent filter blended over the same-size level.
+// Standard (Unreal) mode replaces step 3 with GaussianBlur: a horizontal and a vertical Gaussian on each level, from the
+// smallest level to level 0. The vertical pass adds the result of the smaller level (the Unreal Gaussian bloom).
 #pragma kernel Prefilter
 #pragma kernel Downsample
 #pragma kernel Upsample
+#pragma kernel GaussianBlur
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 
@@ -26,9 +29,20 @@ SamplerState sampler_LinearClamp;
 float4 _SourceSize;
 float4 _DestinationSize;
 float4 _LowerSize;
-// Threshold, threshold - knee, 2 * knee, 0.25 / knee. A threshold of 0 disables the curve.
+// Threshold, threshold - knee, 2 * knee, 0.25 / knee, measured after the exposure. A threshold of 0 disables the curve.
 float4 _Threshold;
+// [0].x = exposure multiplier of the source (LoogaExposurePass).
+StructuredBuffer<float4> _LoogaExposure;
 float _Scatter;
+// 1 = the prefilter uses the plain 13-tap average (Standard mode: Unreal has no Karis average), 0 = Karis average.
+float _PrefilterPlainAverage;
+// x = kernel radius in texels (the scale of the Unreal curve exp(-16.7 (d / radius)^2)), y = integer tap radius,
+// z = 1 for the horizontal pass, w = 1 when the vertical pass adds the smaller level from _Lower.
+float4 _Gaussian;
+// rgb = tint of the level (Unreal tint x intensity / 6).
+float4 _GaussianTint;
+// The tap loop never exceeds the Unreal limit of 32 samples on each side.
+#define MAX_GAUSSIAN_RADIUS 31
 
 groupshared float3 gs_Tile[TILE_TEXELS];
 
@@ -127,7 +141,7 @@ float3 ApplyThreshold(float3 color)
     float3 result = color;
     if (_Threshold.x > 0.0)
     {
-        float brightness = Max3(color.r, color.g, color.b);
+        float brightness = Max3(color.r, color.g, color.b) * _LoogaExposure[0].x;
         float soft = clamp(brightness - _Threshold.y, 0.0, _Threshold.z);
         soft = soft * soft * _Threshold.w;
         result = color * max(soft, brightness - _Threshold.x) / max(brightness, 1e-4);
@@ -159,7 +173,8 @@ void Prefilter(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadI
     {
         return;
     }
-    float3 color = ApplyThreshold(KarisAverage(Filter13(groupThreadId.xy)));
+    FilterGroups groups = Filter13(groupThreadId.xy);
+    float3 color = ApplyThreshold(_PrefilterPlainAverage > 0.5 ? WeightedAverage(groups) : KarisAverage(groups));
     _Destination[id.xy] = float4(color, 1.0);
 }
 
@@ -187,4 +202,34 @@ void Upsample(uint3 id : SV_DispatchThreadID)
     float3 lower = Tent(_Lower, uv, _LowerSize.zw);
     float3 higher = _Higher.Load(int3(id.xy, 0)).rgb;
     _Destination[id.xy] = float4(lerp(higher, lower, _Scatter), 1.0);
+}
+
+// One direction of the Unreal Gaussian bloom blur on one level. _Source and _Destination have the same size.
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void GaussianBlur(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(_DestinationSize.xy)))
+    {
+        return;
+    }
+
+    int2 direction = _Gaussian.z > 0.5 ? int2(1, 0) : int2(0, 1);
+    int radius = min((int)_Gaussian.y, MAX_GAUSSIAN_RADIUS);
+    float3 sum = 0.0;
+    float weightSum = 0.0;
+    [loop]
+    for (int offset = -radius; offset <= radius; offset++)
+    {
+        float distance = offset / _Gaussian.x;
+        float weight = exp(-16.7 * distance * distance);
+        sum += weight * LoadSource(int2(id.xy) + direction * offset);
+        weightSum += weight;
+    }
+
+    float3 color = sum / max(weightSum, 1e-6) * _GaussianTint.rgb;
+    if (_Gaussian.w > 0.5)
+    {
+        color += _Lower.SampleLevel(sampler_LinearClamp, (id.xy + 0.5) * _DestinationSize.zw, 0.0).rgb;
+    }
+    _Destination[id.xy] = float4(color, 1.0);
 }

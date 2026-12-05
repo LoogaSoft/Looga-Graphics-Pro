@@ -81,7 +81,8 @@ GBufferFragOutput frag(PackedVaryings packedInput)
     LoogaGraphBakedInput bakedInput = BuildLoogaGraphBakedInput(input);
     half3 bakedGI;
     half4 shadowMask;
-    LOOGA_SAMPLE_BAKED_LIGHTING(bakedInput, inputData.normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+    LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(bakedInput, inputData.normalWS, perceptualRoughness, modelParameters, bakedGI,
+        shadowMask);
 
     uint materialFlags = GetLoogaCommonMaterialFlags();
     if (LOOGA_GRAPH_SECONDARY_LOBE_MIX(surfaceDescription) > 0.0001h)
@@ -90,9 +91,9 @@ GBufferFragOutput frag(PackedVaryings packedInput)
     output.gBuffer0 = half4(albedo, PackLoogaMaterialFlags(materialFlags));
     output.gBuffer1 = half4(PackLoogaGBufferSpecular(metallic, specularF0), occlusion);
     output.gBuffer2 = half4(PackGBufferNormal(inputData.normalWS), smoothness);
-    output.color = half4(
-        surfaceDescription.Emission + EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion),
-        saturate(LOOGA_GRAPH_TRANSMISSION(surfaceDescription)));
+    output.color = PackLoogaGBufferLighting(surfaceDescription.Emission,
+        EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion), saturate(LOOGA_GRAPH_TRANSMISSION(surfaceDescription)),
+        bakedInput.positionWS, inputData.normalWS);
 
     #if defined(GBUFFER_FEATURE_DEPTH)
         output.depth = input.positionCS.z;

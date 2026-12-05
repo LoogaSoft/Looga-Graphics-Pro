@@ -15,7 +15,21 @@ namespace LoogaSoft.PostProcessing.Editor
         private const string SectionPrefix = "LoogaSoft.PostProcessing.";
 
         private SerializedDataParameter _tonemapMode;
+        private SerializedDataParameter _exposureMode;
         private SerializedDataParameter _preExposure;
+        private SerializedDataParameter _exposureCompensation;
+        private SerializedDataParameter _exposureMinBrightness;
+        private SerializedDataParameter _exposureMaxBrightness;
+        private SerializedDataParameter _exposureSpeedUp;
+        private SerializedDataParameter _exposureSpeedDown;
+        private SerializedDataParameter _exposureLowPercent;
+        private SerializedDataParameter _exposureHighPercent;
+        private SerializedDataParameter _exposureHistogramMin;
+        private SerializedDataParameter _exposureHistogramMax;
+        private SerializedDataParameter _exposureCompensationCurve;
+        private SerializedDataParameter _interiorFill;
+        private SerializedDataParameter _interiorFillOffEV100;
+        private SerializedDataParameter _interiorFillFullEV100;
         private SerializedDataParameter _postExposure;
         private SerializedDataParameter _blackPoint;
         private SerializedDataParameter _whitePoint;
@@ -28,7 +42,12 @@ namespace LoogaSoft.PostProcessing.Editor
         private SerializedDataParameter _localExposureHighlights;
         private SerializedDataParameter _localExposureShadows;
         private SerializedDataParameter _localExposureDetail;
+        private SerializedDataParameter _localExposureHighlightThreshold;
+        private SerializedDataParameter _localExposureShadowThreshold;
+        private SerializedDataParameter _localExposureHighlightThresholdStrength;
+        private SerializedDataParameter _localExposureShadowThresholdStrength;
         private SerializedDataParameter _localExposureSmoothness;
+        private SerializedDataParameter _localExposureMiddleGreyBias;
 
         private SerializedDataParameter _bloomIntensity;
         private SerializedDataParameter _bloomThreshold;
@@ -50,7 +69,21 @@ namespace LoogaSoft.PostProcessing.Editor
         {
             var fetcher = new PropertyFetcher<LoogaPostProcessing>(serializedObject);
             _tonemapMode = Unpack(fetcher.Find(settings => settings.tonemapMode));
+            _exposureMode = Unpack(fetcher.Find(settings => settings.exposureMode));
             _preExposure = Unpack(fetcher.Find(settings => settings.preExposure));
+            _exposureCompensation = Unpack(fetcher.Find(settings => settings.exposureCompensation));
+            _exposureMinBrightness = Unpack(fetcher.Find(settings => settings.exposureMinBrightness));
+            _exposureMaxBrightness = Unpack(fetcher.Find(settings => settings.exposureMaxBrightness));
+            _exposureSpeedUp = Unpack(fetcher.Find(settings => settings.exposureSpeedUp));
+            _exposureSpeedDown = Unpack(fetcher.Find(settings => settings.exposureSpeedDown));
+            _exposureLowPercent = Unpack(fetcher.Find(settings => settings.exposureLowPercent));
+            _exposureHighPercent = Unpack(fetcher.Find(settings => settings.exposureHighPercent));
+            _exposureHistogramMin = Unpack(fetcher.Find(settings => settings.exposureHistogramMin));
+            _exposureHistogramMax = Unpack(fetcher.Find(settings => settings.exposureHistogramMax));
+            _exposureCompensationCurve = Unpack(fetcher.Find(settings => settings.exposureCompensationCurve));
+            _interiorFill = Unpack(fetcher.Find(settings => settings.interiorFill));
+            _interiorFillOffEV100 = Unpack(fetcher.Find(settings => settings.interiorFillOffEV100));
+            _interiorFillFullEV100 = Unpack(fetcher.Find(settings => settings.interiorFillFullEV100));
             _postExposure = Unpack(fetcher.Find(settings => settings.postExposure));
             _blackPoint = Unpack(fetcher.Find(settings => settings.blackPoint));
             _whitePoint = Unpack(fetcher.Find(settings => settings.whitePoint));
@@ -63,7 +96,14 @@ namespace LoogaSoft.PostProcessing.Editor
             _localExposureHighlights = Unpack(fetcher.Find(settings => settings.localExposureHighlights));
             _localExposureShadows = Unpack(fetcher.Find(settings => settings.localExposureShadows));
             _localExposureDetail = Unpack(fetcher.Find(settings => settings.localExposureDetail));
+            _localExposureHighlightThreshold = Unpack(fetcher.Find(settings => settings.localExposureHighlightThreshold));
+            _localExposureShadowThreshold = Unpack(fetcher.Find(settings => settings.localExposureShadowThreshold));
+            _localExposureHighlightThresholdStrength =
+                Unpack(fetcher.Find(settings => settings.localExposureHighlightThresholdStrength));
+            _localExposureShadowThresholdStrength =
+                Unpack(fetcher.Find(settings => settings.localExposureShadowThresholdStrength));
             _localExposureSmoothness = Unpack(fetcher.Find(settings => settings.localExposureSmoothness));
+            _localExposureMiddleGreyBias = Unpack(fetcher.Find(settings => settings.localExposureMiddleGreyBias));
 
             _bloomIntensity = Unpack(fetcher.Find(settings => settings.bloomIntensity));
             _bloomThreshold = Unpack(fetcher.Find(settings => settings.bloomThreshold));
@@ -86,8 +126,8 @@ namespace LoogaSoft.PostProcessing.Editor
             LoogaEditorBase.DrawLoogaSoftHeader();
             DrawWarnings();
             LoogaEditorBase.DrawSection("Bloom", SectionPrefix + "Bloom", true, DrawBloom);
+            LoogaEditorBase.DrawSection("Exposure", SectionPrefix + "Exposure", true, DrawExposure);
             LoogaEditorBase.DrawSection("Tonemapping", SectionPrefix + "Tonemapping", true, DrawTonemapping);
-            LoogaEditorBase.DrawSection("Local Exposure", SectionPrefix + "LocalExposure", false, DrawLocalExposure);
         }
         #endregion
 
@@ -104,11 +144,17 @@ namespace LoogaSoft.PostProcessing.Editor
 
             EditorGUILayout.Space();
             PropertyField(_bloomMode);
-            if ((LoogaBloomMode)_bloomMode.value.intValue == LoogaBloomMode.FFTConvolution)
+            var mode = (LoogaBloomMode)_bloomMode.value.intValue;
+            if (mode == LoogaBloomMode.FFTConvolution)
             {
                 PropertyField(_bloomFFTSize);
                 PropertyField(_bloomKernelSize);
                 PropertyField(_bloomKernelTexture);
+            }
+            else if (mode == LoogaBloomMode.Standard)
+            {
+                // Standard (Unreal): Kernel Size scales the Unreal size scale of 4. Sizes and tints are the Unreal ones.
+                PropertyField(_bloomKernelSize);
             }
             else
             {
@@ -122,6 +168,40 @@ namespace LoogaSoft.PostProcessing.Editor
             PropertyField(_lensDirtIntensity);
         }
 
+        private void DrawExposure()
+        {
+            PropertyField(_exposureMode);
+            if ((LoogaExposureMode)_exposureMode.value.intValue == LoogaExposureMode.Manual)
+            {
+                PropertyField(_preExposure);
+                DrawLocalExposure();
+                return;
+            }
+
+            EditorGUILayout.HelpBox("Unreal auto exposure. Brightness values are EV100 of the Looga lighting unit " +
+                "(a scene value of 1 = 9830 cd/m2). The exposure needs a tonemap curve.", MessageType.Info);
+            PropertyField(_exposureCompensation);
+            PropertyField(_exposureCompensationCurve);
+            PropertyField(_exposureMinBrightness);
+            PropertyField(_exposureMaxBrightness);
+            PropertyField(_exposureSpeedUp);
+            PropertyField(_exposureSpeedDown);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Histogram", EditorStyles.boldLabel);
+            PropertyField(_exposureLowPercent);
+            PropertyField(_exposureHighPercent);
+            PropertyField(_exposureHistogramMin);
+            PropertyField(_exposureHistogramMax);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Interior Fill (readability, not physical)", EditorStyles.boldLabel);
+            PropertyField(_interiorFill);
+            PropertyField(_interiorFillOffEV100);
+            PropertyField(_interiorFillFullEV100);
+            DrawLocalExposure();
+        }
+
         private void DrawTonemapping()
         {
             PropertyField(_tonemapMode);
@@ -129,7 +209,6 @@ namespace LoogaSoft.PostProcessing.Editor
                 "unchanged. Filmic matches Unreal Engine's default look.", MessageType.Info);
 
             EditorGUILayout.Space();
-            PropertyField(_preExposure);
             PropertyField(_postExposure);
 
             EditorGUILayout.Space();
@@ -156,16 +235,27 @@ namespace LoogaSoft.PostProcessing.Editor
             }
         }
 
+        // Local exposure is part of the exposure: auto exposure sets one level for the frame over time, and local
+        // exposure then moves each region toward middle gray at once.
         private void DrawLocalExposure()
         {
-            EditorGUILayout.HelpBox("Evens out bright and dark areas so both keep their detail, around the frame's " +
-                "average brightness, which stays the same. It needs a tonemap curve and is off while Highlights, " +
-                "Shadows and Detail are 0.", MessageType.Info);
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Local Exposure", EditorStyles.boldLabel);
+            EditorGUILayout.HelpBox("Moves bright and dark regions toward middle gray at once and per region, as " +
+                "Unreal's local exposure does. Auto exposure sets the level of the whole frame over time. It needs a " +
+                "tonemap curve and is off while Highlights, Shadows and Detail are 0.", MessageType.Info);
 
             PropertyField(_localExposureHighlights);
             PropertyField(_localExposureShadows);
+            PropertyField(_localExposureMiddleGreyBias);
             PropertyField(_localExposureDetail);
             PropertyField(_localExposureSmoothness);
+
+            EditorGUILayout.Space();
+            PropertyField(_localExposureHighlightThreshold);
+            PropertyField(_localExposureHighlightThresholdStrength);
+            PropertyField(_localExposureShadowThreshold);
+            PropertyField(_localExposureShadowThresholdStrength);
         }
         #endregion
 

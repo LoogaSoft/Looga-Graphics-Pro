@@ -10,15 +10,19 @@ namespace LoogaSoft.PostProcessing
         public readonly float Threshold;
         public readonly float Knee;
         public readonly float Scatter;
+        public readonly bool PlainAverage;
 
-        /// <param name="threshold">Brightness where the bloom starts, in source units. 0 = no threshold.</param>
+        /// <param name="threshold">Brightness where the bloom starts, after the exposure. 0 = no threshold.</param>
         /// <param name="knee">Soft transition width as a part of the threshold.</param>
         /// <param name="scatter">Blend toward the wider levels during the upsample.</param>
-        public LoogaBloomSettings(float threshold, float knee, float scatter)
+        /// <param name="plainAverage">True: the prefilter uses the plain 13-tap average, without the Karis average
+        /// (Standard mode, as Unreal).</param>
+        public LoogaBloomSettings(float threshold, float knee, float scatter, bool plainAverage = false)
         {
             Threshold = threshold;
             Knee = knee;
             Scatter = scatter;
+            PlainAverage = plainAverage;
         }
     }
 
@@ -26,10 +30,20 @@ namespace LoogaSoft.PostProcessing
     /// Dispatches the bloom pyramid kernels of LoogaBloom.compute.
     /// Level 0 has half the source size. Each level has half the size of the previous level, rounded up.
     /// The result is in the first upsample target, or in level 0 when the pyramid has one level.
+    /// The prefilter compares the brightness after the exposure (LoogaExposureData) with the threshold.
     /// </summary>
-    public sealed class LoogaBloomKernels
+    public sealed class LoogaBloomKernels : System.IDisposable
     {
         public const int MaxLevels = 8;
+
+        /// <summary>Levels of the Standard (Unreal) bloom: Unreal Bloom 1 to 6 on levels 0 to 5.</summary>
+        public const int StandardLevelCount = 6;
+        // Unreal 5.8 defaults: Bloom 1 to 6 size (percent of the level width) and tint, size scale 4.
+        private static readonly float[] StandardSizes = { 0.3f, 1f, 2f, 10f, 30f, 64f };
+        private static readonly float[] StandardTints = { 0.3465f, 0.138f, 0.1176f, 0.066f, 0.066f, 0.061f };
+        private const float StandardSizeScale = 4f;
+        // Unreal MAX_FILTER_COMPILE_TIME_SAMPLES (32): the largest tap radius is 31 texels.
+        private const int MaxGaussianRadius = 31;
         // The smallest level must keep at least this many texels on its short side.
         private const int MinLevelSize = 2;
         private const int GroupSize = 8;
@@ -43,11 +57,17 @@ namespace LoogaSoft.PostProcessing
         private static readonly int LowerSizeId = Shader.PropertyToID("_LowerSize");
         private static readonly int ThresholdId = Shader.PropertyToID("_Threshold");
         private static readonly int ScatterId = Shader.PropertyToID("_Scatter");
+        private static readonly int PlainAverageId = Shader.PropertyToID("_PrefilterPlainAverage");
+        private static readonly int GaussianId = Shader.PropertyToID("_Gaussian");
+        private static readonly int GaussianTintId = Shader.PropertyToID("_GaussianTint");
+        public static readonly int ExposureId = Shader.PropertyToID("_LoogaExposure");
 
         private readonly ComputeShader _shader;
         private readonly int _prefilterKernel;
         private readonly int _downsampleKernel;
         private readonly int _upsampleKernel;
+        private readonly int _gaussianKernel;
+        private GraphicsBuffer _neutralExposure;
 
         public LoogaBloomKernels(ComputeShader shader)
         {
@@ -55,9 +75,33 @@ namespace LoogaSoft.PostProcessing
             _prefilterKernel = shader.FindKernel("Prefilter");
             _downsampleKernel = shader.FindKernel("Downsample");
             _upsampleKernel = shader.FindKernel("Upsample");
+            _gaussianKernel = shader.FindKernel("GaussianBlur");
         }
 
         public ComputeShader Compute => _shader;
+
+        /// <summary>An exposure buffer with a multiplier of 1, for dispatches without an exposure.</summary>
+        public GraphicsBuffer NeutralExposure
+        {
+            get
+            {
+                if (_neutralExposure == null || !_neutralExposure.IsValid())
+                {
+                    _neutralExposure = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4 * sizeof(float))
+                    {
+                        name = "Looga Bloom Neutral Exposure"
+                    };
+                    _neutralExposure.SetData(new[] { new Vector4(1f, 1f, 0f, 1f) });
+                }
+                return _neutralExposure;
+            }
+        }
+
+        public void Dispose()
+        {
+            _neutralExposure?.Release();
+            _neutralExposure = null;
+        }
 
         /// <summary>Returns the number of pyramid levels for a source size.</summary>
         public static int GetLevelCount(int width, int height, int maxLevels)
@@ -89,17 +133,21 @@ namespace LoogaSoft.PostProcessing
         /// <param name="up">Upsample targets for levels 0 to levelCount - 2.</param>
         public void Dispatch(CommandBuffer commandBuffer, RenderTargetIdentifier source, Vector2Int sourceSize,
             IReadOnlyList<RenderTargetIdentifier> down, IReadOnlyList<RenderTargetIdentifier> up, int levelCount,
-            in LoogaBloomSettings settings)
+            in LoogaBloomSettings settings, GraphicsBuffer exposure = null)
         {
-            DispatchDownsample(commandBuffer, source, sourceSize, down, levelCount, settings);
+            DispatchDownsample(commandBuffer, source, sourceSize, down, levelCount, settings, exposure);
             DispatchUpsample(commandBuffer, sourceSize, down, up, levelCount, settings.Scatter);
         }
 
         /// <summary>Records the prefilter into level 0 and the downsample into levels 1 to levelCount - 1.</summary>
+        /// <param name="exposure">The exposure buffer (LoogaExposureData). Null = a multiplier of 1.</param>
         public void DispatchDownsample(CommandBuffer commandBuffer, RenderTargetIdentifier source, Vector2Int sourceSize,
-            IReadOnlyList<RenderTargetIdentifier> down, int levelCount, in LoogaBloomSettings settings)
+            IReadOnlyList<RenderTargetIdentifier> down, int levelCount, in LoogaBloomSettings settings,
+            GraphicsBuffer exposure = null)
         {
+            commandBuffer.SetComputeBufferParam(_shader, _prefilterKernel, ExposureId, exposure ?? NeutralExposure);
             commandBuffer.SetComputeVectorParam(_shader, ThresholdId, ThresholdVector(settings));
+            commandBuffer.SetComputeFloatParam(_shader, PlainAverageId, settings.PlainAverage ? 1f : 0f);
 
             Vector2Int level0 = GetLevelSize(sourceSize.x, sourceSize.y, 0);
             SetSizes(commandBuffer, sourceSize, level0);
@@ -136,6 +184,68 @@ namespace LoogaSoft.PostProcessing
                 commandBuffer.SetComputeTextureParam(_shader, _upsampleKernel, DestinationId, up[level]);
                 DispatchFor(commandBuffer, _upsampleKernel, size);
             }
+        }
+
+        /// <summary>
+        /// Records the Standard (Unreal Gaussian) bloom: for each level from the smallest to level 0, a horizontal and
+        /// a vertical Gaussian with the Unreal size and tint. The vertical pass adds the result of the smaller level.
+        /// The result is in output[0], at level 0 size, with the bloom intensity already applied.
+        /// </summary>
+        /// <param name="down">Downsampled levels (the prefilter uses the plain average).</param>
+        /// <param name="blur">Horizontal pass targets, one for each level.</param>
+        /// <param name="output">Result targets, one for each level.</param>
+        /// <param name="levelCount">Levels to use, at most <see cref="StandardLevelCount"/>.</param>
+        /// <param name="intensity">Unreal Bloom Intensity (default 0.675).</param>
+        /// <param name="sizeScale">Multiplies the Unreal size scale of 4.</param>
+        public void DispatchStandard(CommandBuffer commandBuffer, Vector2Int sourceSize,
+            IReadOnlyList<RenderTargetIdentifier> down, IReadOnlyList<RenderTargetIdentifier> blur,
+            IReadOnlyList<RenderTargetIdentifier> output, int levelCount, float intensity, float sizeScale)
+        {
+            levelCount = Mathf.Min(levelCount, StandardLevelCount);
+            for (int level = levelCount - 1; level >= 0; level--)
+            {
+                Vector2Int size = GetLevelSize(sourceSize.x, sourceSize.y, level);
+                Vector2 radius = GetStandardRadius(size.x, level, sizeScale);
+                // Unreal AddGaussianBloomPasses: tint x intensity / 6 (the stage count).
+                float tint = StandardTints[level] * intensity / StandardLevelCount;
+                SetSizes(commandBuffer, size, size);
+
+                commandBuffer.SetComputeVectorParam(_shader, GaussianId, new Vector4(radius.x, radius.y, 1f, 0f));
+                commandBuffer.SetComputeVectorParam(_shader, GaussianTintId, Vector4.one);
+                commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, SourceId, down[level]);
+                commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, LowerId, down[level]);
+                commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, DestinationId, blur[level]);
+                DispatchFor(commandBuffer, _gaussianKernel, size);
+
+                bool addSmaller = level < levelCount - 1;
+                commandBuffer.SetComputeVectorParam(_shader, GaussianId,
+                    new Vector4(radius.x, radius.y, 0f, addSmaller ? 1f : 0f));
+                commandBuffer.SetComputeVectorParam(_shader, GaussianTintId, new Vector4(tint, tint, tint, 1f));
+                commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, SourceId, blur[level]);
+                commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, LowerId,
+                    addSmaller ? output[level + 1] : blur[level]);
+                commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, DestinationId, output[level]);
+                DispatchFor(commandBuffer, _gaussianKernel, size);
+            }
+        }
+
+        /// <summary>
+        /// Unreal Gaussian blur radius of a Standard bloom level: level width x size x scale percent x 0.5. x = the
+        /// clamped radius (the scale of the weight curve), y = the integer tap radius (at most 31).
+        /// </summary>
+        public static Vector2 GetStandardRadius(int levelWidth, int level, float sizeScale)
+        {
+            float radius = levelWidth * StandardSizes[level] * StandardSizeScale * sizeScale * 0.01f * 0.5f;
+            float clamped = Mathf.Clamp(radius, 1e-4f, MaxGaussianRadius);
+            return new Vector2(clamped, Mathf.Min(Mathf.CeilToInt(clamped), MaxGaussianRadius));
+        }
+
+        /// <summary>Sum of the Standard tints of the levels, times intensity / 6: the share of the light in the bloom.</summary>
+        public static float GetStandardGain(int levelCount, float intensity)
+        {
+            float sum = 0f;
+            for (int level = 0; level < Mathf.Min(levelCount, StandardLevelCount); level++) sum += StandardTints[level];
+            return sum * intensity / StandardLevelCount;
         }
 
         /// <summary>

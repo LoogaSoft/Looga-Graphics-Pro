@@ -12,6 +12,8 @@ Shader "Hidden/LoogaSoft/BloomComposite"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment Frag
+            // The exposure is a structured buffer.
+            #pragma target 4.5
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
@@ -26,11 +28,13 @@ Shader "Hidden/LoogaSoft/BloomComposite"
             float4 _LoogaBloomTexelSize;
             // Screen UV to bloom texture UV: scale, offset.
             float4 _LoogaBloomScaleOffset;
-            // Intensity, lens dirt intensity.
+            // Intensity, lens dirt intensity, 1 = add the bloom (Standard mode, Unreal) instead of moving energy into it.
             float4 _LoogaBloomParams;
             float4 _LoogaBloomTint;
             // Threshold, threshold - knee, 2 * knee, 0.25 / knee. It matches the prefilter threshold.
             float4 _LoogaBloomThreshold;
+            // [0].x = exposure multiplier of the scene colour (LoogaExposurePass). The threshold is after it.
+            StructuredBuffer<float4> _LoogaExposure;
             // Lens dirt UV scale and offset for a cover fit.
             float4 _LoogaLensDirtScaleOffset;
 
@@ -59,7 +63,7 @@ Shader "Hidden/LoogaSoft/BloomComposite"
                 {
                     return color;
                 }
-                float brightness = Max3(color.r, color.g, color.b);
+                float brightness = Max3(color.r, color.g, color.b) * _LoogaExposure[0].x;
                 float soft = clamp(brightness - _LoogaBloomThreshold.y, 0.0, _LoogaBloomThreshold.z);
                 soft = soft * soft * _LoogaBloomThreshold.w;
                 return color * max(soft, brightness - _LoogaBloomThreshold.x) / max(brightness, 1e-4);
@@ -76,9 +80,13 @@ Shader "Hidden/LoogaSoft/BloomComposite"
                 float intensity = _LoogaBloomParams.x;
                 // The lens moves the scattered part of each pixel into the bloom, so the bloom conserves energy.
                 // Light below the threshold does not scatter and stays in place. Lens dirt adds light.
-                float3 color = scene.rgb - ScatteredLight(scene.rgb) * intensity +
-                    bloom * (intensity + dirt * _LoogaBloomParams.y);
-                return half4(color, scene.a);
+                // Standard mode adds the bloom to the image, as Unreal: the bloom already holds its intensity.
+                float3 color = _LoogaBloomParams.z > 0.5
+                    ? scene.rgb + bloom * (1.0 + dirt * _LoogaBloomParams.y)
+                    : scene.rgb - ScatteredLight(scene.rgb) * intensity + bloom * (intensity + dirt * _LoogaBloomParams.y);
+                // The exposure applies here, before URP post-processing and its color grading, as in Unreal: the
+                // grading then sees the exposed image at every exposure.
+                return half4(color * _LoogaExposure[0].x, scene.a);
             }
             ENDHLSL
         }

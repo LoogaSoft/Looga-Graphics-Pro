@@ -10,7 +10,9 @@ namespace LoogaSoft.PostProcessing
     /// Renders Looga bloom before URP post-processing, while the camera color is still linear HDR.
     /// Compute dispatches build the bloom in transient Render Graph textures, either with the mip pyramid or with the
     /// FFT convolution. They use an unsafe pass, so the renderer and the tests share one dispatch path that takes a
-    /// command buffer. A raster pass then writes the scene with the bloom and the lens dirt to a new camera color texture.
+    /// command buffer. A raster pass then writes the scene with the bloom and the lens dirt to a new camera color texture,
+    /// multiplied by the exposure (LoogaExposureData), so URP post-processing and its color grading see the exposed image,
+    /// as in Unreal. Without bloom (no kernels) the pass only applies the exposure.
     /// </summary>
     internal sealed class LoogaBloomPass : ScriptableRenderPass
     {
@@ -28,6 +30,7 @@ namespace LoogaSoft.PostProcessing
 
         private static readonly string[] DownNames = LevelNames("Looga Bloom Down ");
         private static readonly string[] UpNames = LevelNames("Looga Bloom Up ");
+        private static readonly string[] BlurNames = LevelNames("Looga Bloom Gaussian ");
 
         private LoogaBloomKernels _kernels;
         private LoogaBloomFFT _fft;
@@ -45,6 +48,7 @@ namespace LoogaSoft.PostProcessing
             requiresIntermediateTexture = true;
         }
 
+        /// <param name="kernels">Null when the bloom is off: the pass then only applies the exposure.</param>
         public void Setup(LoogaBloomKernels kernels, LoogaBloomFFT fft, Material compositeMaterial,
             LoogaPostProcessing settings)
         {
@@ -89,10 +93,18 @@ namespace LoogaSoft.PostProcessing
             public Vector2Int sourceSize;
             public int levelCount;
             public LoogaBloomSettings settings;
+            public BufferHandle exposure;
             public readonly TextureHandle[] down = new TextureHandle[LoogaBloomKernels.MaxLevels];
             public readonly TextureHandle[] up = new TextureHandle[LoogaBloomKernels.MaxLevels];
             public readonly RenderTargetIdentifier[] downTargets = new RenderTargetIdentifier[LoogaBloomKernels.MaxLevels];
             public readonly RenderTargetIdentifier[] upTargets = new RenderTargetIdentifier[LoogaBloomKernels.MaxLevels];
+
+            // Standard (Unreal Gaussian) bloom only.
+            public bool standard;
+            public float intensity;
+            public float sizeScale;
+            public readonly TextureHandle[] blur = new TextureHandle[LoogaBloomKernels.MaxLevels];
+            public readonly RenderTargetIdentifier[] blurTargets = new RenderTargetIdentifier[LoogaBloomKernels.MaxLevels];
 
             // FFT convolution only.
             public int fftSize;
@@ -114,6 +126,7 @@ namespace LoogaSoft.PostProcessing
             public Vector4 texelSize;
             public Vector4 bloomParams;
             public Vector4 threshold;
+            public BufferHandle exposure;
             public Vector4 tint;
             public Texture lensDirt;
             public Vector4 lensDirtScaleOffset;
@@ -121,7 +134,8 @@ namespace LoogaSoft.PostProcessing
 
         public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
         {
-            if (_kernels == null || _compositeMaterial == null || _settings == null) return;
+            // LoogaExposurePass runs first for every camera that this pass runs for.
+            if (_compositeMaterial == null || _settings == null || !frameData.Contains<LoogaExposureData>()) return;
 
             UniversalResourceData resourceData = frameData.Get<UniversalResourceData>();
             if (resourceData.isActiveTargetBackBuffer) return;
@@ -131,15 +145,20 @@ namespace LoogaSoft.PostProcessing
             if (sourceDesc.msaaSamples != MSAASamples.None) return;
 
             Vector2Int sourceSize = new Vector2Int(sourceDesc.width, sourceDesc.height);
-            if (LoogaBloomKernels.GetLevelCount(sourceSize.x, sourceSize.y, LoogaBloomKernels.MaxLevels) < 1) return;
-            bool useFFT = _settings.IsFFTBloom() && _fft != null;
+            bool bloomOn = _kernels != null &&
+                LoogaBloomKernels.GetLevelCount(sourceSize.x, sourceSize.y, LoogaBloomKernels.MaxLevels) >= 1;
+            bool useFFT = bloomOn && _settings.IsFFTBloom() && _fft != null;
+            bool standard = bloomOn && _settings.IsStandardBloom();
 
-            // The threshold is measured after pre-exposure, so it matches the brightness the viewer sees.
-            LoogaBloomSettings settings = new LoogaBloomSettings(_settings.bloomThreshold.value / _settings.PreExposureScale,
-                _settings.bloomKnee.value, _settings.bloomScatter.value);
-            TextureHandle bloom;
+            // The threshold is measured after the exposure (on the GPU), so it matches the brightness the viewer sees.
+            LoogaExposureData exposureData = frameData.Get<LoogaExposureData>();
+            BufferHandle exposure = exposureData.exposure;
+            LoogaBloomSettings settings = new LoogaBloomSettings(_settings.bloomThreshold.value,
+                _settings.bloomKnee.value, _settings.bloomScatter.value, standard);
+            TextureHandle bloom = renderGraph.defaultResources.blackTexture;
             Vector4 bloomScaleOffset = new Vector4(1f, 1f, 0f, 0f);
-            Vector4 texelSize;
+            Vector4 texelSize = new Vector4(1f / sourceSize.x, 1f / sourceSize.y, 0f, 0f);
+            if (bloomOn)
             using (IUnsafeRenderGraphBuilder builder =
                    renderGraph.AddUnsafePass("Looga Bloom", out BloomPassData passData))
             {
@@ -148,7 +167,12 @@ namespace LoogaSoft.PostProcessing
                 passData.source = source;
                 passData.sourceSize = sourceSize;
                 passData.settings = settings;
+                passData.exposure = exposure;
+                passData.standard = standard;
+                passData.intensity = _settings.bloomIntensity.value;
+                passData.sizeScale = _settings.bloomKernelSize.value;
                 builder.UseTexture(source, AccessFlags.Read);
+                builder.UseBuffer(exposure, AccessFlags.Read);
 
                 if (useFFT)
                 {
@@ -176,7 +200,7 @@ namespace LoogaSoft.PostProcessing
                 else
                 {
                     passData.levelCount = LoogaBloomKernels.GetLevelCount(sourceSize.x, sourceSize.y,
-                        _settings.bloomLevels.value);
+                        standard ? LoogaBloomKernels.StandardLevelCount : _settings.bloomLevels.value);
                     Vector2Int level0 = LoogaBloomKernels.GetLevelSize(sourceSize.x, sourceSize.y, 0);
                     texelSize = new Vector4(1f / level0.x, 1f / level0.y, 0f, 0f);
                     bloom = default;
@@ -187,13 +211,19 @@ namespace LoogaSoft.PostProcessing
                     Vector2Int size = LoogaBloomKernels.GetLevelSize(sourceSize.x, sourceSize.y, level);
                     passData.down[level] = CreateLevel(renderGraph, size, DownNames[level]);
                     builder.UseTexture(passData.down[level], AccessFlags.ReadWrite);
-                    if (!useFFT && level < passData.levelCount - 1)
+                    if (!useFFT && (standard || level < passData.levelCount - 1))
                     {
                         passData.up[level] = CreateLevel(renderGraph, size, UpNames[level]);
                         builder.UseTexture(passData.up[level], AccessFlags.ReadWrite);
                     }
+                    if (standard)
+                    {
+                        passData.blur[level] = CreateLevel(renderGraph, size, BlurNames[level]);
+                        builder.UseTexture(passData.blur[level], AccessFlags.ReadWrite);
+                    }
                 }
-                if (!useFFT) bloom = passData.levelCount > 1 ? passData.up[0] : passData.down[0];
+                if (standard) bloom = passData.up[0];
+                else if (!useFFT) bloom = passData.levelCount > 1 ? passData.up[0] : passData.down[0];
 
                 builder.SetRenderFunc((BloomPassData data, UnsafeGraphContext context) => ExecuteBloom(data,
                     CommandBufferHelpers.GetNativeCommandBuffer(context.cmd)));
@@ -211,21 +241,30 @@ namespace LoogaSoft.PostProcessing
                 passData.material = _compositeMaterial;
                 passData.bloomScaleOffset = bloomScaleOffset;
                 passData.texelSize = texelSize;
-                passData.bloomParams = new Vector4(_settings.bloomIntensity.value, _settings.lensDirtIntensity.value, 0f, 0f);
+                // Standard mode adds the bloom (z = 1): its levels already hold the intensity. Without bloom the
+                // composite only applies the exposure.
+                passData.bloomParams = !bloomOn
+                    ? Vector4.zero
+                    : standard
+                        ? new Vector4(1f, _settings.lensDirtIntensity.value, 1f, 0f)
+                        : new Vector4(_settings.bloomIntensity.value, _settings.lensDirtIntensity.value, 0f, 0f);
                 passData.threshold = LoogaBloomKernels.ThresholdVector(settings);
+                passData.exposure = exposure;
                 passData.tint = _settings.bloomTint.value;
                 Texture dirt = _settings.lensDirtTexture.value;
-                bool hasDirt = dirt != null && _settings.lensDirtIntensity.value > 0f;
+                bool hasDirt = bloomOn && dirt != null && _settings.lensDirtIntensity.value > 0f;
                 passData.lensDirt = hasDirt ? dirt : Texture2D.blackTexture;
                 passData.lensDirtScaleOffset = hasDirt ? CoverFit(dirt, sourceSize) : new Vector4(1f, 1f, 0f, 0f);
                 builder.UseTexture(source, AccessFlags.Read);
                 builder.UseTexture(bloom, AccessFlags.Read);
+                builder.UseBuffer(exposure, AccessFlags.Read);
                 builder.SetRenderAttachment(destination, 0, AccessFlags.Write);
                 builder.SetRenderFunc((CompositePassData data, RasterGraphContext context) =>
                 {
                     data.material.SetTexture(BloomTextureId, (RTHandle)data.bloom);
                     data.material.SetVector(BloomScaleOffsetId, data.bloomScaleOffset);
                     data.material.SetVector(BloomThresholdId, data.threshold);
+                    data.material.SetBuffer(LoogaBloomKernels.ExposureId, (GraphicsBuffer)data.exposure);
                     data.material.SetVector(BloomTexelSizeId, data.texelSize);
                     data.material.SetVector(BloomParamsId, data.bloomParams);
                     data.material.SetVector(BloomTintId, data.tint);
@@ -236,6 +275,7 @@ namespace LoogaSoft.PostProcessing
             }
             // Later passes read the composited color. This avoids a copy of the camera color.
             resourceData.cameraColor = destination;
+            exposureData.applied = true;
         }
 
         private static void ExecuteBloom(BloomPassData data, CommandBuffer commandBuffer)
@@ -243,10 +283,17 @@ namespace LoogaSoft.PostProcessing
             for (int level = 0; level < data.levelCount; level++)
             {
                 data.downTargets[level] = data.down[level];
-                if (data.fft == null && level < data.levelCount - 1) data.upTargets[level] = data.up[level];
+                if (data.fft == null && (data.standard || level < data.levelCount - 1)) data.upTargets[level] = data.up[level];
+                if (data.standard) data.blurTargets[level] = data.blur[level];
             }
             data.kernels.DispatchDownsample(commandBuffer, data.source, data.sourceSize, data.downTargets,
-                data.levelCount, data.settings);
+                data.levelCount, data.settings, (GraphicsBuffer)data.exposure);
+            if (data.standard)
+            {
+                data.kernels.DispatchStandard(commandBuffer, data.sourceSize, data.downTargets, data.blurTargets,
+                    data.upTargets, data.levelCount, data.intensity, data.sizeScale);
+                return;
+            }
             if (data.fft == null)
             {
                 data.kernels.DispatchUpsample(commandBuffer, data.sourceSize, data.downTargets, data.upTargets,

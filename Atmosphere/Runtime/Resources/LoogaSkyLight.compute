@@ -1,0 +1,277 @@
+// Sky light real-time capture (the Unreal Sky Light method): the sky without the sun disk is captured into a cube,
+// projected to second order spherical harmonics for the diffuse ambient, and prefiltered with GGX for the sky
+// reflection. The renderer feature dispatches the kernels in this order:
+// GroundIrradiance, CaptureSky, (mips of the capture), ProjectSH, ReduceSH, PrefilterSpecular for each mip.
+#pragma kernel GroundIrradiance
+#pragma kernel CaptureSky
+#pragma kernel ProjectSH
+#pragma kernel ReduceSH
+#pragma kernel PrefilterSpecular
+
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaSkyComposite.hlsl"
+
+// x = capture face size, y = camera height above the planet centre in km, z = 1 for the lit ground, w = test pattern
+// instead of the sky (tests only): 1 = direction x 0.5 + 0.5, 2 = constant 1, 3 = 1 above the horizon, 0 below.
+float4 _LoogaSkyLightParams;
+// rgb = ground albedo (linear).
+float4 _LoogaSkyLightGroundAlbedo;
+// x = output mip size, y = GGX roughness (alpha) of the output mip, z = sample count, w = mip count of the source.
+float4 _LoogaSkyLightPrefilterParams;
+
+RWStructuredBuffer<float4> _LoogaSkyLightGroundIrradianceOutput;
+StructuredBuffer<float4> _LoogaSkyLightGroundIrradiance;
+RWTexture2DArray<float4> _LoogaSkyLightCubeOutput;
+TEXTURECUBE(_LoogaSkyLightCapture);
+SAMPLER(sampler_LoogaSkyLightCapture_trilinear_clamp);
+RWStructuredBuffer<float4> _LoogaSkyLightShPartials;
+StructuredBuffer<float4> _LoogaSkyLightShPartialsInput;
+RWStructuredBuffer<float4> _LoogaSkyLightShOutput;
+// Number of partial sums of 9 coefficients in _LoogaSkyLightShPartialsInput.
+uint _LoogaSkyLightShPartialCount;
+
+#define LOOGA_SKY_LIGHT_GROUND_SAMPLES 256u
+
+float2 LoogaHammersley(uint index, uint count)
+{
+    return float2((index + 0.5) / count, reversebits(index) * 2.3283064365386963e-10);
+}
+
+// Direction of a cube texel in the D3D face order (+X, -X, +Y, -Y, +Z, -Z), texel row 0 at the top.
+float3 LoogaCubeTexelDirection(uint3 id, float size)
+{
+    float2 uv = (float2(id.xy) + 0.5) / size * 2.0 - 1.0;
+    float3 direction;
+    switch (id.z)
+    {
+        case 0: direction = float3(1.0, -uv.y, -uv.x); break;
+        case 1: direction = float3(-1.0, -uv.y, uv.x); break;
+        case 2: direction = float3(uv.x, 1.0, uv.y); break;
+        case 3: direction = float3(uv.x, -1.0, -uv.y); break;
+        case 4: direction = float3(uv.x, -uv.y, 1.0); break;
+        default: direction = float3(-uv.x, -uv.y, -1.0); break;
+    }
+    return normalize(direction);
+}
+
+// Solid angle of a cube texel.
+float LoogaCubeTexelSolidAngle(uint2 texel, float size)
+{
+    float2 uv = (float2(texel) + 0.5) / size * 2.0 - 1.0;
+    float texelSize = 2.0 / size;
+    float denominator = 1.0 + dot(uv, uv);
+    return texelSize * texelSize / (denominator * sqrt(denominator));
+}
+
+// Unity ambient value of an up-facing ground from the sky: the mean sky colour over cosine-weighted directions.
+// One group of 64 threads. The result is a single value for the capture.
+groupshared float3 GroundSums[64];
+
+[numthreads(64, 1, 1)]
+void GroundIrradiance(uint3 id : SV_GroupThreadID)
+{
+    float viewHeight = _LoogaSkyLightParams.y;
+    float texelAngle = 0.1;
+    float3 sum = 0.0;
+    for (uint index = id.x; index < LOOGA_SKY_LIGHT_GROUND_SAMPLES; index += 64u)
+    {
+        float2 xi = LoogaHammersley(index, LOOGA_SKY_LIGHT_GROUND_SAMPLES);
+        float radius = sqrt(xi.x);
+        float angle = 2.0 * PI * xi.y;
+        float3 direction = float3(radius * cos(angle), sqrt(saturate(1.0 - xi.x)), radius * sin(angle));
+        float lod = GetLoogaCloudLayerLodForAngle(direction, viewHeight, texelAngle);
+        sum += GetLoogaSkyColor(direction, viewHeight, lod, false, false, 0.0, 0.0);
+    }
+
+    GroundSums[id.x] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (id.x < stride)
+        {
+            GroundSums[id.x] += GroundSums[id.x + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (id.x == 0u)
+    {
+        _LoogaSkyLightGroundIrradianceOutput[0] = float4(GroundSums[0] / LOOGA_SKY_LIGHT_GROUND_SAMPLES, 1.0);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void CaptureSky(uint3 id : SV_DispatchThreadID)
+{
+    float size = _LoogaSkyLightParams.x;
+    if (any(id.xy >= (uint2)size) || id.z >= 6u) return;
+
+    float3 direction = LoogaCubeTexelDirection(id, size);
+    if (_LoogaSkyLightParams.w > 0.5)
+    {
+        float pattern = _LoogaSkyLightParams.w;
+        float3 value = pattern < 1.5 ? direction * 0.5 + 0.5 : pattern < 2.5 ? 1.0 : (direction.y > 0.0 ? 1.0 : 0.0);
+        _LoogaSkyLightCubeOutput[id] = float4(value, 1.0);
+        return;
+    }
+
+    float viewHeight = _LoogaSkyLightParams.y;
+    float texelAngle = 0.5 * PI / size;
+    float lod = GetLoogaCloudLayerLodForAngle(direction, viewHeight, texelAngle);
+    bool litGround = _LoogaSkyLightParams.z > 0.5;
+    // Black lower hemisphere (the Unreal Sky Light default): every direction below the horizontal plane is black,
+    // also the haze between the camera and the ground.
+    if (!litGround && direction.y < 0.0)
+    {
+        _LoogaSkyLightCubeOutput[id] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    float3 groundSkyIrradiance = litGround ? _LoogaSkyLightGroundIrradiance[0].rgb : 0.0;
+    float3 color = GetLoogaSkyColor(direction, viewHeight, lod, false, litGround,
+        _LoogaSkyLightGroundAlbedo.rgb, groundSkyIrradiance);
+    _LoogaSkyLightCubeOutput[id] = float4(color, 1.0);
+}
+
+// Projection of the capture to the 9 coefficients of the real SH basis, weighted by the texel solid angle.
+// Each group of 8 x 8 texels writes one partial sum of 9 coefficients (rgb in xyz).
+groupshared float3 ShSums[64][9];
+
+[numthreads(8, 8, 1)]
+void ProjectSH(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint groupIndex : SV_GroupIndex)
+{
+    float size = _LoogaSkyLightParams.x;
+    float3 coefficients[9];
+    [unroll] for (uint clearIndex = 0u; clearIndex < 9u; clearIndex++) coefficients[clearIndex] = 0.0;
+
+    if (all(id.xy < (uint2)size))
+    {
+        float3 direction = LoogaCubeTexelDirection(id, size);
+        float3 color = SAMPLE_TEXTURECUBE_LOD(_LoogaSkyLightCapture, sampler_LoogaSkyLightCapture_trilinear_clamp,
+            direction, 0).rgb;
+        float weight = LoogaCubeTexelSolidAngle(id.xy, size);
+        float x = direction.x;
+        float y = direction.y;
+        float z = direction.z;
+        coefficients[0] = color * (weight * 0.282095);
+        coefficients[1] = color * (weight * 0.488603 * y);
+        coefficients[2] = color * (weight * 0.488603 * z);
+        coefficients[3] = color * (weight * 0.488603 * x);
+        coefficients[4] = color * (weight * 1.092548 * x * y);
+        coefficients[5] = color * (weight * 1.092548 * y * z);
+        coefficients[6] = color * (weight * 0.315392 * (3.0 * z * z - 1.0));
+        coefficients[7] = color * (weight * 1.092548 * x * z);
+        coefficients[8] = color * (weight * 0.546274 * (x * x - y * y));
+    }
+
+    [unroll] for (uint storeIndex = 0u; storeIndex < 9u; storeIndex++) ShSums[groupIndex][storeIndex] = coefficients[storeIndex];
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (groupIndex < stride)
+        {
+            [unroll] for (uint addIndex = 0u; addIndex < 9u; addIndex++)
+            {
+                ShSums[groupIndex][addIndex] += ShSums[groupIndex + stride][addIndex];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (groupIndex == 0u)
+    {
+        uint groupsX = (uint)ceil(size / 8.0);
+        uint partial = (groupId.z * groupsX + groupId.y) * groupsX + groupId.x;
+        [unroll] for (uint writeIndex = 0u; writeIndex < 9u; writeIndex++)
+        {
+            _LoogaSkyLightShPartials[partial * 9u + writeIndex] = float4(ShSums[0][writeIndex], 0.0);
+        }
+    }
+}
+
+// Sums the partial sums. One group of 64 threads; each thread owns a strided share of the partials.
+groupshared float3 ReduceSums[64][9];
+
+[numthreads(64, 1, 1)]
+void ReduceSH(uint3 id : SV_GroupThreadID)
+{
+    float3 sums[9];
+    [unroll] for (uint clearIndex = 0u; clearIndex < 9u; clearIndex++) sums[clearIndex] = 0.0;
+    for (uint partial = id.x; partial < _LoogaSkyLightShPartialCount; partial += 64u)
+    {
+        [unroll] for (uint readIndex = 0u; readIndex < 9u; readIndex++)
+        {
+            sums[readIndex] += _LoogaSkyLightShPartialsInput[partial * 9u + readIndex].xyz;
+        }
+    }
+
+    [unroll] for (uint storeIndex = 0u; storeIndex < 9u; storeIndex++) ReduceSums[id.x][storeIndex] = sums[storeIndex];
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (id.x < stride)
+        {
+            [unroll] for (uint addIndex = 0u; addIndex < 9u; addIndex++)
+            {
+                ReduceSums[id.x][addIndex] += ReduceSums[id.x + stride][addIndex];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (id.x < 9u)
+    {
+        _LoogaSkyLightShOutput[id.x] = float4(ReduceSums[0][id.x], 0.0);
+    }
+}
+
+float3 LoogaImportanceSampleGgx(float2 xi, float alpha, float3 normal)
+{
+    float phi = 2.0 * PI * xi.x;
+    float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (alpha * alpha - 1.0) * xi.y));
+    float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
+    float3 halfVector = float3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+    float3 up = abs(normal.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(up, normal));
+    float3 bitangent = cross(normal, tangent);
+    return tangent * halfVector.x + bitangent * halfVector.y + normal * halfVector.z;
+}
+
+// GGX prefilter of one mip with filtered importance sampling (Krivanek and Colbert 2008), N = V = R.
+[numthreads(8, 8, 1)]
+void PrefilterSpecular(uint3 id : SV_DispatchThreadID)
+{
+    float size = _LoogaSkyLightPrefilterParams.x;
+    if (any(id.xy >= (uint2)size) || id.z >= 6u) return;
+
+    float3 normal = LoogaCubeTexelDirection(id, size);
+    float alpha = max(_LoogaSkyLightPrefilterParams.y, 1e-4);
+    uint sampleCount = (uint)clamp(_LoogaSkyLightPrefilterParams.z, 1.0, 256.0);
+    float captureSize = _LoogaSkyLightParams.x;
+    float sourceTexelSolidAngle = 4.0 * PI / (6.0 * captureSize * captureSize);
+    float maxLod = _LoogaSkyLightPrefilterParams.w - 1.0;
+
+    float3 sum = 0.0;
+    float weightSum = 0.0;
+    for (uint index = 0u; index < sampleCount; index++)
+    {
+        float2 xi = LoogaHammersley(index, sampleCount);
+        float3 halfVector = LoogaImportanceSampleGgx(xi, alpha, normal);
+        float nDotH = saturate(dot(normal, halfVector));
+        float3 light = 2.0 * nDotH * halfVector - normal;
+        float nDotL = dot(normal, light);
+        if (nDotL <= 0.0) continue;
+
+        float alpha2 = alpha * alpha;
+        float denominator = nDotH * nDotH * (alpha2 - 1.0) + 1.0;
+        float distribution = alpha2 / (PI * denominator * denominator);
+        // With N = V the pdf of the light direction is D / 4.
+        float pdf = max(distribution * 0.25, 1e-6);
+        float sampleSolidAngle = 1.0 / (sampleCount * pdf);
+        float lod = clamp(0.5 * log2(sampleSolidAngle / sourceTexelSolidAngle) + 1.0, 0.0, maxLod);
+        sum += SAMPLE_TEXTURECUBE_LOD(_LoogaSkyLightCapture, sampler_LoogaSkyLightCapture_trilinear_clamp, light,
+            lod).rgb * nDotL;
+        weightSum += nDotL;
+    }
+
+    _LoogaSkyLightCubeOutput[id] = float4(sum / max(weightSum, 1e-6), 1.0);
+}

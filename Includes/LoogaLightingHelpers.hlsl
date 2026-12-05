@@ -10,6 +10,7 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonLighting.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaIndirectLighting.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLeafTransmission.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaSkyVisibility.hlsl"
 #if defined(LOOGA_DEFERRED_GBUFFER_INPUT)
     #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/GBufferInput.hlsl"
 #else
@@ -524,59 +525,94 @@ float3 EvaluateLoogaAmbientDiffuse(float3 diffuseColor, float3 normalWS, float o
     return diffuseColor * ambient * occlusion;
 }
 
-float3 FinalizeLoogaBakedGI(float3 bakedGI, float3 positionWS, half3 normalWS, half4 shadowMask)
+// The baked light of a point in open air: without the sky visibility (GetLoogaSkyVisibility).
+float3 FinalizeLoogaUnoccludedBakedGI(float3 bakedGI, float3 positionWS, half3 normalWS, half4 shadowMask)
 {
     Light mainLight = GetMainLight(TransformWorldToShadowCoord(positionWS), positionWS, shadowMask);
     MixRealtimeAndBakedGI(mainLight, normalWS, bakedGI, shadowMask);
     return bakedGI;
 }
 
+// LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING: the baked light (lightmaps, probes, the sky light SH) without the sky
+// visibility. G-buffer passes write it with PackLoogaGBufferLighting, so the Looga lighting pass applies the visibility
+// once per pixel.
 #if defined(_SCREEN_SPACE_IRRADIANCE)
-    #define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    #define LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
         shadowMask = half4(1.0h, 1.0h, 1.0h, 1.0h); \
         bakedGI = SAMPLE_GI(_ScreenSpaceIrradiance, input.positionCS.xy); \
-        bakedGI = FinalizeLoogaBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
+        bakedGI = FinalizeLoogaUnoccludedBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
     }
 #elif defined(DYNAMICLIGHTMAP_ON)
-    #define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    #define LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
         shadowMask = SAMPLE_SHADOWMASK(input.staticLightmapUV); \
         bakedGI = SAMPLE_GI(input.staticLightmapUV, input.dynamicLightmapUV, input.vertexSH, normalWS); \
         bakedGI += SampleLoogaAuxiliaryLightmaps(input.staticLightmapUV, normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), perceptualRoughness, modelParameters); \
-        bakedGI = FinalizeLoogaBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
+        bakedGI = FinalizeLoogaUnoccludedBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
     }
 #elif defined(LIGHTMAP_ON) && defined(DIRLIGHTMAP_COMBINED)
-    #define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    #define LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
         shadowMask = SAMPLE_SHADOWMASK(input.staticLightmapUV); \
         bakedGI = SampleLoogaDirectionalLightmap(input.staticLightmapUV, normalWS, input.normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), perceptualRoughness, modelParameters); \
         bakedGI += SampleLoogaAuxiliaryLightmaps(input.staticLightmapUV, normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), perceptualRoughness, modelParameters); \
-        bakedGI = FinalizeLoogaBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
+        bakedGI = FinalizeLoogaUnoccludedBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
     }
 #elif !defined(LIGHTMAP_ON) && (defined(PROBE_VOLUMES_L1) || defined(PROBE_VOLUMES_L2))
-    #define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    #define LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
         shadowMask = half4(1.0h, 1.0h, 1.0h, 1.0h); \
         bakedGI = SAMPLE_GI(input.vertexSH, GetAbsolutePositionWS(input.positionWS), normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), input.positionCS.xy, input.probeOcclusion, shadowMask); \
         half loogaVolumeWeight; \
         half3 loogaVolumeGI = SampleLoogaRadianceProbeVolume(input.positionWS, normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), perceptualRoughness, modelParameters, loogaVolumeWeight); \
         bakedGI = lerp(bakedGI, loogaVolumeGI, loogaVolumeWeight); \
-        bakedGI = FinalizeLoogaBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
+        bakedGI = FinalizeLoogaUnoccludedBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
     }
 #elif defined(LIGHTMAP_ON)
-    #define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    #define LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
         shadowMask = SAMPLE_SHADOWMASK(input.staticLightmapUV); \
         bakedGI = SAMPLE_GI(input.staticLightmapUV, input.vertexSH, normalWS); \
         bakedGI += SampleLoogaAuxiliaryLightmaps(input.staticLightmapUV, normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), perceptualRoughness, modelParameters); \
-        bakedGI = FinalizeLoogaBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
+        bakedGI = FinalizeLoogaUnoccludedBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
     }
 #else
-    #define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    #define LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
         shadowMask = SAMPLE_SHADOWMASK(input.staticLightmapUV); \
         bakedGI = SAMPLE_GI(input.staticLightmapUV, input.vertexSH, normalWS); \
         half loogaVolumeWeight; \
         half3 loogaVolumeGI = SampleLoogaRadianceProbeVolume(input.positionWS, normalWS, GetWorldSpaceNormalizeViewDir(input.positionWS), perceptualRoughness, modelParameters, loogaVolumeWeight); \
         bakedGI = lerp(bakedGI, loogaVolumeGI, loogaVolumeWeight); \
-        bakedGI = FinalizeLoogaBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
+        bakedGI = FinalizeLoogaUnoccludedBakedGI(bakedGI, input.positionWS, normalWS, shadowMask); \
     }
 #endif
+
+// The baked light times the sky visibility of the pixel: the sky ambient is only as strong as the sky that the point
+// sees (cave volume, tree canopies).
+#define LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask) { \
+    LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask); \
+    bakedGI *= GetLoogaPixelSkyVisibility(input.positionWS, normalWS); \
+}
+
+// 1 when the Looga lighting pass applies the sky visibility to GBuffer3 (LoogaLightingFeature sets it per camera: the
+// lighting pass runs and the camera color has a float alpha). 0: the G-buffer passes apply it.
+int _LoogaDeferredSkyVisibility;
+
+// GBuffer3 of a Looga G-buffer pass: the emission plus the baked diffuse light, with the sky visibility applied once.
+// bakedDiffuse is without the visibility (LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING). As Unreal applies sky occlusion in
+// its deferred sky pass, the Looga lighting pass applies it once per pixel: overlapping foliage fragments paid it many
+// times per pixel here. The lighting pass cannot split the emission from the baked light, so a fragment with emission
+// applies it here. The alpha (transmission) of a pixel that the lighting pass must occlude is stored as -1 - alpha.
+half4 PackLoogaGBufferLighting(half3 emission, half3 bakedDiffuse, half alpha, float3 positionWS, half3 normalWS)
+{
+    if (_LoogaDeferredSkyVisibility != 0 && all(emission <= 0.0h))
+        return half4(bakedDiffuse, -1.0h - alpha);
+
+    return half4(emission + bakedDiffuse * GetLoogaPixelSkyVisibility(positionWS, normalWS), alpha);
+}
+
+// The alpha that PackLoogaGBufferLighting received, and whether the lighting pass must apply the sky visibility.
+half UnpackLoogaGBufferLightingAlpha(half packedAlpha, out bool appliesSkyVisibility)
+{
+    appliesSkyVisibility = packedAlpha < -0.5h;
+    return appliesSkyVisibility ? -1.0h - packedAlpha : packedAlpha;
+}
 
 float3 EvaluateLoogaBakedDiffuse(float3 diffuseColor, half3 bakedGI, float occlusion)
 {

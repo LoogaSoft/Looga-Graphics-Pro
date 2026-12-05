@@ -172,6 +172,9 @@ Shader "Looga/Terrain/Vegetation Lit"
                 GBufferFragOutput output = PackGBuffersBRDFData(brdfData, inputData, surfaceData.smoothness,
                     surfaceData.emission + color, surfaceData.occlusion);
                 output.gBuffer0.a = PackLoogaMaterialFlags(GetLoogaCommonMaterialFlags());
+                // Sky visibility (cave volume, tree canopies), once per pixel in the Looga lighting pass.
+                output.color = PackLoogaGBufferLighting(surfaceData.emission, color, output.color.a, inputData.positionWS,
+                    inputData.normalWS);
                 return output;
             }
             Varyings VegetationVertex(LoogaVegetationAttributes source)

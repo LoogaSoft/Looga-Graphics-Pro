@@ -226,7 +226,8 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     half materialOcclusion = gBufferData.occlusion;
     half gtbnOcclusion = 1.0;
     half3 bakedGIAndEmission = gbuffer3.rgb;
-    half transmissionMask = gbuffer3.a;
+    bool appliesSkyVisibility;
+    half transmissionMask = UnpackLoogaGBufferLightingAlpha(gbuffer3.a, appliesSkyVisibility);
 
     half4 ssssProfile = 0.0h;
     half4 ssssProfileExtra = 0.0h;
@@ -388,6 +389,10 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
             meshRenderingLayers, albedo * leafStrength, normalWS, viewDirectionWS, receiveShadowsOff);
     }
 
+    // Sky visibility of the G-buffer baked light (PackLoogaGBufferLighting), once per pixel at the shading normal that
+    // the G-buffer used. The sky reflection below reuses the value (GetLoogaPixelSkyVisibility).
+    half bakedSkyVisibility = appliesSkyVisibility ? GetLoogaPixelSkyVisibility(positionWS, normalWS) : 1.0h;
+
     // NEW: Call the master indirect switch function
     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(combinedOcclusion, metallic);
     if (isLoogaMaterial && !environmentReflectionsOff)
@@ -407,7 +412,9 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     // less, and tints what remains with their albedo.
     if (_LoogaGTBNEnabled != 0)
         bakedLightingOcclusion *= lerp(1.0, GTAOMultiBounce(gtbnOcclusion, albedo), _GTBNIndirectLightStrength);
-    finalColor += bakedGIAndEmission * bakedLightingOcclusion;
+    finalColor += bakedGIAndEmission * bakedLightingOcclusion * bakedSkyVisibility;
+    // Interior fill: readability light in sky-occluded interiors while the viewer is adapted to daylight.
+    finalColor += albedo * (1.0h - metallic) * GetLoogaInteriorFill(positionWS, normalWS);
 
     return half4(finalColor, outputAlpha);
 }

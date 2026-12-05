@@ -2,6 +2,7 @@
 #define LOOGA_MASTER_LIGHTING_INCLUDED
 
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaModelParameters.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaSkyVisibility.hlsl"
 
 #if defined(LOOGA_FIXED_LIGHTING_MODEL)
     #if LOOGA_FIXED_LIGHTING_MODEL == LOOGA_MODEL_CUSTOM
@@ -293,6 +294,9 @@ float3 EvaluateLoogaModelIndirect(float3 f0, float perceptualRoughness, float oc
 float3 EvaluateGlobalLoogaIndirect(float3 f0, float perceptualRoughness, float occlusion, float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float3 geometricNormalWS, float NoV, float3 posWS, float2 uv, half4 modelParameters)
 {
     perceptualRoughness = GetLoogaSafePerceptualRoughness(saturate(perceptualRoughness));
+    // The reflected sky is only as strong as the sky that the point sees. The minimum keeps a material occlusion that
+    // already holds the same darkness (cave rock) from counting it twice.
+    occlusion = min(occlusion, GetLoogaPixelSkyVisibility(posWS, (half3)geometricNormalWS));
     // The Source 2 model and the profile's Source 2 option keep their own specular occlusion from the raw AO.
     float specularOcclusion = GetLoogaSpecularOcclusion(viewDirWS, normalWS, bentNormalWS, geometricNormalWS, occlusion, perceptualRoughness, f0);
     return EvaluateLoogaModelIndirect(f0, perceptualRoughness, occlusion, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters) *

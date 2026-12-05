@@ -243,12 +243,12 @@ Shader "LoogaSoft/Lit Lite"
                 half4 modelParameters = GetDefaultLoogaModelParameters();
                 half3 bakedGI;
                 half4 shadowMask;
-                LOOGA_SAMPLE_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
+                LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING(input, normalWS, perceptualRoughness, modelParameters, bakedGI, shadowMask);
                 half3 ambientDiffuse = EvaluateLoogaBakedDiffuse(diffuseColor, bakedGI, occlusion);
 
                 uint loogaFlags = GetLoogaCommonMaterialFlags();
 
-                outGBuffer.GBuffer3 = half4(emission + ambientDiffuse, 0.0);
+                outGBuffer.GBuffer3 = PackLoogaGBufferLighting(emission, ambientDiffuse, 0.0h, input.positionWS, normalWS);
 
                 outGBuffer.GBuffer0 = half4(albedo.rgb, PackLoogaMaterialFlags(loogaFlags));
                 half3 packedSpecular = PackLoogaGBufferSpecular(metallic, specularF0);
