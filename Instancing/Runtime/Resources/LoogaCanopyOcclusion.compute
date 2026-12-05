@@ -1,0 +1,269 @@
+// Canopy sky occlusion field (CanopySkyOcclusion.cs). Two terrain-following clipmap levels: x and z are world
+// columns, y is the height above the ground in layers. Each level stores the foliage extinction (with mips) and the
+// sky visibility. The visibility is the cosine-weighted mean transmittance of 9 cones over the upper hemisphere (the
+// Unreal distance field AO cone set). Foliage is a partly transparent medium, so a cone keeps exp(-optical depth).
+#pragma kernel Density
+#pragma kernel Downsample
+#pragma kernel Visibility
+
+#define RESOLUTION 256
+#define LAYERS 32
+#define TILE_CELLS 16
+#define TILES 16
+#define MAX_MIP 4
+#define CONE_COUNT 9
+// Unreal uses 10 steps for 10 m cones. The full canopy reach (hundreds of meters) needs more steps near the cell.
+#define CONE_STEPS 16
+// Upper bound of the instance loop of one 4 x 4 column block. The CPU never writes more.
+#define MAX_BLOCK_INSTANCES 4096
+
+struct CanopyInstance
+{
+    // World to prototype space, rows 0-2.
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    float4 boundsMin;
+    float4 boundsMax;
+    // x = profile index, y = extinction scale (1 / linear scale), z = linear scale.
+    float4 data;
+};
+
+struct CanopyProfileInfo
+{
+    // xyz = prototype-space minimum corner, w = level 0 voxel edge.
+    float4 originCell;
+    // xyz = level 0 voxels, w = levels.
+    int4 sizeLevels;
+    // First voxel of levels 0-3 and 4-5 in _ProfileData.
+    int4 offsets0;
+    int4 offsets1;
+};
+
+StructuredBuffer<CanopyInstance> _Instances;
+StructuredBuffer<CanopyProfileInfo> _Profiles;
+StructuredBuffer<float> _ProfileData;
+// xy = world tile of each job.
+StructuredBuffer<int4> _Jobs;
+// Start and count in _BlockInstances of each 4 x 4 column block (16 blocks for each job).
+StructuredBuffer<uint2> _BlockRanges;
+StructuredBuffer<uint> _BlockInstances;
+
+// x = column edge, y = layer height (meters).
+float4 _LevelParams;
+Texture2D<float> _GroundTexture;
+RWTexture3D<float> _DensityOut;
+
+RWTexture3D<float> _MipSource;
+RWTexture3D<float> _MipDest;
+// x = destination mip, y = thread groups along y for each job.
+int4 _MipParams;
+
+Texture3D<float> _Density0;
+Texture3D<float> _Density1;
+Texture2D<float> _Ground0;
+Texture2D<float> _Ground1;
+// x = column edge, y = layer height, zw = first column of the density window (x, z).
+float4 _Level0;
+float4 _Level1;
+// xyz = direction, w = cosine weight. The weights add up to 1.
+float4 _ConeDirections[CONE_COUNT];
+// x = cone length, y = tan(cone half angle), z = first sample distance, w = level of the traced cells.
+float4 _TraceParams;
+RWTexture3D<float> _VisibilityOut;
+SamplerState sampler_LinearRepeat;
+
+uint2 WrapColumn(int2 column)
+{
+    // RESOLUTION is a power of two, so the mask is the positive modulo also for negative columns.
+    return (uint2)(column & (RESOLUTION - 1));
+}
+
+// Cell of one thread: x = column x in the tile, y = layer, z = column z in the tile.
+int3 JobCell(uint3 groupId, uint3 threadId, out uint job)
+{
+    job = groupId.z / (LAYERS / 4);
+    uint layer = (groupId.z % (LAYERS / 4)) * 4 + threadId.z;
+    return int3(groupId.x * 4 + threadId.x, layer, groupId.y * 4 + threadId.y);
+}
+
+float3 CellPosition(int2 column, int layer, float ground)
+{
+    float cell = _LevelParams.x;
+    return float3((column.x + 0.5) * cell, ground + (layer + 0.5) * _LevelParams.y, (column.y + 0.5) * cell);
+}
+
+float SampleProfile(CanopyProfileInfo info, float3 local, int level)
+{
+    level = clamp(level, 0, info.sizeLevels.w - 1);
+    int3 size = info.sizeLevels.xyz;
+    [unroll]
+    for (int i = 0; i < 5; i++)
+    {
+        if (i < level)
+        {
+            size = (size + 1) >> 1;
+        }
+    }
+    int offset = level < 4 ? info.offsets0[level] : info.offsets1[level - 4];
+    float cell = info.originCell.w * exp2((float)level);
+    float3 grid = (local - info.originCell.xyz) / cell - 0.5;
+    int3 corner = (int3)floor(grid);
+    float3 f = grid - corner;
+    float sum = 0;
+    [unroll]
+    for (int c = 0; c < 8; c++)
+    {
+        int3 step = int3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
+        int3 voxel = corner + step;
+        float3 w3 = lerp(1.0 - f, f, (float3)step);
+        bool inside = all(voxel >= 0) && all(voxel < size);
+        if (inside)
+        {
+            sum += w3.x * w3.y * w3.z * _ProfileData[offset + voxel.x + size.x * (voxel.y + size.y * voxel.z)];
+        }
+    }
+    return sum;
+}
+
+[numthreads(4, 4, 4)]
+void Density(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+{
+    uint job;
+    int3 cell = JobCell(groupId, threadId, job);
+    int2 tile = _Jobs[job].xy;
+    int2 column = tile * TILE_CELLS + cell.xz;
+    uint2 slot = WrapColumn(column);
+    float3 position = CellPosition(column, cell.y, _GroundTexture[slot]);
+
+    uint2 range = _BlockRanges[job * 16 + groupId.y * 4 + groupId.x];
+    uint count = min(range.y, (uint)MAX_BLOCK_INSTANCES);
+    float footprint = max(_LevelParams.x, _LevelParams.y);
+    float extinction = 0;
+    for (uint i = 0; i < count; i++)
+    {
+        CanopyInstance instance = _Instances[_BlockInstances[range.x + i]];
+        if (any(position < instance.boundsMin.xyz) || any(position > instance.boundsMax.xyz))
+        {
+            continue;
+        }
+        float3 local = float3(
+            dot(instance.row0.xyz, position) + instance.row0.w,
+            dot(instance.row1.xyz, position) + instance.row1.w,
+            dot(instance.row2.xyz, position) + instance.row2.w);
+        CanopyProfileInfo info = _Profiles[(int)instance.data.x];
+        // The profile level whose voxel is about as large as this cell averages the extinction over the cell.
+        float voxel = info.originCell.w * instance.data.z;
+        int level = (int)round(log2(max(footprint / voxel, 1.0)));
+        extinction += SampleProfile(info, local, level) * instance.data.y;
+    }
+    _DensityOut[uint3(slot.x, cell.y, slot.y)] = extinction;
+}
+
+[numthreads(4, 4, 4)]
+void Downsample(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+{
+    int mip = _MipParams.x;
+    uint groupsY = (uint)_MipParams.y;
+    uint job = groupId.z / groupsY;
+    int3 local = int3(groupId.x * 4 + threadId.x, (groupId.z % groupsY) * 4 + threadId.z, groupId.y * 4 + threadId.y);
+    int3 size = int3(TILE_CELLS >> mip, LAYERS >> mip, TILE_CELLS >> mip);
+    if (any(local >= size))
+    {
+        return;
+    }
+
+    int2 tileSlot = (int2)WrapColumn(_Jobs[job].xy * TILE_CELLS) >> mip;
+    int3 target = int3(tileSlot.x + local.x, local.y, tileSlot.y + local.z);
+    int3 source = target * 2;
+    float sum = 0;
+    [unroll]
+    for (int c = 0; c < 8; c++)
+    {
+        sum += _MipSource[source + int3(c & 1, (c >> 1) & 1, (c >> 2) & 1)];
+    }
+    _MipDest[target] = 0.125 * sum;
+}
+
+// Extinction at a world point from one level. inside = false when the level does not hold the point, so the caller
+// reads the coarser level. A point below the ground has no foliage.
+float SampleLevelDensity(Texture3D<float> density, Texture2D<float> ground, float4 level, float3 position,
+    float radius, float edgeColumns, out bool inside)
+{
+    float2 column = position.xz / level.x;
+    float2 window = column - level.zw;
+    inside = all(window >= edgeColumns) && all(window <= RESOLUTION - edgeColumns);
+    if (!inside)
+    {
+        return 0;
+    }
+
+    float groundHeight = ground.SampleLevel(sampler_LinearRepeat, column / RESOLUTION, 0);
+    float layer = (position.y - groundHeight) / level.y;
+    if (layer < 0)
+    {
+        return 0;
+    }
+    if (layer > LAYERS - 0.5)
+    {
+        inside = false;
+        return 0;
+    }
+
+    float mip = clamp(log2(max(2.0 * radius / level.x, 1.0)), 0, MAX_MIP);
+    float layersAtMip = LAYERS >> (uint)mip;
+    float v = clamp(layer / LAYERS, 0.5 / layersAtMip, 1.0 - 0.5 / layersAtMip);
+    return density.SampleLevel(sampler_LinearRepeat, float3(column.x / RESOLUTION, v, column.y / RESOLUTION), mip);
+}
+
+float SampleDensity(float3 position, float radius)
+{
+    float extinction = 0;
+    bool inside = false;
+    if (_TraceParams.w < 0.5)
+    {
+        // The fine level leaves a band of one tile at its window edge to the coarse level, so its widest mip
+        // does not read the other side of the toroidal window.
+        extinction = SampleLevelDensity(_Density0, _Ground0, _Level0, position, radius, TILE_CELLS, inside);
+    }
+    if (!inside)
+    {
+        float coarse = SampleLevelDensity(_Density1, _Ground1, _Level1, position, radius, 1.0, inside);
+        extinction = inside ? coarse : 0;
+    }
+    return extinction;
+}
+
+[numthreads(4, 4, 4)]
+void Visibility(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+{
+    uint job;
+    int3 cell = JobCell(groupId, threadId, job);
+    int2 tile = _Jobs[job].xy;
+    int2 column = tile * TILE_CELLS + cell.xz;
+    uint2 slot = WrapColumn(column);
+    float3 position = CellPosition(column, cell.y, _GroundTexture[slot]);
+
+    float coneLength = _TraceParams.x;
+    float start = _TraceParams.z;
+    float visibility = 0;
+    [loop]
+    for (int c = 0; c < CONE_COUNT; c++)
+    {
+        float3 direction = _ConeDirections[c].xyz;
+        float depth = 0;
+        [loop]
+        for (int s = 0; s < CONE_STEPS; s++)
+        {
+            // Quadratic step spacing as in Unreal: short steps near the cell, long steps far away.
+            float a = (float)s / CONE_STEPS;
+            float b = (float)(s + 1) / CONE_STEPS;
+            float t0 = start + (coneLength - start) * a * a;
+            float t1 = start + (coneLength - start) * b * b;
+            float t = 0.5 * (t0 + t1);
+            depth += SampleDensity(position + direction * t, t * _TraceParams.y) * (t1 - t0);
+        }
+        visibility += _ConeDirections[c].w * exp(-depth);
+    }
+    _VisibilityOut[uint3(slot.x, cell.y, slot.y)] = saturate(visibility);
+}

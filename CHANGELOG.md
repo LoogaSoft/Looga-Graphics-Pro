@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Canopy sky occlusion (Instancing `Canopy/`, `CanopySkyOcclusion` component): the share of the sky that a point
+  under or inside tree crowns sees (the role of Unreal sky occlusion by distance field AO or Lumen; written from the
+  Unreal 5.8 method, no Unreal code). The field reads the CPU placements of all instance renderers
+  (`InstanceRenderer.CopyPlacements`, `GetPlacementRevision`, `HasCpuPlacements`). Each foliage prototype (a LOD0
+  material two-sided or alpha clipped) gets an extinction profile from its LOD0 triangles: area x sides x alpha
+  coverage / (4 x voxel volume), with mips. Two terrain-following clipmap levels (256 x 256 x 32; 2 m x 1.5 m and
+  8 m x 8 m) hold the density and the visibility of 9 Unreal cones (cosine-weighted transmittance). Tiles update
+  when placements or terrain heights change and when the observer moves. Settings: Min Occlusion, Occlusion Exponent
+  and Occlusion Max Distance (default 250 m, the crowns of the tallest trees). `LoogaSkyVisibility.hlsl`:
+  `GetLoogaSkyVisibility` = min(cave volume, canopy); `GetLoogaCaveVisibility` is the cave term, which the interior
+  fill reads. The relightable impostor forward pass applies it. Tests: `CanopySkyOcclusionTests`.
+  Cost at 2560 x 1440 (RTX 5080, editor): field update 0 ms GPU when the observer stays, <= 0.03 ms while it moves,
+  ~0.35 ms GPU and ~11 ms CPU for a full rebuild (a jump); the per-pixel read ~0.05-0.1 ms in open land and
+  ~0.2-0.4 ms in forest views (mostly in the G-buffer pass, where foliage fragments read it several times per pixel).
+  Ground heights read only the terrains that overlap a tile (a full rebuild was ~330 ms CPU). Profiler sampler
+  "Canopy Sky Occlusion Update" (GPU and CPU). The shaders read the far level only where the near level does not
+  cover the point; Looga lit shaders read the sky visibility once per pixel (`GetLoogaPixelSkyVisibility`) for the sky
+  diffuse and the sky reflection.
+  Canopy profile library (`CanopyProfileLibrary`, asset `LoogaCanopyProfileLibrary` in a Resources folder): profiles
+  are built in the editor and shipped, as Unreal ships mesh distance fields; a player never builds one (the builds
+  put a ~42 s stall on the first frame of a player). The editor builds missing profiles within 8 ms a frame (one at
+  least), saves the library by itself (a project without one gets `Assets/Resources/LoogaCanopyProfileLibrary.asset`,
+  written as a file because `AssetDatabase.CreateAsset` also writes every other dirty asset) and a player build saves
+  changed libraries first. The field publishes when every prototype has its profile. Profiles are keyed by mesh and
+  material values (`CanopyProfileBuilder.GetKey`), the same in the editor and a player; extinction is stored as half
+  floats. A player warns once about prototypes without a profile. Profiler marker "Canopy Sky Occlusion Sources";
+  `CanopySkyOcclusion.ProfileBuildReport` gives the time split of editor builds. Loading 45 profiles from the
+  library: 69 ms once. Triangle coverage sampling runs in Burst jobs (chunks of 2048 triangles in parallel, each with
+  its own voxel grid, then summed): Kubera, all 44 profiles 31.7 s -> 0.8 s (sampling 31.0 s -> 0.55 s; alpha
+  readbacks 0.24-0.53 s, mesh reads 0.03 s); profiles equal to the C# build within float summation order.
+
 - Shaders far from the world origin: foliage voxel shadows, material impasto (Looga Lit G-buffer and forward;
   `_LOOGA_IMPASTO` now compiles for both stages), `LoogaSoft/Crystal` and the screen-space shadow resolve take
   derivatives and position differences from a camera-relative position. `LoogaImpastoMaterialLod` and

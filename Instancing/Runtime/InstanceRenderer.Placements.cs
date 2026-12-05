@@ -1,0 +1,48 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace LoogaSoft.Instancing
+{
+    // Read access to the CPU placements of a renderer, for systems that derive world data from the placements (for
+    // example the canopy sky occlusion field). Reads do not change the renderer.
+    public sealed partial class InstanceRenderer
+    {
+        /// <summary>True when the renderer keeps its placement transforms on the CPU (not GPU resident).</summary>
+        public bool HasCpuPlacements => !_disposed && !_gpuResident;
+
+        /// <summary>Number of registered prototypes.</summary>
+        public int PrototypeCount => _populations.Count;
+
+        /// <summary>Revision of the placements of one prototype. It changes when a placement of it changes.</summary>
+        public uint GetPlacementRevision(int prototype)
+        {
+            CheckDisposed();
+            if ((uint)prototype >= (uint)_populations.Count) throw new System.ArgumentOutOfRangeException(nameof(prototype));
+            return _populations[prototype].SourceRevision;
+        }
+
+        /// <summary>Copy the world transforms of the active placements of one prototype.</summary>
+        /// <param name="transforms">Receives the transforms. The method clears the list first.</param>
+        public void CopyPlacements(int prototype, List<Matrix4x4> transforms)
+        {
+            CheckDisposed();
+            CheckCpuStorage();
+            if ((uint)prototype >= (uint)_populations.Count) throw new System.ArgumentOutOfRangeException(nameof(prototype));
+            transforms.Clear();
+            Population population = _populations[prototype];
+            for (int slot = 0; slot < population.HighWater; slot++)
+            {
+                if (population.Active[slot])
+                {
+                    transforms.Add(population.Transforms[slot]);
+                }
+            }
+        }
+
+        internal InstancePrototype GetPrototype(int prototype)
+        {
+            CheckDisposed();
+            return _populations[prototype].Prototype;
+        }
+    }
+}
