@@ -1,3 +1,4 @@
+using System;
 using LoogaSoft.VirtualGeometry.Editor;
 using NUnit.Framework;
 using UnityEngine;
@@ -116,6 +117,89 @@ namespace LoogaSoft.VirtualGeometry.Tests
             {
                 Object.DestroyImmediate(masked);
                 Object.DestroyImmediate(opaque);
+            }
+        }
+
+        // A masked instance sends a cluster to the masked list only when one of its material slots is masked (as Nanite
+        // rasters each material bin on its own path): the clusters of its opaque slots take the opaque lists.
+        [Test]
+        public void OpaqueClustersOfAMaskedInstanceTakeTheOpaqueLists()
+        {
+            if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
+
+            // The rigid test source with two slots: the rock (slot 0, opaque Bark; its vertex colour is (10, 20, 30)) and the
+            // sheets (slot 1, masked).
+            VgMeshSource source = VgAssemblySelectionTests.RigidSource();
+            var materials = new int[source.Indices.Length / 3];
+            for (int triangle = 0; triangle < materials.Length; triangle++)
+            {
+                materials[triangle] = source.Colors[source.Indices[triangle * 3]].Equals(new Color32(10, 20, 30, 255)) ? 0 : 1;
+            }
+            source.TriangleMaterials = materials;
+            source.MaterialCount = 2;
+            VgMeshData mesh = VgMeshBuilder.Build(source, VgMeshSettings.Default);
+            var bark = new Material(Shader.Find("LoogaSoft/Bark"));
+            var masked = new Material(Shader.Find("Hidden/Looga/VG Test Masked Uv"));
+            var cameraObject = new GameObject("VgMaskedTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                using var scene = new VgScene { ChangeSink = null };
+                using var renderer = new VgCameraRenderer(scene);
+                if (!renderer.IsSupported) Assert.Ignore("virtual geometry is not supported on this device");
+
+                renderer.Occlusion = false;
+                renderer.ErrorPixels = 1e-4f;
+                int handle = scene.Add(new VgInstance
+                {
+                    Mesh = mesh, LocalToWorld = Matrix4x4.identity, Materials = new[] { bark, masked }
+                });
+                scene.Flush();
+                Assert.That(scene.GetRecord(handle)[26] & VgScene.MaskedFlag, Is.EqualTo(VgScene.MaskedFlag), "masked");
+                var camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 1000f;
+                camera.transform.SetPositionAndRotation(new Vector3(0.3f, 0.4f, -4f), Quaternion.identity);
+                using var cmd = new UnityEngine.Rendering.CommandBuffer { name = "VgMaskedTests" };
+                renderer.RecordStandalone(cmd, camera, 256, 256, UnityEngine.Rendering.BuiltinRenderTextureType.None,
+                    UnityEngine.Rendering.BuiltinRenderTextureType.None, VgStandaloneSteps.MainSelection);
+                Graphics.ExecuteCommandBuffer(cmd);
+                Assert.That(renderer.TryGetView(camera, out VgView view), "the view");
+                var arguments = new uint[view.DrawArguments.count];
+                view.DrawArguments.GetData(arguments);
+                var visible = new uint[renderer.Visible.count];
+                renderer.Visible.GetData(visible);
+                int first = scene.GetMeshOffset(mesh) / 32;
+                int opaqueClusters = 0;
+                int maskedClusters = 0;
+                for (int list = 0; list <= VgView.ListCount; list++)
+                {
+                    if (list >= VgView.PassLists && list < VgView.ListCount) continue;
+
+                    bool maskedList = list == VgView.ListCount;
+                    int count = (int)arguments[list * 4 + 1];
+                    for (int entry = 0; entry < count; entry++)
+                    {
+                        int word = (list * view.ListCapacity + entry) * VgFrameBuffers.TriangleEntryWords;
+                        VgCluster cluster = mesh.Clusters[(int)visible[word + 1] - first];
+                        bool maskedSlot = (cluster.MaterialMask & 2u) != 0u;
+                        Assert.That(maskedSlot, Is.EqualTo(maskedList),
+                            $"a cluster with slots {cluster.MaterialMask} in list {list}");
+                        if (maskedList) maskedClusters++;
+                        else opaqueClusters++;
+                    }
+                }
+                Debug.Log($"VgMaskedTests: {opaqueClusters} opaque and {maskedClusters} masked clusters of one instance");
+                Assert.That(opaqueClusters, Is.GreaterThan(0), "the rock clusters take the opaque lists");
+                Assert.That(maskedClusters, Is.GreaterThan(0), "the sheet clusters take the masked list");
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(bark);
+                Object.DestroyImmediate(masked);
             }
         }
 

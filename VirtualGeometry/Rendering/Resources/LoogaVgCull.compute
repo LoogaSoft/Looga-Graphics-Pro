@@ -302,13 +302,21 @@ void MarkShadowBins(float2 minimum, float2 maximum)
 }
 
 // The list of a selected cluster in the current pass: its raster path and size. A software cluster of a shadow view
-// marks its bins. A cluster of a masked instance goes to the masked list (hardware raster with its material), except a
-// small cluster of a VG_MASKED_SOFTWARE instance in a camera view: the software raster tests its material alpha (as
-// Nanite rasters small masked triangles in software).
-uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags)
+// marks its bins. A cluster of a masked instance with a masked material slot goes to the masked list (hardware raster
+// with its material), except a small cluster of a VG_MASKED_SOFTWARE instance in a camera view: the software raster
+// tests its material alpha (as Nanite rasters small masked triangles in software). A cluster whose slots are all opaque
+// takes the opaque lists, also in a masked instance (as Nanite rasters each material bin on its own path). slot: the
+// instance slot (its material set gives the masked slots).
+uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags, uint slot)
 {
     if (VgIsBrick(cluster)) return _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
     bool masked = (flags & VG_MASKED) != 0u;
+    // A branch, not &&: HLSL evaluates both sides, and only clusters of masked instances need the load.
+    [branch]
+    if (masked)
+    {
+        masked = (cluster.materialMask & VgMaskedSlots(VgInstanceMaterialSet(slot))) != 0u;
+    }
     uint maskedList = _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
     if (masked && (_VgShadowView != 0u || (flags & VG_MASKED_SOFTWARE) == 0u)) return maskedList;
 
@@ -350,7 +358,7 @@ void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRec
 // Appends a selected cluster to the list of its raster path and size in the current pass.
 void AppendCluster(uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld, uint flags, uint card)
 {
-    uint list = ClusterList(cluster, objectToWorld, flags);
+    uint list = ClusterList(cluster, objectToWorld, flags, slot);
     uint entry;
     _VgDrawArguments.InterlockedAdd(list * 16u + 4u, 1u, entry);
     StoreCluster(list, entry, slot, clusterId, cluster, card);
@@ -382,7 +390,7 @@ void AppendClusterWave(bool take, uint slot, uint clusterId, VgClusterRecord clu
     uint list = 0u;
     if (take)
     {
-        list = ClusterList(cluster, objectToWorld, flags);
+        list = ClusterList(cluster, objectToWorld, flags, slot);
     }
     uint lists = WaveActiveBitOr(take ? 1u << list : 0u);
     uint entry = 0u;

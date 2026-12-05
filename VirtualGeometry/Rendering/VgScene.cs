@@ -49,8 +49,17 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public const int MaximumMaterialBins = 256;
 
-        /// <summary>The words of one material set in <see cref="MaterialBins"/>: one for each possible material slot.</summary>
-        internal const int MaterialSetWords = VgMeshData.MaximumMaterials;
+        /// <summary>
+        /// The words of one material set in <see cref="MaterialBins"/>: one for each possible material slot, then the mask
+        /// of the masked slots (<see cref="MaskedSlotsWord"/>).
+        /// </summary>
+        internal const int MaterialSetWords = VgMeshData.MaximumMaterials + 1;
+
+        /// <summary>
+        /// The word of a material set in <see cref="MaterialBins"/> that holds the mask of its masked slots (bit n = slot
+        /// n). The selection sends a cluster of a masked instance to the masked lists only when one of its slots is masked.
+        /// </summary>
+        internal const int MaskedSlotsWord = VgMeshData.MaximumMaterials;
 
         /// <summary>The bin of an empty material slot in <see cref="MaterialBins"/>.</summary>
         internal const uint NoBin = 0xFFFFFFFFu;
@@ -454,7 +463,8 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The material bin of each material slot: <see cref="MaterialSetWords"/> words for each material set (the
-        /// material set index of an instance record), <see cref="NoBin"/> for an empty slot. Null before the first flush.
+        /// material set index of an instance record), <see cref="NoBin"/> for an empty slot, and the mask of the masked
+        /// slots. Null before the first flush.
         /// </summary>
         internal GraphicsBuffer MaterialBins => _materialBins;
 
@@ -1498,10 +1508,14 @@ namespace LoogaSoft.VirtualGeometry
                 if (materialSet == null) continue;
 
                 Array.Fill(_setWords, NoBin);
-                for (int slot = 0; slot < materialSet.Bins.Length && slot < MaterialSetWords; slot++)
+                uint maskedSlots = 0u;
+                for (int slot = 0; slot < materialSet.Bins.Length && slot < VgMeshData.MaximumMaterials; slot++)
                 {
-                    _setWords[slot] = materialSet.Bins[slot] < 0 ? NoBin : (uint)materialSet.Bins[slot];
+                    int bin = materialSet.Bins[slot];
+                    _setWords[slot] = bin < 0 ? NoBin : (uint)bin;
+                    if (bin >= 0 && _binMasked[bin]) maskedSlots |= 1u << slot;
                 }
+                _setWords[MaskedSlotsWord] = maskedSlots;
                 _materialBins.SetData(_setWords, 0, set * MaterialSetWords, MaterialSetWords);
             }
             _dirtySets.Clear();

@@ -679,14 +679,22 @@ float3 VgVoxelCenter(VgClusterRecord cluster, VgBrick brick, uint voxelIndex)
     return brick.origin + ((float3)voxel + 0.5) * VgVoxelEdge(cluster);
 }
 
-// The material bin of each material slot (VgScene.MaterialBins): VG_MATERIAL_SET_WORDS words for each material set.
+// The material bin of each material slot (VgScene.MaterialBins): VG_MATERIAL_SET_WORDS words for each material set,
+// the last one the mask of its masked slots (VgScene.MaskedSlotsWord).
 StructuredBuffer<uint> _VgMaterialBins;
-#define VG_MATERIAL_SET_WORDS 32u
+#define VG_MATERIAL_SET_WORDS 33u
+#define VG_MASKED_SLOTS_WORD 32u
 #define VG_NO_BIN 0xFFFFFFFFu
 
 uint VgMaterialBin(uint materialSet, uint slot)
 {
     return _VgMaterialBins[materialSet * VG_MATERIAL_SET_WORDS + slot];
+}
+
+// The masked slots of a material set (bit n = slot n).
+uint VgMaskedSlots(uint materialSet)
+{
+    return _VgMaterialBins[materialSet * VG_MATERIAL_SET_WORDS + VG_MASKED_SLOTS_WORD];
 }
 
 // The material set of an instance only (row 6, word y of the record).

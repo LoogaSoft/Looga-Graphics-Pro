@@ -176,6 +176,13 @@
   Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
   the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
   large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry masked routing by material slot (as Unreal Nanite rasterizes each material bin on its own path): a
+  cluster of a masked instance takes the masked lists only when one of its own material slots is masked; clusters of
+  opaque slots take the opaque lists (hardware bins, software raster). The material set table gets one more word, the
+  mask of its masked slots (`VgScene.MaterialSetWords` 33, `MaskedSlotsWord`; `VgMaskedSlots` in LoogaVgData.hlsl);
+  the cull binds the table. Pixels are unchanged (opaque materials keep every pixel in the masked passes too). C3
+  forest (50,000 trees with 12,613 Jungle BroadLeaf 1, whose liana material is masked): camera inside 23.0 -> 17.4 ms,
+  edge 21.8 -> 17.7 ms. Test: `VgMaskedTests.OpaqueClustersOfAMaskedInstanceTakeTheOpaqueLists`.
 - Virtual geometry rigid parts with masked materials (stage F L5, as Unreal Nanite assembly parts draw with their
   materials): the part pass keeps the masked flags of the instance for rigid parts (card parts stay opaque, U-F17), so
   masked parts take the masked rasters. `VgLoadMaskedCornerWS` places a part by its record (`VgMaskedCorner.card`) and

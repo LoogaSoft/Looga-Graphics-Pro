@@ -1219,6 +1219,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, kernel, PostInstancesId, _frame.PostInstances);
             cmd.SetComputeBufferParam(_shader, kernel, DeferredClustersId, _frame.DeferredClusters);
             cmd.SetComputeBufferParam(_shader, kernel, PartInstancesId, _frame.PartInstances);
+            // The masked slots of each material set (ClusterList, LoogaVgCull.compute).
+            cmd.SetComputeBufferParam(_shader, kernel, MaterialBinsId, scene.MaterialBins ?? _noMaterialBins);
             cmd.SetComputeBufferParam(_shader, kernel, VisibleId, _frame.Visible);
             cmd.SetComputeBufferParam(_shader, kernel, StatisticsId, Statistics);
             cmd.SetComputeBufferParam(_shader, kernel, ShadowMaskId, _shadowMask ?? _noMask);
