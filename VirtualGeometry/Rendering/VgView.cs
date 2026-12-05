@@ -1215,6 +1215,8 @@ namespace LoogaSoft.VirtualGeometry
 
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, MeshDataId, scene.MeshData);
+            // Brick pixels of wind instances find their voxel with the brick placed by its bone (VgBrickPixelMaterialSlot).
+            scene.Wind.Bind(cmd, _classifyShader, _classifyTilesKernel);
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, InstanceRowsId, scene.Instances);
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, MaterialBinsId, scene.MaterialBins);
             // Brick pixel ids hold the entry in their list: the global entry needs the list layout. Their voxel comes
