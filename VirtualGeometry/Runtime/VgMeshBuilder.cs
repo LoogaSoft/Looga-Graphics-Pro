@@ -157,7 +157,8 @@ namespace LoogaSoft.VirtualGeometry
         // 12: the Nanite-method builder (ClusterSimplifierKind.Quadric) is the default.
         // 13: a triangle lists its partition graph neighbors in its edge order (as Unreal Nanite).
         // 14: a cluster has at most 256 vertices (as Unreal Nanite): larger clusters split in two (SplitLargeClusters).
-        public const int BuildVersion = 14;
+        // 15: a level where no group simplifies goes on once with bricks, so failed groups take voxels.
+        public const int BuildVersion = 15;
 
         // The UV channels of a source that exist (xy), for the attribute error of the simplification (as Unreal Nanite),
         // or null without any.

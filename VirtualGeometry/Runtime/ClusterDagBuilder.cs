@@ -355,7 +355,11 @@ namespace LoogaSoft.VirtualGeometry
                         dagIndices, dagMaterials, clusters, groups, next, simplifyMeshBorders, fixedClasses, openClasses,
                         area, extraRootLevels ? RootClusterBricks(clusters, current) : 0))
                     {
-                        break;
+                        // No group made a parent. With bricks, clusters that failed for the first time try once more: in
+                        // the next level a group of clusters that failed before takes voxels (FailedBefore), as Unreal
+                        // Nanite voxelizes a group that its triangles cannot reduce (FClusterDAG::ReduceGroup). A level
+                        // where every cluster had failed before ends the build.
+                        if (bricks == null || !HasFirstFailure(clusters, next)) break;
                     }
 
                     current = next;
@@ -1087,6 +1091,16 @@ namespace LoogaSoft.VirtualGeometry
             }
             area.State[0] = nextVertex;
             area.State[2] = nextClass;
+        }
+
+        // True when a cluster of the list passed a level unchanged for the first time (Cluster.FailedLevels 1).
+        private static bool HasFirstFailure(List<Cluster> clusters, List<int> list)
+        {
+            foreach (int cluster in list)
+            {
+                if (clusters[cluster].FailedLevels == 1) return true;
+            }
+            return false;
         }
 
         // True when a member of a group already passed a level unchanged (Cluster.FailedLevels).
