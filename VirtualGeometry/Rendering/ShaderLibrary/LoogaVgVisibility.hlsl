@@ -70,6 +70,13 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
 //   materials); VgMaskedVertexInput reads their own channels. Card parts take the opaque lists.
 // The bin of this draw (a property of the draw).
 uint _VgMaskedBin;
+// Masked raster bins (VgView.RecordMaskedBins, LoogaVgCull.compute VgMaskedBin*): with _VgMaskedBinned, instance i of
+// the draw is entry i of its record _VgMaskedBinRecord, which holds the region entries of the clusters with triangles of
+// this bin. Without it, instance i is region entry i (the draw takes the whole region).
+uint _VgMaskedBinned;
+uint _VgMaskedBinRecord;
+ByteAddressBuffer _VgMaskedBinData;
+ByteAddressBuffer _VgMaskedBinEntries;
 
 struct VgMaskedCorner
 {
@@ -91,7 +98,14 @@ struct VgMaskedCorner
 // another material bin collapse onto one point (no area, nothing drawn). viewer: see VgFacesAway.
 VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewer)
 {
-    uint entry = _VgList * _VgMaxVisible + _VgListOffset + instanceId;
+    uint local = instanceId;
+    [branch]
+    if (_VgMaskedBinned != 0u)
+    {
+        uint first = _VgMaskedBinData.Load(_VgMaskedBinRecord * 16u + 4u);
+        local = _VgMaskedBinEntries.Load((first + instanceId) * 4u);
+    }
+    uint entry = _VgList * _VgMaxVisible + _VgListOffset + local;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgMaskedCorner c;
     c.instanceSlot = visible.x;

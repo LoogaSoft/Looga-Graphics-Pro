@@ -53,6 +53,7 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _rasterTarget;
         private GraphicsBuffer _tileMasks;
         private GraphicsBuffer _binTiles;
+        private GraphicsBuffer _maskedBinEntries;
 
         /// <summary>
         /// The visible cluster lists of both passes: the triangle lists at list * ListCapacity + entry
@@ -79,6 +80,12 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The software raster target (two words per pixel). Null when no view uses the software raster.</summary>
         public GraphicsBuffer RasterTarget => _rasterTarget;
 
+        /// <summary>
+        /// The masked raster bin entries (LoogaVgCull.compute VgMaskedBin*): <see cref="ListCapacity"/> words for each
+        /// masked list (pass). Null until a view sorts its masked lists by bin.
+        /// </summary>
+        public GraphicsBuffer MaskedBinEntries => _maskedBinEntries;
+
         public GraphicsBuffer TileMasks => _tileMasks;
         public GraphicsBuffer BinTiles => _binTiles;
 
@@ -99,7 +106,8 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The bytes of all buffers.</summary>
         public long GpuBytes => Bytes(_visible) + Bytes(_partInstances) + Bytes(_deferredClusters) +
-            Bytes(_visibleInstances) + Bytes(_postInstances) + Bytes(_rasterTarget) + Bytes(_tileMasks) + Bytes(_binTiles);
+            Bytes(_visibleInstances) + Bytes(_postInstances) + Bytes(_rasterTarget) + Bytes(_tileMasks) + Bytes(_binTiles) +
+            Bytes(_maskedBinEntries);
 
         /// <summary>Creates the buffers of views with the given number of opaque visible lists.</summary>
         public VgFrameBuffers(int listCount = VgView.ListCount)
@@ -159,6 +167,21 @@ namespace LoogaSoft.VirtualGeometry
                     name = "Looga VG Deferred Clusters"
                 };
             }
+        }
+
+        /// <summary>
+        /// Makes the masked raster bin entries for the current list capacity: one list of entries for each masked list.
+        /// </summary>
+        public void EnsureMaskedBinEntries()
+        {
+            int entries = Math.Max(1, _maskedLists * ListCapacity);
+            if (_maskedBinEntries != null && _maskedBinEntries.count == entries) return;
+
+            _maskedBinEntries?.Release();
+            _maskedBinEntries = new GraphicsBuffer(GraphicsBuffer.Target.Raw, entries, 4)
+            {
+                name = "Looga VG Masked Bin Entries"
+            };
         }
 
         /// <summary>
@@ -248,6 +271,7 @@ namespace LoogaSoft.VirtualGeometry
             _rasterTarget?.Release();
             _tileMasks?.Release();
             _binTiles?.Release();
+            _maskedBinEntries?.Release();
             _visible = null;
             _partInstances = null;
             PartInstanceCapacity = 0;
@@ -257,6 +281,7 @@ namespace LoogaSoft.VirtualGeometry
             _rasterTarget = null;
             _tileMasks = null;
             _binTiles = null;
+            _maskedBinEntries = null;
             ListCapacity = 0;
             DeferredCapacity = 0;
             TileCapacity = 0;

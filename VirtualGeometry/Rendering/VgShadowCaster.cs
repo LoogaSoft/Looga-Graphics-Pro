@@ -463,9 +463,10 @@ namespace LoogaSoft.VirtualGeometry
                 for (int region = 0; region < VgView.MaskedBins; region++)
                 {
                     _maskedProperties.SetInt(ListOffsetId, region * slot.MaskedRegionCapacity);
-                    cmd.DrawProceduralIndirect(Matrix4x4.identity, material, pass, MeshTopology.Triangles,
-                        slot.DrawArguments, VgView.ListArgumentsOffset(VgView.MaskedRegionList(0, region)),
-                        _maskedProperties);
+                    GraphicsBuffer arguments = slot.MaskedDrawArguments(_maskedProperties, 0, region, bin,
+                        out int offset);
+                    cmd.DrawProceduralIndirect(Matrix4x4.identity, material, pass, MeshTopology.Triangles, arguments,
+                        offset, _maskedProperties);
                 }
             }
             _maskedProperties.SetInt(ListOffsetId, 0);
@@ -504,8 +505,8 @@ namespace LoogaSoft.VirtualGeometry
                 if (scene.MaskedBinCount > 0)
                 {
                     WarnMaskedPages(scene);
-                    VgCameraRenderer.DrawMaskedBins(cmd, scene, _pageProperties, MaskedPagesPassName, slot.DrawArguments,
-                        VgView.PassLists, 0, slot.MaskedRegionCapacity);
+                    VgCameraRenderer.DrawMaskedBins(cmd, scene, _pageProperties, MaskedPagesPassName, slot,
+                        VgView.PassLists, 0);
                 }
                 _brickProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
                 _brickProperties.SetInt(PageWriteLevelBitsId, 0);
@@ -627,7 +628,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (scene.MaskedBinCount > 0)
                 {
                     VgCameraRenderer.DrawMaskedBins(cmd, scene, _maskedProperties, VgScene.MaskedShadowPassName,
-                        slot.DrawArguments, VgView.PassLists, 0, slot.MaskedRegionCapacity);
+                        slot, VgView.PassLists, 0);
                 }
                 cmd.SetGlobalDepthBias(0f, 0f);
             }
