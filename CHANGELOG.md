@@ -35,7 +35,10 @@
     Level 0 clusters, cluster groups (8-32 clusters) and group splits use recursive two-way METIS bisection in
     Morton order as UE FGraphPartitioner (UFACTOR 200 for loose cuts, else 1). Graph rules as UE: shared edges x 16
     (siblings x 12) + 4, locality links weight 1 between islands, box-centre locality for clusters, cluster edges
-    only between opposite directions; triangle locality links only within one material.
+    only between opposite directions; triangle locality links only within one material. A triangle lists its
+    neighbors in the order of its edges (k = 0 to 2), as UE adds the triangle adjacency (`VgMeshBuilder.BuildVersion`
+    13: cached data builds again). METIS follows the neighbor order; on the Stage N reference set (16 seeds of 4 small
+    meshes, 5 of BroadLeaf, 2 rocks) the distance to Nanite does not change outside the partition noise.
   - Locks, spheres and voxel decision as UE: Nanite lock rules, Ritter cluster and group spheres; a group takes
     voxels when its voxel size (0.75 sqrt(area / (0.75 x the cluster vertex sum)), at least the child error, grown in
     10 % steps until the voxels fit) is below its triangle error.

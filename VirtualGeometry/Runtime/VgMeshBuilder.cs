@@ -155,7 +155,8 @@ namespace LoogaSoft.VirtualGeometry
         // 10: the group error is the distance error again (as 8).
         // 11: voxels go into bricks as Unreal Nanite packs them (a brick starts at any voxel).
         // 12: the Nanite-method builder (ClusterSimplifierKind.Quadric) is the default.
-        public const int BuildVersion = 12;
+        // 13: a triangle lists its partition graph neighbors in its edge order (as Unreal Nanite).
+        public const int BuildVersion = 13;
 
         // The UV channels of a source that exist (xy), for the attribute error of the simplification (as Unreal Nanite),
         // or null without any.

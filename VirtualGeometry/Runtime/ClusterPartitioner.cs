@@ -31,6 +31,21 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
+        // One shared edge of a graph item: Key = item << 32 | neighbor. Order = the place of the neighbor in the item's
+        // row: the edge slot (0 to 2) of the item for triangles, as Unreal Nanite (ClusterDAG and FCluster::Split add the
+        // adjacency of each triangle edge k = 0 to 2 in turn); 0 for clusters (the neighbor number order).
+        private struct GraphPair : IComparable<GraphPair>
+        {
+            public long Key;
+            public int Order;
+
+            public int CompareTo(GraphPair other)
+            {
+                if (Key != other.Key) return Key < other.Key ? -1 : 1;
+                return Order.CompareTo(other.Order);
+            }
+        }
+
         private struct OrderEntry : IComparable<OrderEntry>
         {
             public ulong Key;
@@ -352,8 +367,8 @@ namespace LoogaSoft.VirtualGeometry
                     }
                 }
                 entries.Sort();
-                // Pairs of both directions, one for each shared edge.
-                var pairs = new UnsafeList<long>(count * 6 + 1, Allocator.Persistent);
+                // Pairs of both directions, one for each shared edge, in the edge slot order of the first item.
+                var pairs = new UnsafeList<GraphPair>(count * 6 + 1, Allocator.Persistent);
                 for (int start = 0; start < entries.Length;)
                 {
                     int end = start + 1;
@@ -364,7 +379,11 @@ namespace LoogaSoft.VirtualGeometry
                         {
                             if (entries[a].Item != entries[b].Item)
                             {
-                                pairs.Add((long)entries[a].Item << 32 | (uint)entries[b].Item);
+                                pairs.Add(new GraphPair
+                                {
+                                    Key = (long)entries[a].Item << 32 | (uint)entries[b].Item,
+                                    Order = entries[a].Slot
+                                });
                             }
                         }
                     }
@@ -416,7 +435,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 entries.Sort();
                 // Pairs of both directions, one for each distinct edge that two clusters share.
-                var pairs = new UnsafeList<long>(count * 16 + 1, Allocator.Persistent);
+                var pairs = new UnsafeList<GraphPair>(count * 16 + 1, Allocator.Persistent);
                 var onEdge = new UnsafeList<int>(8, Allocator.Persistent);
                 for (int start = 0; start < entries.Length;)
                 {
@@ -436,7 +455,7 @@ namespace LoogaSoft.VirtualGeometry
                             int first = onEdge[a] >> 1, second = onEdge[b] >> 1;
                             if (first == second) continue;
                             if ((onEdge[a] & 1) == (onEdge[b] & 1)) continue;
-                            pairs.Add((long)first << 32 | (uint)second);
+                            pairs.Add(new GraphPair { Key = (long)first << 32 | (uint)second });
                         }
                     }
                     start = end;
@@ -452,12 +471,13 @@ namespace LoogaSoft.VirtualGeometry
                 return graph;
             }
 
-            // Rows from sorted pairs (one entry for each shared edge) and locality links between separate pieces
-            // (items next to each other in Morton order; only items of one material when materials is not empty).
-            // Takes the centroids and disposes the pairs.
-            private static PartitionGraph Build(UnsafeList<float3> centroids, ref UnsafeList<long> pairs, int edgeWeight,
-                int siblingWeight, int linkWeight, in NativeArray<int> siblings, in UnsafeList<int> materials,
-                float3 boundsMin, float3 boundsMax)
+            // Rows from the pairs (one entry for each shared edge) and locality links between separate pieces (items
+            // next to each other in Morton order; only items of one material when materials is not empty). A row lists
+            // its neighbors by their first pair order, then by number; the locality links come last (as
+            // FGraphPartitioner::AddLocalityLinks after the adjacency). Takes the centroids and disposes the pairs.
+            private static PartitionGraph Build(UnsafeList<float3> centroids, ref UnsafeList<GraphPair> pairs,
+                int edgeWeight, int siblingWeight, int linkWeight, in NativeArray<int> siblings,
+                in UnsafeList<int> materials, float3 boundsMin, float3 boundsMax)
             {
                 int count = centroids.Length;
                 pairs.Sort();
@@ -468,7 +488,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 for (int index = 0; index < pairs.Length; index++)
                 {
-                    Join(ref parent, (int)(pairs[index] >> 32), (int)(pairs[index] & 0xffffffff));
+                    Join(ref parent, (int)(pairs[index].Key >> 32), (int)(pairs[index].Key & 0xffffffff));
                 }
                 var order = BoundsMortonOrder(centroids, boundsMin, boundsMax);
                 var localityLinks = LocalityLinks(centroids, materials, ref parent, order);
@@ -482,21 +502,38 @@ namespace LoogaSoft.VirtualGeometry
                 };
                 int pairCursor = 0;
                 int localityCursor = 0;
+                var rowOrder = new UnsafeList<int>(16, Allocator.Persistent);
                 for (int item = 0; item < count; item++)
                 {
-                    graph.Start.Add(graph.Links.Length);
-                    while (pairCursor < pairs.Length && (int)(pairs[pairCursor] >> 32) == item)
+                    int rowStart = graph.Links.Length;
+                    graph.Start.Add(rowStart);
+                    rowOrder.Clear();
+                    while (pairCursor < pairs.Length && (int)(pairs[pairCursor].Key >> 32) == item)
                     {
-                        long key = pairs[pairCursor];
+                        long key = pairs[pairCursor].Key;
+                        // The pairs of one neighbor are sorted by order: the first one places the neighbor.
+                        int place = pairs[pairCursor].Order;
                         int shared = 0;
-                        while (pairCursor < pairs.Length && pairs[pairCursor] == key)
+                        while (pairCursor < pairs.Length && pairs[pairCursor].Key == key)
                         {
                             shared++;
                             pairCursor++;
                         }
                         int other = (int)(key & 0xffffffff);
                         bool sibling = siblings.Length > 0 && siblings[item] >= 0 && siblings[item] == siblings[other];
-                        graph.Links.Add(new int2(other, shared * (sibling ? siblingWeight : edgeWeight) + linkWeight));
+                        var link = new int2(other, shared * (sibling ? siblingWeight : edgeWeight) + linkWeight);
+                        // Insert by (place, neighbor); the neighbors arrive in number order. Rows are short.
+                        int slot = rowOrder.Length;
+                        graph.Links.Add(link);
+                        rowOrder.Add(place);
+                        while (slot > 0 && rowOrder[slot - 1] > place)
+                        {
+                            graph.Links[rowStart + slot] = graph.Links[rowStart + slot - 1];
+                            rowOrder[slot] = rowOrder[slot - 1];
+                            slot--;
+                        }
+                        graph.Links[rowStart + slot] = link;
+                        rowOrder[slot] = place;
                     }
                     while (localityCursor < localityLinks.Length && (int)(localityLinks[localityCursor] >> 32) == item)
                     {
@@ -505,6 +542,7 @@ namespace LoogaSoft.VirtualGeometry
                     }
                 }
                 graph.Start.Add(graph.Links.Length);
+                rowOrder.Dispose();
                 localityLinks.Dispose();
                 parent.Dispose();
                 pairs.Dispose();
