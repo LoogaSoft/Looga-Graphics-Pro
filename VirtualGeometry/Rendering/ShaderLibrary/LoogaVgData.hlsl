@@ -1106,6 +1106,37 @@ float4 VgRigidVertexInput(uint recordWord, uint constants, float4x4 partToObject
     return found ? value : VgMissingVertexInput(partMesh, mesh, clusterIndex, channel);
 }
 
+// The vertex input of a vertex of an assembly part cluster in the object space of the instance, as the resolve gives
+// it: for a card the corner values blended with the vertex weights (VgCardVertexInput), for a rigid part its own channels
+// and the instance constants (VgRigidVertexInput). card: the record word + 1 of the visible entry (not 0); clusterId:
+// the cluster id of the part cluster. The masked passes read their clip inputs with it.
+float4 VgPartVertexInput(uint card, uint clusterId, VgClusterRecord cluster, uint channel, uint local)
+{
+    uint recordWord = card - 1u;
+    VgCard record = VgLoadCard(recordWord);
+    VgMeshEntry mesh = VgLoadMesh(record.partMesh);
+    uint clusterIndex = clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
+    float4 value;
+    [branch]
+    if (VgIsRigidRecord(record.channels))
+    {
+        value = VgRigidVertexInput(recordWord, record.channels, VgCardToObject(record), record.partMesh, mesh,
+            clusterIndex, cluster, channel, local);
+    }
+    else
+    {
+        float2 uv0 = 0.0;
+        if (channel >= VG_CHANNEL_UV0)
+        {
+            VgAttributeLayout layout = VgFindAttribute(record.partMesh, mesh, clusterIndex, VG_CHANNEL_UV0);
+            uv0 = VgReadAttribute(cluster, layout, local).xy;
+        }
+        value = VgCardVertexInput(recordWord, record.channels, channel, VgCardWeights(VgClusterPosition(cluster, local)),
+            uv0);
+    }
+    return value;
+}
+
 // The object-space normal of a vertex of an assembly part cluster for the shadow bias (0 without normals): the card
 // corner normals blended, or the own normal of a rigid part through its transform. recordWord: the record word (the
 // visible entry card - 1), clusterId: the cluster id of the part cluster.

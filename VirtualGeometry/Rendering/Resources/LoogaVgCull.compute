@@ -514,17 +514,15 @@ void DeferCluster(uint slot, uint clusterId)
 
 // Selects the clusters of one mesh with one group: of an instance (toWorld = its object to world matrix, card = 0), or
 // of an assembly part (toWorld = object to world x card to object, card = the card record word + 1, no occlusion test:
-// the card reference was tested). scale: the largest scale of toWorld for errors and spheres. A card reference in the
-// cut adds a part instance.
+// the card reference was tested). scale: the largest scale of toWorld for errors and spheres; flags: the instance flags
+// of the raster choice. A card reference in the cut adds a part instance.
 void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, VgMeshEntry mesh, float scale,
-    uint thread, uint card)
+    uint thread, uint card, uint flags)
 {
     // The mesh sphere holds every parent error sphere, so no parent error projects larger than at this distance.
     float3 meshCenter = mul(toWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
     bool occlusion = card == 0u;
-    // Assembly parts are opaque leaf geometry (U-F17): their clusters take the opaque lists.
-    uint flags = card != 0u ? instance.flags & ~(VG_MASKED | VG_MASKED_SOFTWARE) : instance.flags;
     // A count from mesh data: capped, so damaged data cannot run the loop (and wrap first) for billions of steps.
     uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
     for (uint first = 0; first < clusterCount; first += VG_GROUP)
@@ -586,7 +584,8 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint slot = _VgPhase == 0u ? _VgVisibleInstances.Load(visible * 4u) : _VgPostInstances.Load(visible * 4u);
     VgInstanceRecord instance = VgLoadInstance(slot);
     VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-    SelectMeshClusters(slot, instance, instance.objectToWorld, mesh, VgMaximumScale(instance.objectToWorld), thread, 0u);
+    SelectMeshClusters(slot, instance, instance.objectToWorld, mesh, VgMaximumScale(instance.objectToWorld), thread, 0u,
+        instance.flags);
 }
 
 // The number of part instances of the current pass (at most the list capacity).
@@ -620,7 +619,10 @@ void VgSelectParts(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // Part errors and spheres are in part units: the record scale (the largest stretch of the transform) makes them
     // object-space lengths.
     float scale = VgMaximumScale(instance.objectToWorld) * card.scale;
-    SelectMeshClusters(entry.x, instance, toWorld, mesh, scale, thread, entry.y + 1u);
+    // Card parts are opaque leaf geometry (U-F17): their clusters take the opaque lists. Rigid parts draw with the
+    // materials of the instance, as Nanite assembly parts: a masked material stays masked.
+    uint flags = VgIsRigidRecord(card.channels) ? instance.flags : instance.flags & ~(VG_MASKED | VG_MASKED_SOFTWARE);
+    SelectMeshClusters(entry.x, instance, toWorld, mesh, scale, thread, entry.y + 1u, flags);
 }
 
 [numthreads(1, 1, 1)]

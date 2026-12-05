@@ -522,7 +522,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private const int SheetCopies = 9;
 
         /// <summary>
-        /// A rock (plain triangles) and SheetCopies copies of a curved sheet of 24 x 12 quads (about 1 m long, so its part
+        /// A rock (plain triangles, 3 to 4 m in radius, behind the sheets) and SheetCopies copies of a curved sheet of 24 x 12 quads (about 1 m long, so its part
         /// has several levels), each placed by rotation, scale for each axis and translation, with a colour and a UV1
         /// constant on each copy and UV0 for each vertex.
         /// </summary>
@@ -537,7 +537,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
             ClusterDagTests.MakeNoisyRock(2, out Vector3[] rockPositions, out Vector3[] rockNormals, out int[] rockIndices);
             for (int vertex = 0; vertex < rockPositions.Length; vertex++)
             {
-                positions.Add(rockPositions[vertex] * 0.3f + new Vector3(0f, -2f, 0f));
+                // Behind the sheets for the test cameras (they look along +z from -z): the rock does not hide them.
+                positions.Add(rockPositions[vertex] * 0.3f + new Vector3(0f, 0f, 8f));
                 normals.Add(rockNormals[vertex]);
                 colors.Add(new Color32(10, 20, 30, 255));
                 uv0.Add(Vector4.zero);

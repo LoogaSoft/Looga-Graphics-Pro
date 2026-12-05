@@ -176,6 +176,14 @@
   Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
   the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
   large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry rigid parts with masked materials (stage F L5, as Unreal Nanite assembly parts draw with their
+  materials): the part pass keeps the masked flags of the instance for rigid parts (card parts stay opaque, U-F17), so
+  masked parts take the masked rasters. `VgLoadMaskedCornerWS` places a part by its record (`VgMaskedCorner.card`) and
+  `VgMaskedVertexInput` reads part inputs through the new `VgPartVertexInput` (card or rigid part); the masked shadow
+  casters pass the record on; the software alpha test of `VG_MASKED_SOFTWARE` clusters reads the part UV0. Jungle
+  BroadLeaf 1: the liana alpha cards (46 rigid parts) clip as in the mesh. Tests:
+  `VgAssemblyRasterTests.MaskedRigidPartsClipLikeTheExpandedMesh` (new test material `Hidden/Looga/VG Test Masked Uv`
+  clips by UV0); the rigid test source puts its rock behind the sheets (it hid most of them).
 - Virtual geometry rigid-part resolve (stage F L4, as Unreal Nanite assembly parts keep their own vertex attributes):
   `VgRigidVertexInput` (LoogaVgData.hlsl) gives a rigid part vertex the input that a mesh draw of the assembly source
   gives: the part normal through the cofactor matrix of the record transform (normalized; `VgCofactorNormal`), the

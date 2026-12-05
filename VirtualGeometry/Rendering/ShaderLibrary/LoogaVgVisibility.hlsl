@@ -63,6 +63,8 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
 // - Clip only while the masked switch of the material is on. An opaque material in an instance with a masked material
 //   draws through these passes too (VgScene), and must keep all its pixels there.
 // - The clusters of a masked instance always take the hardware raster.
+// - Rigid assembly parts (VG_CARD_RIGID) draw here too, placed by their record (as Nanite parts draw with their
+//   materials); VgMaskedVertexInput reads their own channels. Card parts take the opaque lists.
 // The bin of this draw (a property of the draw).
 uint _VgMaskedBin;
 
@@ -74,6 +76,8 @@ struct VgMaskedCorner
     uint id;
     uint instanceSlot;
     uint clusterId;
+    // The record word + 1 of an assembly part cluster (VgLoadCard), else 0.
+    uint card;
     // The cluster vertex of the corner.
     uint local;
     VgInstanceRecord instance;
@@ -85,12 +89,15 @@ struct VgMaskedCorner
 VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewer)
 {
     uint entry = _VgList * _VgMaxVisible + instanceId;
-    uint2 visible = _VgVisible.Load2(VgEntryAddress(entry));
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgMaskedCorner c;
     c.instanceSlot = visible.x;
     c.clusterId = visible.y;
+    c.card = visible.z;
     c.instance = VgLoadInstance(visible.x);
     c.cluster = VgLoadCluster(visible.y);
+    // A rigid part: its record transform goes into the object to world matrix of this copy (VgApplyCard).
+    VgApplyCard(c.instance, c.card);
     uint clusterTriangle = vertexId / 3u;
     uint corner = vertexId % 3u;
     if ((c.instance.flags & VG_MIRRORED) != 0u && corner != 0u)
@@ -124,6 +131,11 @@ VgMaskedCorner VgLoadMaskedCorner(uint vertexId, uint instanceId)
 // vertex input; a missing channel gets its default).
 float4 VgMaskedVertexInput(VgMaskedCorner c, uint channel)
 {
+    [branch]
+    if (c.card != 0u)
+    {
+        return VgPartVertexInput(c.card, c.clusterId, c.cluster, channel, c.local);
+    }
     VgMeshEntry mesh = VgLoadMesh(c.instance.mesh);
     uint clusterIndex = c.clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
     VgAttributeLayout layout = VgFindVertexInput(c.instance.mesh, mesh, clusterIndex, channel);

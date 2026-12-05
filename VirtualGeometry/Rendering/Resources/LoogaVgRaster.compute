@@ -326,13 +326,16 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         VgMeshEntry mesh = VgLoadMesh(instance.mesh);
         VgAttributeLayout uvLayout = VgFindAttribute(instance.mesh, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS,
             VG_CHANNEL_UV0);
-        alpha.enabled = uvLayout.found;
+        // A rigid assembly part (masked lists hold no card parts) reads the UV0 of its part (VgPartVertexInput).
+        bool part = visible.z != 0u;
+        alpha.enabled = part || uvLayout.found;
         [unroll]
         for (uint corner = 0; corner < 3u; corner++)
         {
             uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-            alpha.uvs[corner] = uvLayout.found ?
-                VgReadAttribute(cluster, uvLayout, local).xy * _VgBrickAlphaST.xy + _VgBrickAlphaST.zw : 0.0;
+            float2 uv = part ? VgPartVertexInput(visible.z, visible.y, cluster, VG_CHANNEL_UV0, local).xy :
+                uvLayout.found ? VgReadAttribute(cluster, uvLayout, local).xy : 0.0;
+            alpha.uvs[corner] = uv * _VgBrickAlphaST.xy + _VgBrickAlphaST.zw;
         }
         // The mip of the texel footprint of one pixel: texel area of the triangle over its pixel area.
         float2 uvEdge1 = (alpha.uvs[1] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;

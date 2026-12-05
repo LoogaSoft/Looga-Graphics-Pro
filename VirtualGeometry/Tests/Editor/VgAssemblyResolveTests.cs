@@ -297,7 +297,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         // gives: the decoded level 0 vertices of the tree, and for each reference the decoded level 0 vertices of its part
         // placed by the instance transform (normals by the inverse transpose in double precision, the instance colour and
         // UV1 constants on every vertex).
-        private static VgMeshSource ExpandRigid(VgMeshData mesh)
+        internal static VgMeshSource ExpandRigid(VgMeshData mesh)
         {
             VgAssemblyData assembly = mesh.Assembly;
             var expanded = new Expansion();

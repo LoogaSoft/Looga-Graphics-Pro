@@ -81,8 +81,8 @@ float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
 VgMaskedCorner VgLoadMaskedShadowCorner(uint vertexId, uint instanceId)
 {
     VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId, float4(_LightDirection, 0.0));
-    // Masked lists hold no assembly parts (LoogaVgCull.compute).
-    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.positionWS, 0u);
+    // Masked lists hold rigid assembly parts (their normals come through the record), no card parts.
+    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.positionWS, c.card);
     return c;
 }
 

@@ -145,6 +145,82 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // Stage F L5: rigid parts with a masked material take the masked rasters (as Nanite parts draw with their
+        // materials) and clip with their own UV0. The test material cuts away UV0 x below 0.5 (half of each sheet): the
+        // assembly must keep the pixels of the expanded mesh with the same material.
+        [Test]
+        public void MaskedRigidPartsClipLikeTheExpandedMesh()
+        {
+            if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
+
+            VgMeshData assembly = VgMeshBuilder.BuildAssembly(VgRigidParts.Find(VgAssemblySelectionTests.RigidSource(),
+                VgRigidAssemblyTests.Tolerance), VgMeshSettings.Default);
+            VgMeshSettings fine = VgMeshSettings.Default;
+            fine.PositionPrecision = 1f / 65536f;
+            VgMeshData expanded = VgMeshBuilder.Build(VgAssemblyResolveTests.ExpandRigid(assembly), fine);
+            var opaque = new Material(Shader.Find(VgSceneTests.TestShaderName));
+            var masked = new Material(Shader.Find("Hidden/Looga/VG Test Masked Uv"));
+            Assert.That(VgScene.IsMasked(masked), Is.True, "the test material is masked");
+            var cameraObject = new GameObject("VgAssemblyRasterTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            var visibility = new RenderTexture(Size, Size, GraphicsFormat.R32G32_UInt, GraphicsFormat.None);
+            var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            try
+            {
+                var camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 1000f;
+                var report = new List<string>();
+                foreach (float distance in new[] { 3f, 8f })
+                {
+                    camera.transform.SetPositionAndRotation(new Vector3(0.3f, 0.4f, -distance), Quaternion.identity);
+                    ulong[] full = Render(assembly, opaque, camera, visibility, depth, false, out _);
+                    // The sheet pixels: a cut at 0.01 removes only the rock (its UV0 is 0).
+                    masked.SetFloat("_MaskU", 0.01f);
+                    int sheets = Coverage(Render(assembly, masked, camera, visibility, depth, false, out _));
+                    masked.SetFloat("_MaskU", 0.5f);
+                    ulong[] a = Render(assembly, masked, camera, visibility, depth, false, out _);
+                    ulong[] b = Render(expanded, masked, camera, visibility, depth, false, out _);
+                    Compare(a, b, out int covered, out int mismatched, out float largest);
+                    Compare(full, full, out int fullCovered, out _, out _);
+                    int kept = Coverage(a);
+                    string name = $"{distance} m";
+                    report.Add($"{name}: {kept} of {sheets} sheet pixels kept ({fullCovered} opaque pixels; expanded " +
+                        $"mesh {Coverage(b)}), " +
+                        $"{mismatched} of {covered} differ from the expanded mesh, largest depth step {largest:E2}");
+                    Debug.Log("VgAssemblyRasterTests (masked rigid): " + report[report.Count - 1]);
+                    Assert.That(sheets, Is.GreaterThan(200), $"{name}: the view sees the sheets");
+                    Assert.That(kept, Is.InRange(sheets / 5, sheets * 4 / 5), $"{name}: the mask cuts a part of each sheet");
+                    Assert.That(mismatched, Is.LessThanOrEqualTo(Mathf.Max(4, covered / 100)),
+                        $"{name}: the assembly keeps the pixels of the expanded mesh");
+                    Assert.That(largest, Is.LessThan(1e-5f), $"{name}: the same depths");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(opaque);
+                Object.DestroyImmediate(masked);
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+            }
+        }
+
+        // The pixels with a visibility id.
+        private static int Coverage(ulong[] image)
+        {
+            int count = 0;
+            foreach (ulong value in image)
+            {
+                if ((uint)value != 0u) count++;
+            }
+            return count;
+        }
+
         // The pixels that either image covers, the pixels that only one covers, and the largest depth difference of the
         // pixels that both cover.
         private static void Compare(ulong[] a, ulong[] b, out int covered, out int mismatched, out float largest)
