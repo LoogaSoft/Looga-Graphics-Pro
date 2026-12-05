@@ -369,11 +369,20 @@ bool VgIsCardReference(VgClusterRecord cluster)
 // bit 2 + n UV channel n). Row 1: corner 0 position, w = the card scale (VgAssemblyData.CardScales). Rows 2 and 3:
 // edge 1 (corner 1 - corner 0) and edge 2 (corner 2 - corner 0). Row 4: the unit card normal. Rows 5 to 7: the corner
 // normals. Row 8: the corner colours (xyz, RGBA8). Rows 9 + 3 * channel + corner: the corner values of UV channel 0 to 3.
+// An instance record of a rigid assembly (VgScene.WriteRigidRecords, as an Unreal Nanite assembly instance) has the mode
+// bit VG_CARD_RIGID in row 0.y and places its part by a 3 x 4 transform in rows 1 to 4, as the card map: row 1 the
+// translation (w = the error scale, the largest stretch of the transform), rows 2 to 4 the x, y and z axis columns. The
+// part keeps its own vertex channels. Row 0: y = the mode bit | the instance constants of the part (bit 0 colour, bit
+// 1 + n UV channel n; VgAssemblyData.PartConstants), z = the colour constant (RGBA8). Rows VG_RIGID_CONSTANT_ROW and up:
+// the UV constants, in channel order.
 #define VG_CARD_RECORD_ROWS 21u
 #define VG_CARD_NORMALS 1u
 #define VG_CARD_COLORS 2u
 #define VG_CARD_UV0 4u
+#define VG_CARD_RIGID 0x80000000u
+#define VG_RIGID_CONSTANT_ROW 5u
 
+// A card record or a rigid instance record. edge1, edge2 and normal are the x, y and z axis columns of the transform.
 struct VgCard
 {
     uint partMesh;
@@ -1002,6 +1011,43 @@ float4 VgReadAttribute(VgClusterRecord cluster, VgAttributeLayout layout, uint l
         value = VgDecodeCodes(codes + layout.minimum, layout);
     }
     return value;
+}
+
+// True for an instance record of a rigid assembly (VG_CARD_RIGID).
+bool VgIsRigidRecord(uint channels)
+{
+    return (channels & VG_CARD_RIGID) != 0u;
+}
+
+// A normal of a rigid part (part frame) in the object space of the instance: through the cofactor matrix of the record
+// transform (the inverse transpose times the determinant, which is positive: a part transform is never mirrored). Not
+// normalized.
+float3 VgRigidNormalToObject(VgCard card, float3 normal)
+{
+    return cross(card.edge2, card.normal) * normal.x + cross(card.normal, card.edge1) * normal.y +
+        cross(card.edge1, card.edge2) * normal.z;
+}
+
+// The object-space normal of a vertex of an assembly part cluster for the shadow bias (0 without normals): the card
+// corner normals blended, or the own normal of a rigid part through its transform. recordWord: the record word (the
+// visible entry card - 1), clusterId: the cluster id of the part cluster.
+float3 VgPartNormalOS(uint recordWord, uint clusterId, VgClusterRecord cluster, uint local)
+{
+    VgCard card = VgLoadCard(recordWord);
+    float3 normal;
+    [branch]
+    if (VgIsRigidRecord(card.channels))
+    {
+        VgMeshEntry mesh = VgLoadMesh(card.partMesh);
+        VgAttributeLayout layout = VgFindAttribute(card.partMesh, mesh, clusterId - mesh.clusterStart / VG_CLUSTER_WORDS,
+            VG_CHANNEL_NORMAL);
+        normal = VgRigidNormalToObject(card, VgReadAttribute(cluster, layout, local).xyz);
+    }
+    else
+    {
+        normal = VgCardNormalOS(recordWord, card.channels, VgClusterPosition(cluster, local));
+    }
+    return normal;
 }
 
 // The largest axis scale of a matrix (bounding spheres and errors grow with it).

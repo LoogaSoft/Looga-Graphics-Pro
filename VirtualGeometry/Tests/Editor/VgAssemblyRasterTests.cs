@@ -86,6 +86,90 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // Stage F L3: a rigid part cluster is placed by the 3 x 4 transform of its instance record. At full detail the
+        // assembly must cover the pixels of the expanded mesh (the decoded plain triangles and every decoded part placed by
+        // its transform) at the same depths.
+        [Test]
+        public void RigidPartsRasterLikeTheExpandedMesh()
+        {
+            if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
+
+            VgAssemblySource source = VgRigidParts.Find(VgAssemblySelectionTests.RigidSource(),
+                VgRigidAssemblyTests.Tolerance);
+            VgMeshData assembly = VgMeshBuilder.BuildAssembly(source, VgMeshSettings.Default);
+            VgMeshSettings fine = VgMeshSettings.Default;
+            // A fine grid holds the decoded tree positions exactly and the placed part positions within 2^-17 m.
+            fine.PositionPrecision = 1f / 65536f;
+            VgMeshData expanded = VgMeshBuilder.Build(ExpandRigid(assembly), fine);
+            var material = new Material(Shader.Find(VgSceneTests.TestShaderName));
+            var cameraObject = new GameObject("VgAssemblyRasterTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            var visibility = new RenderTexture(Size, Size, GraphicsFormat.R32G32_UInt, GraphicsFormat.None);
+            var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            try
+            {
+                var camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 1000f;
+                var report = new List<string>();
+                foreach ((float distance, bool hardwareOnly) in new[] { (5f, false), (16f, false), (16f, true) })
+                {
+                    camera.transform.SetPositionAndRotation(new Vector3(0.3f, 0.4f, -distance), Quaternion.identity);
+                    ulong[] a = Render(assembly, material, camera, visibility, depth, hardwareOnly, out int software);
+                    ulong[] b = Render(expanded, material, camera, visibility, depth, hardwareOnly, out _);
+                    Compare(a, b, out int covered, out int mismatched, out float largest);
+                    string name = $"{distance} m{(hardwareOnly ? " hardware only" : "")}";
+                    report.Add($"{name}: {covered} pixels, {mismatched} differ, largest depth step {largest:E2}, " +
+                        $"{software} software clusters");
+                    Assert.That(covered, Is.GreaterThan(500), $"{name}: the parts cover pixels");
+                    Assert.That(mismatched, Is.LessThanOrEqualTo(Mathf.Max(4, covered / 100)),
+                        $"{name}: the assembly covers the pixels of the expanded mesh");
+                    Assert.That(largest, Is.LessThan(1e-5f), $"{name}: the same depths");
+                    if (!hardwareOnly && distance > 10f)
+                    {
+                        Assert.That(software, Is.GreaterThan(0), $"{name}: the software raster draws clusters");
+                    }
+                }
+                Debug.Log("VgAssemblyRasterTests (rigid): " + string.Join("; ", report));
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(material);
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+            }
+        }
+
+        // The pixels that either image covers, the pixels that only one covers, and the largest depth difference of the
+        // pixels that both cover.
+        private static void Compare(ulong[] a, ulong[] b, out int covered, out int mismatched, out float largest)
+        {
+            covered = 0;
+            mismatched = 0;
+            largest = 0f;
+            for (int pixel = 0; pixel < a.Length; pixel++)
+            {
+                bool inA = (uint)a[pixel] != 0u;
+                bool inB = (uint)b[pixel] != 0u;
+                if (inA || inB) covered++;
+                if (inA != inB)
+                {
+                    mismatched++;
+                    continue;
+                }
+                if (!inA) continue;
+
+                float depthA = BitConverter.Int32BitsToSingle((int)(a[pixel] >> 32));
+                float depthB = BitConverter.Int32BitsToSingle((int)(b[pixel] >> 32));
+                largest = Mathf.Max(largest, Mathf.Abs(depthA - depthB));
+            }
+        }
+
         // The visibility values (low word id, high word depth bits) of one mesh at the finest level of detail.
         private static ulong[] Render(VgMeshData data, Material material, Camera camera, RenderTexture visibility,
             RenderTexture depth, bool hardwareOnly, out int softwareClusters)
@@ -124,6 +208,52 @@ namespace LoogaSoft.VirtualGeometry.Tests
             var target = new ulong[Size * Size];
             copy.GetData(target);
             return target;
+        }
+
+        // The plain mesh of a rigid assembly at full detail: the decoded level 0 triangles of the tree, and for each
+        // reference the decoded level 0 triangles of its part placed by the instance transform.
+        private static VgMeshSource ExpandRigid(VgMeshData mesh)
+        {
+            VgAssemblyData assembly = mesh.Assembly;
+            var positions = new List<Vector3>();
+            var indices = new List<int>();
+            for (int index = 0; index < mesh.Clusters.Length; index++)
+            {
+                VgCluster cluster = mesh.Clusters[index];
+                if (cluster.LevelIndex != 0) continue;
+
+                if (!cluster.IsCardReference)
+                {
+                    AddClusterTriangles(mesh, cluster, Matrix4x4.identity, positions, indices);
+                    continue;
+                }
+                if (cluster.Card < 0) continue;
+
+                VgMeshData part = assembly.Parts[assembly.CardParts[cluster.Card]];
+                Matrix4x4 transform = VgAssemblySelectionTests.PartToObject(assembly, cluster.Card);
+                foreach (VgCluster partCluster in part.Clusters)
+                {
+                    if (partCluster.LevelIndex == 0) AddClusterTriangles(part, partCluster, transform, positions, indices);
+                }
+            }
+            return new VgMeshSource { Positions = positions.ToArray(), Indices = indices.ToArray() };
+        }
+
+        private static void AddClusterTriangles(VgMeshData data, VgCluster cluster, Matrix4x4 transform,
+            List<Vector3> positions, List<int> indices)
+        {
+            int first = positions.Count;
+            for (int local = 0; local < cluster.VertexCount; local++)
+            {
+                positions.Add(transform.MultiplyPoint3x4(VgMeshDecoder.Position(data, cluster, local)));
+            }
+            for (int triangle = 0; triangle < cluster.TriangleCount; triangle++)
+            {
+                VgMeshDecoder.Triangle(data, cluster, triangle, out int a, out int b, out int c, out _);
+                indices.Add(first + a);
+                indices.Add(first + b);
+                indices.Add(first + c);
+            }
         }
 
         // The plain mesh of an assembly: its plain triangles and every part placed by its card (positions by the corner

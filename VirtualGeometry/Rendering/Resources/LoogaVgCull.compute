@@ -13,9 +13,10 @@
 //   clusters of the post instances, VgPostClusters tests the deferred clusters, both against the new pyramid. VgFinish
 //   finishes the post lists.
 // Assembly parts (both passes): a card reference in the cut (VgIsCardReference) adds a part instance (instance slot,
-//   card record) instead of a list entry. VgPrepareParts and VgSelectParts then select the clusters of each part
-//   instance with the card transform (one group each), as Nanite selects assembly parts in its hierarchy descent. The
-//   part instance was tested against the pyramid as its card reference, so its clusters are not tested again.
+//   record word) instead of a list entry. VgPrepareParts and VgSelectParts then select the clusters of each part
+//   instance with the transform of its record (one group each: the card corner map, or the 3 x 4 transform of a rigid
+//   instance), as Nanite selects assembly parts in its hierarchy descent. The part instance was tested against the
+//   pyramid as its card reference, so its clusters are not tested again.
 #pragma kernel VgClear
 #pragma kernel VgCullInstances
 #pragma kernel VgPrepareSelect
@@ -601,7 +602,8 @@ void VgPrepareParts(uint3 id : SV_DispatchThreadID)
     _VgSelectArguments.Store3(84, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
 }
 
-// One group for each part instance: the clusters of the card's part, placed by the card corners.
+// One group for each part instance: the clusters of the record's part, placed by the record transform (the card corner
+// map, or the 3 x 4 transform of a rigid instance: VgCardToObject reads both).
 [numthreads(VG_GROUP, 1, 1)]
 void VgSelectParts(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
@@ -615,7 +617,8 @@ void VgSelectParts(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     VgInstanceRecord instance = VgLoadInstance(entry.x);
     VgMeshEntry mesh = VgLoadMesh(card.partMesh);
     float4x4 toWorld = mul(instance.objectToWorld, VgCardToObject(card));
-    // Part errors and spheres are in card units: the card scale makes them object-space lengths.
+    // Part errors and spheres are in part units: the record scale (the largest stretch of the transform) makes them
+    // object-space lengths.
     float scale = VgMaximumScale(instance.objectToWorld) * card.scale;
     SelectMeshClusters(entry.x, instance, toWorld, mesh, scale, thread, entry.y + 1u);
 }

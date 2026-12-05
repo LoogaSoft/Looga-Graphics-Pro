@@ -366,6 +366,36 @@ namespace LoogaSoft.VirtualGeometry
         internal const int CardRecordWords = 21 * RowWords;
 
         /// <summary>
+        /// The mode bit in word 1 of an instance record of a rigid assembly (LoogaVgData.hlsl VG_CARD_RIGID): the part
+        /// keeps its own vertex channels, and the record holds the instance constants.
+        /// </summary>
+        internal const uint RigidRecordBit = 0x80000000u;
+
+        /// <summary>The first row of the UV constants in an instance record of a rigid assembly.</summary>
+        internal const int RigidConstantRow = 5;
+
+        /// <summary>
+        /// The words of each record of an assembly: a card record, or an instance record of a rigid assembly (5 rows, and
+        /// one row for each UV constant of the part with the most UV constants).
+        /// </summary>
+        internal static int RecordWords(VgAssemblyData assembly)
+        {
+            if (!assembly.IsRigid) return CardRecordWords;
+
+            int most = 0;
+            foreach (int constants in assembly.PartConstants)
+            {
+                int channels = 0;
+                for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+                {
+                    if ((constants & (2 << channel)) != 0) channels++;
+                }
+                most = Math.Max(most, channels);
+            }
+            return (RigidConstantRow + most) * RowWords;
+        }
+
+        /// <summary>
         /// The material property that switches a shader with masked passes between masked (1) and opaque (0). A shader
         /// without the property is always masked. A shader can name another float property (for example its alpha clip
         /// switch) with the SubShader tag <see cref="MaskedPropertyTag"/>.
@@ -656,7 +686,8 @@ namespace LoogaSoft.VirtualGeometry
         {
             int words = data.Clusters.Length * ClusterWords + RowAligned(data.Positions.Length) +
                 RowAligned(data.Attributes.Length) + RowAligned(data.AttributeRanges.Length) +
-                RowAligned(data.Triangles.Length) + (data.Assembly?.CardCount ?? 0) * CardRecordWords;
+                RowAligned(data.Triangles.Length) +
+                (data.Assembly != null ? data.Assembly.CardCount * RecordWords(data.Assembly) : 0);
             return Math.Max(ClusterWords, (words + ClusterWords - 1) / ClusterWords * ClusterWords);
         }
 
@@ -808,7 +839,9 @@ namespace LoogaSoft.VirtualGeometry
             int attributeBase = WriteStream(data.Attributes, ref cursor);
             int rangeBase = WriteStream(data.AttributeRanges, ref cursor);
             int triangleBase = WriteStream(data.Triangles, ref cursor);
-            int cardBase = entry.Parts != null ? WriteCardRecords(data.Assembly, entry.Parts, ref cursor) : 0;
+            int cardBase = entry.Parts == null ? 0 : data.Assembly.IsRigid ?
+                WriteRigidRecords(data.Assembly, entry.Parts, ref cursor) :
+                WriteCardRecords(data.Assembly, entry.Parts, ref cursor);
             if (clusterWords > 0)
             {
                 _meshData.SetData(GpuClusterWords(data, positionBase, attributeBase, triangleBase, cardBase), 0, offset,
@@ -864,13 +897,14 @@ namespace LoogaSoft.VirtualGeometry
             }
             if (data.Assembly == null) return words;
 
+            int recordWords = RecordWords(data.Assembly);
             for (int index = 0; index < data.Clusters.Length; index++)
             {
                 VgCluster cluster = data.Clusters[index];
                 if (!cluster.IsCardReference || cluster.Card < 0) continue;
 
                 int record = index * ClusterWords;
-                words[record + PositionStartWord] = (uint)(cardBase + cluster.Card * CardRecordWords);
+                words[record + PositionStartWord] = (uint)(cardBase + cluster.Card * recordWords);
                 words[record + AttributeStartWord] = 0u;
                 words[record + TriangleStartWord] = 0u;
                 words[record + LodErrorWord] = 0u;
@@ -924,6 +958,55 @@ namespace LoogaSoft.VirtualGeometry
                         Vector4[] uvs = assembly.CardUvs[channel];
                         if (uvs != null) WriteVector4(words, word + 36 + (channel * 3 + index) * 4, uvs[corner + index]);
                     }
+                }
+            }
+            _meshData.SetData(words, 0, cursor, words.Length);
+            cursor += words.Length;
+            return start;
+        }
+
+        // Writes the instance records of a rigid assembly from the cursor (LoogaVgData.hlsl VgLoadCard, VG_CARD_RIGID) and
+        // returns their first word. Rows 1 to 4 hold the transform from the part frame to object space as a card holds its
+        // corner map (the translation with the error scale in w, then the x, y and z axis columns), so the selection and
+        // the rasters place rigid parts and card parts the same way. Word 1: the mode bit and the instance constants of
+        // the part (VgAssemblyData.PartConstants); word 2: the colour constant; then one row for each UV constant.
+        private int WriteRigidRecords(VgAssemblyData assembly, MeshEntry[] parts, ref int cursor)
+        {
+            int start = cursor;
+            int count = assembly.CardCount;
+            if (count == 0) return start;
+
+            int recordWords = RecordWords(assembly);
+            var words = new uint[count * recordWords];
+            for (int index = 0; index < count; index++)
+            {
+                int word = index * recordWords;
+                int part = assembly.CardParts[index];
+                bool valid = part >= 0 && part < parts.Length;
+                MeshEntry partEntry = valid ? parts[part] : null;
+                int constants = valid ? assembly.PartConstants[part] : 0;
+                words[word] = partEntry != null ? (uint)partEntry.Slot : DeadMesh;
+                words[word + 1] = RigidRecordBit | (uint)constants;
+                if ((constants & 1) != 0)
+                {
+                    Color32 color = assembly.InstanceColors[index];
+                    words[word + 2] = color.r | (uint)color.g << 8 | (uint)color.b << 16 | (uint)color.a << 24;
+                }
+                // The transform rows 0 to 2 (VgAssemblyData.InstanceTransforms) give the columns of the record.
+                Vector4 row0 = assembly.InstanceTransforms[index * 3];
+                Vector4 row1 = assembly.InstanceTransforms[index * 3 + 1];
+                Vector4 row2 = assembly.InstanceTransforms[index * 3 + 2];
+                WriteVector(words, word + 4, new Vector3(row0.w, row1.w, row2.w), assembly.CardScales[index]);
+                WriteVector(words, word + 8, new Vector3(row0.x, row1.x, row2.x), 0f);
+                WriteVector(words, word + 12, new Vector3(row0.y, row1.y, row2.y), 0f);
+                WriteVector(words, word + 16, new Vector3(row0.z, row1.z, row2.z), 0f);
+                int row = RigidConstantRow;
+                for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+                {
+                    if ((constants & (2 << channel)) == 0) continue;
+
+                    WriteVector4(words, word + row * RowWords, assembly.InstanceUvs[channel][index]);
+                    row++;
                 }
             }
             _meshData.SetData(words, 0, cursor, words.Length);

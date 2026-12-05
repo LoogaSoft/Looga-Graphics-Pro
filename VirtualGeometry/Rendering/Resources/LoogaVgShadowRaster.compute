@@ -262,17 +262,23 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     uint card = visible.z;
     VgApplyCard(instance, card);
-    uint cardChannels = card != 0u ? VgLoadCard(card - 1u).channels : 0u;
+    VgCard record = (VgCard)0;
+    [branch]
+    if (card != 0u)
+    {
+        record = VgLoadCard(card - 1u);
+    }
+    bool rigid = card != 0u && VgIsRigidRecord(record.channels);
     bool alongLight = (instance.flags & VG_SHADOW_ALONG_LIGHT) != 0u;
-    // The normal layout once for the cluster (the hardware pass finds it for each vertex). A part takes its normals
-    // from the card corners.
+    // The normal layout once for the cluster (the hardware pass finds it for each vertex). A card part takes its normals
+    // from the card corners, a rigid part from its own normal channel.
     VgAttributeLayout layout = (VgAttributeLayout)0;
     [branch]
-    if (!alongLight && card == 0u)
+    if (!alongLight && (card == 0u || rigid))
     {
-        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-        layout = VgFindAttribute(instance.mesh, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS,
-            VG_CHANNEL_NORMAL);
+        uint meshSlot = rigid ? record.partMesh : instance.mesh;
+        VgMeshEntry mesh = VgLoadMesh(meshSlot);
+        layout = VgFindAttribute(meshSlot, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS, VG_CHANNEL_NORMAL);
     }
     float3 light = _VgShadowLight.xyz;
     // A count from cluster data: capped to the shared arrays.
@@ -290,8 +296,20 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         else
         {
             // The world normal as the VgShadowCaster pass gives it (SafeNormalize of the inverse transpose).
-            float3 normalOS = card != 0u ? VgCardNormalOS(card - 1u, cardChannels, positionOS) :
-                VgReadAttribute(cluster, layout, local).xyz;
+            float3 normalOS;
+            [branch]
+            if (card == 0u)
+            {
+                normalOS = VgReadAttribute(cluster, layout, local).xyz;
+            }
+            else if (rigid)
+            {
+                normalOS = VgRigidNormalToObject(record, VgReadAttribute(cluster, layout, local).xyz);
+            }
+            else
+            {
+                normalOS = VgCardNormalOS(card - 1u, record.channels, positionOS);
+            }
             float3 normalWS = mul(normalOS, (float3x3)instance.worldToObject);
             normalWS *= rsqrt(max(1.175494351e-38, dot(normalWS, normalWS)));
             float inset = VgShadowNormalInset(instance.flags, dot(light, normalWS), _VgShadowBias.y);

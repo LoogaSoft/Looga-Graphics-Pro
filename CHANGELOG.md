@@ -76,6 +76,17 @@
   Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
   the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
   large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry rigid-part assemblies on the GPU (stage F L3, as Unreal Nanite assembly instances): `VgScene`
+  uploads rigid assemblies with one instance record each (`WriteRigidRecords`, `RecordWords`). Rows 1 to 4 hold the
+  3 x 4 transform from the part frame as a card record holds its corner map (the translation with the error scale,
+  then the x, y and z axis columns), so the part pass (`VgSelectParts`), the rasters, the visibility and shadow
+  casters and the resolve positions place rigid and card parts in the same way. Row 0: the part mesh slot, the mode
+  bit `VG_CARD_RIGID` with the instance constants of the part, the colour constant; then one row for each UV
+  constant (BroadLeaf 1: 6 rows = 96 bytes per instance; a card record stays 21 rows). The shadow bias normal of a
+  rigid part vertex is its own normal through the cofactor matrix of the transform (`VgRigidNormalToObject`,
+  `VgPartNormalOS`). The resolve does not read the rigid part attributes yet (stage F L4). Tests:
+  `VgAssemblySelectionTests` (rigid records, GPU cut = CPU cut, rigid normals; harness `CompareCuts`),
+  `VgAssemblyRasterTests.RigidPartsRasterLikeTheExpandedMesh`.
 - Virtual geometry rigid-part assemblies (stage F L2, as Unreal Nanite assemblies): `VgRigidParts.Find(source,
   tolerance)` finds repeated pieces of a merged mesh (same topology and UV0, least-squares affine fit within the
   tolerance, no mirror, normals within 1 deg through the inverse transpose, other channels equal or constant on each

@@ -8,7 +8,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
     // (VgMeshBuilder.BuildAssembly with rigid parts).
     public sealed class VgRigidAssemblyTests
     {
-        private const float Tolerance = 1e-4f;
+        internal const float Tolerance = 1e-4f;
         private const int LeafCopies = 12;
         private const int CardCopies = 5;
 

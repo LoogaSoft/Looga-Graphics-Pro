@@ -4,6 +4,7 @@
 #pragma kernel VgDecodeAttributes
 #pragma kernel VgDecodeTriangles
 #pragma kernel VgDecodeVertexInputs
+#pragma kernel VgDecodePartNormals
 #pragma kernel VgDecodeBricks
 #pragma kernel VgReadDepth
 #pragma kernel VgReadVisibility
@@ -64,6 +65,25 @@ void VgDecodeVertexInputs(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     for (uint local = thread; local < cluster.vertexCount; local += 64u)
     {
         _VgTestAttributes[base + local] = layout.found ? VgReadAttribute(cluster, layout, local) : missing;
+    }
+}
+
+uint _VgTestRecordWord;
+
+// The shadow bias normal (VgPartNormalOS) of every vertex of a part mesh placed by one assembly record.
+[numthreads(64, 1, 1)]
+void VgDecodePartNormals(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    uint clusterId = VgClusterId(mesh, clusterIndex);
+    VgClusterRecord cluster = VgLoadCluster(clusterId);
+    uint base = _VgTestBase[clusterIndex];
+    for (uint local = thread; local < cluster.vertexCount; local += 64u)
+    {
+        _VgTestAttributes[base + local] = float4(VgPartNormalOS(_VgTestRecordWord, clusterId, cluster, local), 0.0);
     }
 }
 

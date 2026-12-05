@@ -13,7 +13,8 @@ float3 _LightDirection;
 // The clip position of a caster corner. The bias is ApplyShadowBias of URP, except that by default a surface turned away
 // from the light gets no normal inset (VgShadowNormalInset). With VG_SHADOW_ALONG_LIGHT the vertex moves along the light
 // only: split normals on hard edges then keep the copies of an edge together.
-// card: the card record word + 1 of an assembly part cluster (its normals come from the card corners), else 0.
+// card: the record word + 1 of an assembly part cluster (its normals come from the card corners, or from a rigid part
+// through its transform), else 0.
 float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, uint clusterId, uint local,
     float3 positionWS, uint card)
 {
@@ -31,7 +32,7 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
         [branch]
         if (card != 0u)
         {
-            normalOS = VgCardNormalOS(card - 1u, VgLoadCard(card - 1u).channels, VgClusterPosition(cluster, local));
+            normalOS = VgPartNormalOS(card - 1u, clusterId, cluster, local);
         }
         else
         {
