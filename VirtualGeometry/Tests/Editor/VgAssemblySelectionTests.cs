@@ -388,17 +388,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 partFirst[part] = assembly.Parts[part] != null ? scene.GetMeshOffset(assembly.Parts[part]) / 32 : -1;
             }
             var result = new HashSet<(int, int, int)>();
-            // The triangle lists of the main pass and its masked list (after the opaque lists of both passes).
-            var lists = new List<int>();
-            for (int list = 0; list < VgView.PassLists; list++) lists.Add(list);
-            lists.Add(VgView.ListCount);
-            foreach (int list in lists)
+            foreach ((int list, int first, int count) in MainTriangleLists(view, arguments))
             {
-                int count = (int)arguments[list * 4 + 1];
-                Assert.That(count, Is.LessThanOrEqualTo(view.ListCapacity), $"list {list} fits");
                 for (int entry = 0; entry < count; entry++)
                 {
-                    int word = (list * view.ListCapacity + entry) * VgFrameBuffers.TriangleEntryWords;
+                    int word = (first + entry) * VgFrameBuffers.TriangleEntryWords;
                     int clusterId = (int)visible[word + 1];
                     uint card = visible[word + 2];
                     (int, int, int) key;
@@ -418,6 +412,32 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 }
             }
             return result;
+        }
+
+        /// <summary>
+        /// The triangle lists of the main pass of a view, as (list, first entry, count): the opaque lists 0 to 3, then the
+        /// masked size regions 0 to 2 (list VgView.MaskedRegionList(0, region)), which are thirds of the masked list
+        /// VgView.ListCount. Asserts that each count fits and that the masked list's own record stays empty.
+        /// </summary>
+        internal static List<(int List, int First, int Count)> MainTriangleLists(VgView view, uint[] arguments)
+        {
+            var lists = new List<(int, int, int)>();
+            for (int list = 0; list < VgView.PassLists; list++)
+            {
+                int count = (int)arguments[list * 4 + 1];
+                Assert.That(count, Is.LessThanOrEqualTo(view.ListCapacity), $"list {list} fits");
+                lists.Add((list, list * view.ListCapacity, count));
+            }
+            Assert.That(arguments[VgView.ListCount * 4 + 1], Is.Zero, "the masked list draws through its regions");
+            for (int region = 0; region < VgView.MaskedBins; region++)
+            {
+                int list = VgView.MaskedRegionList(0, region);
+                int count = (int)arguments[list * 4 + 1];
+                Assert.That(count, Is.LessThanOrEqualTo(view.MaskedRegionCapacity), $"masked region {region} fits");
+                Assert.That(arguments[list * 4], Is.EqualTo((uint)((32 << region) * 3)), $"masked region {region} vertices");
+                lists.Add((list, VgView.ListCount * view.ListCapacity + region * view.MaskedRegionCapacity, count));
+            }
+            return lists;
         }
 
         // The CPU reference cut (the instance is at the origin, unscaled). Voxel clusters of the tree are in the sets too.

@@ -6,6 +6,9 @@
 // LoogaVgData.hlsl first, and declare ByteAddressBuffer _VgVisible.
 
 uint _VgList;
+// The first entry of the drawn part of the list: a masked list draws each size region on its own (VgCameraRenderer
+// DrawMaskedBins); 0 for every other draw.
+uint _VgListOffset;
 
 // The viewer of the camera view for VgFacesAway: the eye position, or the view direction of an orthographic camera.
 float4 VgCameraViewer()
@@ -88,7 +91,7 @@ struct VgMaskedCorner
 // another material bin collapse onto one point (no area, nothing drawn). viewer: see VgFacesAway.
 VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewer)
 {
-    uint entry = _VgList * _VgMaxVisible + instanceId;
+    uint entry = _VgList * _VgMaxVisible + _VgListOffset + instanceId;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgMaskedCorner c;
     c.instanceSlot = visible.x;

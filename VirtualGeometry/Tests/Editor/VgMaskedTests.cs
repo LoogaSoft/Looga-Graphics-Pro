@@ -174,21 +174,27 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 int first = scene.GetMeshOffset(mesh) / 32;
                 int opaqueClusters = 0;
                 int maskedClusters = 0;
-                for (int list = 0; list <= VgView.ListCount; list++)
+                foreach ((int list, int firstEntry, int count) in
+                    VgAssemblySelectionTests.MainTriangleLists(view, arguments))
                 {
-                    if (list >= VgView.PassLists && list < VgView.ListCount) continue;
-
-                    bool maskedList = list == VgView.ListCount;
-                    int count = (int)arguments[list * 4 + 1];
+                    bool maskedList = list >= VgView.MaskedRegionArguments;
                     for (int entry = 0; entry < count; entry++)
                     {
-                        int word = (list * view.ListCapacity + entry) * VgFrameBuffers.TriangleEntryWords;
+                        int word = (firstEntry + entry) * VgFrameBuffers.TriangleEntryWords;
                         VgCluster cluster = mesh.Clusters[(int)visible[word + 1] - first];
                         bool maskedSlot = (cluster.MaterialMask & 2u) != 0u;
                         Assert.That(maskedSlot, Is.EqualTo(maskedList),
                             $"a cluster with slots {cluster.MaterialMask} in list {list}");
-                        if (maskedList) maskedClusters++;
-                        else opaqueClusters++;
+                        if (!maskedList)
+                        {
+                            opaqueClusters++;
+                            continue;
+                        }
+                        // A masked cluster takes the size region of its triangle count (as the hardware bins).
+                        int region = cluster.TriangleCount <= 32 ? 0 : cluster.TriangleCount <= 64 ? 1 : 2;
+                        Assert.That(list, Is.EqualTo(VgView.MaskedRegionList(0, region)),
+                            $"a masked cluster of {cluster.TriangleCount} triangles");
+                        maskedClusters++;
                     }
                 }
                 Debug.Log($"VgMaskedTests: {opaqueClusters} opaque and {maskedClusters} masked clusters of one instance");

@@ -88,6 +88,27 @@ namespace LoogaSoft.VirtualGeometry
         public const int ArgumentLists = ListCount + 4;
 
         /// <summary>
+        /// The size bins of a masked list, as the hardware bins (up to 32, 64 and 128 triangles: 96, 192 and 384 vertices
+        /// for each cluster draw). Unreal Nanite draws only the real triangles of a cluster (mesh shaders, or vertex reuse
+        /// batches of about 32 triangles); Unity has no mesh shaders.
+        /// </summary>
+        public const int MaskedBins = 3;
+
+        /// <summary>
+        /// The first draw arguments record of the masked size regions, after the merge draws: <see cref="MaskedBins"/>
+        /// records for each pass (camera main, post; a shadow view uses the main ones). Region b of a pass holds the
+        /// masked clusters of size bin b in the entries b * <see cref="MaskedRegionCapacity"/> and up of the pass's
+        /// masked list; the masked list's own record stays empty.
+        /// </summary>
+        public const int MaskedRegionArguments = ArgumentLists + 2;
+
+        /// <summary>The draw arguments record (and selection list number) of a masked size region.</summary>
+        public static int MaskedRegionList(int pass, int bin)
+        {
+            return MaskedRegionArguments + pass * MaskedBins + bin;
+        }
+
+        /// <summary>
         /// Words of the statistics buffer (word 8: the largest brick list count; 9 and 10: the part instances of the main
         /// and the post pass; 11: the dropped part instances).
         /// </summary>
@@ -353,7 +374,10 @@ namespace LoogaSoft.VirtualGeometry
                 name = "Looga VG No Material Bins"
             };
             DrawArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
-                (ArgumentLists + 2) * 4, 4) { name = "Looga VG Draw Arguments" };
+                (MaskedRegionArguments + 2 * MaskedBins) * 4, 4) { name = "Looga VG Draw Arguments" };
+            // Zero arguments until the first selection writes them: a new D3D12 buffer is not cleared, and an indirect
+            // draw of an unwritten record can draw garbage counts (a GPU device removal).
+            DrawArguments.SetData(new uint[DrawArguments.count]);
             SelectArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
                 SelectArgumentWords, 4) { name = "Looga VG Select Arguments" };
             Statistics = new GraphicsBuffer(GraphicsBuffer.Target.Raw, StatisticsWords, 4)
@@ -367,6 +391,9 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The capacity of each visible cluster list in the last main pass of the view.</summary>
         public int ListCapacity { get; private set; }
+
+        /// <summary>The entries of one masked size region: a third of the list capacity (LoogaVgCull.compute).</summary>
+        public int MaskedRegionCapacity => ListCapacity / MaskedBins;
 
         /// <summary>The capacity of the deferred cluster list in the last main pass of the view.</summary>
         public int DeferredCapacity { get; private set; }

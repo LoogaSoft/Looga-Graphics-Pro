@@ -176,6 +176,18 @@
   Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
   the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
   large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry masked lists by cluster size: each masked list (camera main and post, shadow views) is split into
+  three size regions of a third of its capacity, one for each hardware size bin (up to 32, 64 and 128 triangles), each
+  with its own selection list and draw arguments record (`VgView.MaskedBins`, `MaskedRegionArguments`,
+  `MaskedRegionList`, `MaskedRegionCapacity`; records 14 to 19 after the merge draws). The masked draws
+  (`VgCameraRenderer.DrawMaskedBins`, the shadow caster and page draws) draw each region with the vertices of its bin
+  (96, 192 or 384 for each cluster instead of always 384) from its first entry (`_VgListOffset` in
+  LoogaVgVisibility.hlsl); a region's need (its count x 3) grows the list capacity. Unreal Nanite draws only the real
+  triangles of a cluster (mesh shaders or vertex reuse batches); Unity has no mesh shaders. The draw arguments buffer is
+  zeroed at creation (a new D3D12 buffer is not cleared: an unwritten record removed the GPU device once). C3 forest
+  with rigid BroadLeaf parts: masked bins inside 5.9 -> 3.1 ms, edge 5.2 -> 3.3 ms (camera 23.3 -> 20.9, 22.0 -> 20.0
+  ms). Tests read the regions (`VgAssemblySelectionTests.MainTriangleLists`); `VgMaskedTests` checks the region of each
+  masked cluster.
 - Virtual geometry card builds with the quadric simplifier (the Stage N default): the card lookups by vertex
   (`KeepCardsTogether`, `NextCardTriangles`, and in the simplify job the whole-card writer, the card level lookup and
   `TriangleCard`) follow a new vertex of a quadric or Preserve Area level to its source vertex (`SourceVertexOf`,

@@ -42,6 +42,7 @@ namespace LoogaSoft.VirtualGeometry
 
         private static readonly int ListId = Shader.PropertyToID("_VgList");
         private static readonly int MaskedBinId = Shader.PropertyToID("_VgMaskedBin");
+        private static readonly int ListOffsetId = Shader.PropertyToID("_VgListOffset");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
         private static readonly int LightDirectionId = Shader.PropertyToID("_LightDirection");
         private static readonly int MeshDataId = Shader.PropertyToID("_VgMeshData");
@@ -442,8 +443,8 @@ namespace LoogaSoft.VirtualGeometry
             properties.SetInt(ListId, slot.BrickList(0));
         }
 
-        // The masked list of a shadow view (list 4) once for each masked material bin, with the bin material's pass
-        // VgShadowCasterMasked (VgCameraRenderer.DrawMaskedBins).
+        // The masked list of a shadow view (list 4) once for each masked material bin and size region, with the bin
+        // material's pass VgShadowCasterMasked (VgCameraRenderer.DrawMaskedBins).
         private void DrawMaskedBins(RasterCommandBuffer cmd, VgScene scene, VgView slot)
         {
             if (scene.MaskedBinCount == 0) return;
@@ -459,9 +460,15 @@ namespace LoogaSoft.VirtualGeometry
                 if (pass < 0) continue;
 
                 _maskedProperties.SetInt(MaskedBinId, bin);
-                cmd.DrawProceduralIndirect(Matrix4x4.identity, material, pass, MeshTopology.Triangles,
-                    slot.DrawArguments, VgView.ListArgumentsOffset(list), _maskedProperties);
+                for (int region = 0; region < VgView.MaskedBins; region++)
+                {
+                    _maskedProperties.SetInt(ListOffsetId, region * slot.MaskedRegionCapacity);
+                    cmd.DrawProceduralIndirect(Matrix4x4.identity, material, pass, MeshTopology.Triangles,
+                        slot.DrawArguments, VgView.ListArgumentsOffset(VgView.MaskedRegionList(0, region)),
+                        _maskedProperties);
+                }
             }
+            _maskedProperties.SetInt(ListOffsetId, 0);
         }
 
         public void PrepareShadowPostViews(CommandBuffer cmd, LoogaShadowCasterViews views,
@@ -498,7 +505,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     WarnMaskedPages(scene);
                     VgCameraRenderer.DrawMaskedBins(cmd, scene, _pageProperties, MaskedPagesPassName, slot.DrawArguments,
-                        VgView.PassLists);
+                        VgView.PassLists, 0, slot.MaskedRegionCapacity);
                 }
                 _brickProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
                 _brickProperties.SetInt(PageWriteLevelBitsId, 0);
@@ -620,7 +627,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (scene.MaskedBinCount > 0)
                 {
                     VgCameraRenderer.DrawMaskedBins(cmd, scene, _maskedProperties, VgScene.MaskedShadowPassName,
-                        slot.DrawArguments, VgView.PassLists);
+                        slot.DrawArguments, VgView.PassLists, 0, slot.MaskedRegionCapacity);
                 }
                 cmd.SetGlobalDepthBias(0f, 0f);
             }
