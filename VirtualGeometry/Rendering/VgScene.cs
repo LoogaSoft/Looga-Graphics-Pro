@@ -840,7 +840,7 @@ namespace LoogaSoft.VirtualGeometry
             int rangeBase = WriteStream(data.AttributeRanges, ref cursor);
             int triangleBase = WriteStream(data.Triangles, ref cursor);
             int cardBase = entry.Parts == null ? 0 : data.Assembly.IsRigid ?
-                WriteRigidRecords(data.Assembly, entry.Parts, ref cursor) :
+                WriteRigidRecords(data, entry.Parts, ref cursor) :
                 WriteCardRecords(data.Assembly, entry.Parts, ref cursor);
             if (clusterWords > 0)
             {
@@ -969,9 +969,18 @@ namespace LoogaSoft.VirtualGeometry
         // returns their first word. Rows 1 to 4 hold the transform from the part frame to object space as a card holds its
         // corner map (the translation with the error scale in w, then the x, y and z axis columns), so the selection and
         // the rasters place rigid parts and card parts the same way. Word 1: the mode bit and the instance constants of
-        // the part (VgAssemblyData.PartConstants); word 2: the colour constant; then one row for each UV constant.
-        private int WriteRigidRecords(VgAssemblyData assembly, MeshEntry[] parts, ref int cursor)
+        // the part (VgAssemblyData.PartConstants); word 2: the colour constant; then one row for each UV constant, as a
+        // mesh draw gives the vertex input (w = 1 when the channel of the mesh has fewer than four components).
+        private int WriteRigidRecords(VgMeshData data, MeshEntry[] parts, ref int cursor)
         {
+            VgAssemblyData assembly = data.Assembly;
+            var uvComponents = new int[VgMeshSource.UvChannels];
+            Array.Fill(uvComponents, 4);
+            foreach (VgVertexField field in data.Fields)
+            {
+                int channel = (int)field.Channel - (int)VgVertexChannel.Uv0;
+                if (channel >= 0 && channel < VgMeshSource.UvChannels) uvComponents[channel] = field.Components;
+            }
             int start = cursor;
             int count = assembly.CardCount;
             if (count == 0) return start;
@@ -1005,7 +1014,9 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     if ((constants & (2 << channel)) == 0) continue;
 
-                    WriteVector4(words, word + row * RowWords, assembly.InstanceUvs[channel][index]);
+                    Vector4 value = assembly.InstanceUvs[channel][index];
+                    if (uvComponents[channel] < 4) value.w = 1f;
+                    WriteVector4(words, word + row * RowWords, value);
                     row++;
                 }
             }

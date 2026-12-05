@@ -319,7 +319,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 {
                     if ((constants & (2 << channel)) == 0) continue;
 
+                    // The constant as a mesh draw gives the vertex input: w = 1 for a channel with fewer components.
                     Vector4 value = assembly.InstanceUvs[channel][instance];
+                    VgVertexField field = Array.Find(mesh.Fields,
+                        item => item.Channel == (VgVertexChannel)((int)VgVertexChannel.Uv0 + channel));
+                    if (field.Components < 4) value.w = 1f;
                     for (int component = 0; component < 4; component++)
                     {
                         Assert.That(Float(record[row * 4 + component]), Is.EqualTo(value[component]),

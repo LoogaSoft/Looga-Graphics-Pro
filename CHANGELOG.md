@@ -176,6 +176,15 @@
   Replaces the coarsest-brick test, the sub-pixel test and the 2 voxels per triangle budget. The brick job tiles only
   the bricks that triangles touch (sparse, as Nanite bricks; tile limit 32,768 occupied tiles), so fine voxels over a
   large shared box no longer fall back to coarse ones (BroadLeaf 1 brick build 35 s -> 3 s).
+- Virtual geometry rigid-part resolve (stage F L4, as Unreal Nanite assembly parts keep their own vertex attributes):
+  `VgRigidVertexInput` (LoogaVgData.hlsl) gives a rigid part vertex the input that a mesh draw of the assembly source
+  gives: the part normal through the cofactor matrix of the record transform (normalized; `VgCofactorNormal`), the
+  instance constants of the part from the record (colour, UV channels), every other channel from the part vertex; a
+  missing UV channel reads the nearest lower UV channel of the part or the record, a missing channel gets the mesh
+  draw default. `VgResolveCardInput` (also used by the foliage resolve and the triangle tangents) and
+  `VgResolveHasAttribute` take rigid parts. `VgScene.WriteRigidRecords` writes a UV constant as a vertex input (w = 1
+  for a channel with fewer than four components). Tests: `VgAssemblyResolveTests` (rigid assembly against the expanded
+  mesh, pixel by pixel through the new test material `Hidden/Looga/VG Test Attributes`; harness `CompareResolve`).
 - Virtual geometry rigid-part assemblies on the GPU (stage F L3, as Unreal Nanite assembly instances): `VgScene`
   uploads rigid assemblies with one instance record each (`WriteRigidRecords`, `RecordWords`). Rows 1 to 4 hold the
   3 x 4 transform from the part frame as a card record holds its corner map (the translation with the error scale,

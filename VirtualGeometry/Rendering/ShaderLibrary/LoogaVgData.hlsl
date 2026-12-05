@@ -374,7 +374,8 @@ bool VgIsCardReference(VgClusterRecord cluster)
 // translation (w = the error scale, the largest stretch of the transform), rows 2 to 4 the x, y and z axis columns. The
 // part keeps its own vertex channels. Row 0: y = the mode bit | the instance constants of the part (bit 0 colour, bit
 // 1 + n UV channel n; VgAssemblyData.PartConstants), z = the colour constant (RGBA8). Rows VG_RIGID_CONSTANT_ROW and up:
-// the UV constants, in channel order.
+// the UV constants, in channel order, as vertex inputs (w = 1 for a channel with fewer than four components). The
+// resolve reads a rigid part with VgRigidVertexInput.
 #define VG_CARD_RECORD_ROWS 21u
 #define VG_CARD_NORMALS 1u
 #define VG_CARD_COLORS 2u
@@ -1019,13 +1020,90 @@ bool VgIsRigidRecord(uint channels)
     return (channels & VG_CARD_RIGID) != 0u;
 }
 
+// A normal through the cofactor matrix of the 3 x 3 matrix with the axis columns x, y and z (the inverse transpose times
+// the determinant). Not normalized.
+float3 VgCofactorNormal(float3 x, float3 y, float3 z, float3 normal)
+{
+    return cross(y, z) * normal.x + cross(z, x) * normal.y + cross(x, y) * normal.z;
+}
+
 // A normal of a rigid part (part frame) in the object space of the instance: through the cofactor matrix of the record
 // transform (the inverse transpose times the determinant, which is positive: a part transform is never mirrored). Not
 // normalized.
 float3 VgRigidNormalToObject(VgCard card, float3 normal)
 {
-    return cross(card.edge2, card.normal) * normal.x + cross(card.normal, card.edge1) * normal.y +
-        cross(card.edge1, card.edge2) * normal.z;
+    return VgCofactorNormal(card.edge1, card.edge2, card.normal, normal);
+}
+
+// The row of the instance constant of UV channel uv in a rigid instance record: one row for each UV constant of the
+// part, in channel order, from VG_RIGID_CONSTANT_ROW. constants: the instance constants (row 0.y).
+uint VgRigidConstantRow(uint recordWord, uint constants, uint uv)
+{
+    return recordWord / 4u + VG_RIGID_CONSTANT_ROW + countbits(constants & ((2u << uv) - 2u));
+}
+
+// The vertex input of a vertex of a rigid part cluster, as a mesh draw of the assembly source gives it
+// (VgMeshDecoder.VertexInput), as Nanite assembly parts keep their own vertex attributes: the part normal through the
+// record transform (normalized; the instance matrix follows in the caller), an instance constant of the part from the
+// record (colour, UV channels), every other channel from the part vertex. A missing UV channel reads the nearest lower
+// UV channel of the part or of the record; a missing channel gets the default of a mesh draw. recordWord: the record
+// word; constants: row 0.y of the record; partToObject: VgCardToObject of the record; partMesh, mesh, clusterIndex and
+// cluster: those of the part cluster.
+float4 VgRigidVertexInput(uint recordWord, uint constants, float4x4 partToObject, uint partMesh, VgMeshEntry mesh,
+    uint clusterIndex, VgClusterRecord cluster, uint channel, uint local)
+{
+    float4 value = 0.0;
+    bool found = false;
+    [branch]
+    if (channel == VG_CHANNEL_COLOR && (constants & 1u) != 0u)
+    {
+        value = VgCardColor(_VgMeshRows[recordWord / 4u].z);
+        found = true;
+    }
+    else if (channel < VG_CHANNEL_UV0)
+    {
+        VgAttributeLayout layout = VgFindAttribute(partMesh, mesh, clusterIndex, channel);
+        if (layout.found)
+        {
+            value = VgReadAttribute(cluster, layout, local);
+            if (channel == VG_CHANNEL_NORMAL)
+            {
+                float3 normal = VgCofactorNormal(partToObject._m00_m10_m20, partToObject._m01_m11_m21,
+                    partToObject._m02_m12_m22, value.xyz);
+                value.xyz = normal * rsqrt(max(dot(normal, normal), 1e-20));
+            }
+            found = true;
+        }
+    }
+    else
+    {
+        // From the channel down to UV0: the first UV channel that the record or the part has.
+        uint highest = min(channel - VG_CHANNEL_UV0, 3u);
+        [unroll]
+        for (uint step = 0u; step < 4u; step++)
+        {
+            uint uv = 3u - step;
+            [branch]
+            if (!found && uv <= highest)
+            {
+                if ((constants & (2u << uv)) != 0u)
+                {
+                    value = asfloat(_VgMeshRows[VgRigidConstantRow(recordWord, constants, uv)]);
+                    found = true;
+                }
+                else
+                {
+                    VgAttributeLayout layout = VgFindAttribute(partMesh, mesh, clusterIndex, VG_CHANNEL_UV0 + uv);
+                    if (layout.found)
+                    {
+                        value = VgReadAttribute(cluster, layout, local);
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    return found ? value : VgMissingVertexInput(partMesh, mesh, clusterIndex, channel);
 }
 
 // The object-space normal of a vertex of an assembly part cluster for the shadow bias (0 without normals): the card

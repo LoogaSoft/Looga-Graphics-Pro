@@ -95,8 +95,9 @@ struct VgResolvePixel
     float3 positionWS;
     float3 positionDx;
     float3 positionDy;
-    // An assembly part pixel: the card record word + 1 (0 = no card), its corner channels (VgLoadCard) and the map from
-    // card space to object space (identity without a card). meshSlot, mesh and clusterIndex are then those of the part.
+    // An assembly part pixel: the record word + 1 (0 = no card), its channels (VgLoadCard: the corner channels of a card,
+    // or the mode bit and the instance constants of a rigid part) and the map from part space to object space (identity
+    // without a card). meshSlot, mesh and clusterIndex are then those of the part.
     uint card;
     uint cardChannels;
     float4x4 cardToObject;
@@ -174,17 +175,30 @@ float3 VgResolvePositionOS(VgResolvePixel p, uint local)
     return p.card != 0u ? mul(p.cardToObject, float4(position, 1.0)).xyz : position;
 }
 
-// The vertex input of a part vertex of a card pixel (VgCardVertexInput): the card corners blended with its weights.
+// The vertex input of a part vertex of an assembly pixel, in the object space of the instance: for a card the card
+// corners blended with its weights (VgCardVertexInput), for a rigid part its own channels and the instance constants
+// (VgRigidVertexInput).
 float4 VgResolveCardInput(VgResolvePixel p, uint channel, uint local)
 {
-    float2 uv0 = 0.0;
-    if (channel >= VG_CHANNEL_UV0)
+    float4 value;
+    [branch]
+    if (VgIsRigidRecord(p.cardChannels))
     {
-        VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_UV0);
-        uv0 = VgReadAttribute(p.cluster, layout, local).xy;
+        value = VgRigidVertexInput(p.card - 1u, p.cardChannels, p.cardToObject, p.meshSlot, p.mesh, p.clusterIndex,
+            p.cluster, channel, local);
     }
-    return VgCardVertexInput(p.card - 1u, p.cardChannels, channel, VgCardWeights(VgClusterPosition(p.cluster, local)),
-        uv0);
+    else
+    {
+        float2 uv0 = 0.0;
+        if (channel >= VG_CHANNEL_UV0)
+        {
+            VgAttributeLayout layout = VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_UV0);
+            uv0 = VgReadAttribute(p.cluster, layout, local).xy;
+        }
+        value = VgCardVertexInput(p.card - 1u, p.cardChannels, channel,
+            VgCardWeights(VgClusterPosition(p.cluster, local)), uv0);
+    }
+    return value;
 }
 
 // The object-space normal of a corner of a non-brick pixel, with the layout of the mesh normal channel.
@@ -353,9 +367,15 @@ float3 VgResolveBrickNormalWS(VgResolvePixel p)
     return dot(axis, toViewer) >= 0.0 ? axis : -axis;
 }
 
-// True when the mesh of the pixel has the vertex channel.
+// True when the mesh of the pixel has the vertex channel. A rigid part has its own channels and its instance constants.
 bool VgResolveHasAttribute(VgResolvePixel p, uint channel)
 {
+    if (p.card != 0u && VgIsRigidRecord(p.cardChannels))
+    {
+        bool constant = channel == VG_CHANNEL_COLOR ? (p.cardChannels & 1u) != 0u :
+            channel >= VG_CHANNEL_UV0 && (p.cardChannels & (2u << min(channel - VG_CHANNEL_UV0, 3u))) != 0u;
+        return constant || VgFindAttribute(p.meshSlot, p.mesh, p.clusterIndex, channel).found;
+    }
     if (p.card != 0u)
     {
         return channel == VG_CHANNEL_NORMAL || channel == VG_CHANNEL_NORMAL_W ? (p.cardChannels & VG_CARD_NORMALS) != 0u :
