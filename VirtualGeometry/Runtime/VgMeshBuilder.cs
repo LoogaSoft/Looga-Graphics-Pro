@@ -875,6 +875,81 @@ namespace LoogaSoft.VirtualGeometry
             return true;
         }
 
+        /// <summary>
+        /// The plain mesh of a card assembly (USER 12-05: card trees build as plain virtual geometry, as the BroadLeaf
+        /// trees): the source triangles that are no card, then the whole part of each card placed by the card (positions
+        /// by the corner map, the other channels blended from the card corners, UV0 xy from the part), with the material
+        /// slot of the part. The card corners stay in the vertex lists unused.
+        /// </summary>
+        /// <param name="assembly">An assembly with cards and parts (for example from the leaf cutout), no rigid parts.</param>
+        public static VgMeshSource FlattenAssembly(VgAssemblySource assembly)
+        {
+            if (assembly == null) throw new ArgumentNullException(nameof(assembly));
+            if (assembly.RigidParts.Count > 0 || assembly.Instances.Count > 0)
+            {
+                throw new ArgumentException("Only a card assembly flattens (rigid parts keep their instances).");
+            }
+            VgMeshSource source = assembly.Source;
+            int sourceTriangles = source.Indices.Length / 3;
+            var isCard = new bool[sourceTriangles];
+            long placedVertices = 0;
+            long placedIndices = 0;
+            foreach (VgAssemblyCard card in assembly.Cards)
+            {
+                isCard[card.Triangle] = true;
+                placedVertices += assembly.Parts[card.Part].Weights.Length;
+                placedIndices += assembly.Parts[card.Part].Indices.Length;
+            }
+            int vertexTotal = checked(source.Positions.Length + (int)placedVertices);
+            var flat = new VgMeshSource
+            {
+                Positions = Grow(source.Positions, vertexTotal),
+                Normals = Grow(source.Normals, vertexTotal),
+                HasNormalW = source.HasNormalW,
+                Colors = Grow(source.Colors, vertexTotal),
+                MaterialCount = source.MaterialCount
+            };
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                flat.Uvs[channel] = Grow(source.Uvs[channel], vertexTotal);
+                flat.UvComponents[channel] = source.UvComponents[channel];
+            }
+            var indices = new List<int>(checked(source.Indices.Length + (int)placedIndices));
+            var materials = new List<int>(indices.Capacity / 3);
+            for (int triangle = 0; triangle < sourceTriangles; triangle++)
+            {
+                if (isCard[triangle]) continue;
+
+                indices.Add(source.Indices[triangle * 3]);
+                indices.Add(source.Indices[triangle * 3 + 1]);
+                indices.Add(source.Indices[triangle * 3 + 2]);
+                materials.Add(source.TriangleMaterials != null ? source.TriangleMaterials[triangle] : 0);
+            }
+            int next = source.Positions.Length;
+            foreach (VgAssemblyCard card in assembly.Cards)
+            {
+                VgAssemblyPart part = assembly.Parts[card.Part];
+                int c0 = source.Indices[card.Triangle * 3];
+                int c1 = source.Indices[card.Triangle * 3 + 1];
+                int c2 = source.Indices[card.Triangle * 3 + 2];
+                int first = next;
+                for (int vertex = 0; vertex < part.Weights.Length; vertex++)
+                {
+                    PlaceVertex(source, flat, next++, part.Weights[vertex], part.Uv0[vertex], c0, c1, c2);
+                }
+                for (int index = 0; index < part.Indices.Length; index += 3)
+                {
+                    indices.Add(first + part.Indices[index]);
+                    indices.Add(first + part.Indices[index + 1]);
+                    indices.Add(first + part.Indices[index + 2]);
+                    materials.Add(part.MaterialSlot);
+                }
+            }
+            flat.Indices = indices.ToArray();
+            flat.TriangleMaterials = materials.ToArray();
+            return flat;
+        }
+
         // The mesh source of an assembly: the source vertices and plain triangles, then the part root of each card
         // placed by the card (positions by the corner map, other channels blended from the corners, UV0 xy from the
         // part). Fills the card arrays of the assembly data and the card input of the cluster build. The card levels

@@ -14,6 +14,51 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         #region Tests
         [Test]
+        public void FlattenPlacesEachCardsPartAsPlainTriangles()
+        {
+            // Two source triangles: triangle 0 a card, triangle 1 plain (slot 0). The part is two triangles in the card
+            // plane with its own UV0 and slot 1.
+            var source = new VgMeshSource
+            {
+                Positions = new[]
+                {
+                    new Vector3(0f, 0f, 0f), new Vector3(2f, 0f, 0f), new Vector3(0f, 2f, 0f), new Vector3(5f, 0f, 0f),
+                    new Vector3(6f, 0f, 0f), new Vector3(5f, 1f, 0f)
+                },
+                Normals = new Vector4[6],
+                Indices = new[] { 0, 1, 2, 3, 4, 5 },
+                TriangleMaterials = new[] { 1, 0 },
+                MaterialCount = 2
+            };
+            source.Uvs[0] = new Vector4[6];
+            source.UvComponents[0] = 2;
+            for (int vertex = 0; vertex < 6; vertex++)
+            {
+                source.Normals[vertex] = new Vector4(0f, 0f, 1f, 1f);
+            }
+            var assembly = new VgAssemblySource { Source = source };
+            assembly.Parts.Add(new VgAssemblyPart
+            {
+                Weights = new[] { new Vector2(0f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0.5f), new Vector2(0f, 0.5f) },
+                Uv0 = new[] { new Vector2(0.1f, 0.1f), new Vector2(0.9f, 0.1f), new Vector2(0.9f, 0.9f), new Vector2(0.1f, 0.9f) },
+                Indices = new[] { 0, 1, 2, 0, 2, 3 },
+                MaterialSlot = 1
+            });
+            assembly.Cards.Add(new VgAssemblyCard { Triangle = 0, Part = 0 });
+
+            VgMeshSource flat = VgMeshBuilder.FlattenAssembly(assembly);
+            Assert.That(flat.Indices.Length, Is.EqualTo(3 * 3), "the plain triangle and the two part triangles");
+            Assert.That(flat.TriangleMaterials, Is.EqualTo(new[] { 0, 1, 1 }), "slots");
+            Assert.That(new[] { flat.Indices[0], flat.Indices[1], flat.Indices[2] }, Is.EqualTo(new[] { 3, 4, 5 }),
+                "the plain triangle stays");
+            // The part corner with weights (0.5, 0.5) is the card point 0.5 x corner 1 + 0.5 x corner 2.
+            Vector3 placed = flat.Positions[flat.Indices[5]];
+            Assert.That(Vector3.Distance(placed, new Vector3(1f, 1f, 0f)), Is.LessThan(1e-6f), "placed position");
+            Assert.That((Vector2)flat.Uvs[0][flat.Indices[5]], Is.EqualTo(new Vector2(0.9f, 0.9f)), "part UV0");
+            Assert.That(flat.Normals[flat.Indices[5]].z, Is.EqualTo(1f).Within(1e-6f), "blended normal");
+        }
+
+        [Test]
         public void EachCardStartsAtErrorZeroAndItsPartEndsInAFewTriangles()
         {
             if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
