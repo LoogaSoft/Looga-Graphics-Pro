@@ -152,6 +152,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly VisibilityPass _visibilityPass;
         private readonly ResolvePass _resolvePass;
         private readonly DebugPass _debugPass;
+        private readonly WindPass _windPass;
         private readonly Dictionary<Camera, VgView> _views = new();
         private readonly VgFrameBuffers _frame = new();
         // The list and the bin of each masked bin draw (the command buffer copies the values at each draw).
@@ -243,6 +244,8 @@ namespace LoogaSoft.VirtualGeometry
             _visibilityPass = new VisibilityPass(this) { renderPassEvent = RenderPassEvent.BeforeRenderingGbuffer };
             _resolvePass = new ResolvePass(this) { renderPassEvent = RenderPassEvent.AfterRenderingGbuffer };
             _debugPass = new DebugPass(this) { renderPassEvent = RenderPassEvent.AfterRenderingOpaques };
+            // Before the Looga Shadows passes (BeforeRenderingShadows + 1): the shadow rasters read the bone palette.
+            _windPass = new WindPass(this) { renderPassEvent = RenderPassEvent.BeforeRenderingShadows };
             _shadowCaster = new VgShadowCaster(this, _cullShader, _material);
             RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
         }
@@ -556,6 +559,7 @@ namespace LoogaSoft.VirtualGeometry
 
             _queuedCamera = camera;
             _queuedFrame = Time.renderedFrameCount;
+            renderer.EnqueuePass(_windPass);
             renderer.EnqueuePass(_visibilityPass);
             renderer.EnqueuePass(_resolvePass);
             if (DebugView != VgDebugView.Off)
@@ -1472,6 +1476,44 @@ namespace LoogaSoft.VirtualGeometry
                     new RenderTargetIdentifier(pass.Owner._placeholderTexture);
                 RecordResolve(cmd, pass.Owner, pass.View, visibility, pass.Targets, pass.Depth, pass.Width,
                     pass.Height, pass.Properties);
+            }
+        }
+
+        // Before the shadows: the bone palette of the skeleton wind for this camera (VgWind), and the wind buffers of the
+        // position sites.
+        private sealed class WindPass : ScriptableRenderPass
+        {
+            private readonly VgCameraRenderer _owner;
+
+            private sealed class PassData
+            {
+                public VgScene Scene;
+                public Vector3 Camera;
+                public float PixelsPerRadian;
+            }
+
+            public WindPass(VgCameraRenderer owner)
+            {
+                _owner = owner;
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                var cameraData = frameData.Get<UniversalCameraData>();
+                Camera camera = cameraData.camera;
+                using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga VG Wind", out PassData data);
+                data.Scene = _owner.Scene;
+                data.Camera = camera.transform.position;
+                // Pixels per radian: the target height over 2 tan(fov / 2). An orthographic camera moves every level.
+                data.PixelsPerRadian = camera.orthographic ? 0f :
+                    cameraData.cameraTargetDescriptor.height / (2f * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad));
+                builder.AllowPassCulling(false);
+                builder.AllowGlobalStateModification(true);
+                builder.SetRenderFunc((PassData pass, UnsafeGraphContext context) =>
+                {
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    pass.Scene.Wind.Record(cmd, pass.Scene, pass.Camera, pass.PixelsPerRadian);
+                });
             }
         }
 

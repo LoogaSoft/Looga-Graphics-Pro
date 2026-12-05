@@ -1,0 +1,817 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace LoogaSoft.VirtualGeometry
+{
+    /// <summary>
+    /// The skeleton wind of virtual geometry as skinning (WIND_VG_PLAN.md, as Unreal Nanite skinning). An instance whose
+    /// materials carry a Looga wind skeleton (keyword _LOOGA_WIND_SKELETON) is a wind instance (VgScene.WindFlag). Its
+    /// mesh keeps the skeleton element of each vertex in UV channel 1 as an index channel
+    /// (<see cref="VgMeshRule.GetBuildSettings(bool, Vector2)"/>). Each frame, before the rasters of a camera,
+    /// LoogaVgWind.compute writes a bone palette for the wind instances that move, and every virtual geometry position
+    /// site applies it (LoogaVgWind.hlsl).
+    /// <para>
+    /// Bones: the skeleton elements that the mesh uses and their ancestors (the compact range of the mesh, not the whole
+    /// skeleton of its group), in level order, so the bones up to a level are a prefix. Bone level of detail: a level
+    /// moves only while its largest displacement covers at least <see cref="PixelThreshold"/> pixels (the 1 pixel rule of
+    /// the cluster error); the vertices of deeper bones take the bone of their ancestor at the cut level. An instance
+    /// without a moving level keeps its rest pose and writes no palette.
+    /// </para>
+    /// </summary>
+    internal sealed class VgWind : IDisposable
+    {
+        internal const int MeshRows = 8;
+        internal const int RestRows = 3;
+        internal const int EntryRows = 2;
+        internal const int HeaderEntries = 2;
+        internal const int MaximumElements = 4096;
+        internal const ushort NoBone = 0xFFFF;
+        private const int Group = 64;
+        private const int MinimumPaletteEntries = 1 << 16;
+        private const int MaximumPaletteEntries = 1 << 22;
+
+        private static readonly int SkeletonId = Shader.PropertyToID("_WindSkeleton");
+        private static readonly int GridId = Shader.PropertyToID("_WindSkeletonGrid");
+        private static readonly int AngleId = Shader.PropertyToID("_WindSkeletonAngle");
+        private static readonly int FrequencyId = Shader.PropertyToID("_WindSkeletonFrequency");
+        private static readonly int ParamsId = Shader.PropertyToID("_WindSkeletonParams");
+        private static readonly int WindParamsId = Shader.PropertyToID("_WindParams");
+        private static readonly int WindDirectionId = Shader.PropertyToID("_WindDirection");
+        private static readonly int WindTimeId = Shader.PropertyToID("_WindTime");
+        private static readonly int InteractionParamsId = Shader.PropertyToID("_InteractionParams");
+
+        private static readonly int InstancesId = Shader.PropertyToID("_VgWindInstances");
+        private static readonly int PaletteId = Shader.PropertyToID("_VgWindPalette");
+        private static readonly int MeshesId = Shader.PropertyToID("_VgWindMeshes");
+        private static readonly int MapsId = Shader.PropertyToID("_VgWindMaps");
+        private static readonly int RestId = Shader.PropertyToID("_VgWindRest");
+        private static readonly int CountersId = Shader.PropertyToID("_VgWindCounters");
+        private static readonly int ListId = Shader.PropertyToID("_VgWindList");
+        private static readonly int ListCountId = Shader.PropertyToID("_VgWindListCount");
+        private static readonly int ActiveId = Shader.PropertyToID("_VgWindActive");
+        private static readonly int ArgsId = Shader.PropertyToID("_VgWindArgs");
+        private static readonly int CameraId = Shader.PropertyToID("_VgWindCamera");
+        private static readonly int PixelsId = Shader.PropertyToID("_VgWindPixels");
+        private static readonly int CapacityId = Shader.PropertyToID("_VgWindCapacity");
+        private static readonly int TimeId = Shader.PropertyToID("_VgWindTime");
+        private static readonly int MeshDataId = Shader.PropertyToID("_VgMeshData");
+        private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
+        private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
+        private static readonly int InstanceRowsId = Shader.PropertyToID("_VgInstanceRows");
+
+        // The wind field and interaction globals (VegetationWindField.hlsl, VegetationInteraction.hlsl): the compute
+        // pass gets copies, so it reads the values that the mesh draws of this frame read.
+        private static readonly string[] FieldVectors = { "_LoogaFieldDirection", "_LoogaFieldGust", "_LoogaFieldWave" };
+        private static readonly string[] FieldArrays8 = { "_LoogaFieldPositions", "_LoogaFieldDirections" };
+        private static readonly string[] FieldArrays16 = { "_LoogaInteractionSpheres", "_LoogaInteractionStrengths" };
+        private static readonly string[] FieldInts = { "_LoogaFieldVolumeCount", "_LoogaInteractionCount" };
+
+        /// <summary>The bones and tables of one mesh with one wind material.</summary>
+        internal sealed class WindMesh
+        {
+            public VgMeshData Data;
+            public Material Material;
+            public int Index;
+            public int References;
+            public int GridWidth;
+            public int GridHeight;
+            public int BoneCount;
+            public readonly int[] Prefix = new int[3];
+            public uint[] Map;
+            public Vector4[] Rest;
+            public Vector4 Reach;
+            public int MapStart;
+            public int RestStart;
+        }
+
+        private readonly Dictionary<(VgMeshData, Material), WindMesh> _meshes = new();
+        private readonly List<WindMesh> _meshList = new();
+        private readonly HashSet<(VgMeshData, Material)> _refused = new();
+        private WindMesh[] _instanceMeshes = Array.Empty<WindMesh>();
+        private int[] _listIndex = Array.Empty<int>();
+        private readonly List<int> _list = new();
+        // The palette entries that all wind instances need at full depth (the palette size bound).
+        private long _entryBound;
+        private bool _listDirty;
+        private bool _staticDirty;
+
+        private ComputeShader _shader;
+        private int _resetKernel = -1;
+        private int _selectKernel = -1;
+        private int _argsKernel = -1;
+        private int _paletteKernel = -1;
+        private GraphicsBuffer _instances;
+        private GraphicsBuffer _palette;
+        private GraphicsBuffer _meshRows;
+        private GraphicsBuffer _maps;
+        private GraphicsBuffer _rest;
+        private GraphicsBuffer _counters;
+        private GraphicsBuffer _listBuffer;
+        private GraphicsBuffer _active;
+        private GraphicsBuffer _args;
+        private GraphicsBuffer _placeholderRows;
+        private GraphicsBuffer _placeholderMaps;
+        private uint[] _meshWords = Array.Empty<uint>();
+        private int _paletteEntries;
+        private bool _readbackPending;
+        private int _readbackFrame;
+        private bool _disposed;
+
+        /// <summary>
+        /// The smallest displacement in pixels that moves a skeleton level (the bone level of detail). 1 pixel, as the
+        /// cluster error.
+        /// </summary>
+        public float PixelThreshold { get; set; } = 1f;
+
+        /// <summary>The wind instances (instances whose materials carry a wind skeleton).</summary>
+        public int InstanceCount => _list.Count;
+
+        /// <summary>The wind meshes (mesh and wind material pairs).</summary>
+        public int MeshCount => _meshList.Count;
+
+        /// <summary>The palette capacity in entries (it grows when the instances need more).</summary>
+        public int PaletteCapacity => _paletteEntries;
+
+        /// <summary>The palette entries (bones and instance headers) of the latest readback.</summary>
+        public int LastPaletteEntries { get; private set; }
+
+        /// <summary>The moving wind instances of the latest readback.</summary>
+        public int LastMovingInstances { get; private set; }
+
+        /// <summary>The wind instances past the palette capacity in the latest readback (they keep their rest pose).</summary>
+        public int LastOverflow { get; private set; }
+
+        /// <summary>The bone count of each wind mesh, for reports.</summary>
+        public IEnumerable<(VgMeshData Mesh, Material Material, int Bones, int[] Prefix)> Meshes
+        {
+            get
+            {
+                foreach (WindMesh mesh in _meshList) yield return (mesh.Data, mesh.Material, mesh.BoneCount, mesh.Prefix);
+            }
+        }
+
+        /// <summary>True for a material with a Looga wind skeleton (<see cref="VgMaterials.HasWindSkeleton"/>).</summary>
+        public static bool IsWindMaterial(Material material)
+        {
+            return VgMaterials.HasWindSkeleton(material);
+        }
+
+        #region Instances
+        /// <summary>
+        /// Tracks the wind of an instance (after VgScene.Add or SetMaterials). True when it is a wind instance.
+        /// </summary>
+        public bool Track(int handle, VgMeshData data, Material[] materials)
+        {
+            Untrack(handle);
+            Material material = null;
+            foreach (Material item in materials)
+            {
+                if (!IsWindMaterial(item)) continue;
+
+                material = item;
+                break;
+            }
+            if (material == null) return false;
+
+            WindMesh mesh = Acquire(data, material);
+            if (mesh == null) return false;
+
+            if (handle >= _instanceMeshes.Length)
+            {
+                int capacity = Math.Max(256, Math.Max(handle + 1, _instanceMeshes.Length * 2));
+                Array.Resize(ref _instanceMeshes, capacity);
+                int old = _listIndex.Length;
+                Array.Resize(ref _listIndex, capacity);
+                for (int index = old; index < capacity; index++) _listIndex[index] = -1;
+            }
+            _instanceMeshes[handle] = mesh;
+            _entryBound += HeaderEntries + mesh.BoneCount;
+            _listIndex[handle] = _list.Count;
+            _list.Add(handle);
+            _listDirty = true;
+            return true;
+        }
+
+        /// <summary>Stops the wind of an instance (VgScene.Remove).</summary>
+        public void Untrack(int handle)
+        {
+            if (handle < 0 || handle >= _instanceMeshes.Length || _instanceMeshes[handle] == null) return;
+
+            _entryBound -= HeaderEntries + _instanceMeshes[handle].BoneCount;
+            Release(_instanceMeshes[handle]);
+            _instanceMeshes[handle] = null;
+            int index = _listIndex[handle];
+            int last = _list[^1];
+            _list[index] = last;
+            _listIndex[last] = index;
+            _list.RemoveAt(_list.Count - 1);
+            _listIndex[handle] = -1;
+            _listDirty = true;
+        }
+
+        private WindMesh Acquire(VgMeshData data, Material material)
+        {
+            var key = (data, material);
+            if (_meshes.TryGetValue(key, out WindMesh mesh))
+            {
+                mesh.References++;
+                return mesh;
+            }
+            if (_refused.Contains(key)) return null;
+
+            string issue = Build(data, material, out mesh);
+            if (issue != null)
+            {
+                _refused.Add(key);
+                Debug.LogWarning($"Looga Virtual Geometry: '{material.name}' keeps the rest pose on virtual geometry: {issue}");
+                return null;
+            }
+            mesh.References = 1;
+            mesh.Index = _meshList.Count;
+            _meshes.Add(key, mesh);
+            _meshList.Add(mesh);
+            _staticDirty = true;
+            return mesh;
+        }
+
+        private void Release(WindMesh mesh)
+        {
+            if (--mesh.References > 0) return;
+
+            _meshes.Remove((mesh.Data, mesh.Material));
+            int index = mesh.Index;
+            WindMesh last = _meshList[^1];
+            _meshList[index] = last;
+            last.Index = index;
+            _meshList.RemoveAt(_meshList.Count - 1);
+            _staticDirty = true;
+            // The list holds wind mesh indices.
+            _listDirty = true;
+        }
+        #endregion
+
+        #region Build
+        // The bones of a mesh: the skeleton elements of its vertices (decoded from the index channel UV1) and their
+        // ancestors, in level order; the element map, the rest skeleton and the reach of each level.
+        internal static string Build(VgMeshData data, Material material, out WindMesh mesh)
+        {
+            mesh = null;
+            Vector4 grid = material.GetVector(GridId);
+            int width = Mathf.Max(1, Mathf.RoundToInt(grid.x));
+            int height = Mathf.Max(1, Mathf.RoundToInt(grid.y));
+            int elementCount = Mathf.Min(Mathf.RoundToInt(grid.z), MaximumElements);
+            if (elementCount < 1 || (long)width * height > MaximumElements * 4L) return "the skeleton grid is not valid.";
+
+            int field = -1;
+            int component = 0;
+            for (int index = 0; index < data.Fields.Length; index++)
+            {
+                if (data.Fields[index].Channel == VgVertexChannel.Uv1)
+                {
+                    field = index;
+                    break;
+                }
+                component += data.Fields[index].CodeCount;
+            }
+            if (field < 0) return "the virtual geometry has no UV channel 1 (the skeleton element).";
+
+            VgVertexField uv1 = data.Fields[field];
+            float step = Mathf.Pow(2f, uv1.Precision);
+            if (uv1.Encoding != VgAttributeEncoding.Fixed || step > 0.5f / Mathf.Max(width, height))
+            {
+                return "the virtual geometry was not built with the wind settings (VgMeshRule.GetBuildSettings with " +
+                    "the skeleton grid), so its skeleton elements are not exact.";
+            }
+            if (!TryReadSkeleton((Texture2D)material.GetTexture(SkeletonId), elementCount, out Color[] pixels,
+                out int textureWidth))
+            {
+                return "the skeleton texture cannot be read.";
+            }
+
+            if (!DecodeElements(data, uv1, component, width, height, step, out bool[] used,
+                out List<(int Element, Vector3 Position)> samples))
+            {
+                return "a vertex has no skeleton element in the grid.";
+            }
+
+            int Parent(int element)
+            {
+                int parent = (int)pixels[element].a;
+                return parent >= 0 && parent < elementCount ? parent : element;
+            }
+            int Level(int element) => Mathf.Clamp((int)pixels[2 * textureWidth + element].r, 0, 3);
+
+            // The bones: used elements and their ancestors (at most four levels, as the mesh shader).
+            var bones = new List<int>();
+            var isBone = new bool[elementCount];
+            for (int element = 0; element < elementCount; element++)
+            {
+                if (!used[element]) continue;
+
+                int current = element;
+                for (int level = 0; level < 4; level++)
+                {
+                    if (!isBone[current])
+                    {
+                        isBone[current] = true;
+                        bones.Add(current);
+                    }
+                    int parent = Parent(current);
+                    if (parent == current) break;
+                    current = parent;
+                }
+            }
+            bones.Sort((a, b) => Level(a) != Level(b) ? Level(a).CompareTo(Level(b)) : a.CompareTo(b));
+            if (bones.Count >= NoBone) return "the mesh uses too many skeleton elements.";
+
+            var boneOf = new int[elementCount];
+            for (int element = 0; element < elementCount; element++) boneOf[element] = -1;
+            for (int bone = 0; bone < bones.Count; bone++) boneOf[bones[bone]] = bone;
+
+            mesh = new WindMesh
+            {
+                Data = data,
+                Material = material,
+                GridWidth = width,
+                GridHeight = height,
+                BoneCount = bones.Count,
+                Map = new uint[width * height * 2],
+                Rest = new Vector4[bones.Count * RestRows]
+            };
+            for (int level = 0; level < 3; level++)
+            {
+                mesh.Prefix[level] = bones.FindLastIndex(element => Level(element) <= level) + 1;
+            }
+            // The map: the bone of each element and of its ancestor at the cut levels 2, 1 and 0. The ancestor at a cut is
+            // the deepest one at or above it (bones in level order: a bone at or above the cut is in the cut prefix).
+            for (int element = 0; element < width * height; element++)
+            {
+                ushort self = NoBone;
+                var atCut = new ushort[3] { NoBone, NoBone, NoBone };
+                if (element < elementCount && isBone[element])
+                {
+                    self = (ushort)boneOf[element];
+                    for (int cut = 0; cut < 3; cut++)
+                    {
+                        int current = element;
+                        for (int step2 = 0; step2 < 4 && Level(current) > cut; step2++)
+                        {
+                            int parent = Parent(current);
+                            if (parent == current) break;
+                            current = parent;
+                        }
+                        // A chain without a level at or above the cut (broken data) takes its top bone.
+                        atCut[cut] = (ushort)boneOf[current];
+                    }
+                }
+                mesh.Map[element * 2] = self | (uint)atCut[2] << 16;
+                mesh.Map[element * 2 + 1] = atCut[1] | (uint)atCut[0] << 16;
+            }
+            for (int bone = 0; bone < bones.Count; bone++)
+            {
+                int element = bones[bone];
+                Color pivot = pixels[element];
+                Color axis = pixels[textureWidth + element];
+                Color info = pixels[2 * textureWidth + element];
+                int parent = Parent(element);
+                bool root = parent == element;
+                mesh.Rest[bone * RestRows] = new Vector4(pivot.r, pivot.g, pivot.b, axis.a);
+                mesh.Rest[bone * RestRows + 1] = new Vector4(axis.r, axis.g, axis.b,
+                    root ? bone : boneOf[parent] >= 0 ? boneOf[parent] : NoBone);
+                mesh.Rest[bone * RestRows + 2] = new Vector4(Level(element), info.g, root ? 1f : 0f, 0f);
+            }
+            // The reach of each level: the largest distance of a vertex from the pivot of a bone of that level that
+            // carries it (the vertex's bone and its ancestors).
+            var reach = new float[4];
+            foreach ((int element, Vector3 position) in samples)
+            {
+                int current = element;
+                for (int level = 0; level < 4; level++)
+                {
+                    Color pivot = pixels[current];
+                    int depth = Level(current);
+                    reach[depth] = Mathf.Max(reach[depth], Vector3.Distance(position, new Vector3(pivot.r, pivot.g, pivot.b)));
+                    int parent = Parent(current);
+                    if (parent == current) break;
+                    current = parent;
+                }
+            }
+            mesh.Reach = new Vector4(reach[0], reach[1], reach[2], reach[3]);
+            return null;
+        }
+
+        private static bool TryReadSkeleton(Texture2D texture, int elementCount, out Color[] pixels, out int width)
+        {
+            pixels = null;
+            width = texture != null ? texture.width : 0;
+            if (texture == null || texture.height < 3 || texture.width < elementCount) return false;
+
+            if (texture.isReadable)
+            {
+                pixels = texture.GetPixels();
+                return true;
+            }
+            // A texture without a CPU copy: a float copy through the GPU.
+            RenderTexture target = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGBFloat,
+                RenderTextureReadWrite.Linear);
+            Graphics.Blit(texture, target);
+            RenderTexture active = RenderTexture.active;
+            RenderTexture.active = target;
+            var copy = new Texture2D(texture.width, texture.height, TextureFormat.RGBAFloat, false, true);
+            copy.ReadPixels(new Rect(0, 0, texture.width, texture.height), 0, 0);
+            RenderTexture.active = active;
+            RenderTexture.ReleaseTemporary(target);
+            pixels = copy.GetPixels();
+            UnityEngine.Object.DestroyImmediate(copy);
+            return true;
+        }
+
+        // The skeleton element of each vertex of every cluster (the index channel UV1), whether each element is used,
+        // and the positions of the finest triangle clusters for the reach. False when an element is outside the grid.
+        private static bool DecodeElements(VgMeshData data, VgVertexField uv1, int component, int width, int height,
+            float step, out bool[] used, out List<(int, Vector3)> samples)
+        {
+            used = new bool[width * height];
+            samples = new List<(int, Vector3)>();
+            int components = data.ComponentCount;
+            for (int clusterIndex = 0; clusterIndex < data.Clusters.Length; clusterIndex++)
+            {
+                VgCluster cluster = data.Clusters[clusterIndex];
+                if (cluster.VertexCount == 0) continue;
+
+                int rangeStart = clusterIndex * data.RangeStride;
+                int offset = 0;
+                for (int index = 0; index < component; index++) offset += ComponentBits(data, rangeStart, components, index);
+                int bitsU = ComponentBits(data, rangeStart, components, component);
+                int bitsV = uv1.Components > 1 ? ComponentBits(data, rangeStart, components, component + 1) : 0;
+                uint minimumU = data.AttributeRanges[rangeStart + component];
+                uint minimumV = uv1.Components > 1 ? data.AttributeRanges[rangeStart + component + 1] : 0x80000000u;
+                bool positions = cluster.LevelIndex == 0 && cluster.TriangleCount > 0;
+                int vertexCount = (int)cluster.VertexCount;
+                // A cluster of one element reads one vertex (the reach still samples every vertex).
+                int decoded = bitsU == 0 && bitsV == 0 && !positions ? 1 : vertexCount;
+                for (int local = 0; local < decoded; local++)
+                {
+                    long bit = cluster.AttributeStart * 32L + (long)local * cluster.AttributeBits + offset;
+                    uint codeU = minimumU + ReadBits(data.Attributes, ref bit, bitsU);
+                    uint codeV = minimumV + ReadBits(data.Attributes, ref bit, bitsV);
+                    float u = (int)(codeU ^ 0x80000000u) * step;
+                    float v = uv1.Components > 1 ? (int)(codeV ^ 0x80000000u) * step : 0f;
+                    int x = Mathf.FloorToInt(u * width);
+                    int y = Mathf.FloorToInt((1f - v) * height);
+                    if (x < 0 || x >= width || y < 0 || y >= height) return false;
+
+                    int element = x + y * width;
+                    used[element] = true;
+                    if (positions) samples.Add((element, VgMeshDecoder.Position(data, cluster, local)));
+                }
+            }
+            return true;
+        }
+
+        private static int ComponentBits(VgMeshData data, int rangeStart, int components, int component)
+        {
+            return (int)(data.AttributeRanges[rangeStart + components + component / 4] >> (component % 4 * 8) & 255);
+        }
+
+        private static uint ReadBits(uint[] words, ref long bit, int count)
+        {
+            if (count == 0) return 0;
+
+            int word = (int)(bit >> 5);
+            int shift = (int)(bit & 31);
+            ulong value = words[word] >> shift;
+            if (shift + count > 32) value |= (ulong)words[word + 1] << (32 - shift);
+            bit += count;
+            return (uint)(value & ((1UL << count) - 1));
+        }
+        #endregion
+
+        #region Frame
+        /// <summary>
+        /// Writes the bone palette for a camera (before its shadow and camera rasters) and binds the wind buffers for
+        /// the virtual geometry shaders. pixelsPerRadian: the screen height over 2 tan(fov / 2); 0 for an orthographic
+        /// camera (every level moves).
+        /// </summary>
+        public void Record(CommandBuffer cmd, VgScene scene, Vector3 camera, float pixelsPerRadian)
+        {
+            if (_disposed) return;
+
+            EnsureShared();
+            if (_list.Count == 0 || scene.Instances == null || scene.MeshData == null || !LoadShader())
+            {
+                BindGlobals(cmd);
+                return;
+            }
+
+            EnsureInstances(scene.InstanceHighWater);
+            UploadStatic();
+            UploadMeshRows();
+            UploadList();
+            // The palette holds every wind instance at full depth, up to the maximum: past it, the instances that the
+            // select reaches last keep their rest pose (LastOverflow). The size comes from the CPU: an editor without a
+            // player loop never runs the readback callbacks.
+            int required = (int)Math.Min(Math.Max(_entryBound, MinimumPaletteEntries), MaximumPaletteEntries);
+            if (_palette == null || _paletteEntries < required)
+            {
+                _palette?.Dispose();
+                _paletteEntries = Math.Min(Mathf.NextPowerOfTwo(required), MaximumPaletteEntries);
+                _palette = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _paletteEntries * EntryRows, 16)
+                {
+                    name = "Looga VG Wind Palette"
+                };
+            }
+
+            cmd.SetComputeVectorParam(_shader, CameraId, new Vector4(camera.x, camera.y, camera.z, pixelsPerRadian));
+            cmd.SetComputeFloatParam(_shader, PixelsId, Mathf.Max(PixelThreshold, 0.01f));
+            cmd.SetComputeIntParam(_shader, CapacityId, _paletteEntries);
+            cmd.SetComputeIntParam(_shader, ListCountId, _list.Count);
+            // The time of the mesh wind shader (URP ScriptableRenderer: _Time.y).
+            cmd.SetComputeFloatParam(_shader, TimeId, Application.isPlaying ? Time.time : Time.realtimeSinceStartup);
+            CopyFieldGlobals(cmd);
+
+            cmd.SetComputeBufferParam(_shader, _resetKernel, CountersId, _counters);
+            cmd.DispatchCompute(_shader, _resetKernel, 1, 1, 1);
+
+            BindSceneBuffers(cmd, _selectKernel, scene);
+            cmd.SetComputeBufferParam(_shader, _selectKernel, ListId, _listBuffer);
+            cmd.SetComputeBufferParam(_shader, _selectKernel, CountersId, _counters);
+            cmd.SetComputeBufferParam(_shader, _selectKernel, ActiveId, _active);
+            cmd.SetComputeBufferParam(_shader, _selectKernel, InstancesId, _instances);
+            cmd.SetComputeBufferParam(_shader, _selectKernel, PaletteId, _palette);
+            BindStatic(cmd, _shader, _selectKernel);
+            cmd.DispatchCompute(_shader, _selectKernel, (_list.Count + Group - 1) / Group, 1, 1);
+
+            cmd.SetComputeBufferParam(_shader, _argsKernel, CountersId, _counters);
+            cmd.SetComputeBufferParam(_shader, _argsKernel, ArgsId, _args);
+            cmd.DispatchCompute(_shader, _argsKernel, 1, 1, 1);
+
+            BindSceneBuffers(cmd, _paletteKernel, scene);
+            cmd.SetComputeBufferParam(_shader, _paletteKernel, CountersId, _counters);
+            cmd.SetComputeBufferParam(_shader, _paletteKernel, ActiveId, _active);
+            cmd.SetComputeBufferParam(_shader, _paletteKernel, ArgsId, _args);
+            cmd.SetComputeBufferParam(_shader, _paletteKernel, InstancesId, _instances);
+            cmd.SetComputeBufferParam(_shader, _paletteKernel, PaletteId, _palette);
+            BindStatic(cmd, _shader, _paletteKernel);
+            cmd.DispatchCompute(_shader, _paletteKernel, _args, 0);
+
+            BindGlobals(cmd);
+            RequestCounters(cmd);
+        }
+
+        /// <summary>
+        /// Reads the counters of the latest palette pass and waits for the GPU (tools and tests): palette entries, moving
+        /// instances, instances past the capacity.
+        /// </summary>
+        public (int Entries, int Moving, int Overflow) ReadCounters()
+        {
+            if (_counters == null) return default;
+
+            var words = new uint[4];
+            _counters.GetData(words);
+            return ((int)Math.Min(words[0], int.MaxValue), (int)words[1], (int)words[2]);
+        }
+
+        /// <summary>Binds the wind buffers of the position sites to a compute kernel.</summary>
+        public void Bind(CommandBuffer cmd, ComputeShader shader, int kernel)
+        {
+            EnsureShared();
+            bool live = _list.Count > 0 && _instances != null && _palette != null;
+            cmd.SetComputeBufferParam(shader, kernel, InstancesId, live ? _instances : _placeholderRows);
+            cmd.SetComputeBufferParam(shader, kernel, PaletteId, live ? _palette : _placeholderRows);
+            BindStatic(cmd, shader, kernel);
+        }
+
+        private void BindGlobals(CommandBuffer cmd)
+        {
+            bool live = _list.Count > 0 && _instances != null && _palette != null;
+            cmd.SetGlobalBuffer(InstancesId, live ? _instances : _placeholderRows);
+            cmd.SetGlobalBuffer(PaletteId, live ? _palette : _placeholderRows);
+            cmd.SetGlobalBuffer(MeshesId, _meshRows ?? _placeholderRows);
+            cmd.SetGlobalBuffer(MapsId, _maps ?? _placeholderMaps);
+            cmd.SetGlobalBuffer(RestId, _rest ?? _placeholderRows);
+        }
+
+        private void BindStatic(CommandBuffer cmd, ComputeShader shader, int kernel)
+        {
+            cmd.SetComputeBufferParam(shader, kernel, MeshesId, _meshRows ?? _placeholderRows);
+            cmd.SetComputeBufferParam(shader, kernel, MapsId, _maps ?? _placeholderMaps);
+            cmd.SetComputeBufferParam(shader, kernel, RestId, _rest ?? _placeholderRows);
+        }
+
+        private void BindSceneBuffers(CommandBuffer cmd, int kernel, VgScene scene)
+        {
+            cmd.SetComputeBufferParam(_shader, kernel, MeshDataId, scene.MeshData);
+            cmd.SetComputeBufferParam(_shader, kernel, MeshRowsId, scene.MeshData);
+            cmd.SetComputeBufferParam(_shader, kernel, MeshTableRowsId, scene.MeshTable);
+            cmd.SetComputeBufferParam(_shader, kernel, InstanceRowsId, scene.Instances);
+        }
+
+        private void CopyFieldGlobals(CommandBuffer cmd)
+        {
+            foreach (string name in FieldVectors) cmd.SetComputeVectorParam(_shader, name, Shader.GetGlobalVector(name));
+            foreach (string name in FieldInts) cmd.SetComputeIntParam(_shader, name, Shader.GetGlobalInt(name));
+            foreach (string name in FieldArrays8) CopyArray(cmd, name, 8);
+            foreach (string name in FieldArrays16) CopyArray(cmd, name, 16);
+        }
+
+        private readonly Dictionary<int, Vector4[]> _arrays = new();
+
+        private void CopyArray(CommandBuffer cmd, string name, int length)
+        {
+            if (!_arrays.TryGetValue(length, out Vector4[] values)) _arrays[length] = values = new Vector4[length];
+            Vector4[] global = Shader.GetGlobalVectorArray(name);
+            Array.Clear(values, 0, length);
+            if (global != null) Array.Copy(global, values, Math.Min(global.Length, length));
+            cmd.SetComputeVectorArrayParam(_shader, name, values);
+        }
+
+        private void RequestCounters(CommandBuffer cmd)
+        {
+            // A request whose command buffer never ran (for example a camera that skipped its frame) gets no callback: a
+            // later frame asks again.
+            if (_readbackPending && Time.renderedFrameCount - _readbackFrame < 30) return;
+
+            _readbackPending = true;
+            _readbackFrame = Time.renderedFrameCount;
+            cmd.RequestAsyncReadback(_counters, request =>
+            {
+                _readbackPending = false;
+                if (_disposed || request.hasError) return;
+
+                var words = request.GetData<uint>();
+                LastPaletteEntries = (int)Math.Min(words[0], int.MaxValue);
+                LastMovingInstances = (int)words[1];
+                LastOverflow = (int)words[2];
+            });
+        }
+
+        private bool LoadShader()
+        {
+            if (_shader != null) return true;
+
+            _shader = Resources.Load<ComputeShader>("LoogaVgWind");
+            if (_shader == null) return false;
+
+            _resetKernel = _shader.FindKernel("VgWindReset");
+            _selectKernel = _shader.FindKernel("VgWindSelect");
+            _argsKernel = _shader.FindKernel("VgWindArgs");
+            _paletteKernel = _shader.FindKernel("VgWindPalette");
+            return true;
+        }
+
+        private void EnsureShared()
+        {
+            if (_placeholderRows != null) return;
+
+            _placeholderRows = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16) { name = "Looga VG Wind None" };
+            _placeholderRows.SetData(new uint[] { 0xFFFFFFFFu, 0u, 0u, 0u });
+            _placeholderMaps = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8) { name = "Looga VG Wind No Map" };
+            _placeholderMaps.SetData(new uint[] { 0xFFFFFFFFu, 0xFFFFFFFFu });
+            _counters = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, 4) { name = "Looga VG Wind Counters" };
+            _counters.SetData(new uint[4]);
+            // Zeroed before the first use: an indirect dispatch must never read stale arguments.
+            _args = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments, 4, 4)
+            {
+                name = "Looga VG Wind Arguments"
+            };
+            _args.SetData(new uint[4]);
+        }
+
+        private void EnsureInstances(int highWater)
+        {
+            int slots = Math.Max(256, highWater);
+            if (_instances != null && _instances.count >= slots) return;
+
+            _instances?.Dispose();
+            int capacity = Mathf.NextPowerOfTwo(slots);
+            _instances = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 16) { name = "Looga VG Wind Instances" };
+            var inactive = new uint[capacity * 4];
+            for (int index = 0; index < capacity; index++) inactive[index * 4] = 0xFFFFFFFFu;
+            _instances.SetData(inactive);
+        }
+
+        private void UploadStatic()
+        {
+            if (!_staticDirty) return;
+
+            _staticDirty = false;
+            int mapWords = 0;
+            int restRows = 0;
+            foreach (WindMesh mesh in _meshList)
+            {
+                mesh.MapStart = mapWords / 2;
+                mesh.RestStart = restRows / RestRows;
+                mapWords += mesh.Map.Length;
+                restRows += mesh.Rest.Length;
+            }
+            var maps = new uint[Math.Max(2, mapWords)];
+            var rest = new Vector4[Math.Max(1, restRows)];
+            foreach (WindMesh mesh in _meshList)
+            {
+                Array.Copy(mesh.Map, 0, maps, mesh.MapStart * 2, mesh.Map.Length);
+                Array.Copy(mesh.Rest, 0, rest, mesh.RestStart * RestRows, mesh.Rest.Length);
+            }
+            _maps?.Dispose();
+            _rest?.Dispose();
+            _maps = new GraphicsBuffer(GraphicsBuffer.Target.Structured, maps.Length / 2, 8) { name = "Looga VG Wind Maps" };
+            _maps.SetData(maps);
+            _rest = new GraphicsBuffer(GraphicsBuffer.Target.Structured, rest.Length, 16) { name = "Looga VG Wind Rest" };
+            _rest.SetData(rest);
+        }
+
+        // The mesh rows each frame: the material values can change (tuning, a held _WindTime).
+        private void UploadMeshRows()
+        {
+            int words = Math.Max(1, _meshList.Count) * MeshRows * 4;
+            if (_meshWords.Length != words) _meshWords = new uint[words];
+            foreach (WindMesh mesh in _meshList)
+            {
+                int start = mesh.Index * MeshRows * 4;
+                Material material = mesh.Material;
+                _meshWords[start] = (uint)mesh.MapStart;
+                _meshWords[start + 1] = (uint)mesh.GridWidth;
+                _meshWords[start + 2] = (uint)mesh.GridHeight;
+                _meshWords[start + 3] = (uint)mesh.BoneCount;
+                _meshWords[start + 4] = (uint)mesh.RestStart;
+                _meshWords[start + 5] = (uint)mesh.Prefix[0];
+                _meshWords[start + 6] = (uint)mesh.Prefix[1];
+                _meshWords[start + 7] = (uint)mesh.Prefix[2];
+                WriteVector(start + 8, material != null ? material.GetVector(AngleId) : Vector4.zero);
+                WriteVector(start + 12, material != null ? material.GetVector(FrequencyId) : Vector4.zero);
+                WriteVector(start + 16, material != null ? material.GetVector(ParamsId) : Vector4.zero);
+                WriteVector(start + 20, material != null ? material.GetVector(WindParamsId) : Vector4.zero);
+                Vector4 direction = material != null ? material.GetVector(WindDirectionId) : Vector4.zero;
+                float time = material != null && material.HasProperty(WindTimeId) ? material.GetFloat(WindTimeId) : -1f;
+                float interaction = material != null && material.HasProperty(InteractionParamsId) ?
+                    material.GetVector(InteractionParamsId).x : 0f;
+                WriteVector(start + 24, new Vector4(direction.x, direction.y, time, interaction));
+                WriteVector(start + 28, mesh.Reach);
+            }
+            if (_meshRows == null || _meshRows.count * 4 < words)
+            {
+                _meshRows?.Dispose();
+                _meshRows = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words / 4, 16) { name = "Looga VG Wind Meshes" };
+            }
+            _meshRows.SetData(_meshWords);
+        }
+
+        private void WriteVector(int start, Vector4 value)
+        {
+            _meshWords[start] = FloatBits(value.x);
+            _meshWords[start + 1] = FloatBits(value.y);
+            _meshWords[start + 2] = FloatBits(value.z);
+            _meshWords[start + 3] = FloatBits(value.w);
+        }
+
+        private static uint FloatBits(float value)
+        {
+            return (uint)BitConverter.SingleToInt32Bits(value);
+        }
+
+        private void UploadList()
+        {
+            if (_listBuffer == null || _listBuffer.count < _list.Count)
+            {
+                _listBuffer?.Dispose();
+                _active?.Dispose();
+                int capacity = Mathf.NextPowerOfTwo(Math.Max(256, _list.Count));
+                _listBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 8) { name = "Looga VG Wind List" };
+                _active = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 16) { name = "Looga VG Wind Moving" };
+                _listDirty = true;
+            }
+            if (!_listDirty) return;
+
+            _listDirty = false;
+            var words = new uint[Math.Max(2, _list.Count * 2)];
+            for (int index = 0; index < _list.Count; index++)
+            {
+                int handle = _list[index];
+                words[index * 2] = (uint)handle;
+                words[index * 2 + 1] = (uint)_instanceMeshes[handle].Index;
+            }
+            _listBuffer.SetData(words, 0, 0, words.Length);
+        }
+        #endregion
+
+        public void Dispose()
+        {
+            _disposed = true;
+            _instances?.Dispose();
+            _palette?.Dispose();
+            _meshRows?.Dispose();
+            _maps?.Dispose();
+            _rest?.Dispose();
+            _counters?.Dispose();
+            _listBuffer?.Dispose();
+            _active?.Dispose();
+            _args?.Dispose();
+            _placeholderRows?.Dispose();
+            _placeholderMaps?.Dispose();
+            _instances = _palette = _meshRows = _maps = _rest = _counters = _listBuffer = _active = _args = null;
+            _placeholderRows = _placeholderMaps = null;
+        }
+    }
+}

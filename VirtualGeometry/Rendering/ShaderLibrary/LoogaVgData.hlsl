@@ -661,16 +661,6 @@ uint VgBrickPixelVoxel(VgInstanceRecord instance, VgClusterRecord cluster, VgBri
     return found;
 }
 
-// The material slot of a brick pixel (visible = instance slot, VgClusterId; brick = VgBrickIdBrick): the slot of its
-// voxel.
-uint VgBrickPixelMaterialSlot(uint2 visible, uint brickIndex, uint2 pixel, float depth)
-{
-    VgClusterRecord cluster = VgLoadCluster(visible.y);
-    VgBrick brick = VgLoadBrick(cluster, brickIndex);
-    uint voxelIndex = VgBrickPixelVoxel(VgLoadInstance(visible.x), cluster, brick, pixel, depth);
-    return VgLoadVoxel(cluster, VgBrickRank(brick, voxelIndex)).materialSlot;
-}
-
 // The object-space center of a voxel of a brick.
 float3 VgVoxelCenter(VgClusterRecord cluster, VgBrick brick, uint voxelIndex)
 {
@@ -1255,6 +1245,20 @@ uint VgTwoSidedCorner(VgInstanceRecord instance, VgClusterRecord cluster, uint3 
         swap = VgFacesAway(instance, cluster, locals, viewer);
     }
     return swap ? 3u - corner : corner;
+}
+
+// Skeleton wind as skinning (bone palette, VG_WIND).
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgWind.hlsl"
+
+// The material slot of a brick pixel (visible = instance slot, VgClusterId; brick = VgBrickIdBrick): the slot of its
+// voxel. A brick of a wind instance is placed by its bone, as in the brick raster.
+uint VgBrickPixelMaterialSlot(uint2 visible, uint brickIndex, uint2 pixel, float depth)
+{
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    VgBrick brick = VgLoadBrick(cluster, brickIndex);
+    VgInstanceRecord instance = VgWindBrickInstance(VgLoadInstance(visible.x), visible.x, visible.y, cluster, brick);
+    uint voxelIndex = VgBrickPixelVoxel(instance, cluster, brick, pixel, depth);
+    return VgLoadVoxel(cluster, VgBrickRank(brick, voxelIndex)).materialSlot;
 }
 
 #endif

@@ -893,12 +893,30 @@ namespace LoogaSoft.VirtualGeometry
         /// <param name="assembly">An assembly with cards and parts (for example from the leaf cutout), no rigid parts.</param>
         public static VgMeshSource FlattenAssembly(VgAssemblySource assembly)
         {
+            return FlattenAssembly(assembly, VgMeshSettings.Default);
+        }
+
+        /// <summary>
+        /// <see cref="FlattenAssembly(VgAssemblySource)"/> for the build settings of the flat mesh: an index channel
+        /// (<see cref="VgAttributeEncoding.Index"/>, for example the wind skeleton element in UV1) is not blended; each
+        /// placed vertex takes the value of card corner 0, so a card moves with one skeleton element (as an Unreal Nanite
+        /// assembly part with one bone).
+        /// </summary>
+        /// <param name="assembly">An assembly with cards and parts, no rigid parts.</param>
+        /// <param name="settings">The settings that build the flat mesh.</param>
+        public static VgMeshSource FlattenAssembly(VgAssemblySource assembly, VgMeshSettings settings)
+        {
             if (assembly == null) throw new ArgumentNullException(nameof(assembly));
             if (assembly.RigidParts.Count > 0 || assembly.Instances.Count > 0)
             {
                 throw new ArgumentException("Only a card assembly flattens (rigid parts keep their instances).");
             }
             VgMeshSource source = assembly.Source;
+            int indexChannels = 0;
+            for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
+            {
+                if (settings.UvEncoding(channel) == VgAttributeEncoding.Index) indexChannels |= 1 << channel;
+            }
             int sourceTriangles = source.Indices.Length / 3;
             var isCard = new bool[sourceTriangles];
             long placedVertices = 0;
@@ -944,7 +962,7 @@ namespace LoogaSoft.VirtualGeometry
                 int first = next;
                 for (int vertex = 0; vertex < part.Weights.Length; vertex++)
                 {
-                    PlaceVertex(source, flat, next++, part.Weights[vertex], part.Uv0[vertex], c0, c1, c2);
+                    PlaceVertex(source, flat, next++, part.Weights[vertex], part.Uv0[vertex], c0, c1, c2, indexChannels);
                 }
                 for (int index = 0; index < part.Indices.Length; index += 3)
                 {
@@ -1289,8 +1307,9 @@ namespace LoogaSoft.VirtualGeometry
 
         // One placed part vertex: the corner map of its weights for the position, the corner blend for the other
         // channels, the part UV0 for UV0 xy.
+        // indexChannels: bit n for an index UV channel n (the value of corner 0, never blended).
         private static void PlaceVertex(VgMeshSource source, VgMeshSource proxy, int target, Vector2 weights,
-            Vector2 partUv0, int c0, int c1, int c2)
+            Vector2 partUv0, int c0, int c1, int c2, int indexChannels = 0)
         {
             float w0 = 1f - weights.x - weights.y;
             float w1 = weights.x;
@@ -1312,7 +1331,7 @@ namespace LoogaSoft.VirtualGeometry
                 Vector4[] uvs = source.Uvs[channel];
                 if (uvs == null) continue;
 
-                Vector4 value = uvs[c0] * w0 + uvs[c1] * w1 + uvs[c2] * w2;
+                Vector4 value = (indexChannels >> channel & 1) != 0 ? uvs[c0] : uvs[c0] * w0 + uvs[c1] * w1 + uvs[c2] * w2;
                 if (channel == 0)
                 {
                     value.x = partUv0.x;

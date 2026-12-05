@@ -877,6 +877,7 @@ namespace LoogaSoft.VirtualGeometry
 
             _frame.EnsureRasterTarget(view.Width * view.Height);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshDataId, scene.MeshData);
+            scene.Wind.Bind(cmd, _rasterShader, _rasterKernel);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshTableRowsId, scene.MeshTable);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, InstanceRowsId, scene.Instances);
@@ -1084,6 +1085,7 @@ namespace LoogaSoft.VirtualGeometry
         private void BindBrickKernel(CommandBuffer cmd, VgScene scene, int kernel)
         {
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshDataId, scene.MeshData);
+            scene.Wind.Bind(cmd, _rasterShader, kernel);
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshTableRowsId, scene.MeshTable);
             cmd.SetComputeBufferParam(_rasterShader, kernel, InstanceRowsId, scene.Instances);

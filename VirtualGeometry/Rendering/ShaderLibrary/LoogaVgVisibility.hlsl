@@ -42,7 +42,8 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
     uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
     corner = VgTwoSidedCorner(instance, cluster, locals, corner, VgCameraViewer());
     uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-    float3 positionOS = VgClusterPosition(cluster, local);
+    float3 positionOS = VgWindPosition(VgWindLoadCluster(instance, visible.x, visible.y, visible.z), cluster, local,
+        VgClusterPosition(cluster, local));
 
     VgVisibilityVaryings output;
     output.positionCS = TransformWorldToHClip(mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz);
@@ -87,8 +88,11 @@ struct VgMaskedCorner
     uint card;
     // The cluster vertex of the corner.
     uint local;
+    // The rest object-space position of the corner (positionWS has the wind).
+    float3 restOS;
     VgInstanceRecord instance;
     VgClusterRecord cluster;
+    VgWindCluster wind;
 };
 
 // The corner of a masked draw, as VgVisibilityVertex gives it, without positionCS. The corners of a triangle of
@@ -127,7 +131,9 @@ VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewe
     uint3 locals = VgClusterTriangle(c.cluster, clusterTriangle);
     corner = VgTwoSidedCorner(c.instance, c.cluster, locals, corner, viewer);
     c.local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-    c.positionWS = mul(c.instance.objectToWorld, float4(VgClusterPosition(c.cluster, c.local), 1.0)).xyz;
+    c.wind = VgWindLoadCluster(c.instance, visible.x, visible.y, c.card);
+    c.restOS = VgClusterPosition(c.cluster, c.local);
+    c.positionWS = mul(c.instance.objectToWorld, float4(VgWindPosition(c.wind, c.cluster, c.local, c.restOS), 1.0)).xyz;
     c.positionCS = 0.0;
     c.id = ((entry + 1u) << 7) | clusterTriangle;
     return c;

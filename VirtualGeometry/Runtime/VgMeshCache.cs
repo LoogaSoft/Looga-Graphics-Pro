@@ -23,7 +23,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // One entry for each mesh and settings variant (masked or not): a changed source replaces the entry.
-        private static readonly Dictionary<(Mesh, bool), Entry> Loaded = new();
+        private static readonly Dictionary<(Mesh, bool, Vector2), Entry> Loaded = new();
 
         /// <summary>The number of builds in this script domain (for tests and reports).</summary>
         internal static int BuildCount { get; private set; }
@@ -43,14 +43,25 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         internal static bool TryGet(Mesh mesh, bool masked, out VgMeshData data, out string reason)
         {
+            return TryGet(mesh, masked, Vector2.zero, out data, out reason);
+        }
+
+        /// <summary>
+        /// As <see cref="TryGet(Mesh, bool, out VgMeshData, out string)"/>, with the wind skeleton grid of the materials
+        /// (zero: no wind skeleton; <see cref="VgMeshRule.GetBuildSettings(bool, Vector2)"/>).
+        /// </summary>
+        internal static bool TryGet(Mesh mesh, bool masked, Vector2 windSkeletonGrid, out VgMeshData data,
+            out string reason)
+        {
             data = null;
             reason = VgMeshRule.Check(mesh);
             if (reason != null) return false;
 
-            VgMeshSettings settings = VgMeshRule.GetBuildSettings(masked);
+            VgMeshSettings settings = windSkeletonGrid == Vector2.zero ? VgMeshRule.GetBuildSettings(masked) :
+                VgMeshRule.GetBuildSettings(masked, windSkeletonGrid);
             VgMeshSource source = null;
             Hash128 key = Key(mesh, settings, ref source);
-            if (Loaded.TryGetValue((mesh, masked), out Entry entry) && entry.Key == key)
+            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid), out Entry entry) && entry.Key == key)
             {
                 data = entry.Data;
                 return true;
@@ -79,7 +90,7 @@ namespace LoogaSoft.VirtualGeometry
                 BuildSeconds += EditorApplication.timeSinceStartup - start;
                 WriteFile(key, data);
             }
-            Loaded[(mesh, masked)] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, masked, windSkeletonGrid)] = new Entry { Key = key, Data = data };
             return true;
         }
 

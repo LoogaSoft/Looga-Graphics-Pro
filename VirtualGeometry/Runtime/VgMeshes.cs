@@ -40,6 +40,16 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public static bool TryGet(Mesh mesh, bool masked, out VgMeshData data, out string reason)
         {
+            return TryGet(mesh, masked, Vector2.zero, out data, out reason);
+        }
+
+        /// <summary>
+        /// <see cref="TryGet(Mesh, bool, out VgMeshData, out string)"/> for the materials of a mesh with a Looga wind
+        /// skeleton: windSkeletonGrid (_WindSkeletonGrid.xy, <see cref="VgMaterials.TryGetWindSkeletonGrid"/>) builds the
+        /// skeleton element channel exactly (<see cref="VgMeshRule.GetBuildSettings(bool, Vector2)"/>). Zero: no wind.
+        /// </summary>
+        public static bool TryGet(Mesh mesh, bool masked, Vector2 windSkeletonGrid, out VgMeshData data, out string reason)
+        {
             data = null;
             if (mesh == null)
             {
@@ -51,7 +61,7 @@ namespace LoogaSoft.VirtualGeometry
                 return TryRead(mesh, registration, out data, out reason);
             }
 #if UNITY_EDITOR
-            return VgMeshCache.TryGet(mesh, masked, out data, out reason);
+            return VgMeshCache.TryGet(mesh, masked, windSkeletonGrid, out data, out reason);
 #else
             reason = $"This build has no virtual geometry for '{mesh.name}'. A scene of the build must use the mesh " +
                 "with virtual geometry materials.";

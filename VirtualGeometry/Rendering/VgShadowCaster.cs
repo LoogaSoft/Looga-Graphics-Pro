@@ -711,6 +711,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             ComputeShader shader = _rasterShader;
             cmd.SetComputeBufferParam(shader, kernel, MeshDataId, scene.MeshData);
+            scene.Wind.Bind(cmd, shader, kernel);
             cmd.SetComputeBufferParam(shader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(shader, kernel, MeshTableRowsId, scene.MeshTable);
             cmd.SetComputeBufferParam(shader, kernel, InstanceRowsId, scene.Instances);

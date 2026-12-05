@@ -87,8 +87,9 @@ namespace LoogaSoft.VirtualGeometry.Editor
         public static VgMeshTableContent Collect(IEnumerable<GameObject> roots)
         {
             var content = new VgMeshTableContent();
-            // Each mesh once; masked when any renderer uses it with a masked material (VgMeshes.TryGet).
-            var meshes = new Dictionary<Mesh, bool>();
+            // Each mesh once; masked when any renderer uses it with a masked material, with the wind skeleton grid when
+            // any renderer uses it with a wind skeleton material (VgMeshes.TryGet).
+            var meshes = new Dictionary<Mesh, (bool Masked, Vector2 Grid)>();
             var order = new List<Mesh>();
             int builds = VgMeshCache.BuildCount;
             double buildSeconds = VgMeshCache.BuildSeconds;
@@ -107,18 +108,19 @@ namespace LoogaSoft.VirtualGeometry.Editor
                     if (!HasVirtualGeometryMaterials(renderer, mesh)) continue;
 
                     bool masked = VgMaterials.AnyMasked(renderer.sharedMaterials);
-                    if (meshes.TryGetValue(mesh, out bool known))
+                    VgMaterials.TryGetWindSkeletonGrid(renderer.sharedMaterials, out Vector2 grid);
+                    if (meshes.TryGetValue(mesh, out (bool Masked, Vector2 Grid) known))
                     {
-                        meshes[mesh] = known || masked;
+                        meshes[mesh] = (known.Masked || masked, known.Grid != Vector2.zero ? known.Grid : grid);
                         continue;
                     }
-                    meshes.Add(mesh, masked);
+                    meshes.Add(mesh, (masked, grid));
                     order.Add(mesh);
                 }
             }
             foreach (Mesh mesh in order)
             {
-                if (!VgMeshCache.TryGet(mesh, meshes[mesh], out VgMeshData data, out string reason))
+                if (!VgMeshCache.TryGet(mesh, meshes[mesh].Masked, meshes[mesh].Grid, out VgMeshData data, out string reason))
                 {
                     content.Skipped.Add(reason);
                     continue;

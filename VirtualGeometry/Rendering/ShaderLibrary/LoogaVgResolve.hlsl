@@ -107,6 +107,9 @@ struct VgResolvePixel
     // A brick pixel: the object-space center of its voxel.
     float3 voxelCenter;
     VgVoxel voxel;
+    // The bone palette of a wind instance (VgWindLoadCluster): the corners move as in the rasters. A brick of a wind
+    // instance is placed through the instance matrices instead (VgWindBrickInstance).
+    VgWindCluster wind;
 };
 
 // A value interpolated over the triangle, with its change for one pixel step to the right and down.
@@ -172,7 +175,8 @@ float3 VgResolvePositionOS(VgResolvePixel p, uint local)
     if (p.isBrick) return p.voxelCenter;
 
     float3 position = VgClusterPosition(p.cluster, local);
-    return p.card != 0u ? mul(p.cardToObject, float4(position, 1.0)).xyz : position;
+    return p.card != 0u ? mul(p.cardToObject, float4(position, 1.0)).xyz :
+        VgWindPosition(p.wind, p.cluster, local, position);
 }
 
 // The vertex input of a part vertex of an assembly pixel, in the object space of the instance: for a card the card
@@ -204,8 +208,16 @@ float4 VgResolveCardInput(VgResolvePixel p, uint channel, uint local)
 // The object-space normal of a corner of a non-brick pixel, with the layout of the mesh normal channel.
 float3 VgResolveCornerNormalOS(VgResolvePixel p, VgAttributeLayout layout, uint local)
 {
-    return p.card != 0u ? VgResolveCardInput(p, VG_CHANNEL_NORMAL, local).xyz :
-        VgReadAttribute(p.cluster, layout, local).xyz;
+    if (p.card != 0u) return VgResolveCardInput(p, VG_CHANNEL_NORMAL, local).xyz;
+
+    float3 normal = VgReadAttribute(p.cluster, layout, local).xyz;
+    [branch]
+    if (p.wind.active)
+    {
+        float3 position = VgClusterPosition(p.cluster, local);
+        VgWindDeform(p.wind, p.cluster, local, position, normal);
+    }
+    return normal;
 }
 
 // A brick pixel (VgLoadResolvePixel): the voxel (from the pixel ray, VgBrickPixelVoxel) as all three corners, the
@@ -222,6 +234,8 @@ bool VgLoadBrickPixel(float2 pixel, uint2 visibility, inout VgResolvePixel p)
     p.cluster = VgLoadCluster(p.clusterId);
     p.instance = VgLoadInstance(p.instanceSlot);
     VgBrick brick = VgLoadBrick(p.cluster, VgBrickIdBrick(visibility.x));
+    // A brick of a wind instance moves rigidly with its bone (as in the brick raster).
+    p.instance = VgWindBrickInstance(p.instance, p.instanceSlot, p.clusterId, p.cluster, brick);
     p.voxelIndex = VgBrickPixelVoxel(p.instance, p.cluster, brick, (uint2)pixel, p.depth);
     p.voxelCenter = VgVoxelCenter(p.cluster, brick, p.voxelIndex);
     uint rank = VgBrickRank(brick, p.voxelIndex);
@@ -287,6 +301,7 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
     p.mesh = VgLoadMesh(p.meshSlot);
     p.clusterIndex = p.clusterId - p.mesh.clusterStart / VG_CLUSTER_WORDS;
     p.locals = VgClusterTriangle(p.cluster, p.clusterTriangle);
+    p.wind = VgWindLoadCluster(p.instance, p.instanceSlot, p.clusterId, p.card);
 
     // The weights do not depend on the corner order, so a mirrored instance needs no corner swap here.
     p.cornerWS0 = mul(p.instance.objectToWorld, float4(VgResolvePositionOS(p, p.locals.x), 1.0)).xyz;

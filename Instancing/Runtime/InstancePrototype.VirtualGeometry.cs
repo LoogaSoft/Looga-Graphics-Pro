@@ -168,7 +168,9 @@ namespace LoogaSoft.Instancing
                 reason = "A baked virtual geometry mesh needs one mesh renderer in LOD0.";
                 return false;
             }
-            if (Deforms)
+            // Skeleton wind draws through virtual geometry as skinning (a bone palette, WIND_VG_PLAN.md); any other
+            // motion keeps the meshes.
+            if (Deforms && !DeformsBySkeletonWindOnly())
             {
                 reason = "A material or the material profile moves the vertices (wind or vertex animation).";
                 return false;
@@ -267,12 +269,33 @@ namespace LoogaSoft.Instancing
             return reason == null;
         }
 
-        // The automatic data takes the finer position grid when a material is masked (VgMeshSettings.Masked).
+        // True when every part that moves its vertices does so with a Looga wind skeleton only, and the material profile
+        // adds no bounds padding of its own.
+        private bool DeformsBySkeletonWindOnly()
+        {
+            if (Profile && !Profile.IsStill(Source) && Profile.BoundsPadding > 0) return false;
+
+            foreach (Part part in Parts)
+            {
+                if (InstanceShaderInspection.CanDeform(part.Material) && !VgMaterials.HasWindSkeleton(part.Material))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // The automatic data takes the finer position grid when a material is masked (VgMeshSettings.Masked), and the
+        // exact skeleton element channel when a material has a wind skeleton (VgMeshRule.GetBuildSettings).
         private static bool TryGetData(VgMeshAsset asset, Mesh mesh, Material[] materials, out VgMeshData data,
             out string reason)
         {
             reason = null;
-            if (asset == null) return VgMeshes.TryGet(mesh, VgMaterials.AnyMasked(materials), out data, out reason);
+            if (asset == null)
+            {
+                VgMaterials.TryGetWindSkeletonGrid(materials, out Vector2 grid);
+                return VgMeshes.TryGet(mesh, VgMaterials.AnyMasked(materials), grid, out data, out reason);
+            }
 
             data = asset.Data;
             if (data != null && data.Clusters != null && data.Clusters.Length > 0) return true;

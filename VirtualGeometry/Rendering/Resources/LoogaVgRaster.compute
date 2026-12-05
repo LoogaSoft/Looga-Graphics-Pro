@@ -295,13 +295,16 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     VgApplyCard(instance, visible.z);
+    // The bone palette of a wind instance (inactive for the others and for assembly parts).
+    VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, visible.z);
     // A count from cluster data: capped to the shared arrays.
     uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
     for (uint local = thread; local < vertexCount; local += 128u)
     {
         int2 vertex;
         float depth;
-        float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
+        float3 positionOS = VgWindPosition(wind, cluster, local, VgClusterPosition(cluster, local));
+        float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
         VgSharedValid[local] = CameraVertex(positionWS, vertex, depth) ? 1u : 0u;
         VgSharedVertices[local] = vertex;
         VgSharedDepths[local] = depth;
@@ -497,9 +500,11 @@ void VgRasterBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     for (uint brickIndex = thread; brickIndex < bricks; brickIndex += 64u)
     {
         VgBrick brick = VgLoadBrick(cluster, brickIndex);
+        // A brick of a wind instance moves rigidly with its bone.
+        VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
         int2 first;
         uint2 extent;
-        if (!BrickRect(instance, cluster, brick, first, extent)) continue;
+        if (!BrickRect(placed, cluster, brick, first, extent)) continue;
 
         if (extent.x * extent.y > VG_SMALL_BRICK_PIXELS)
         {
@@ -511,7 +516,7 @@ void VgRasterBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             }
             continue;
         }
-        RasterBrickPixels(entry, brickIndex, visible, instance, cluster, brick, first, extent, 0u, 1u);
+        RasterBrickPixels(entry, brickIndex, visible, placed, cluster, brick, first, extent, 0u, 1u);
     }
 }
 
@@ -539,11 +544,12 @@ void VgRasterLargeBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     if (!LoadBrickCluster(entry, visible, instance, cluster) || brickIndex >= VgBrickCount(cluster)) return;
 
     VgBrick brick = VgLoadBrick(cluster, brickIndex);
+    VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
     int2 first;
     uint2 extent;
-    if (!BrickRect(instance, cluster, brick, first, extent)) return;
+    if (!BrickRect(placed, cluster, brick, first, extent)) return;
 
-    RasterBrickPixels(entry, brickIndex, visible, instance, cluster, brick, first, extent, thread, 64u);
+    RasterBrickPixels(entry, brickIndex, visible, placed, cluster, brick, first, extent, thread, 64u);
 }
 
 // One thread: the start of the binning of a set (_VgRasterBinSet, list _VgRasterList): the dispatch of the count and the

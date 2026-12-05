@@ -14,33 +14,37 @@ float3 _LightDirection;
 // from the light gets no normal inset (VgShadowNormalInset). With VG_SHADOW_ALONG_LIGHT the vertex moves along the light
 // only: split normals on hard edges then keep the copies of an edge together.
 // card: the record word + 1 of an assembly part cluster (its normals come from the card corners, or from a rigid part
-// through its transform), else 0.
+// through its transform), else 0. positionOS: the rest position of the corner; wind: VgWindLoadCluster of the cluster
+// (the bone palette moves the position and the normal).
 float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, uint clusterId, uint local,
-    float3 positionWS, uint card)
+    float3 positionOS, uint card, VgWindCluster wind)
 {
     float3 lightDirectionWS = _LightDirection;
     float3 biased;
-    if ((instance.flags & VG_SHADOW_ALONG_LIGHT) != 0u)
+    bool alongLight = (instance.flags & VG_SHADOW_ALONG_LIGHT) != 0u;
+    // The world normal as TransformObjectToWorldNormal gives it (inverse transpose, normalized). A mesh without normals
+    // gets no normal inset.
+    float3 normalOS = 0.0;
+    [branch]
+    if (!alongLight && card != 0u)
+    {
+        normalOS = VgPartNormalOS(card - 1u, clusterId, cluster, local);
+    }
+    else if (!alongLight)
+    {
+        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+        uint clusterIndex = clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
+        VgAttributeLayout layout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
+        normalOS = VgReadAttribute(cluster, layout, local).xyz;
+    }
+    VgWindDeform(wind, cluster, local, positionOS, normalOS);
+    float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
+    if (alongLight)
     {
         biased = positionWS + lightDirectionWS * (_ShadowBias.x + 0.5 * _ShadowBias.y);
     }
     else
     {
-        // The world normal as TransformObjectToWorldNormal gives it (inverse transpose, normalized). A mesh without
-        // normals gets no normal inset.
-        float3 normalOS;
-        [branch]
-        if (card != 0u)
-        {
-            normalOS = VgPartNormalOS(card - 1u, clusterId, cluster, local);
-        }
-        else
-        {
-            VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-            uint clusterIndex = clusterId - mesh.clusterStart / VG_CLUSTER_WORDS;
-            VgAttributeLayout layout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
-            normalOS = VgReadAttribute(cluster, layout, local).xyz;
-        }
         float3 normalWS = SafeNormalize(mul(normalOS, (float3x3)instance.worldToObject));
         float inset = VgShadowNormalInset(instance.flags, dot(lightDirectionWS, normalWS), _ShadowBias.y);
         biased = positionWS + lightDirectionWS * _ShadowBias.x + normalWS * inset;
@@ -73,8 +77,8 @@ float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
     // A two-sided caster casts with both faces (as a mesh shadow caster pass with Cull Off).
     corner = VgTwoSidedCorner(instance, cluster, locals, corner, float4(_LightDirection, 0.0));
     uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-    float3 positionWS = mul(instance.objectToWorld, float4(VgClusterPosition(cluster, local), 1.0)).xyz;
-    return VgShadowCasterClip(instance, cluster, visible.y, local, positionWS, visible.z);
+    return VgShadowCasterClip(instance, cluster, visible.y, local, VgClusterPosition(cluster, local), visible.z,
+        VgWindLoadCluster(instance, visible.x, visible.y, visible.z));
 }
 
 // The corner of a masked shadow caster draw (pass "VgShadowCasterMasked", rules in LoogaVgVisibility.hlsl).
@@ -82,7 +86,7 @@ VgMaskedCorner VgLoadMaskedShadowCorner(uint vertexId, uint instanceId)
 {
     VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId, float4(_LightDirection, 0.0));
     // Masked lists hold rigid assembly parts (their normals come through the record), no card parts.
-    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.positionWS, c.card);
+    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.restOS, c.card, c.wind);
     return c;
 }
 

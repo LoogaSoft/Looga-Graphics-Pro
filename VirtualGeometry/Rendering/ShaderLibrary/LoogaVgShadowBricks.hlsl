@@ -55,16 +55,25 @@ VgShadowBrickVaryings VgShadowBrickVertex(uint vertexId, uint instanceId)
     uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgList) + instanceId));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
-    uint face = boxVertex / 6u;
-    float3 faceNormalWS = mul(VgBoxFaceNormals[face], (float3x3)instance.worldToObject);
-    // Brick slots past the cluster and the faces turned away from the light collapse onto one point (nothing drawn).
-    if (!VgIsBrick(cluster) || brickIndex >= VgBrickCount(cluster) || dot(faceNormalWS, _LightDirection) <= 0.0)
+    // Brick slots past the cluster collapse onto one point (nothing drawn).
+    if (!VgIsBrick(cluster) || brickIndex >= VgBrickCount(cluster))
     {
         output.positionCS = float4(0.0, 0.0, 0.0, 1.0);
         return output;
     }
 
     VgBrick brick = VgLoadBrick(cluster, brickIndex);
+    // A brick of a wind instance moves rigidly with its bone.
+    instance = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
+    uint face = boxVertex / 6u;
+    float3 faceNormalWS = mul(VgBoxFaceNormals[face], (float3x3)instance.worldToObject);
+    // The faces turned away from the light collapse too.
+    if (dot(faceNormalWS, _LightDirection) <= 0.0)
+    {
+        output.positionCS = float4(0.0, 0.0, 0.0, 1.0);
+        return output;
+    }
+
     float3 center;
     float3 extent;
     VgBrickBox(cluster, brick, center, extent);
@@ -84,6 +93,7 @@ bool VgShadowBrickHit(VgShadowBrickVaryings input, out float4 positionCS)
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     VgBrick brick = VgLoadBrick(cluster, input.brick);
+    instance = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
     float edge = VgVoxelEdge(cluster);
     // The ray from the light side of the brick: the march clips it to the grid.
     float3 lightWS = _LightDirection;

@@ -1,0 +1,195 @@
+// Looga virtual geometry: the bone palette of the skeleton wind (LoogaVgWind.hlsl, VgWind). Each frame, before the
+// shadow and camera rasters of a camera:
+// 1. VgWindReset clears the counters.
+// 2. VgWindSelect takes each wind instance: its bone level of detail from the wind at its pivot (the 1 pixel rule: a
+//    level moves only while its largest displacement covers at least _VgWindPixels pixels from this camera), the palette
+//    entries for its bones up to the cut level, and its state (_VgWindInstances). An instance without a moving level, or
+//    past the palette capacity, keeps its rest pose.
+// 3. VgWindArgs writes the dispatch of the palette groups.
+// 4. VgWindPalette runs one group for each moving instance: the wind field at its pivot once, then for each bone its
+//    turn (VegetationSkeletonJointAt, the function of the mesh wind shader).
+#pragma kernel VgWindReset
+#pragma kernel VgWindSelect
+#pragma kernel VgWindArgs
+#pragma kernel VgWindPalette
+
+#define VG_WIND_WRITE 1
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+// The wind field and the interaction read the instance matrix of the mesh path through these names.
+static float4x4 VgWindWorldToObject;
+#define UNITY_MATRIX_I_M VgWindWorldToObject
+#define UNITY_PREV_MATRIX_I_M VgWindWorldToObject
+static float4 _InteractionParams;
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/VegetationWindField.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/VegetationInteraction.hlsl"
+
+// Words: 0 the palette entries in use, 1 the moving instances, 2 the instances past the capacity.
+RWByteAddressBuffer _VgWindCounters;
+// The wind instances: instance slot and wind mesh.
+StructuredBuffer<uint2> _VgWindList;
+uint _VgWindListCount;
+// The moving instances: instance slot, header entry, bone count, wind mesh.
+RWStructuredBuffer<uint4> _VgWindActive;
+// The dispatch of VgWindPalette (x, y, z groups, then the row width).
+RWByteAddressBuffer _VgWindArgs;
+// The camera position (xyz) and its pixels per radian (w; 0 for an orthographic camera: every level moves).
+float4 _VgWindCamera;
+float _VgWindPixels;
+// The palette capacity in entries.
+uint _VgWindCapacity;
+// The time of the mesh wind shader (_Time.y).
+float _VgWindTime;
+
+#define VG_WIND_GROUP 64u
+
+[numthreads(1, 1, 1)]
+void VgWindReset(uint3 id : SV_DispatchThreadID)
+{
+    _VgWindCounters.Store3(0u, uint3(0u, 0u, 0u));
+}
+
+float VgWindMaterialTime(float4 direction)
+{
+    // _WindTime >= 0 holds the wind still at that time (row 6 z).
+    return direction.z >= 0.0 ? direction.z : _VgWindTime;
+}
+
+[numthreads(VG_WIND_GROUP, 1, 1)]
+void VgWindSelect(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgWindListCount) return;
+
+    uint2 item = _VgWindList[id.x];
+    VgInstanceRecord instance = VgLoadInstance(item.x);
+    uint4 state = uint4(VG_WIND_INACTIVE, item.y, 0u, 0u);
+    uint meshRow = item.y * VG_WIND_MESH_ROWS;
+    uint4 row0 = _VgWindMeshes[meshRow];
+    uint4 row1 = _VgWindMeshes[meshRow + 1u];
+    float4 angles = asfloat(_VgWindMeshes[meshRow + 2u]);
+    float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
+    float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
+    float4 reach = asfloat(_VgWindMeshes[meshRow + 7u]);
+    float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
+    VgWindWorldToObject = instance.worldToObject;
+    float strength, lean, baseStrength;
+    float2 flow = direction.xy / max(length(direction.xy), 0.001);
+    VegetationField(flow, pivot, VgWindMaterialTime(direction), false, strength, lean, baseStrength);
+
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    float scale = VgMaximumScale(instance.objectToWorld);
+    float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
+    float distance = max(length(center - _VgWindCamera.xyz) - mesh.sphere.w * scale, 1.0);
+    // Pixels of one object space meter of displacement at the distance.
+    float pixels = _VgWindCamera.w > 0.0 ? _VgWindCamera.w * scale / distance : 1e30;
+    int cut = -1;
+    [unroll]
+    for (uint level = 0u; level < 4u; level++)
+    {
+        float displacement = abs(strength * angles[level]) * (1.0 + abs(params.y)) * reach[level];
+        if (displacement * pixels >= _VgWindPixels) cut = (int)level;
+    }
+    if (cut >= 0)
+    {
+        uint bones = cut >= 3 ? row0.w : (cut == 2 ? row1.w : (cut == 1 ? row1.z : row1.y));
+        uint entries = VG_WIND_HEADER_ENTRIES + bones;
+        uint start;
+        _VgWindCounters.InterlockedAdd(0u, entries, start);
+        if (start + entries <= _VgWindCapacity)
+        {
+            state.x = start;
+            state.z = (uint)cut;
+            uint active;
+            _VgWindCounters.InterlockedAdd(4u, 1u, active);
+            _VgWindActive[active] = uint4(item.x, start, bones, item.y);
+        }
+        else
+        {
+            _VgWindCounters.InterlockedAdd(8u, 1u);
+        }
+    }
+    _VgWindInstances[item.x] = state;
+}
+
+[numthreads(1, 1, 1)]
+void VgWindArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(_VgWindCounters.Load(4u), _VgWindListCount);
+    uint3 grid = VgDispatchGrid(count);
+    _VgWindArgs.Store4(0u, uint4(grid, grid.x));
+}
+
+groupshared float3 VgWindShared[3];
+groupshared float4 VgWindSharedValues;
+
+// The joint of a rest bone of a wind mesh at this frame (the shared wind field of the instance).
+VegetationSkeletonJoint VgWindRestJoint(uint restStart, uint bone, float time, float4 speedPhase, float3 wind,
+    float3 across, float4 angles, float4 frequency, float4 params, out uint parent)
+{
+    uint rest = (restStart + bone) * VG_WIND_REST_ROWS;
+    float4 pivot = _VgWindRest[rest];
+    float4 axis = _VgWindRest[rest + 1u];
+    float4 info = _VgWindRest[rest + 2u];
+    parent = (uint)axis.w;
+    // Row 1 w holds the parent; the skeleton texture row 1 w holds the length (row 0 w here).
+    return VegetationSkeletonJointAt(float4(pivot.xyz, 0.0), float4(axis.xyz, pivot.w), info, info.z > 0.5, time,
+        speedPhase.x, speedPhase.y, speedPhase.z, speedPhase.w, wind, across, angles, frequency, params);
+}
+
+[numthreads(VG_WIND_GROUP, 1, 1)]
+void VgWindPalette(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint count = min(_VgWindCounters.Load(4u), _VgWindListCount);
+    uint index = VgDispatchEntry(group.xy, _VgWindArgs.Load(12u));
+    // The same for the whole group. The barrier stays in uniform flow (FXC): an extra group in the last row waits at it
+    // and then leaves.
+    bool valid = index < count;
+    uint4 active = _VgWindActive[min(index, max(count, 1u) - 1u)];
+    VgInstanceRecord instance = VgLoadInstance(active.x);
+    uint meshRow = active.w * VG_WIND_MESH_ROWS;
+    uint restStart = _VgWindMeshes[meshRow + 1u].x;
+    float4 angles = asfloat(_VgWindMeshes[meshRow + 2u]);
+    float4 frequency = asfloat(_VgWindMeshes[meshRow + 3u]);
+    float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
+    float4 windParams = asfloat(_VgWindMeshes[meshRow + 5u]);
+    float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
+    float time = VgWindMaterialTime(direction);
+    uint header = active.y * VG_WIND_ENTRY_ROWS;
+    if (valid && thread == 0u)
+    {
+        // The wind at the pivot, as VegetationSkeletonBendAtTime finds it for each vertex.
+        float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
+        VgWindWorldToObject = instance.worldToObject;
+        _InteractionParams = float4(direction.w, 0.0, 0.0, 0.0);
+        float2 flow = direction.xy / max(length(direction.xy), 0.001);
+        float strength, lean, baseStrength;
+        flow = VegetationField(flow, pivot, time, false, strength, lean, baseStrength);
+        float3 wind = float3(flow.x, 0.0, flow.y);
+        float3 across = float3(-flow.y, 0.0, flow.x);
+        float instancePhase = dot(pivot.xz, float2(0.173, 0.317)) + VgInstanceCustomData(active.x).x * 6.283185;
+        float2 interaction = VegetationInteraction(pivot, false);
+        _VgWindPalette[header] = float4(interaction, 0.0, 0.0);
+        _VgWindPalette[header + 1u] = float4(wind, 0.0);
+        _VgWindPalette[header + 2u] = float4(across, 0.0);
+        _VgWindPalette[header + 3u] = 0.0;
+        VgWindShared[0] = wind;
+        VgWindShared[1] = across;
+        VgWindSharedValues = float4(windParams.y, instancePhase, strength, lean);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!valid) return;
+
+    float3 wind = VgWindShared[0];
+    float3 across = VgWindShared[1];
+    float4 speedPhase = VgWindSharedValues;
+    uint bones = min(active.z, 4096u);
+    for (uint bone = thread; bone < bones; bone += VG_WIND_GROUP)
+    {
+        uint parent;
+        VegetationSkeletonJoint joint = VgWindRestJoint(restStart, bone, time, speedPhase, wind, across, angles,
+            frequency, params, parent);
+        uint row = header + (VG_WIND_HEADER_ENTRIES + bone) * VG_WIND_ENTRY_ROWS;
+        _VgWindPalette[row] = float4(joint.turn, joint.push);
+        _VgWindPalette[row + 1u] = float4(joint.side, joint.swing);
+    }
+}

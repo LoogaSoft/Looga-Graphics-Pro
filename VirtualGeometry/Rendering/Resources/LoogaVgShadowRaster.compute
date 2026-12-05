@@ -281,11 +281,29 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         layout = VgFindAttribute(meshSlot, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS, VG_CHANNEL_NORMAL);
     }
     float3 light = _VgShadowLight.xyz;
+    // The bone palette of a wind instance (inactive for the others and for assembly parts).
+    VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, card);
     // A count from cluster data: capped to the shared arrays.
     uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
     for (uint local = thread; local < vertexCount; local += 128u)
     {
         float3 positionOS = VgClusterPosition(cluster, local);
+        // The world normal as the VgShadowCaster pass gives it (SafeNormalize of the inverse transpose).
+        float3 normalOS = 0.0;
+        [branch]
+        if (!alongLight && card == 0u)
+        {
+            normalOS = VgReadAttribute(cluster, layout, local).xyz;
+        }
+        else if (!alongLight && rigid)
+        {
+            normalOS = VgRigidNormalToObject(record, VgReadAttribute(cluster, layout, local).xyz);
+        }
+        else if (!alongLight)
+        {
+            normalOS = VgCardNormalOS(card - 1u, record.channels, positionOS);
+        }
+        VgWindDeform(wind, cluster, local, positionOS, normalOS);
         float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
         float3 biased;
         [branch]
@@ -295,21 +313,6 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         }
         else
         {
-            // The world normal as the VgShadowCaster pass gives it (SafeNormalize of the inverse transpose).
-            float3 normalOS;
-            [branch]
-            if (card == 0u)
-            {
-                normalOS = VgReadAttribute(cluster, layout, local).xyz;
-            }
-            else if (rigid)
-            {
-                normalOS = VgRigidNormalToObject(record, VgReadAttribute(cluster, layout, local).xyz);
-            }
-            else
-            {
-                normalOS = VgCardNormalOS(card - 1u, record.channels, positionOS);
-            }
             float3 normalWS = mul(normalOS, (float3x3)instance.worldToObject);
             normalWS *= rsqrt(max(1.175494351e-38, dot(normalWS, normalWS)));
             float inset = VgShadowNormalInset(instance.flags, dot(light, normalWS), _VgShadowBias.y);

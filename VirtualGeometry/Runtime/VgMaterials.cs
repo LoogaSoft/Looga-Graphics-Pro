@@ -90,6 +90,41 @@ namespace LoogaSoft.VirtualGeometry
                 material.GetShaderPassEnabled(MaskedVisibilityPassName);
         }
 
+        /// <summary>The shader keyword of the Looga wind skeleton (VegetationDeformation.hlsl).</summary>
+        public const string WindSkeletonKeyword = "_LOOGA_WIND_SKELETON";
+
+        private static readonly int WindSkeletonId = Shader.PropertyToID("_WindSkeleton");
+        private static readonly int WindSkeletonGridId = Shader.PropertyToID("_WindSkeletonGrid");
+
+        /// <summary>
+        /// True for a material that moves its vertices with a Looga wind skeleton only: virtual geometry draws it with
+        /// a bone palette (skinning, VgWind) when the mesh builds with the skeleton grid
+        /// (<see cref="VgMeshRule.GetBuildSettings(bool, Vector2)"/>).
+        /// </summary>
+        public static bool HasWindSkeleton(Material material)
+        {
+            return material != null && material.IsKeywordEnabled(WindSkeletonKeyword) &&
+                material.HasProperty(WindSkeletonGridId) && material.GetTexture(WindSkeletonId) is Texture2D &&
+                material.GetVector(WindSkeletonGridId).z > 0f;
+        }
+
+        /// <summary>The skeleton grid (_WindSkeletonGrid.xy) of the first wind skeleton material of a set, or false.</summary>
+        public static bool TryGetWindSkeletonGrid(Material[] materials, out Vector2 grid)
+        {
+            grid = default;
+            if (materials == null) return false;
+
+            foreach (Material material in materials)
+            {
+                if (!HasWindSkeleton(material)) continue;
+
+                Vector4 value = material.GetVector(WindSkeletonGridId);
+                grid = new Vector2(value.x, value.y);
+                return true;
+            }
+            return false;
+        }
+
         /// <summary>True when a material of the set is masked (<see cref="IsMasked"/>).</summary>
         public static bool AnyMasked(Material[] materials)
         {

@@ -102,6 +102,12 @@ namespace LoogaSoft.VirtualGeometry
         internal const uint MaskedSoftwareFlag = 64u;
 
         /// <summary>
+        /// Instance flag: the materials carry a Looga wind skeleton and the mesh has exact skeleton elements (VgWind): the
+        /// position sites apply the bone palette of the instance (LoogaVgWind.hlsl).
+        /// </summary>
+        internal const uint WindFlag = 128u;
+
+        /// <summary>
         /// The name and "LightMode" tag of the pass of a masked material in the hardware visibility raster
         /// (<c>VgMaskedVisibilityVertex</c>, LoogaVgVisibility.hlsl). The pass clips the pixels that the material cuts away.
         /// </summary>
@@ -177,6 +183,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _copyKernel;
         private readonly int _scatterKernel;
         private readonly CommandBuffer _commands = new() { name = "Looga Virtual Geometry Scene" };
+        private readonly VgWind _wind = new();
 
         private readonly Dictionary<Hash128, MeshEntry> _meshesByHash = new();
         private readonly List<MeshEntry> _meshSlots = new();
@@ -468,6 +475,9 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         internal GraphicsBuffer MaterialBins => _materialBins;
 
+        /// <summary>The skeleton wind of the wind instances (bone palette).</summary>
+        internal VgWind Wind => _wind;
+
         #region Instances
         /// <summary>Adds an instance and returns its handle. The data reaches the GPU in the next flush.</summary>
         public int Add(in VgInstance instance)
@@ -492,6 +502,7 @@ namespace LoogaSoft.VirtualGeometry
             uint flags = (instance.CastShadows ? CastShadowsFlag : 0u) |
                 (instance.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) |
                 MaterialSetFlags(_instanceMaterialSets[handle]) |
+                (_wind.Track(handle, instance.Mesh, instance.Materials) ? WindFlag : 0u) |
                 (uint)Mathf.Clamp(instance.Layer, 0, 31) << LayerShift;
             int record = handle * InstanceWords;
             _records[record + 24] = (uint)mesh.Slot;
@@ -530,8 +541,10 @@ namespace LoogaSoft.VirtualGeometry
             ReleaseMaterialSet(previous);
             int record = handle * InstanceWords;
             _records[record + 25] = (uint)_instanceMaterialSets[handle];
-            uint flags = _records[record + 26] & ~(MaskedFlag | TwoSidedFlag | UrpShadowBiasFlag | MaskedSoftwareFlag);
+            uint flags = _records[record + 26] &
+                ~(MaskedFlag | TwoSidedFlag | UrpShadowBiasFlag | MaskedSoftwareFlag | WindFlag);
             flags |= MaterialSetFlags(_instanceMaterialSets[handle]);
+            flags |= _wind.Track(handle, _instanceMeshes[handle].Data, materials) ? WindFlag : 0u;
             if (flags != _records[record + 26] && (flags & CastShadowsFlag) != 0)
             {
                 // The shadow shape of the instance changes (clipped or not, one or both faces).
@@ -566,6 +579,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (!IsLive(handle)) return;
 
+            _wind.Untrack(handle);
             ReleaseMesh(_instanceMeshes[handle]);
             ReleaseMaterialSet(_instanceMaterialSets[handle]);
             _instanceMeshes[handle] = null;
@@ -1649,6 +1663,7 @@ namespace LoogaSoft.VirtualGeometry
             if (_disposed) return;
 
             _disposed = true;
+            _wind.Dispose();
             _meshData?.Release();
             _meshTable?.Release();
             _instances?.Release();
