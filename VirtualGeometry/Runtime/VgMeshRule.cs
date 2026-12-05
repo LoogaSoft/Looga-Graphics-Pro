@@ -67,6 +67,23 @@ namespace LoogaSoft.VirtualGeometry
             return masked ? VgMeshSettings.Masked : BuildSettings;
         }
 
+        /// <summary>
+        /// The build settings for a mesh whose materials carry a Looga wind skeleton (WIND_VG_PLAN.md). UV channel 1 holds
+        /// the skeleton element of each vertex as a texel centre of the skeleton grid (LoogaWindSkeletonBaker); it
+        /// encodes as an index (fixed point with a step of at most half a grid cell, never blended by the simplifier), so
+        /// floor(uv x grid) gives the exact element.
+        /// The per-cluster code ranges keep it to a few bits (a cluster spans few elements).
+        /// </summary>
+        /// <param name="masked">Whether the materials include a masked one.</param>
+        /// <param name="windSkeletonGrid">The grid width and height (_WindSkeletonGrid.xy).</param>
+        public static VgMeshSettings GetBuildSettings(bool masked, Vector2 windSkeletonGrid)
+        {
+            VgMeshSettings settings = GetBuildSettings(masked);
+            settings.Uv1Encoding = VgAttributeEncoding.Index;
+            settings.Uv1Step = 0.5f / Mathf.Max(1f, Mathf.Max(windSkeletonGrid.x, windSkeletonGrid.y));
+            return settings;
+        }
+
         /// <summary>Writes the rule to its project settings file.</summary>
         public void SaveSettings()
         {

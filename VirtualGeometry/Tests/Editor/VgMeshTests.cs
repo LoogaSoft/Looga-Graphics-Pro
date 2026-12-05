@@ -162,6 +162,49 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void WindSkeletonElementsDecodeExactly()
+        {
+            // UV channel 1 holds the skeleton element of each vertex as a texel centre of a 2,407 x 1 grid (the Jungle
+            // skeleton count, LoogaWindSkeletonBaker); the wind build settings decode every element exactly.
+            const int elements = 2407;
+            VgMeshSource source = MakeRockSource(4, 1f);
+            var random = new System.Random(3);
+            var elementOf = new int[source.Positions.Length];
+            for (int vertex = 0; vertex < elementOf.Length; vertex++)
+            {
+                elementOf[vertex] = random.Next(elements);
+                source.Uvs[1][vertex] = new Vector4((elementOf[vertex] + 0.5f) / elements, 0.5f, 0f, 0f);
+            }
+            VgMeshSettings settings = VgMeshRule.GetBuildSettings(false, new Vector2(elements, 1f));
+            VgMeshData data = VgMeshBuilder.Build(source, settings);
+            CheckVertices(data, source, settings);
+            ClusterDag dag = BuildDag(source, settings);
+            int[] order = VgMeshBuilder.ClusterOrder(dag);
+            int checkedCorners = 0;
+            for (int index = 0; index < data.Clusters.Length; index++)
+            {
+                VgCluster cluster = data.Clusters[index];
+                Cluster dagCluster = dag.Clusters[order[index]];
+                for (int triangle = 0; triangle < cluster.TriangleCount; triangle++)
+                {
+                    VgMeshDecoder.Triangle(data, cluster, triangle, out int a, out int b, out int c, out _);
+                    for (int corner = 0; corner < 3; corner++)
+                    {
+                        int vertex = dag.Indices[dagCluster.IndexStart + triangle * 3 + corner];
+                        if (vertex >= elementOf.Length) vertex = dag.ExtraVertexOrigins[vertex - elementOf.Length];
+                        int local = corner == 0 ? a : corner == 1 ? b : c;
+                        Assert.That(VgMeshDecoder.TryGetAttribute(data, cluster, index, local, VgVertexChannel.Uv1,
+                            out Vector4 uv), "UV 1");
+                        Assert.That(Mathf.FloorToInt(uv.x * elements), Is.EqualTo(elementOf[vertex]),
+                            $"cluster {index}: element");
+                        checkedCorners++;
+                    }
+                }
+            }
+            Assert.That(checkedCorners, Is.GreaterThan(0), "corners");
+        }
+
+        [Test]
         public void BuildIsDeterministic()
         {
             VgMeshSource source = MakeRockSource(4, 1f);
@@ -335,7 +378,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private static void CheckVertices(VgMeshData data, VgMeshSource source, VgMeshSettings settings)
         {
             ClusterDag dag = BuildDag(source, settings);
-            if (dag.ExtraVertexOrigins.Length > 0) source = VgMeshBuilder.AddExtraVertices(source, dag);
+            if (dag.ExtraVertexOrigins.Length > 0) source = VgMeshBuilder.AddExtraVertices(source, dag, settings);
             int[] order = VgMeshBuilder.ClusterOrder(dag);
             Assert.That(data.Clusters.Length, Is.EqualTo(dag.Clusters.Length), "clusters");
             float largestError = 0.5f * Mathf.Sqrt(3f) * data.PositionStep;
@@ -413,6 +456,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                         VgAttributeEncoding.Half => Half(value),
                         VgAttributeEncoding.Unorm8 => Mathf.Round(Mathf.Clamp01(value) * 255f) / 255f,
                         VgAttributeEncoding.Fixed => FixedValue(value, settings.UvStep(channel)),
+                        VgAttributeEncoding.Index => FixedValue(value, settings.UvStep(channel)),
                         _ => value
                     };
                     Assert.That(uv[component], Is.EqualTo(expected), $"cluster {index}: UV {channel}");
@@ -532,7 +576,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 colors = Array.ConvertAll(source.Colors, color => (Vector4)(Color)color);
             }
             return ClusterDagBuilder.Build(source.Positions, normals, colors, source.Indices, source.TriangleMaterials,
-                settings.Clusters, null, null, null, null, VgMeshBuilder.SimplifierUvs(source));
+                settings.Clusters, null, null, null, null, VgMeshBuilder.SimplifierUvs(source, settings));
         }
 
         // The nearest multiple of the power-of-two step (the builder rounds the step down to a power of two).

@@ -496,7 +496,15 @@ namespace LoogaSoft.VirtualGeometry
         /// The nearest multiple of a power-of-two step (2 to the power of <see cref="VgVertexField.Precision"/>). The
         /// error is at most half a step. Small ranges around zero pack better than <see cref="Half"/>.
         /// </summary>
-        Fixed
+        Fixed,
+
+        /// <summary>
+        /// A discrete value, such as the element of a wind skeleton (a texel centre, as a bone index): stored as
+        /// <see cref="Fixed"/> (the vertex field says Fixed), but the simplifier neither weighs nor blends it, so a new
+        /// vertex of a coarser level takes the value of its source vertex (as Unreal Nanite keeps bone influences).
+        /// UV channels only (a build setting).
+        /// </summary>
+        Index
     }
 
     /// <summary>One vertex channel of <see cref="VgMeshData.Attributes"/>.</summary>

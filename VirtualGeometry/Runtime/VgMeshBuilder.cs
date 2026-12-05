@@ -161,15 +161,16 @@ namespace LoogaSoft.VirtualGeometry
         public const int BuildVersion = 15;
 
         // The UV channels of a source that exist (xy), for the attribute error of the simplification (as Unreal Nanite),
-        // or null without any.
-        internal static Vector2[][] SimplifierUvs(VgMeshSource source)
+        // or null without any. Index channels (VgAttributeEncoding.Index) are not simplifier attributes.
+        internal static Vector2[][] SimplifierUvs(VgMeshSource source, VgMeshSettings settings)
         {
             int vertexCount = source.Positions.Length;
             var channels = new List<Vector2[]>();
             for (int channel = 0; channel < VgMeshSource.UvChannels; channel++)
             {
+                if (!IsSimplifierUv(source, channel, settings)) continue;
+
                 Vector4[] uv = source.Uvs[channel];
-                if (uv == null || uv.Length != vertexCount) continue;
 
                 var values = new Vector2[vertexCount];
                 for (int vertex = 0; vertex < vertexCount; vertex++)
@@ -179,6 +180,14 @@ namespace LoogaSoft.VirtualGeometry
                 channels.Add(values);
             }
             return channels.Count > 0 ? channels.ToArray() : null;
+        }
+
+        // True when a UV channel of the source is an attribute of the simplification (SimplifierUvs).
+        private static bool IsSimplifierUv(VgMeshSource source, int channel, VgMeshSettings settings)
+        {
+            Vector4[] uv = source.Uvs[channel];
+            return uv != null && uv.Length == source.Positions.Length &&
+                settings.UvEncoding(channel) != VgAttributeEncoding.Index;
         }
 
         // A grid coordinate converts to a float without rounding below 2^24, so the GPU decodes exact grid points
@@ -1359,11 +1368,11 @@ namespace LoogaSoft.VirtualGeometry
             }
             ClusterBrickInput bricks = settings.VoxelBricks ? BrickInput(source, step) : null;
             ClusterDag dag = ClusterDagBuilder.Build(source.Positions, normals, colors, source.Indices,
-                source.TriangleMaterials, settings.Clusters, cards, bricks, assembly, preserveArea, SimplifierUvs(source));
+                source.TriangleMaterials, settings.Clusters, cards, bricks, assembly, preserveArea, SimplifierUvs(source, settings));
             builtDag = dag;
             if (dag.ExtraVertexOrigins.Length > 0)
             {
-                source = AddExtraVertices(source, dag);
+                source = AddExtraVertices(source, dag, settings);
             }
             if (assembly != null)
             {
@@ -1560,7 +1569,8 @@ namespace LoogaSoft.VirtualGeometry
         // Preserve Area and quadric builds: the source with the new vertices of the hierarchy appended
         // (ClusterDag.ExtraVertexOrigins). Each new vertex takes its own position, its own attributes
         // (ClusterDag.ExtraVertexAttributes: normal, color, UV xy) and the other values of its source vertex.
-        internal static VgMeshSource AddExtraVertices(VgMeshSource source, ClusterDag dag)
+        internal static VgMeshSource AddExtraVertices(VgMeshSource source, ClusterDag dag,
+            VgMeshSettings settings = default)
         {
             int[] origins = dag.ExtraVertexOrigins;
             int vertexCount = source.Positions.Length;
@@ -1606,8 +1616,10 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 for (int uv = 0; uv < VgMeshSource.UvChannels && offset + 1 < stride; uv++)
                 {
+                    // An index channel keeps the value of the source vertex (it was no simplifier attribute).
+                    if (!IsSimplifierUv(source, uv, settings)) continue;
+
                     Vector4[] channel = expanded.Uvs[uv];
-                    if (channel == null || source.Uvs[uv].Length != vertexCount) continue;
 
                     Vector4 value = channel[vertex];
                     channel[vertex] = new Vector4(values[start + offset], values[start + offset + 1], value.z, value.w);
@@ -1828,8 +1840,11 @@ namespace LoogaSoft.VirtualGeometry
             {
                 if (source.Uvs[channel] == null) continue;
 
-                VgVertexField uv = Field((VgVertexChannel)((int)VgVertexChannel.Uv0 + channel),
-                    settings.UvEncoding(channel), source.UvComponents[channel]);
+                // An index channel is stored as Fixed (only the simplifier treats it differently).
+                VgAttributeEncoding encoding = settings.UvEncoding(channel) == VgAttributeEncoding.Index ?
+                    VgAttributeEncoding.Fixed : settings.UvEncoding(channel);
+                VgVertexField uv = Field((VgVertexChannel)((int)VgVertexChannel.Uv0 + channel), encoding,
+                    source.UvComponents[channel]);
                 if (uv.Encoding == VgAttributeEncoding.Fixed)
                 {
                     uv.Precision = (sbyte)StepExponent(settings.UvStep(channel));
@@ -1862,7 +1877,8 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     throw new ArgumentException($"UV {channel} cannot use the octahedral encoding.");
                 }
-                if (settings.UvEncoding(channel) == VgAttributeEncoding.Fixed)
+                if (settings.UvEncoding(channel) == VgAttributeEncoding.Fixed ||
+                    settings.UvEncoding(channel) == VgAttributeEncoding.Index)
                 {
                     CheckFixed(source.Uvs[channel], source.UvComponents[channel], settings.UvStep(channel), channel);
                 }
