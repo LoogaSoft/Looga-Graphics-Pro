@@ -6,9 +6,6 @@
 // LoogaVgData.hlsl first, and declare ByteAddressBuffer _VgVisible.
 
 uint _VgList;
-// The first entry of the drawn part of the list: a masked list draws each size region on its own (VgCameraRenderer
-// DrawMaskedBins); 0 for every other draw.
-uint _VgListOffset;
 
 // The viewer of the camera view for VgFacesAway: the eye position, or the view direction of an orthographic camera.
 float4 VgCameraViewer()
@@ -71,8 +68,8 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
 // The bin of this draw (a property of the draw).
 uint _VgMaskedBin;
 // Masked raster bins (VgView.RecordMaskedBins, LoogaVgCull.compute VgMaskedBin*): with _VgMaskedBinned, instance i of
-// the draw is entry i of its record _VgMaskedBinRecord, which holds the region entries of the clusters with triangles of
-// this bin. Without it, instance i is region entry i (the draw takes the whole region).
+// the draw is entry i of its record _VgMaskedBinRecord, which holds the masked list entries of the clusters of one size
+// region with triangles of this bin. Without it (no bin pass), instance i is masked list entry i.
 uint _VgMaskedBinned;
 uint _VgMaskedBinRecord;
 ByteAddressBuffer _VgMaskedBinData;
@@ -105,7 +102,7 @@ VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewe
         uint first = _VgMaskedBinData.Load(_VgMaskedBinRecord * 16u + 4u);
         local = _VgMaskedBinEntries.Load((first + instanceId) * 4u);
     }
-    uint entry = _VgList * _VgMaxVisible + _VgListOffset + local;
+    uint entry = _VgList * _VgMaxVisible + local;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgMaskedCorner c;
     c.instanceSlot = visible.x;

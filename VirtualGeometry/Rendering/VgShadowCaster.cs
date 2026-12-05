@@ -42,7 +42,6 @@ namespace LoogaSoft.VirtualGeometry
 
         private static readonly int ListId = Shader.PropertyToID("_VgList");
         private static readonly int MaskedBinId = Shader.PropertyToID("_VgMaskedBin");
-        private static readonly int ListOffsetId = Shader.PropertyToID("_VgListOffset");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
         private static readonly int LightDirectionId = Shader.PropertyToID("_LightDirection");
         private static readonly int MeshDataId = Shader.PropertyToID("_VgMeshData");
@@ -462,14 +461,14 @@ namespace LoogaSoft.VirtualGeometry
                 _maskedProperties.SetInt(MaskedBinId, bin);
                 for (int region = 0; region < VgView.MaskedBins; region++)
                 {
-                    _maskedProperties.SetInt(ListOffsetId, region * slot.MaskedRegionCapacity);
                     GraphicsBuffer arguments = slot.MaskedDrawArguments(_maskedProperties, 0, region, bin,
                         out int offset);
+                    if (arguments == null) continue;
+
                     cmd.DrawProceduralIndirect(Matrix4x4.identity, material, pass, MeshTopology.Triangles, arguments,
                         offset, _maskedProperties);
                 }
             }
-            _maskedProperties.SetInt(ListOffsetId, 0);
         }
 
         public void PrepareShadowPostViews(CommandBuffer cmd, LoogaShadowCasterViews views,

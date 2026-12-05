@@ -174,10 +174,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 int first = scene.GetMeshOffset(mesh) / 32;
                 int opaqueClusters = 0;
                 int maskedClusters = 0;
+                var regionClusters = new int[VgView.MaskedBins];
                 foreach ((int list, int firstEntry, int count) in
                     VgAssemblySelectionTests.MainTriangleLists(view, arguments))
                 {
-                    bool maskedList = list >= VgView.MaskedRegionArguments;
+                    bool maskedList = list == VgView.ListCount;
                     for (int entry = 0; entry < count; entry++)
                     {
                         int word = (firstEntry + entry) * VgFrameBuffers.TriangleEntryWords;
@@ -191,11 +192,23 @@ namespace LoogaSoft.VirtualGeometry.Tests
                             continue;
                         }
                         // A masked cluster takes the size region of its triangle count (as the hardware bins).
-                        int region = cluster.TriangleCount <= 32 ? 0 : cluster.TriangleCount <= 64 ? 1 : 2;
-                        Assert.That(list, Is.EqualTo(VgView.MaskedRegionList(0, region)),
-                            $"a masked cluster of {cluster.TriangleCount} triangles");
+                        regionClusters[cluster.TriangleCount <= 32 ? 0 : cluster.TriangleCount <= 64 ? 1 : 2]++;
                         maskedClusters++;
                     }
+                }
+                // The masked raster bins: every masked cluster has a slot of the masked sheet material, so the record of
+                // that bin holds all clusters of its size region (the largest record of the region).
+                Assert.That(view.MaskedBinPass && view.MaskedMaterialBinned, "the masked raster bins ran");
+                var data = new uint[view.MaskedBinData.count];
+                view.MaskedBinData.GetData(data);
+                for (int region = 0; region < VgView.MaskedBins; region++)
+                {
+                    uint largest = 0u;
+                    for (int rank = 0; rank < VgView.MaximumMaskedRasterBins; rank++)
+                    {
+                        largest = Math.Max(largest, data[VgView.MaskedBinRecord(0, region, rank) * 4]);
+                    }
+                    Assert.That(largest, Is.EqualTo((uint)regionClusters[region]), $"masked size region {region}");
                 }
                 Debug.Log($"VgMaskedTests: {opaqueClusters} opaque and {maskedClusters} masked clusters of one instance");
                 Assert.That(opaqueClusters, Is.GreaterThan(0), "the rock clusters take the opaque lists");

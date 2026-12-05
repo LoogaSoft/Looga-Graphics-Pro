@@ -53,18 +53,18 @@
 
 #define VG_GROUP 64u
 // Lists of one pass: 0 to 2 = hardware bins of up to 32, 64 and 128 triangles, 3 = software raster. Lists 8 and 9 are
-// the masked lists of a camera view (main, post); a shadow view uses list 4 (_VgMaskedLists). They draw through their
-// size regions (VG_MASKED_REGIONS). Lists 10 and 11 are the brick lists of a camera view (main, post); a shadow view uses
+// the masked lists of a camera view (main, post); a shadow view uses list 4 (_VgMaskedLists). They draw through the
+// masked raster bins (VgMaskedBin*). Lists 10 and 11 are the brick lists of a camera view (main, post); a shadow view uses
 // list 5 (_VgBrickLists). Voxel bricks (VgIsBrick) always go there, as dispatch counts of the brick raster.
 #define VG_PASS_LISTS 4u
 #define VG_LISTS 12u
 #define VG_SOFTWARE_LIST 3u
-// The masked size regions (VgView.MaskedRegionArguments): three selection lists for each pass after the merge draws
-// (records 12 and 13), one for each hardware size bin (BinOf: 32, 64 and 128 triangles, as the opaque bins). Region b of
-// a pass stores its clusters in the entries b * VgMaskedRegionCapacity() and up of the pass's masked list, whose own
-// record stays empty. Unreal Nanite draws only the real triangles of a cluster (mesh shaders or vertex reuse batches).
-#define VG_MASKED_REGIONS 14u
+// The size regions of the masked raster bins: one for each hardware size bin (BinOf: 32, 64 and 128 triangles, 96, 192
+// and 384 vertices for each cluster draw, as the opaque bins). Unreal Nanite draws only the real triangles of a cluster
+// (mesh shaders or vertex reuse batches).
 #define VG_MASKED_BINS 3u
+// The vertices of a masked list record: a draw of the whole list (no bin pass) takes the largest size region.
+#define VG_MASKED_LIST_VERTICES 384u
 // The largest group count on one dispatch axis.
 #define VG_ROW 65535u
 
@@ -291,45 +291,10 @@ uint BinOf(uint triangleCount)
     return triangleCount <= 32u ? 0u : triangleCount <= 64u ? 1u : 2u;
 }
 
-// The entries of one masked size region: a third of the list capacity (VgView.MaskedRegionCapacity).
-uint VgMaskedRegionCapacity()
+// The masked list of the current pass.
+uint MaskedList()
 {
-    return _VgMaxVisible / VG_MASKED_BINS;
-}
-
-bool IsMaskedRegion(uint list)
-{
-    return list >= VG_MASKED_REGIONS;
-}
-
-// The masked size region of a cluster in the current pass (the hardware size bin of its triangle count).
-uint MaskedRegionList(VgClusterRecord cluster)
-{
-    return VG_MASKED_REGIONS + _VgPhase * VG_MASKED_BINS + BinOf(cluster.triangleCount);
-}
-
-// The first global entry of a selection list: of a list, or of a masked size region inside its masked list.
-uint ListEntryStart(uint list)
-{
-    uint start;
-    [branch]
-    if (IsMaskedRegion(list))
-    {
-        uint region = list - VG_MASKED_REGIONS;
-        uint maskedList = region < VG_MASKED_BINS ? _VgMaskedLists.x : _VgMaskedLists.y;
-        start = VgListStart(maskedList) + (region % VG_MASKED_BINS) * VgMaskedRegionCapacity();
-    }
-    else
-    {
-        start = VgListStart(list);
-    }
-    return start;
-}
-
-// The entries of a selection list or masked size region.
-uint ListEntryCapacity(uint list)
-{
-    return IsMaskedRegion(list) ? VgMaskedRegionCapacity() : VgListCapacity(list);
+    return _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
 }
 
 // Marks the bins of a software cluster of a shadow view: the texel rectangle of its box plus the margin.
@@ -367,12 +332,12 @@ uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags, ui
     {
         masked = (cluster.materialMask & VgMaskedSlots(VgInstanceMaterialSet(slot))) != 0u;
     }
-    if (masked && (_VgShadowView != 0u || (flags & VG_MASKED_SOFTWARE) == 0u)) return MaskedRegionList(cluster);
+    if (masked && (_VgShadowView != 0u || (flags & VG_MASKED_SOFTWARE) == 0u)) return MaskedList();
 
     float2 minimum, maximum;
     bool software = UseSoftwareRaster(objectToWorld, cluster.boxCenter, cluster.boxExtent, cluster.triangleCount,
         minimum, maximum);
-    if (masked && !software) return MaskedRegionList(cluster);
+    if (masked && !software) return MaskedList();
     if (software && _VgShadowMarkParameters.z != 0u)
     {
         MarkShadowBins(minimum, maximum);
@@ -384,9 +349,9 @@ uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags, ui
 // assembly part cluster, 0 for other clusters.
 void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRecord cluster, uint card)
 {
-    if (entry < ListEntryCapacity(list))
+    if (entry < VgListCapacity(list))
     {
-        uint address = VgEntryAddress(ListEntryStart(list) + entry);
+        uint address = VgEntryAddress(VgListStart(list) + entry);
         if (VgIsBrick(cluster))
         {
             _VgVisible.Store2(address, uint2(slot, clusterId));
@@ -475,8 +440,8 @@ void VgClear(uint3 id : SV_DispatchThreadID)
         uint passList = list % VG_PASS_LISTS;
         // A brick list draws the 36 corners of a box for each brick slot of a voxel cluster (the brick shadow casters,
         // LoogaVgShadowBricks.hlsl).
-        // A masked list draws through its size regions: its own record stays empty.
-        uint vertices = list == _VgMaskedLists.x || list == _VgMaskedLists.y ? 0u :
+        // A masked list draws through the masked raster bins (its own record only without a bin pass).
+        uint vertices = list == _VgMaskedLists.x || list == _VgMaskedLists.y ? VG_MASKED_LIST_VERTICES :
             list == _VgBrickLists.x || list == _VgBrickLists.y ? 36u * VG_MAX_CLUSTER_BRICKS :
             passList == VG_SOFTWARE_LIST ? 0u :
             (32u << passList) * 3u;
@@ -484,12 +449,6 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     }
     _VgDrawArguments.Store4(VG_LISTS * 16u, uint4(3u, 0u, 0u, 0u));
     _VgDrawArguments.Store4(VG_LISTS * 16u + 16u, uint4(3u, 0u, 0u, 0u));
-    [unroll]
-    for (uint region = 0; region < 2u * VG_MASKED_BINS; region++)
-    {
-        _VgDrawArguments.Store4((VG_MASKED_REGIONS + region) * 16u,
-            uint4((32u << (region % VG_MASKED_BINS)) * 3u, 0u, 0u, 0u));
-    }
     [unroll]
     for (uint dispatch = 0; dispatch < 8; dispatch++)
     {
@@ -753,15 +712,10 @@ void VgFinish(uint3 id : SV_DispatchThreadID)
         largest = max(largest, count);
         _VgDrawArguments.Store(list * 16u + 4u, min(count, _VgMaxVisible));
     }
-    [unroll]
-    for (uint bin = 0; bin < VG_MASKED_BINS; bin++)
-    {
-        uint region = VG_MASKED_REGIONS + _VgPhase * VG_MASKED_BINS + bin;
-        uint masked = _VgDrawArguments.Load(region * 16u + 4u);
-        // A region holds a third of the masked list: the list needs three times the count.
-        largest = max(largest, masked * VG_MASKED_BINS);
-        _VgDrawArguments.Store(region * 16u + 4u, min(masked, VgMaskedRegionCapacity()));
-    }
+    uint maskedList = MaskedList();
+    uint masked = _VgDrawArguments.Load(maskedList * 16u + 4u);
+    largest = max(largest, masked);
+    _VgDrawArguments.Store(maskedList * 16u + 4u, min(masked, VgListCapacity(maskedList)));
     uint brickList = _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
     uint bricks = _VgDrawArguments.Load(brickList * 16u + 4u);
     _VgStatistics.Store(32, max(_VgStatistics.Load(32), bricks));
@@ -778,31 +732,31 @@ void VgFinish(uint3 id : SV_DispatchThreadID)
     _VgDrawArguments.Store4(VG_LISTS * 16u + _VgPhase * 16u, uint4(3u, software + brickCount > 0u ? 1u : 0u, 0u, 0u));
 }
 
-// Masked raster bins (as Nanite's raster bins; VgView.RecordMaskedBins): after a selection pass, the entries of each
-// masked size region are sorted by masked material bin, so the masked draw of a bin (VgCameraRenderer.DrawMaskedBins)
-// takes only the clusters with triangles of that bin, not the whole region. A cluster with triangles of several masked
-// bins goes to each of them. Masked bins are the material bins that the masked draws draw (VgScene.IsMaskedBin), in
-// bin order: their rank is the count of flagged bins before them (_VgMaskedBinFlags).
+// Masked raster bins (as Nanite's raster bins; VgView.RecordMaskedBins): after a selection pass, the entries of the
+// masked list are sorted by size region (BinOf) and masked material bin, so the masked draw of a bin and region
+// (VgCameraRenderer.DrawMaskedBins) takes only the clusters with triangles of that bin and the vertices of their size.
+// A cluster with triangles of several masked bins goes to each of them. Masked bins are the material bins that the
+// masked draws draw (VgScene.IsMaskedBin), in bin order: their rank is the count of flagged bins before them
+// (_VgMaskedBinFlags). With _VgMaskedBinCount 0 (more masked bins than records, or the diagnosis switch off) the pass
+// sorts by size region only: rank 0 holds every cluster of the region and each bin's draw takes it whole.
 //
 // For each record (pass, size region, rank), VgMaskedBinRecord: _VgMaskedBinData holds 4 words (count, first entry,
 // scatter cursor, kept count) and _VgMaskedBinArguments the DrawProceduralIndirect arguments (vertices of the region,
-// kept count, 0, 0). _VgMaskedBinEntries holds the region entries of each record from its first entry, _VgMaskedBinCapacity
+// kept count, 0, 0). _VgMaskedBinEntries holds the masked list entries of each record from its first entry, _VgMaskedBinCapacity
 // entries for each pass (pass p from p * _VgMaskedBinCapacity). Entries past the capacity are not drawn: the prefix
 // adds the need of the pass to the largest list count, so the list capacity grows (VgCapacity).
 #define VG_MAX_MASKED_RASTER_BINS 64u
 RWByteAddressBuffer _VgMaskedBinData;
 RWByteAddressBuffer _VgMaskedBinArguments;
 RWByteAddressBuffer _VgMaskedBinEntries;
-// The count and scatter dispatch of each size region (4 words each): written by VgMaskedBinStart, read by those kernels
-// for their row width through a read-only binding (the buffer is also their dispatch arguments).
+// The count and scatter dispatch (4 words): written by VgMaskedBinStart, read by those kernels for their row width
+// through a read-only binding (the buffer is also their dispatch arguments).
 RWByteAddressBuffer _VgMaskedBinDispatch;
 ByteAddressBuffer _VgMaskedBinDispatchRead;
 // Bit n: material bin n is a masked bin (8 words, 256 bins).
 StructuredBuffer<uint> _VgMaskedBinFlags;
-// The masked bins of the frame (at most VG_MAX_MASKED_RASTER_BINS).
+// The masked bins of the frame (at most VG_MAX_MASKED_RASTER_BINS), 0 to sort by size region only.
 uint _VgMaskedBinCount;
-// The size region of a count or scatter dispatch.
-uint _VgMaskedRegion;
 uint _VgMaskedBinCapacity;
 
 uint MaskedBinRecord(uint phase, uint region, uint rank)
@@ -833,7 +787,7 @@ uint MaskedRankOfSlot(uint materialSet, uint slots)
 }
 
 // One group: empties the records of the pass (the main pass also those of the post pass, which may not run) and writes
-// the count and scatter dispatch of each size region.
+// the count and scatter dispatch over the masked list.
 [numthreads(64, 1, 1)]
 void VgMaskedBinStart(uint3 id : SV_DispatchThreadID)
 {
@@ -843,32 +797,36 @@ void VgMaskedBinStart(uint3 id : SV_DispatchThreadID)
     {
         uint record = _VgPhase * passRecords + index;
         uint region = (record / VG_MAX_MASKED_RASTER_BINS) % VG_MASKED_BINS;
-        // The vertices of one cluster draw of the size region (written by the selection clear).
-        uint vertices = _VgDrawArguments.Load((VG_MASKED_REGIONS + region) * 16u);
         _VgMaskedBinData.Store4(record * 16u, uint4(0u, 0u, 0u, 0u));
-        _VgMaskedBinArguments.Store4(record * 16u, uint4(vertices, 0u, 0u, 0u));
+        _VgMaskedBinArguments.Store4(record * 16u, uint4((32u << region) * 3u, 0u, 0u, 0u));
     }
-    if (id.x < VG_MASKED_BINS)
+    if (id.x == 0u)
     {
-        uint count = _VgDrawArguments.Load((VG_MASKED_REGIONS + _VgPhase * VG_MASKED_BINS + id.x) * 16u + 4u);
-        _VgMaskedBinDispatch.Store4(id.x * 16u, uint4(VgDispatchGrid((count + 63u) / 64u), 0u));
+        uint list = MaskedList();
+        uint count = min(_VgDrawArguments.Load(list * 16u + 4u), VgListCapacity(list));
+        _VgMaskedBinDispatch.Store4(0u, uint4(VgDispatchGrid((count + 63u) / 64u), 0u));
     }
 }
 
-// The region entry of a binning thread and its cluster's material set and slot mask. False past the region.
-bool LoadMaskedBinEntry(uint3 group, uint thread, out uint local, out uint materialSet, out uint slots)
+// The masked list entry of a binning thread, the size region of its cluster and the cluster's material set and slot
+// mask. False past the list.
+bool LoadMaskedBinEntry(uint3 group, uint thread, out uint local, out uint region, out uint materialSet,
+    out uint slots)
 {
-    local = VgDispatchEntry(group.xy, _VgMaskedBinDispatchRead.Load(_VgMaskedRegion * 16u)) * 64u + thread;
+    local = VgDispatchEntry(group.xy, _VgMaskedBinDispatchRead.Load(0u)) * 64u + thread;
+    region = 0u;
     materialSet = 0u;
     slots = 0u;
-    uint list = VG_MASKED_REGIONS + _VgPhase * VG_MASKED_BINS + _VgMaskedRegion;
-    uint count = min(_VgDrawArguments.Load(list * 16u + 4u), VgMaskedRegionCapacity());
+    uint list = MaskedList();
+    uint count = min(_VgDrawArguments.Load(list * 16u + 4u), VgListCapacity(list));
     if (local >= count) return false;
 
-    uint2 visible = _VgVisible.Load2(VgEntryAddress(ListEntryStart(list) + local));
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(list) + local));
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    region = BinOf(cluster.triangleCount);
     materialSet = VgInstanceMaterialSet(visible.x);
     // A cluster has at least one material slot; 0 (no data) counts as slot 0.
-    slots = max(VgLoadCluster(visible.y).materialMask, 1u);
+    slots = max(cluster.materialMask, 1u);
     return true;
 }
 
@@ -882,21 +840,27 @@ bool SeenMaskedRank(uint materialSet, uint slots, uint slot, uint rank)
     return false;
 }
 
-// One thread for each region entry: counts it in the record of each masked bin of its slots.
+// One thread for each masked list entry: counts it in the record of each masked bin of its slots (in rank 0 of its
+// size region without material bins).
 [numthreads(64, 1, 1)]
 void VgMaskedBinCount(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
-    uint local, materialSet, slots;
-    if (!LoadMaskedBinEntry(group, thread, local, materialSet, slots)) return;
+    uint local, region, materialSet, slots;
+    if (!LoadMaskedBinEntry(group, thread, local, region, materialSet, slots)) return;
 
     uint bins = min(_VgMaskedBinCount, VG_MAX_MASKED_RASTER_BINS);
+    if (bins == 0u)
+    {
+        _VgMaskedBinData.InterlockedAdd(MaskedBinRecord(_VgPhase, region, 0u) * 16u, 1u);
+        return;
+    }
     for (uint rest = slots; rest != 0u; rest &= rest - 1u)
     {
         uint slot = firstbitlow(rest);
         uint rank = MaskedRankOfSlot(materialSet, rest);
         if (rank >= bins || SeenMaskedRank(materialSet, slots, slot, rank)) continue;
 
-        _VgMaskedBinData.InterlockedAdd(MaskedBinRecord(_VgPhase, _VgMaskedRegion, rank) * 16u, 1u);
+        _VgMaskedBinData.InterlockedAdd(MaskedBinRecord(_VgPhase, region, rank) * 16u, 1u);
     }
 }
 
@@ -908,7 +872,7 @@ void VgMaskedBinPrefix(uint3 id : SV_DispatchThreadID)
     uint first = _VgPhase * _VgMaskedBinCapacity;
     uint end = first + _VgMaskedBinCapacity;
     uint total = 0u;
-    uint bins = min(_VgMaskedBinCount, VG_MAX_MASKED_RASTER_BINS);
+    uint bins = clamp(_VgMaskedBinCount, 1u, VG_MAX_MASKED_RASTER_BINS);
     for (uint region = 0u; region < VG_MASKED_BINS; region++)
     {
         for (uint rank = 0u; rank < bins; rank++)
@@ -926,28 +890,39 @@ void VgMaskedBinPrefix(uint3 id : SV_DispatchThreadID)
     _VgStatistics.Store(12, max(_VgStatistics.Load(12), total));
 }
 
-// One thread for each region entry: stores it in the record of each masked bin of its slots.
+// Stores a masked list entry in a record (from its first entry, up to its kept count).
+void StoreMaskedBinEntry(uint record, uint local)
+{
+    uint index;
+    _VgMaskedBinData.InterlockedAdd(record * 16u + 8u, 1u, index);
+    uint4 data = _VgMaskedBinData.Load4(record * 16u);
+    if (index < data.w)
+    {
+        _VgMaskedBinEntries.Store((data.y + index) * 4u, local);
+    }
+}
+
+// One thread for each masked list entry: stores it in the record of each masked bin of its slots (in rank 0 of its
+// size region without material bins).
 [numthreads(64, 1, 1)]
 void VgMaskedBinScatter(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
-    uint local, materialSet, slots;
-    if (!LoadMaskedBinEntry(group, thread, local, materialSet, slots)) return;
+    uint local, region, materialSet, slots;
+    if (!LoadMaskedBinEntry(group, thread, local, region, materialSet, slots)) return;
 
     uint bins = min(_VgMaskedBinCount, VG_MAX_MASKED_RASTER_BINS);
+    if (bins == 0u)
+    {
+        StoreMaskedBinEntry(MaskedBinRecord(_VgPhase, region, 0u), local);
+        return;
+    }
     for (uint rest = slots; rest != 0u; rest &= rest - 1u)
     {
         uint slot = firstbitlow(rest);
         uint rank = MaskedRankOfSlot(materialSet, rest);
         if (rank >= bins || SeenMaskedRank(materialSet, slots, slot, rank)) continue;
 
-        uint record = MaskedBinRecord(_VgPhase, _VgMaskedRegion, rank);
-        uint index;
-        _VgMaskedBinData.InterlockedAdd(record * 16u + 8u, 1u, index);
-        uint4 data = _VgMaskedBinData.Load4(record * 16u);
-        if (index < data.w)
-        {
-            _VgMaskedBinEntries.Store((data.y + index) * 4u, local);
-        }
+        StoreMaskedBinEntry(MaskedBinRecord(_VgPhase, region, rank), local);
     }
 }
 

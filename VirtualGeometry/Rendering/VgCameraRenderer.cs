@@ -166,7 +166,6 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int VisibilityTextureId = Shader.PropertyToID("_VgVisibilityTexture");
         private static readonly int MaskedListId = Shader.PropertyToID("_VgList");
         private static readonly int MaskedBinId = Shader.PropertyToID("_VgMaskedBin");
-        private static readonly int ListOffsetId = Shader.PropertyToID("_VgListOffset");
         private static readonly int MaterialBinsId = Shader.PropertyToID("_VgMaterialBins");
         private static readonly int DebugViewId = Shader.PropertyToID("_VgDebugView");
         private static readonly int VisibilityBufferId = Shader.PropertyToID("_VgVisibilityBuffer");
@@ -1340,15 +1339,13 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// Draws the masked list of a pass once for each masked material bin and size region (VgView.MaskedBins), with
-        /// the given pass of the bin's material. Region b draws its clusters with the vertices of size bin b, from the
-        /// entries b * regionCapacity of the list (_VgListOffset); with masked raster bins each draw takes only the
-        /// clusters with triangles of its bin (VgView.MaskedDrawArguments). The render state, the targets and the scene
-        /// buffers are those of the opaque hardware bins.
+        /// the given pass of the bin's material: each draw takes the clusters of its masked raster bin record (size
+        /// region b with the vertices of size bin b; VgView.MaskedDrawArguments). The render state, the targets and the
+        /// scene buffers are those of the opaque hardware bins.
         /// </summary>
         internal static void DrawMaskedBins(CommandBuffer cmd, VgScene scene, MaterialPropertyBlock properties,
             string passName, VgView view, int list, int pass)
         {
-            int regionCapacity = view.MaskedRegionCapacity;
             cmd.SetGlobalBuffer(MaterialBinsId, scene.MaterialBins);
             properties.SetInt(MaskedListId, list);
             for (int bin = 0; bin < scene.MaterialBinSlots; bin++)
@@ -1362,13 +1359,13 @@ namespace LoogaSoft.VirtualGeometry
                 properties.SetInt(MaskedBinId, bin);
                 for (int region = 0; region < VgView.MaskedBins; region++)
                 {
-                    properties.SetInt(ListOffsetId, region * regionCapacity);
                     GraphicsBuffer arguments = view.MaskedDrawArguments(properties, pass, region, bin, out int offset);
+                    if (arguments == null) continue;
+
                     cmd.DrawProceduralIndirect(Matrix4x4.identity, material, passIndex, MeshTopology.Triangles,
                         arguments, offset, properties);
                 }
             }
-            properties.SetInt(ListOffsetId, 0);
         }
 
         // After the G-buffer pass: each material bin writes its material into the G-buffer for its virtual geometry

@@ -416,8 +416,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         /// <summary>
         /// The triangle lists of the main pass of a view, as (list, first entry, count): the opaque lists 0 to 3, then the
-        /// masked size regions 0 to 2 (list VgView.MaskedRegionList(0, region)), which are thirds of the masked list
-        /// VgView.ListCount. Asserts that each count fits and that the masked list's own record stays empty.
+        /// masked list VgView.ListCount (drawn through the masked raster bins). Asserts that each count fits.
         /// </summary>
         internal static List<(int List, int First, int Count)> MainTriangleLists(VgView view, uint[] arguments)
         {
@@ -428,15 +427,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(count, Is.LessThanOrEqualTo(view.ListCapacity), $"list {list} fits");
                 lists.Add((list, list * view.ListCapacity, count));
             }
-            Assert.That(arguments[VgView.ListCount * 4 + 1], Is.Zero, "the masked list draws through its regions");
-            for (int region = 0; region < VgView.MaskedBins; region++)
-            {
-                int list = VgView.MaskedRegionList(0, region);
-                int count = (int)arguments[list * 4 + 1];
-                Assert.That(count, Is.LessThanOrEqualTo(view.MaskedRegionCapacity), $"masked region {region} fits");
-                Assert.That(arguments[list * 4], Is.EqualTo((uint)((32 << region) * 3)), $"masked region {region} vertices");
-                lists.Add((list, VgView.ListCount * view.ListCapacity + region * view.MaskedRegionCapacity, count));
-            }
+            int masked = (int)arguments[VgView.ListCount * 4 + 1];
+            Assert.That(masked, Is.LessThanOrEqualTo(view.ListCapacity), "the masked list fits");
+            Assert.That(arguments[VgView.ListCount * 4], Is.EqualTo((uint)VgView.MaskedListVertices),
+                "masked list vertices");
+            lists.Add((VgView.ListCount, VgView.ListCount * view.ListCapacity, masked));
             return lists;
         }
 

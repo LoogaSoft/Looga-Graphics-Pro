@@ -94,19 +94,8 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public const int MaskedBins = 3;
 
-        /// <summary>
-        /// The first draw arguments record of the masked size regions, after the merge draws: <see cref="MaskedBins"/>
-        /// records for each pass (camera main, post; a shadow view uses the main ones). Region b of a pass holds the
-        /// masked clusters of size bin b in the entries b * <see cref="MaskedRegionCapacity"/> and up of the pass's
-        /// masked list; the masked list's own record stays empty.
-        /// </summary>
-        public const int MaskedRegionArguments = ArgumentLists + 2;
-
-        /// <summary>The draw arguments record (and selection list number) of a masked size region.</summary>
-        public static int MaskedRegionList(int pass, int bin)
-        {
-            return MaskedRegionArguments + pass * MaskedBins + bin;
-        }
+        /// <summary>The vertices of a masked list record: a draw of the whole list takes the largest size bin.</summary>
+        public const int MaskedListVertices = 384;
 
         /// <summary>
         /// The most masked material bins that the masked raster bins sort (VG_MAX_MASKED_RASTER_BINS in
@@ -309,7 +298,6 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int MaskedBinDispatchReadId = Shader.PropertyToID("_VgMaskedBinDispatchRead");
         private static readonly int MaskedBinFlagsId = Shader.PropertyToID("_VgMaskedBinFlags");
         private static readonly int MaskedBinCountId = Shader.PropertyToID("_VgMaskedBinCount");
-        private static readonly int MaskedRegionId = Shader.PropertyToID("_VgMaskedRegion");
         private static readonly int MaskedBinCapacityId = Shader.PropertyToID("_VgMaskedBinCapacity");
         private static readonly int MaskedBinnedId = Shader.PropertyToID("_VgMaskedBinned");
         private static readonly int MaskedBinRecordId = Shader.PropertyToID("_VgMaskedBinRecord");
@@ -413,7 +401,7 @@ namespace LoogaSoft.VirtualGeometry
                 name = "Looga VG No Material Bins"
             };
             DrawArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
-                (MaskedRegionArguments + 2 * MaskedBins) * 4, 4) { name = "Looga VG Draw Arguments" };
+                (ArgumentLists + 2) * 4, 4) { name = "Looga VG Draw Arguments" };
             // Zero arguments until the first selection writes them: a new D3D12 buffer is not cleared, and an indirect
             // draw of an unwritten record can draw garbage counts (a GPU device removal).
             DrawArguments.SetData(new uint[DrawArguments.count]);
@@ -447,9 +435,6 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The capacity of each visible cluster list in the last main pass of the view.</summary>
         public int ListCapacity { get; private set; }
-
-        /// <summary>The entries of one masked size region: a third of the list capacity (LoogaVgCull.compute).</summary>
-        public int MaskedRegionCapacity => ListCapacity / MaskedBins;
 
         /// <summary>The capacity of the deferred cluster list in the last main pass of the view.</summary>
         public int DeferredCapacity { get; private set; }
@@ -549,8 +534,8 @@ namespace LoogaSoft.VirtualGeometry
         public void RecordMain(CommandBuffer cmd, VgScene scene, in VgViewParameters view,
             VgStandaloneSteps steps = VgStandaloneSteps.MainSelection)
         {
-            // Set again by the selection finish: a selection without it draws its masked regions whole.
-            MaskedBinned = false;
+            // Set again by the selection finish: a selection without it draws its masked list whole.
+            MaskedBinPass = false;
             _frame.EnsureInstances(scene.InstanceHighWater);
             _frame.EnsureLists(view.ListCapacity, view.DeferredCapacity, view.BrickCapacity, scene.MaskedBinCount > 0,
                 scene.BrickMeshCount > 0);
@@ -622,7 +607,8 @@ namespace LoogaSoft.VirtualGeometry
             if ((steps & VgStandaloneSteps.SelectionFinish) != 0)
             {
                 Dispatch(cmd, _finishKernel, scene, 1);
-                MaskedBinned = UseMaskedRasterBins && FindMaskedBins(scene);
+                MaskedBinPass = scene.MaskedBinCount > 0;
+                _materialBinned = MaskedBinPass && UseMaskedRasterBins && FindMaskedBins(scene);
                 RecordMaskedBins(cmd, scene, 0);
             }
         }
@@ -679,11 +665,25 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
-        /// True when the last main pass sorted the masked size regions by masked material bin (masked raster bins, as
-        /// Nanite's raster bins): each masked draw then takes only the clusters with triangles of its bin
-        /// (<see cref="MaskedDrawArguments"/>).
+        /// True when the last main pass sorted its masked list into masked raster bins (as Nanite's raster bins): by size
+        /// region, and by masked material bin when <see cref="MaskedMaterialBinned"/>. Each masked draw then takes only
+        /// the clusters of its record (<see cref="MaskedDrawArguments"/>).
         /// </summary>
-        public bool MaskedBinned { get; private set; }
+        public bool MaskedBinPass { get; private set; }
+
+        /// <summary>True when the masked raster bins of the last main pass also sort by masked material bin.</summary>
+        public bool MaskedMaterialBinned => _materialBinned;
+
+        private bool _materialBinned;
+
+        /// <summary>The masked raster bin records (count, first, cursor, kept). For the tests.</summary>
+        internal GraphicsBuffer MaskedBinData => _maskedBinData;
+
+        /// <summary>The record of a pass, size region and masked rank in the masked raster bins.</summary>
+        internal static int MaskedBinRecord(int pass, int region, int rank)
+        {
+            return (pass * MaskedBins + region) * MaximumMaskedRasterBins + rank;
+        }
 
         // The masked bins of the scene (VgScene.IsMaskedBin) into the flag buffer. False when the scene has none or more
         // than the raster bins take.
@@ -711,30 +711,23 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // The masked raster bins of a pass (LoogaVgCull.compute VgMaskedBin*): start, count, prefix sum and scatter of
-        // the entries of each masked size region by masked bin. The post pass takes the bins of the main pass.
+        // the masked list entries by size region and masked material bin (size region only without material bins). The
+        // post pass takes the bins of the main pass.
         private void RecordMaskedBins(CommandBuffer cmd, VgScene scene, int phase)
         {
-            if (!MaskedBinned) return;
+            if (!MaskedBinPass) return;
 
             _frame.EnsureMaskedBinEntries();
-            cmd.SetComputeIntParam(_shader, MaskedBinCountId, _maskedBinCount);
+            cmd.SetComputeIntParam(_shader, MaskedBinCountId, _materialBinned ? _maskedBinCount : 0);
             cmd.SetComputeIntParam(_shader, MaskedBinCapacityId, ListCapacity);
             BindMaskedBinKernel(cmd, _maskedBinStartKernel, scene);
             cmd.DispatchCompute(_shader, _maskedBinStartKernel, 1, 1, 1);
             BindMaskedBinKernel(cmd, _maskedBinCountKernel, scene);
-            for (int region = 0; region < MaskedBins; region++)
-            {
-                cmd.SetComputeIntParam(_shader, MaskedRegionId, region);
-                cmd.DispatchCompute(_shader, _maskedBinCountKernel, _maskedBinDispatch, (uint)(region * 16));
-            }
+            cmd.DispatchCompute(_shader, _maskedBinCountKernel, _maskedBinDispatch, 0);
             BindMaskedBinKernel(cmd, _maskedBinPrefixKernel, scene);
             cmd.DispatchCompute(_shader, _maskedBinPrefixKernel, 1, 1, 1);
             BindMaskedBinKernel(cmd, _maskedBinScatterKernel, scene);
-            for (int region = 0; region < MaskedBins; region++)
-            {
-                cmd.SetComputeIntParam(_shader, MaskedRegionId, region);
-                cmd.DispatchCompute(_shader, _maskedBinScatterKernel, _maskedBinDispatch, (uint)(region * 16));
-            }
+            cmd.DispatchCompute(_shader, _maskedBinScatterKernel, _maskedBinDispatch, 0);
         }
 
         // The selection buffers and the masked bin buffers of a masked bin kernel. The count and scatter kernels read
@@ -750,11 +743,11 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, kernel, MaskedBinFlagsId, _maskedBinFlags);
         }
 
-        // The rank of a material bin among the masked bins of the last main pass, or -1 when the pass has no masked raster
-        // bins or did not sort that bin.
+        // The rank of a material bin among the masked bins of the last main pass, or -1 when the pass did not sort that
+        // bin by material.
         private int MaskedRank(int bin)
         {
-            if (!MaskedBinned || bin < 0 || bin >= VgScene.MaximumMaterialBins) return -1;
+            if (!_materialBinned || bin < 0 || bin >= VgScene.MaximumMaterialBins) return -1;
             int word = bin >> 5;
             uint bit = 1u << (bin & 31);
             if ((_maskedBinWords[word] & bit) == 0u) return -1;
@@ -769,24 +762,27 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The draw arguments of the masked draw of a material bin and size region of a pass, and its masked bin
-        /// properties: with masked raster bins the record of the bin (only the clusters with triangles of the bin), else
-        /// the record of the whole region (LoogaVgVisibility.hlsl VgLoadMaskedCornerWS). The caller sets the list and the
-        /// region offset.
+        /// properties (LoogaVgVisibility.hlsl VgLoadMaskedCornerWS): the record of the region and bin (with material
+        /// bins only the clusters with triangles of the bin, else every cluster of the region). Without a bin pass, or
+        /// for a bin that the pass did not sort, region 0 draws the whole masked list with the largest size region and
+        /// the other regions draw nothing (null). The caller sets the list.
         /// </summary>
         internal GraphicsBuffer MaskedDrawArguments(MaterialPropertyBlock properties, int pass, int region, int bin,
             out int offset)
         {
             properties.SetBuffer(MaskedBinDataId, _maskedBinData);
             properties.SetBuffer(MaskedBinEntriesId, _frame.MaskedBinEntries ?? _noMask);
-            int rank = MaskedRank(bin);
+            int rank = !MaskedBinPass ? -1 : _materialBinned ? MaskedRank(bin) : 0;
             if (rank < 0)
             {
+                offset = ListArgumentsOffset(_frame.MaskedList(pass));
+                if (region != 0) return null;
+
                 properties.SetInt(MaskedBinnedId, 0);
                 properties.SetInt(MaskedBinRecordId, 0);
-                offset = ListArgumentsOffset(MaskedRegionList(pass, region));
                 return DrawArguments;
             }
-            int record = (pass * MaskedBins + region) * MaximumMaskedRasterBins + rank;
+            int record = MaskedBinRecord(pass, region, rank);
             properties.SetInt(MaskedBinnedId, 1);
             properties.SetInt(MaskedBinRecordId, record);
             offset = record * 16;
