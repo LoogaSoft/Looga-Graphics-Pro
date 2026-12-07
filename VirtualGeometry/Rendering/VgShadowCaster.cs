@@ -265,6 +265,8 @@ namespace LoogaSoft.VirtualGeometry
             if (_shadowPass < 0 || !_owner.DrawsShadowsFor(views.Camera)) return;
             if (scene.Instances == null || scene.MeshData == null || scene.InstanceCount == 0) return;
 
+            // The shadow dynamic set of the wind (VgWind.UpdateDynamic) follows the motion only within this distance.
+            scene.Wind.ShadowDistance = views.WindCacheDistance;
             ReadOnlySpan<Plane> planes = views.Planes;
             planes.Slice(0, Math.Min(planes.Length, _planes.Length)).CopyTo(_planes);
             int frame = Time.renderedFrameCount;
@@ -290,8 +292,22 @@ namespace LoogaSoft.VirtualGeometry
             for (int view = 0; view < views.Count && view < MaximumViews; view++)
             {
                 LoogaShadowCasterView shadowView = views[view];
-                // Virtual geometry instances are static casters: a cached level takes them from its cache.
-                if (!shadowView.StaticCasters || shadowView.TexelSize <= 0f) continue;
+                if (shadowView.TexelSize <= 0f) continue;
+
+                // Virtual geometry instances are static casters: a cached level takes them from its cache. Wind
+                // instances of the dynamic set (VgScene.WindDynamicFlag) move: a cached level whose receivers within the
+                // wind distance read it must not cache them (LoogaShadowCasterView.WindCached, as the mesh casters), so
+                // its cached fills skip them and its dynamic view draws them each frame. Wind instances at rest cache.
+                VgWindCasters windCasters = VgWindCasters.All;
+                if (!shadowView.StaticCasters)
+                {
+                    if (!shadowView.DynamicCasters || shadowView.WindCached || scene.Wind.InstanceCount == 0) continue;
+                    windCasters = VgWindCasters.Only;
+                }
+                else if (!shadowView.WindCached && scene.Wind.InstanceCount > 0)
+                {
+                    windCasters = VgWindCasters.Without;
+                }
 
                 // The cache rects stay on the hardware raster.
                 bool viewSoftware = software && !shadowView.Persistent;
@@ -324,7 +340,8 @@ namespace LoogaSoft.VirtualGeometry
                     Planes = _planes,
                     PlaneOffset = shadowView.PlaneOffset,
                     PlaneCount = shadowView.PlaneCount,
-                    ShadowView = true
+                    ShadowView = true,
+                    WindCasters = windCasters
                 };
                 // A fill view of a GPU-owned page table selects only the casters above its pages to fill.
                 if (shadowView.Persistent && views.TryGetPageMask(view, out LoogaShadowPageMask pageMask))

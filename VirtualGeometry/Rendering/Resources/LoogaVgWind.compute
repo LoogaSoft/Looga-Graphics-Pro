@@ -4,7 +4,8 @@
 // 2. VgWindSelect takes each wind instance: its bone level of detail from the wind at its pivot (the 1 pixel rule: a
 //    level moves only while its largest displacement covers at least _VgWindPixels pixels from this camera), the palette
 //    entries for its bones up to the cut level, and its state (_VgWindInstances). An instance without a moving level, or
-//    past the palette capacity, keeps its rest pose.
+//    past the palette capacity, keeps its rest pose. When the instances need more entries than the capacity, VgWindCount
+//    runs first: the threshold doubles (up to 128 x) until they fit, so the smallest moves stop first.
 // 3. VgWindArgs writes the dispatch of the palette groups.
 // 4. VgWindPalette runs one group for each moving instance: the wind field at its pivot once, then for each bone its
 //    turn (VegetationSkeletonJointAt, the function of the mesh wind shader).
@@ -12,6 +13,7 @@
 #pragma kernel VgWindSelect
 #pragma kernel VgWindArgs
 #pragma kernel VgWindPalette
+#pragma kernel VgWindCount
 
 #define VG_WIND_WRITE 1
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
@@ -43,10 +45,18 @@ float _VgWindTime;
 
 #define VG_WIND_GROUP 64u
 
+// Counter words (byte addresses): the threshold step of this frame, then the palette entries that the instances need at
+// each threshold step (VgWindCount). Step s moves a level while it covers _VgWindPixels x 2^s pixels.
+#define VG_WIND_STEP_WORD 12u
+#define VG_WIND_NEED_WORD 16u
+#define VG_WIND_STEPS 8u
+
 [numthreads(1, 1, 1)]
 void VgWindReset(uint3 id : SV_DispatchThreadID)
 {
-    _VgWindCounters.Store3(0u, uint3(0u, 0u, 0u));
+    _VgWindCounters.Store4(0u, uint4(0u, 0u, 0u, 0u));
+    _VgWindCounters.Store4(16u, uint4(0u, 0u, 0u, 0u));
+    _VgWindCounters.Store4(32u, uint4(0u, 0u, 0u, 0u));
 }
 
 float VgWindMaterialTime(float4 direction)
@@ -55,14 +65,22 @@ float VgWindMaterialTime(float4 direction)
     return direction.z >= 0.0 ? direction.z : _VgWindTime;
 }
 
-[numthreads(VG_WIND_GROUP, 1, 1)]
-void VgWindSelect(uint3 id : SV_DispatchThreadID)
+// The bone levels of a wind instance from this camera.
+struct VgWindLevels
 {
-    if (id.x >= _VgWindListCount) return;
+    // The largest move of a vertex by each level, in object space meters.
+    float4 displacements;
+    // The pixels of one object space meter of displacement at the instance distance.
+    float pixels;
+    // The bone count up to each cut level (0 to 3).
+    uint4 bones;
+    // The interaction offset (row 6 w).
+    float interaction;
+};
 
-    uint2 item = _VgWindList[id.x];
+VgWindLevels VgWindLoadLevels(uint2 item)
+{
     VgInstanceRecord instance = VgLoadInstance(item.x);
-    uint4 state = uint4(VG_WIND_INACTIVE, item.y, 0u, 0u);
     uint meshRow = item.y * VG_WIND_MESH_ROWS;
     uint4 row0 = _VgWindMeshes[meshRow];
     uint4 row1 = _VgWindMeshes[meshRow + 1u];
@@ -80,18 +98,63 @@ void VgWindSelect(uint3 id : SV_DispatchThreadID)
     float scale = VgMaximumScale(instance.objectToWorld);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float distance = max(length(center - _VgWindCamera.xyz) - mesh.sphere.w * scale, 1.0);
-    // Pixels of one object space meter of displacement at the distance.
-    float pixels = _VgWindCamera.w > 0.0 ? _VgWindCamera.w * scale / distance : 1e30;
+
+    VgWindLevels levels;
+    levels.pixels = _VgWindCamera.w > 0.0 ? _VgWindCamera.w * scale / distance : 1e30;
+    // |push| and |swing| are at most the level angle, times the level reach (VegetationSkeletonJointAt).
+    levels.displacements = abs(strength * angles) * (1.0 + abs(params.y)) * reach;
+    levels.bones = uint4(row1.y, row1.z, row1.w, row0.w);
+    levels.interaction = max(direction.w, 0.0);
+    return levels;
+}
+
+// The deepest level that moves at least threshold pixels (the 1 pixel rule), or -1.
+int VgWindCut(VgWindLevels levels, float threshold)
+{
     int cut = -1;
     [unroll]
     for (uint level = 0u; level < 4u; level++)
     {
-        float displacement = abs(strength * angles[level]) * (1.0 + abs(params.y)) * reach[level];
-        if (displacement * pixels >= _VgWindPixels) cut = (int)level;
+        if (levels.displacements[level] * levels.pixels >= threshold) cut = (int)level;
     }
+    return cut;
+}
+
+// The threshold step of this frame: the first step whose palette entries fit the capacity. The counts are 0 when the
+// CPU skipped VgWindCount (every instance fits at full depth): step 0.
+uint VgWindStep()
+{
+    [loop]
+    for (uint step = 0u; step < VG_WIND_STEPS - 1u; step++)
+    {
+        if (_VgWindCounters.Load(VG_WIND_NEED_WORD + step * 4u) <= _VgWindCapacity) return step;
+    }
+    return VG_WIND_STEPS - 1u;
+}
+
+[numthreads(VG_WIND_GROUP, 1, 1)]
+void VgWindSelect(uint3 id : SV_DispatchThreadID)
+{
+    uint step = VgWindStep();
+    if (id.x == 0u) _VgWindCounters.Store(VG_WIND_STEP_WORD, step);
+    if (id.x >= _VgWindListCount) return;
+
+    uint2 item = _VgWindList[id.x];
+    uint4 state = uint4(VG_WIND_INACTIVE, item.y, 0u, 0u);
+    VgWindLevels levels = VgWindLoadLevels(item);
+    int cut = VgWindCut(levels, _VgWindPixels * (float)(1u << step));
     if (cut >= 0)
     {
-        uint bones = cut >= 3 ? row0.w : (cut == 2 ? row1.w : (cut == 1 ? row1.z : row1.y));
+        // The bounds growth of the culling (VgWindReach): the moves of the levels up to the cut add up along a bone
+        // chain, plus the interaction offset (at most _InteractionParams.x).
+        float growth = levels.interaction;
+        [unroll]
+        for (uint moving = 0u; moving < 4u; moving++)
+        {
+            if ((int)moving <= cut) growth += levels.displacements[moving];
+        }
+        state.w = asuint(growth);
+        uint bones = levels.bones[cut];
         uint entries = VG_WIND_HEADER_ENTRIES + bones;
         uint start;
         _VgWindCounters.InterlockedAdd(0u, entries, start);
@@ -191,5 +254,22 @@ void VgWindPalette(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         uint row = header + (VG_WIND_HEADER_ENTRIES + bone) * VG_WIND_ENTRY_ROWS;
         _VgWindPalette[row] = float4(joint.turn, joint.push);
         _VgWindPalette[row + 1u] = float4(joint.side, joint.swing);
+    }
+}
+
+// Before VgWindSelect, when the instances can need more entries than the capacity: the palette entries of each instance
+// at each threshold step. A larger step cuts at the same level or above.
+[numthreads(VG_WIND_GROUP, 1, 1)]
+void VgWindCount(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgWindListCount) return;
+
+    VgWindLevels levels = VgWindLoadLevels(_VgWindList[id.x]);
+    [loop]
+    for (uint step = 0u; step < VG_WIND_STEPS; step++)
+    {
+        int cut = VgWindCut(levels, _VgWindPixels * (float)(1u << step));
+        if (cut < 0) break;
+        _VgWindCounters.InterlockedAdd(VG_WIND_NEED_WORD + step * 4u, VG_WIND_HEADER_ENTRIES + levels.bones[cut]);
     }
 }

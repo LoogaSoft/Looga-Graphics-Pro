@@ -15,6 +15,8 @@
 
 // The instance flag of a wind instance (VgScene.WindFlag).
 #define VG_WIND 128u
+// The instance flag of a wind instance in the shadow dynamic set (VgScene.WindDynamicFlag, VgWind.UpdateDynamic).
+#define VG_WIND_DYNAMIC 256u
 // Rows of one palette entry (one bone): row 0 the turn axis and push angle, row 1 the side axis and swing angle. The
 // first VG_WIND_HEADER_ENTRIES entries of an instance are its header: row 0 the interaction offset (xy, object space
 // xz), row 1 the wind direction and row 2 the cross-wind direction (object space).
@@ -32,7 +34,8 @@
 #define VG_WIND_INACTIVE 0xFFFFFFFFu
 
 // One entry for each instance slot: x the palette entry of its header (VG_WIND_INACTIVE: rest pose this frame), y the
-// wind mesh, z the cut level (0 to 3). The palette pass writes it for the wind instances.
+// wind mesh, z the cut level (0 to 3), w (float) the largest move of a vertex this frame in object space meters (the
+// bounds growth of VgWindReach). The palette pass writes it for the wind instances.
 #if defined(VG_WIND_WRITE)
 RWStructuredBuffer<uint4> _VgWindInstances;
 RWStructuredBuffer<float4> _VgWindPalette;
@@ -45,6 +48,23 @@ StructuredBuffer<uint4> _VgWindMeshes;
 // y bits 0 to 15 the bone at cut 1, bits 16 to 31 the bone at cut 0 (VG_WIND_NO_BONE: the mesh does not use it).
 StructuredBuffer<uint2> _VgWindMaps;
 StructuredBuffer<float4> _VgWindRest;
+
+// The bounds growth of a wind instance this frame, in object space meters: the culling grows the instance and cluster
+// spheres and boxes by it, so moved vertices are not culled with their rest bounds (as Nanite's skinned cluster bounds,
+// conservative: one value for the whole instance). 0 for an instance without wind and a rest pose instance. flags: the
+// instance flags. instanceSlot: the instance slot (not a part record).
+float VgWindReach(uint flags, uint instanceSlot)
+{
+    // One exit (FXC X4000 with an early return): only wind instances load their state.
+    float reach = 0.0;
+    [branch]
+    if ((flags & VG_WIND) != 0u)
+    {
+        uint4 state = _VgWindInstances[instanceSlot];
+        reach = state.x == VG_WIND_INACTIVE ? 0.0 : asfloat(state.w);
+    }
+    return reach;
+}
 
 // The wind of one cluster of an instance: what each vertex needs, found once for the cluster.
 struct VgWindCluster

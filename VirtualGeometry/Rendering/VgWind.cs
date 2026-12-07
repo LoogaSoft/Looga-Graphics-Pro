@@ -41,6 +41,13 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int WindDirectionId = Shader.PropertyToID("_WindDirection");
         private static readonly int WindTimeId = Shader.PropertyToID("_WindTime");
         private static readonly int InteractionParamsId = Shader.PropertyToID("_InteractionParams");
+        private static readonly int FieldGustId = Shader.PropertyToID("_LoogaFieldGust");
+        private static readonly int FieldDirectionId = Shader.PropertyToID("_LoogaFieldDirection");
+        // The wind field strength is at most |_LoogaFieldGust.x| (VegetationField: the gust front is in [0, 1]), 1 without
+        // a field. A small margin covers float rounding.
+        private const float StrengthMargin = 1.02f;
+        // A dynamic instance leaves the set only below this share of the pixel threshold (no flicker at the border).
+        private const float LeaveShare = 0.8f;
 
         private static readonly int InstancesId = Shader.PropertyToID("_VgWindInstances");
         private static readonly int PaletteId = Shader.PropertyToID("_VgWindPalette");
@@ -82,6 +89,11 @@ namespace LoogaSoft.VirtualGeometry
             public uint[] Map;
             public Vector4[] Rest;
             public Vector4 Reach;
+            // The largest move of a vertex by one level (MaxLevelMove) and by all levels (MaxMove) at the strongest wind,
+            // and the interaction offset, in object meters (VgWind.UpdateDynamic).
+            public float MaxLevelMove;
+            public float MaxMove;
+            public float Interaction;
             public int MapStart;
             public int RestStart;
         }
@@ -91,6 +103,10 @@ namespace LoogaSoft.VirtualGeometry
         private readonly HashSet<(VgMeshData, Material)> _refused = new();
         private WindMesh[] _instanceMeshes = Array.Empty<WindMesh>();
         private int[] _listIndex = Array.Empty<int>();
+        // The shadow dynamic set (VgScene.WindDynamicFlag): per instance, the last frame that a camera wanted it to move,
+        // and whether it is in the set.
+        private int[] _wantedFrames = Array.Empty<int>();
+        private bool[] _dynamic = Array.Empty<bool>();
         private readonly List<int> _list = new();
         // The palette entries that all wind instances need at full depth (the palette size bound).
         private long _entryBound;
@@ -102,6 +118,7 @@ namespace LoogaSoft.VirtualGeometry
         private int _selectKernel = -1;
         private int _argsKernel = -1;
         private int _paletteKernel = -1;
+        private int _countKernel = -1;
         private GraphicsBuffer _instances;
         private GraphicsBuffer _palette;
         private GraphicsBuffer _meshRows;
@@ -140,8 +157,24 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The moving wind instances of the latest readback.</summary>
         public int LastMovingInstances { get; private set; }
 
+        /// <summary>
+        /// The camera distance in meters within which the shadows of moving wind instances follow the motion
+        /// (LoogaShadowCasterViews.WindCacheDistance, set by the shadow caster each frame). Farther, a moving instance stays
+        /// out of the dynamic set and caches with frozen motion, as Unreal's material position invalidation range.
+        /// </summary>
+        public float ShadowDistance { get; set; }
+
+        /// <summary>The wind instances in the shadow dynamic set (VgScene.WindDynamicFlag).</summary>
+        public int DynamicCount { get; private set; }
+
         /// <summary>The wind instances past the palette capacity in the latest readback (they keep their rest pose).</summary>
         public int LastOverflow { get; private set; }
+
+        /// <summary>
+        /// The threshold step of the latest readback: the 1 pixel rule ran at PixelThreshold x 2^step so that the moving
+        /// instances fit the palette (0 when they fit at the threshold).
+        /// </summary>
+        public int LastThresholdStep { get; private set; }
 
         /// <summary>The bone count of each wind mesh, for reports.</summary>
         public IEnumerable<(VgMeshData Mesh, Material Material, int Bones, int[] Prefix)> Meshes
@@ -185,6 +218,8 @@ namespace LoogaSoft.VirtualGeometry
                 int old = _listIndex.Length;
                 Array.Resize(ref _listIndex, capacity);
                 for (int index = old; index < capacity; index++) _listIndex[index] = -1;
+                Array.Resize(ref _wantedFrames, capacity);
+                Array.Resize(ref _dynamic, capacity);
             }
             _instanceMeshes[handle] = mesh;
             _entryBound += HeaderEntries + mesh.BoneCount;
@@ -208,6 +243,9 @@ namespace LoogaSoft.VirtualGeometry
             _listIndex[last] = index;
             _list.RemoveAt(_list.Count - 1);
             _listIndex[handle] = -1;
+            if (_dynamic[handle]) DynamicCount--;
+            _dynamic[handle] = false;
+            _wantedFrames[handle] = 0;
             _listDirty = true;
         }
 
@@ -507,11 +545,13 @@ namespace LoogaSoft.VirtualGeometry
             }
 
             EnsureInstances(scene.InstanceHighWater);
+            UpdateDynamic(scene, camera, pixelsPerRadian);
             UploadStatic();
             UploadMeshRows();
             UploadList();
-            // The palette holds every wind instance at full depth, up to the maximum: past it, the instances that the
-            // select reaches last keep their rest pose (LastOverflow). The size comes from the CPU: an editor without a
+            // The palette holds every wind instance at full depth, up to the maximum: past it, the threshold step grows
+            // (LastThresholdStep), and past the last step the instances that the select reaches last keep their rest pose
+            // (LastOverflow). The size comes from the CPU: an editor without a
             // player loop never runs the readback callbacks.
             int required = (int)Math.Min(Math.Max(_entryBound, MinimumPaletteEntries), MaximumPaletteEntries);
             if (_palette == null || _paletteEntries < required)
@@ -534,6 +574,17 @@ namespace LoogaSoft.VirtualGeometry
 
             cmd.SetComputeBufferParam(_shader, _resetKernel, CountersId, _counters);
             cmd.DispatchCompute(_shader, _resetKernel, 1, 1, 1);
+
+            // Past the capacity, VgWindCount gives the entries at each threshold step: VgWindSelect takes the first step
+            // that fits.
+            if (_entryBound > _paletteEntries)
+            {
+                BindSceneBuffers(cmd, _countKernel, scene);
+                cmd.SetComputeBufferParam(_shader, _countKernel, ListId, _listBuffer);
+                cmd.SetComputeBufferParam(_shader, _countKernel, CountersId, _counters);
+                BindStatic(cmd, _shader, _countKernel);
+                cmd.DispatchCompute(_shader, _countKernel, (_list.Count + Group - 1) / Group, 1, 1);
+            }
 
             BindSceneBuffers(cmd, _selectKernel, scene);
             cmd.SetComputeBufferParam(_shader, _selectKernel, ListId, _listBuffer);
@@ -561,17 +612,72 @@ namespace LoogaSoft.VirtualGeometry
             RequestCounters(cmd);
         }
 
+        // The shadow dynamic set, as Unreal's World Position Offset disable distance with cache invalidation: a wind
+        // instance is in the set while it can move for a camera of this or the last frame, that is while the largest move
+        // of one of its levels at the strongest wind covers the pixel threshold (the 1 pixel rule of VgWindSelect with the
+        // strength bound of the field), and while it is within ShadowDistance of that camera (Unreal: the material position
+        // invalidation range): farther shadows keep the frozen motion of their cache. The instances that VgWindSelect moves are a subset: it uses the wind of this frame, the set the
+        // strongest wind. A change reports the instance to the shadow cache (VgScene.SetWindDynamic). Every camera of a
+        // frame adds to the set.
+        private void UpdateDynamic(VgScene scene, Vector3 camera, float pixelsPerRadian)
+        {
+            int frame = Time.renderedFrameCount;
+            bool field = Shader.GetGlobalVector(FieldDirectionId).w != 0f;
+            float strength = StrengthMargin * (field ? Mathf.Abs(Shader.GetGlobalVector(FieldGustId).x) : 1f);
+            foreach (WindMesh mesh in _meshList)
+            {
+                Vector4 angles = mesh.Material ? mesh.Material.GetVector(AngleId) : Vector4.zero;
+                float cross = mesh.Material ? Mathf.Abs(mesh.Material.GetVector(ParamsId).y) : 0f;
+                float factor = strength * (1f + cross);
+                float move0 = factor * Mathf.Abs(angles.x) * mesh.Reach.x;
+                float move1 = factor * Mathf.Abs(angles.y) * mesh.Reach.y;
+                float move2 = factor * Mathf.Abs(angles.z) * mesh.Reach.z;
+                float move3 = factor * Mathf.Abs(angles.w) * mesh.Reach.w;
+                mesh.MaxLevelMove = Mathf.Max(Mathf.Max(move0, move1), Mathf.Max(move2, move3));
+                mesh.MaxMove = move0 + move1 + move2 + move3;
+                mesh.Interaction = mesh.Material && mesh.Material.HasVector(InteractionParamsId) ?
+                    Mathf.Max(mesh.Material.GetVector(InteractionParamsId).x, 0f) : 0f;
+            }
+            float threshold = Mathf.Max(PixelThreshold, 0.01f);
+            foreach (int handle in _list)
+            {
+                WindMesh mesh = _instanceMeshes[handle];
+                ReadOnlySpan<uint> record = scene.GetRecord(handle);
+                // The largest stretch of the instance matrix (rows 0 to 2 of the record, columns 0 to 2).
+                float scale = Mathf.Sqrt(Mathf.Max(Column(record, 0), Mathf.Max(Column(record, 1), Column(record, 2))));
+                float move = mesh.MaxMove * scale;
+                float distance = Mathf.Max(Mathf.Sqrt(scene.GetWorldBounds(handle).SqrDistance(camera)), 1f);
+                float pixels = pixelsPerRadian > 0f ? pixelsPerRadian * mesh.MaxLevelMove * scale / distance : float.MaxValue;
+                bool near = distance <= ShadowDistance * (_dynamic[handle] ? 1f / LeaveShare : 1f);
+                if (near && pixels >= threshold * (_dynamic[handle] ? LeaveShare : 1f)) _wantedFrames[handle] = frame;
+                bool dynamic = _wantedFrames[handle] != 0 && frame - _wantedFrames[handle] <= 1;
+                if (dynamic == _dynamic[handle]) continue;
+
+                _dynamic[handle] = dynamic;
+                DynamicCount += dynamic ? 1 : -1;
+                scene.SetWindDynamic(handle, dynamic, move + mesh.Interaction * scale);
+            }
+        }
+
+        private static float Column(ReadOnlySpan<uint> record, int column)
+        {
+            float x = BitConverter.Int32BitsToSingle((int)record[column]);
+            float y = BitConverter.Int32BitsToSingle((int)record[4 + column]);
+            float z = BitConverter.Int32BitsToSingle((int)record[8 + column]);
+            return x * x + y * y + z * z;
+        }
+
         /// <summary>
         /// Reads the counters of the latest palette pass and waits for the GPU (tools and tests): palette entries, moving
-        /// instances, instances past the capacity.
+        /// instances, instances past the capacity, threshold step.
         /// </summary>
-        public (int Entries, int Moving, int Overflow) ReadCounters()
+        public (int Entries, int Moving, int Overflow, int Step) ReadCounters()
         {
             if (_counters == null) return default;
 
             var words = new uint[4];
-            _counters.GetData(words);
-            return ((int)Math.Min(words[0], int.MaxValue), (int)words[1], (int)words[2]);
+            _counters.GetData(words, 0, 0, 4);
+            return ((int)Math.Min(words[0], int.MaxValue), (int)words[1], (int)words[2], (int)words[3]);
         }
 
         /// <summary>Binds the wind buffers of the position sites to a compute kernel.</summary>
@@ -645,6 +751,7 @@ namespace LoogaSoft.VirtualGeometry
                 LastPaletteEntries = (int)Math.Min(words[0], int.MaxValue);
                 LastMovingInstances = (int)words[1];
                 LastOverflow = (int)words[2];
+                LastThresholdStep = (int)words[3];
             });
         }
 
@@ -659,6 +766,7 @@ namespace LoogaSoft.VirtualGeometry
             _selectKernel = _shader.FindKernel("VgWindSelect");
             _argsKernel = _shader.FindKernel("VgWindArgs");
             _paletteKernel = _shader.FindKernel("VgWindPalette");
+            _countKernel = _shader.FindKernel("VgWindCount");
             return true;
         }
 
@@ -670,8 +778,9 @@ namespace LoogaSoft.VirtualGeometry
             _placeholderRows.SetData(new uint[] { 0xFFFFFFFFu, 0u, 0u, 0u });
             _placeholderMaps = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8) { name = "Looga VG Wind No Map" };
             _placeholderMaps.SetData(new uint[] { 0xFFFFFFFFu, 0xFFFFFFFFu });
-            _counters = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, 4) { name = "Looga VG Wind Counters" };
-            _counters.SetData(new uint[4]);
+            // Entries, moving, overflow, threshold step, then the entries at each of the 8 threshold steps.
+            _counters = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 12, 4) { name = "Looga VG Wind Counters" };
+            _counters.SetData(new uint[12]);
             // Zeroed before the first use: an indirect dispatch must never read stale arguments.
             _args = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.IndirectArguments, 4, 4)
             {

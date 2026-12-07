@@ -5,6 +5,20 @@ using UnityEngine.Rendering;
 
 namespace LoogaSoft.VirtualGeometry
 {
+    /// <summary>The wind instances that a view selects (VgViewParameters.WindCasters, _VgWindCasters).</summary>
+    internal enum VgWindCasters
+    {
+        /// <summary>All instances.</summary>
+        All = 0,
+        /// <summary>
+        /// No wind instances of the dynamic set (VgScene.WindDynamicFlag): a cached fill of a level that must not cache
+        /// moving casters.
+        /// </summary>
+        Without = 1,
+        /// <summary>Only the wind instances of the dynamic set: the dynamic view of that level.</summary>
+        Only = 2
+    }
+
     /// <summary>The camera values of one view selection.</summary>
     internal struct VgViewParameters
     {
@@ -41,6 +55,10 @@ namespace LoogaSoft.VirtualGeometry
         public int PlaneOffset;
         public int PlaneCount;
         public bool ShadowView;
+        // Shadow views: which wind instances (VG_WIND, skeleton wind) the view selects (VgWindCasters). Moving casters
+        // must not go into a cached level whose receivers within the wind distance read it (as the mesh casters,
+        // LoogaShadowCasterView.WindCached): there they draw each frame in the level's dynamic view.
+        public VgWindCasters WindCasters;
         // Shadow views with the software raster: the selection marks the bins of each software cluster in ShadowMask
         // (from word ShadowMaskWord, ShadowBins bins on each axis). ShadowMarkTile: xy = the tile origin in atlas texels,
         // z = the margin in texels, w = the tile size - 1. Null ShadowMask: no marks.
@@ -163,6 +181,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int PlanesId = Shader.PropertyToID("_VgPlanes");
         private static readonly int PlaneCountId = Shader.PropertyToID("_VgPlaneCount");
         private static readonly int ShadowViewId = Shader.PropertyToID("_VgShadowView");
+        private static readonly int WindCastersId = Shader.PropertyToID("_VgWindCasters");
         private static readonly int ShadowMaskId = Shader.PropertyToID("_VgShadowMask");
         private static readonly int ShadowMarkParametersId = Shader.PropertyToID("_VgShadowMarkParameters");
         private static readonly int ShadowMarkTileId = Shader.PropertyToID("_VgShadowMarkTile");
@@ -558,6 +577,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeVectorArrayParam(_shader, PlanesId, _planeData);
             cmd.SetComputeIntParam(_shader, PlaneCountId, planeCount);
             cmd.SetComputeIntParam(_shader, ShadowViewId, view.ShadowView ? 1 : 0);
+            cmd.SetComputeIntParam(_shader, WindCastersId, view.ShadowView ? (int)view.WindCasters : 0);
             _shadowMask = view.ShadowMask;
             cmd.SetComputeIntParams(_shader, ShadowMarkParametersId, view.ShadowMaskWord, view.ShadowBins,
                 view.ShadowMask != null ? 1 : 0, 0);
@@ -1434,6 +1454,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, kernel, PageMasksId, _pageMasks ?? _noPageMasks);
             cmd.SetComputeBufferParam(_shader, kernel, PageRectsId, _pageRects ?? _noPageMasks);
             cmd.SetComputeTextureParam(_shader, kernel, HzbId, _hzb);
+            // The wind state of each instance: the culling grows the bounds of moving wind instances (VgWindReach).
+            scene.Wind.Bind(cmd, _shader, kernel);
         }
         #endregion
     }

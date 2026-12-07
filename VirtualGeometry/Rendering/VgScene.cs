@@ -108,6 +108,14 @@ namespace LoogaSoft.VirtualGeometry
         internal const uint WindFlag = 128u;
 
         /// <summary>
+        /// Instance flag: a wind instance in the dynamic set of <see cref="VgWind"/> (it can move for a camera of this or
+        /// the last frame). The shadow levels that must not cache moving casters draw it each frame and keep it out of
+        /// their caches (VgWindCasters). Other wind instances are at rest and cache as static casters (as Unreal's World
+        /// Position Offset disable distance).
+        /// </summary>
+        internal const uint WindDynamicFlag = 256u;
+
+        /// <summary>
         /// The name and "LightMode" tag of the pass of a masked material in the hardware visibility raster
         /// (<c>VgMaskedVisibilityVertex</c>, LoogaVgVisibility.hlsl). The pass clips the pixels that the material cuts away.
         /// </summary>
@@ -542,7 +550,7 @@ namespace LoogaSoft.VirtualGeometry
             int record = handle * InstanceWords;
             _records[record + 25] = (uint)_instanceMaterialSets[handle];
             uint flags = _records[record + 26] &
-                ~(MaskedFlag | TwoSidedFlag | UrpShadowBiasFlag | MaskedSoftwareFlag | WindFlag);
+                ~(MaskedFlag | TwoSidedFlag | UrpShadowBiasFlag | MaskedSoftwareFlag | WindFlag | WindDynamicFlag);
             flags |= MaterialSetFlags(_instanceMaterialSets[handle]);
             flags |= _wind.Track(handle, _instanceMeshes[handle].Data, materials) ? WindFlag : 0u;
             if (flags != _records[record + 26] && (flags & CastShadowsFlag) != 0)
@@ -552,6 +560,29 @@ namespace LoogaSoft.VirtualGeometry
             }
             _records[record + 26] = flags;
             QueueUpload(handle);
+        }
+
+        /// <summary>
+        /// Moves a wind instance into or out of the dynamic set (<see cref="WindDynamicFlag"/>). A shadow-casting instance
+        /// reports its world bounds, grown by growth (world meters), so the cached shadow pages under it refill: with it
+        /// at rest when it leaves the set, without it when it joins (no stale pose and no missing shadow).
+        /// </summary>
+        internal void SetWindDynamic(int handle, bool dynamic, float growth)
+        {
+            if (!IsLive(handle)) return;
+
+            int record = handle * InstanceWords;
+            uint flags = _records[record + 26];
+            uint next = dynamic ? flags | WindDynamicFlag : flags & ~WindDynamicFlag;
+            if (next == flags) return;
+
+            _records[record + 26] = next;
+            QueueUpload(handle);
+            if ((next & CastShadowsFlag) == 0) return;
+
+            Bounds bounds = _worldBounds[handle];
+            bounds.Expand(2f * Mathf.Max(growth, 0f));
+            _reports.Add(bounds);
         }
 
         /// <summary>

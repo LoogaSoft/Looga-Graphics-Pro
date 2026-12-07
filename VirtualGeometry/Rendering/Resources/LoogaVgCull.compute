@@ -103,6 +103,8 @@ float4 _VgPlanes[10];
 uint _VgPlaneCount;
 // 1 for a shadow view: only the instances that cast shadows.
 uint _VgShadowView;
+// Shadow views: 0 all instances, 1 no dynamic wind instances, 2 only the dynamic wind instances (VgWindCasters).
+uint _VgWindCasters;
 // xyz = LOD camera position, w = pixels of one world unit at a distance of one unit (perspective) or at any distance
 // (orthographic, _VgOrthographic = 1).
 float4 _VgLodCamera;
@@ -470,15 +472,23 @@ void VgCullInstances(uint3 id : SV_DispatchThreadID)
 
     VgInstanceRecord instance = VgLoadInstance(slot);
     if (_VgShadowView != 0u && (instance.flags & VG_CAST_SHADOWS) == 0u) return;
+    // Shadow views of a cached level that must not cache moving casters: the cached fills skip the wind instances of
+    // the dynamic set and the level's dynamic view takes only them (VgWindCasters). The CPU keeps the set and reports
+    // each change to the shadow cache (VgWind.UpdateDynamic), so an instance that joins or leaves it is never drawn
+    // both in the cache and each frame, and never missing.
+    bool dynamicWind = (instance.flags & VG_WIND_DYNAMIC) != 0u;
+    if ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind)) return;
 
     VgMeshEntry mesh = VgLoadMesh(meshSlot);
+    // A moving wind instance: its bounds grow by the largest move of its vertices this frame.
+    float reach = VgWindReach(instance.flags, slot);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-    float radius = mesh.sphere.w * VgMaximumScale(instance.objectToWorld);
+    float radius = (mesh.sphere.w + reach) * VgMaximumScale(instance.objectToWorld);
     if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return;
 
     uint entry;
     // An instance hidden behind last frame's pyramid waits for the post pass.
-    if (BoxOccluded(instance.objectToWorld, mesh.boxCenter, mesh.boxExtent))
+    if (BoxOccluded(instance.objectToWorld, mesh.boxCenter, mesh.boxExtent + reach))
     {
         _VgStatistics.InterlockedAdd(16, 1u, entry);
         _VgPostInstances.Store(entry * 4u, slot);
@@ -500,9 +510,11 @@ void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
 }
 
 // VG_DRAW when a cluster of the mesh is in the cut and in the view, VG_OCCLUDED when it is also hidden behind the
-// pyramid, else VG_SKIP. Each test reads only its own fields: most clusters fail the first test.
-uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, bool occlusion, out uint clusterId,
-    out VgClusterRecord cluster)
+// pyramid, else VG_SKIP. Each test reads only its own fields: most clusters fail the first test. reach: the wind bounds
+// growth (VgWindReach, object space). The LOD errors keep the rest spheres. The returned cluster carries the grown box,
+// so the raster choice and the shadow bins use it too.
+uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, bool occlusion, float reach,
+    out uint clusterId, out VgClusterRecord cluster)
 {
     clusterId = 0u;
     cluster = (VgClusterRecord)0;
@@ -515,10 +527,12 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
 
     float4 sphere = VgClusterSphere(row);
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
-    if (!SphereVisible(center, sphere.w * scale) || !TouchesFillPage(center, sphere.w * scale)) return VG_SKIP;
+    float radius = (sphere.w + reach) * scale;
+    if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return VG_SKIP;
 
     clusterId = VgClusterId(mesh, index);
     cluster = VgLoadCluster(clusterId);
+    cluster.boxExtent += reach;
     return occlusion && BoxOccluded(objectToWorld, cluster.boxCenter, cluster.boxExtent) ? VG_OCCLUDED : VG_DRAW;
 }
 
@@ -546,6 +560,8 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
     float3 meshCenter = mul(toWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
     bool occlusion = card == 0u;
+    // Assembly parts keep the rest pose (wind meshes draw as plain meshes).
+    float reach = card == 0u ? VgWindReach(instance.flags, slot) : 0.0;
     // A count from mesh data: capped, so damaged data cannot run the loop (and wrap first) for billions of steps.
     uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
     for (uint first = 0; first < clusterCount; first += VG_GROUP)
@@ -563,7 +579,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
         uint result = VG_SKIP;
         if (index < clusterCount)
         {
-            result = SelectCluster(toWorld, mesh, index, scale, occlusion, clusterId, cluster);
+            result = SelectCluster(toWorld, mesh, index, scale, occlusion, reach, clusterId, cluster);
         }
         if (result == VG_OCCLUDED)
         {
@@ -580,7 +596,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
 
         uint clusterId;
         VgClusterRecord cluster;
-        uint result = SelectCluster(toWorld, mesh, index, scale, occlusion, clusterId, cluster);
+        uint result = SelectCluster(toWorld, mesh, index, scale, occlusion, reach, clusterId, cluster);
         if (result == VG_SKIP) continue;
 
         if (result == VG_OCCLUDED)
@@ -674,6 +690,7 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         entry = _VgDeferredClusters.Load2(deferred * 8u);
         instance = VgLoadInstance(entry.x);
         cluster = VgLoadCluster(entry.y);
+        cluster.boxExtent += VgWindReach(instance.flags, entry.x);
         visible = !BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent);
     }
     bool reference = visible && VgIsCardReference(cluster);
@@ -688,6 +705,7 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint2 entry = _VgDeferredClusters.Load2(deferred * 8u);
     VgInstanceRecord instance = VgLoadInstance(entry.x);
     VgClusterRecord cluster = VgLoadCluster(entry.y);
+    cluster.boxExtent += VgWindReach(instance.flags, entry.x);
     if (BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent)) return;
 
     if (VgIsCardReference(cluster))

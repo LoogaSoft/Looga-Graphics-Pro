@@ -2493,7 +2493,7 @@ namespace LoogaSoft.Shadows
         private void BuildCasterViews(Camera camera, Light light, LoogaShadowResolvedSettings settings)
         {
             _casterViews.Reset(camera, light, settings.AtlasResolution, new Vector2(1f, CasterSlopeBias),
-                _scratchFrame && !_buildsPageReference);
+                _scratchFrame && !_buildsPageReference, _windCasterCacheDistance);
             System.Array.Fill(_exposedViews, -1);
             System.Array.Fill(_levelViews, -1);
             if (LoogaShadowCasters.Casters.Count == 0)
@@ -2523,8 +2523,8 @@ namespace LoogaSoft.Shadows
                         for (int rect = 0; entry != null && rect < entry.ExposedCount; rect++)
                         {
                             int slot = level * LoogaShadowCasterCache.MaximumExposedRects + rect;
-                            _exposedViews[slot] = _casterViews.Add(level, true, true, false, texelSize,
-                                _exposedSplits[slot], worldToTarget, atlasRect, casterBias);
+                            _exposedViews[slot] = _casterViews.Add(level, true, true, false, _windCached[level],
+                                texelSize, _exposedSplits[slot], worldToTarget, atlasRect, casterBias);
                             SetCasterPageMask(camera, settings, level, _exposedViews[slot]);
                         }
 
@@ -2532,8 +2532,9 @@ namespace LoogaSoft.Shadows
                     }
 
                     // A level that uses its cache takes its static casters from the cache.
-                    _levelViews[level] = _casterViews.Add(level, false, entry == null, true, texelSize,
-                        _clipmapSplits[level], worldToTarget, atlasRect, casterBias);
+                    _levelViews[level] = _casterViews.Add(level, false, entry == null, true,
+                        entry == null || _windCached[level], texelSize, _clipmapSplits[level], worldToTarget, atlasRect,
+                        casterBias);
                 }
             }
         }

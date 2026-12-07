@@ -192,6 +192,13 @@ namespace LoogaSoft.Shadows
         /// <summary>True when the view takes dynamic casters.</summary>
         public readonly bool DynamicCasters;
 
+        /// <summary>
+        /// True when the level may cache casters that move (wind): finer levels serve every receiver within the wind
+        /// distance, so the frozen motion of the cache does not show. In a cached level without it, a moving caster must
+        /// not draw into the static casters of the level: it draws in the level's dynamic view each frame.
+        /// </summary>
+        public readonly bool WindCached;
+
         /// <summary>The world size of one shadow texel of the view.</summary>
         public readonly float TexelSize;
 
@@ -221,9 +228,10 @@ namespace LoogaSoft.Shadows
         public readonly Vector4 CasterBias;
 
         internal LoogaShadowCasterView(int level, bool persistent, bool staticCasters, bool dynamicCasters,
-            float texelSize, int planeOffset, int planeCount, Matrix4x4 worldToShadow, Vector4 atlasRect,
-            Vector4 casterBias)
+            bool windCached, float texelSize, int planeOffset, int planeCount, Matrix4x4 worldToShadow,
+            Vector4 atlasRect, Vector4 casterBias)
         {
+            WindCached = windCached;
             CasterBias = casterBias;
             Level = level;
             Persistent = persistent;
@@ -351,8 +359,17 @@ namespace LoogaSoft.Shadows
         /// <summary>Gets a view.</summary>
         public LoogaShadowCasterView this[int view] => _views[view];
 
-        internal void Reset(Camera camera, Light light, int atlasResolution, Vector2 depthBias, bool pageWrites)
+        /// <summary>
+        /// The camera distance in meters within which the shadows of casters with shader motion (wind) follow the motion
+        /// (<see cref="LoogaShadowRendererFeature.WindCasterCacheDistance"/>). Farther, a moving caster may stay in a cache
+        /// with frozen motion, as Unreal's material position invalidation range of virtual shadow maps.
+        /// </summary>
+        public float WindCacheDistance { get; private set; }
+
+        internal void Reset(Camera camera, Light light, int atlasResolution, Vector2 depthBias, bool pageWrites,
+            float windCacheDistance)
         {
+            WindCacheDistance = windCacheDistance;
             Camera = camera;
             Light = light;
             AtlasResolution = atlasResolution;
@@ -379,8 +396,8 @@ namespace LoogaSoft.Shadows
         }
 
         // Returns the view index, or -1 when the frame has no room for the view.
-        internal int Add(int level, bool persistent, bool staticCasters, bool dynamicCasters, float texelSize,
-            in ShadowSplitData split, Matrix4x4 worldToShadow, Vector4 atlasRect, Vector4 casterBias)
+        internal int Add(int level, bool persistent, bool staticCasters, bool dynamicCasters, bool windCached,
+            float texelSize, in ShadowSplitData split, Matrix4x4 worldToShadow, Vector4 atlasRect, Vector4 casterBias)
         {
             int planeCount = split.cullingPlaneCount;
             if (Count >= MaximumViews || _planeCount + planeCount > _planes.Length)
@@ -394,6 +411,7 @@ namespace LoogaSoft.Shadows
                 persistent,
                 staticCasters,
                 dynamicCasters,
+                windCached,
                 texelSize,
                 _planeCount,
                 planeCount,

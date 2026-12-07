@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Wind on virtual geometry, step 3 (bounds and shadows): the culling grows the instance and cluster spheres and boxes
+  of a moving wind instance by the largest move of its vertices this frame (`VgWindReach`: the sum of the moving
+  levels' moves, the same bound as the 1 pixel rule, plus the interaction offset; as Nanite's skinned cluster bounds,
+  one value per instance), so moved geometry is not culled at the screen edges, behind the Hi-Z or in the shadow bin
+  marks. Shadows: a cached shadow level that is not wind-cached (`LoogaShadowCasterView.WindCached`, new: a finer
+  level serves every receiver within the wind distance) no longer caches the virtual geometry wind instances that can
+  move; its dynamic view draws them each frame (`VgWindCasters`). The set of instances that can move is kept on the CPU
+  (`VgWind.UpdateDynamic`, `VgScene.WindDynamicFlag`), as Unreal's World Position Offset handling of virtual shadow
+  maps: an instance joins while one of its levels at the strongest wind moves by the pixel threshold for a camera and
+  it is within the wind cache distance of that camera (`LoogaShadowCasterViews.WindCacheDistance`, new; Unreal's
+  material position invalidation range), and each join or leave reports its bounds to the shadow cache, so the pages
+  under it refill (no stale pose, no missing shadow). Other wind instances cache (frozen motion beyond the distance).
+- Wind on virtual geometry, step 4: when the moving wind instances of a camera need more bone palette entries than
+  the palette holds (dense forests with virtual geometry at every distance), the 1 pixel rule now runs at a higher
+  threshold (`VgWindCount`, new kernel: the entries at thresholds x1 to x128; `VgWindSelect` takes the first that fits,
+  `VgWind.LastThresholdStep`), so the smallest moves stop first. Before, the instances that the select reached last
+  kept their rest pose: random trees stood still (Kubera World C3 inside view: 1,203 trees).
+- Virtual geometry resolve: a wind pixel walks the bone chain of each corner once (position and normal together, kept
+  in `VgResolvePixel`), not three times (position, normal and the foliage corner values each walked it). Same image
+  (Kubera World mesh vs virtual geometry check unchanged); C3 inside view resolve with wind 8.49 -> 6.76 ms.
 - Sky visibility in the deferred lighting pass (as Unreal applies sky occlusion in its deferred sky pass): Looga
   G-buffer passes write their baked diffuse light without the sky visibility (`LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING`,
   `PackLoogaGBufferLighting`) and the Looga lighting pass multiplies GBuffer3 by it once per pixel, at the G-buffer
