@@ -61,6 +61,10 @@ namespace LoogaSoft.Instancing.Tests
                 renderer.Add(prototypeIndex, adjacent);
 
                 renderer.Flush();
+                // The first move adds the previous matrices and rebuilds the storage (FirstMoveAddsPreviousMatrices).
+                // Later moves patch the storage in place.
+                Assert.IsTrue(renderer.Update(updatedHandle, initial));
+                renderer.Flush();
 
                 GraphicsBuffer buffer = GetPopulationBuffer(renderer, prototypeIndex, out int capacity);
                 float[] before = ReadBuffer(buffer);

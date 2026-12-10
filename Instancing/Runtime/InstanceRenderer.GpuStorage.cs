@@ -415,6 +415,12 @@ namespace LoogaSoft.Instancing
             return data != null;
         }
 
+        /// <summary>Test access to the matrix, appearance and lighting block counts of one prototype.</summary>
+        internal void GetDataBlockCounts(int prototype, out int matrices, out int appearance, out int lighting)
+        {
+            _populations[prototype].GetDataBlockCounts(out matrices, out appearance, out lighting);
+        }
+
         /// <summary>Test access to the storage rebuild counts of one prototype.</summary>
         internal void GetStorageRebuilds(int prototype, out int resizes, out int compactions)
         {
@@ -459,9 +465,10 @@ namespace LoogaSoft.Instancing
 
             // Compaction runs when free slots below the high-water mark exceed a quarter of the live slots.
             private const int CompactionMinimumSlots = 4096;
-            // Capacities up to this size are powers of two. Larger capacities grow by an eighth in whole blocks.
-            private const int LargeCapacity = 65536;
-            private const int CapacityBlock = 16384;
+            // Capacities up to this size are powers of two. Larger capacities grow by an eighth in whole blocks. Powers of
+            // two up to 65,536 slots left a third of the slots empty in Kubera World (memory stage M4b3).
+            private const int LargeCapacity = 4096;
+            private const int CapacityBlock = 1024;
             private static readonly Comparison<RangeRecord> ByStart = (a, b) => a.Start.CompareTo(b.Start);
 
             private readonly bool _gpuResident;

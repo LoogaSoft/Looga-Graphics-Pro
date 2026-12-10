@@ -73,6 +73,79 @@ namespace LoogaSoft.Instancing.Tests
             AssertStorageEqual(cpu, cpuPrototype, gpu, gpuPrototype, transforms.Length);
         }
 
+        // Child meshes with one local transform share one matrix block. Unreal also keeps one instance record for all
+        // LODs and sections of a mesh. Lighting blocks stay separate for each mesh (legacy probes sample at its center).
+        [Test]
+        public void PartsWithOneLocalTransformShareOneMatrixBlock()
+        {
+            var source = new GameObject("Shared matrix source");
+            SceneManager.MoveGameObjectToScene(source, _scene);
+            Transform first = null;
+            foreach (PrimitiveType type in new[] { PrimitiveType.Cube, PrimitiveType.Sphere })
+            {
+                GameObject child = GameObject.CreatePrimitive(type);
+                Object.DestroyImmediate(child.GetComponent<Collider>());
+                child.GetComponent<Renderer>().sharedMaterial = _material;
+                child.transform.SetParent(source.transform, false);
+                child.transform.SetLocalPositionAndRotation(new Vector3(0.3f, 1f, -0.2f), Quaternion.Euler(0, 40, 10));
+                child.transform.localScale = Vector3.one * 0.8f;
+                first ??= child.transform;
+            }
+            InstanceRenderer renderer = Track(new InstanceRenderer(staticTransforms: true));
+            int prototype = renderer.Register(InstancePrototype.FromPrefab(source));
+            Matrix4x4 transform = Matrix4x4.TRS(new Vector3(10, 2, -5), Quaternion.Euler(0, 75, 0), Vector3.one * 1.5f);
+            renderer.Add(prototype, transform);
+            renderer.Flush();
+
+            renderer.GetDataBlockCounts(prototype, out int matrices, out int appearance, out int lighting);
+            Assert.AreEqual(1, matrices, "Two meshes with one local transform must share one matrix block.");
+            Assert.AreEqual(1, appearance, "One material color must give one appearance block.");
+            Assert.AreEqual(2, lighting, "Each mesh keeps its own lighting block.");
+            Assert.IsTrue(renderer.TryGetStorage(prototype, out GraphicsBuffer data, out _, out _, out _));
+            var values = new float[16 + 12];
+            data.GetData(values, 0, 0, values.Length);
+            Matrix4x4 world = transform * first.localToWorldMatrix;
+            for (int column = 0; column < 4; column++)
+            {
+                for (int row = 0; row < 3; row++)
+                {
+                    Assert.That(values[16 + column * 3 + row], Is.EqualTo(world[row, column]).Within(0.0005f),
+                        $"World matrix row {row}, column {column}.");
+                }
+            }
+        }
+
+        // A renderer that allows moves keeps no previous matrices until an instance moves (Unreal keeps previous
+        // transforms only for primitives that move). The first move adds them, with the old transform as previous.
+        [Test]
+        public void FirstMoveAddsPreviousMatrices()
+        {
+            InstanceRenderer renderer = Track(new InstanceRenderer());
+            int prototype = renderer.Register(InstancePrototype.FromPrefab(_source));
+            Matrix4x4 start = Matrix4x4.TRS(new Vector3(3, 1, -2), Quaternion.Euler(0, 20, 0), Vector3.one);
+            InstanceHandle handle = renderer.Add(prototype, start);
+            renderer.Flush();
+            renderer.GetDataBlockCounts(prototype, out int blocks, out _, out _);
+            Assert.IsTrue(renderer.TryGetStorage(prototype, out GraphicsBuffer data, out _, out int capacity, out _));
+            int before = data.count;
+            var current = new float[12];
+            data.GetData(current, 0, 16, 12);
+
+            Assert.IsTrue(renderer.Update(handle, Matrix4x4.TRS(new Vector3(8, 1, -2), Quaternion.identity, Vector3.one)));
+            renderer.Flush();
+
+            Assert.IsTrue(renderer.TryGetStorage(prototype, out data, out _, out int after, out _));
+            Assert.AreEqual(capacity, after);
+            Assert.AreEqual(before + blocks * capacity * 12 * 2, data.count, "The first move must add two matrix arrays.");
+            var previous = new float[12];
+            data.GetData(previous, 0, 16 + blocks * capacity * 2 * 12, 12);
+            for (int index = 0; index < 12; index++)
+            {
+                Assert.That(previous[index], Is.EqualTo(current[index]).Within(0.0001f),
+                    "The previous matrix of the first moving frame must be the old transform.");
+            }
+        }
+
         private static int WorldCellTotal(InstanceRenderer renderer)
         {
             var records = new List<InstanceWorldSourceCellRecord>();
@@ -174,7 +247,8 @@ namespace LoogaSoft.Instancing.Tests
             InstanceRange last = AllocateAndWrite(gpu, prototype, third);
             gpu.FlushBudget(long.MaxValue);
             gpu.TryGetStorage(prototype, out _, out _, out int capacity, out int highWater);
-            Assert.AreEqual(32768, capacity);
+            // Above 4,096 slots a capacity grows by an eighth, rounded up to 1,024-slot blocks.
+            Assert.AreEqual(22528, capacity);
             Assert.AreEqual(20000, highWater);
 
             // Free slots below the high-water mark now exceed a quarter of the live slots.
@@ -183,7 +257,7 @@ namespace LoogaSoft.Instancing.Tests
             gpu.FlushBudget(long.MaxValue);
             gpu.TryGetStorage(prototype, out _, out _, out capacity, out highWater);
             Assert.AreEqual(10000, highWater);
-            Assert.AreEqual(16384, capacity);
+            Assert.AreEqual(11264, capacity);
             Assert.AreEqual(5000, gpu.GetRangeStart(last), "Compaction must move the last range down.");
 
             var remaining = new Matrix4x4[first.Length + third.Length];
@@ -370,8 +444,9 @@ namespace LoogaSoft.Instancing.Tests
         {
             Assert.IsTrue(cpu.TryGetStorage(cpuPrototype, out GraphicsBuffer cpuData, out _, out int cpuCapacity, out _));
             Assert.IsTrue(gpu.TryGetStorage(gpuPrototype, out GraphicsBuffer gpuData, out _, out int gpuCapacity, out _));
-            Assert.AreEqual(cpuCapacity, gpuCapacity);
-            Assert.AreEqual(cpuData.count, gpuData.count);
+            // One add at a time and one range write can reach different capacities (growth by an eighth), so each
+            // storage is read with its own capacity.
+            Assert.AreEqual((cpuData.count - 16) / cpuCapacity, (gpuData.count - 16) / gpuCapacity);
             var expected = new float[cpuData.count];
             var actual = new float[gpuData.count];
             cpuData.GetData(expected);
@@ -387,7 +462,8 @@ namespace LoogaSoft.Instancing.Tests
                     for (int element = 0; element < 12; element++)
                     {
                         int index = 16 + (array * cpuCapacity + slot) * 12 + element;
-                        Assert.That(actual[index], Is.EqualTo(expected[index]).Within(0.0005f + Math.Abs(expected[index]) * 0.0005f),
+                        int gpuIndex = 16 + (array * gpuCapacity + slot) * 12 + element;
+                        Assert.That(actual[gpuIndex], Is.EqualTo(expected[index]).Within(0.0005f + Math.Abs(expected[index]) * 0.0005f),
                             $"Array {array}, slot {slot}, element {element}");
                     }
                 }

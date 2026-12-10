@@ -56,6 +56,8 @@ namespace LoogaSoft.Instancing
         // Bound as _InstanceData of the renderer-wide cull, which has no mesh LOD selection.
         private readonly GraphicsBuffer _noInstanceData;
         private GraphicsBuffer _batchBounds;
+        // The cull selection of the arena, shared by all batch views (EnsureSelection).
+        private GraphicsBuffer _batchSelection;
         private int _batchSlots;
         private long _batchArenaKey = long.MinValue;
         private readonly List<BatchView> _batchViews = new List<BatchView>();
@@ -158,6 +160,12 @@ namespace LoogaSoft.Instancing
                 _batchBounds?.Dispose();
                 _batchBounds = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, 48);
             }
+            // A much smaller arena gets a new selection at the next cull. Queued culls can still use the old one.
+            if (_batchSelection != null && _batchSelection.count > count * 2L + 1024)
+            {
+                _retiredSelections.Add(_batchSelection);
+                _batchSelection = null;
+            }
             _batchSlots = slots;
             int next = 0;
             foreach (Population population in _populations)
@@ -255,7 +263,8 @@ namespace LoogaSoft.Instancing
         {
             get
             {
-                long bytes = _batchBounds == null ? 0 : _batchBounds.count * 48L;
+                long bytes = (_batchBounds == null ? 0 : _batchBounds.count * 48L) +
+                    (_batchSelection == null ? 0 : _batchSelection.count * 16L);
                 foreach (BatchView view in _batchViews)
                 {
                     bytes += view.Bytes;
@@ -287,6 +296,8 @@ namespace LoogaSoft.Instancing
             }
             _batchBounds?.Dispose();
             _batchBounds = null;
+            _batchSelection?.Dispose();
+            _batchSelection = null;
             _batchSlots = 0;
             _batchArenaKey = long.MinValue;
             _lastCullBatched = false;
@@ -325,7 +336,7 @@ namespace LoogaSoft.Instancing
                 view.PlannedSplits[index] = Mathf.Max(1, splitOutput ? admittedSplits : 0);
                 view.PlannedVisibleSplits[index] = visibleSplits;
             }
-            view.Layout(_populations, _batchSlots);
+            view.Layout(_populations);
             int buckets = view.WriteSegments(_populations);
             if (buckets == 0) return view;
             if (measure) cmd.BeginSample(SectionSample(CullSection.Append, shadow));
@@ -426,7 +437,8 @@ namespace LoogaSoft.Instancing
                 }
                 cmd.SetComputeIntParam(_shader, CullIds.BatchGroupCount, view.SelectGroupCount);
                 cmd.SetComputeBufferParam(_shader, select, CullIds.Bounds, _batchBounds);
-                cmd.SetComputeBufferParam(_shader, select, CullIds.Selection, view.Selection);
+                GraphicsBuffer selection = EnsureSelection(ref _batchSelection, _batchSlots);
+                cmd.SetComputeBufferParam(_shader, select, CullIds.Selection, selection);
                 cmd.SetComputeBufferParam(_shader, select, CullIds.BatchPopulations, view.Populations);
                 cmd.SetComputeBufferParam(_shader, select, CullIds.BatchSelectGroups, view.SelectGroups);
                 // The selection keeps instances that only a cache split draws (InCacheSplit).
@@ -455,7 +467,7 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeIntParam(_shader, CullIds.BatchGroupCount, view.CullGroupCount);
                 cmd.SetComputeIntParam(_shader, CullIds.UseBucketRegions, 1);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.Bounds, _batchBounds);
-                cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.Selection, view.Selection);
+                cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.Selection, selection);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.LodHistory, history);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.MeshHistory, _disabledHistory);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.InstanceData, _noInstanceData);
@@ -646,7 +658,6 @@ namespace LoogaSoft.Instancing
             internal GraphicsBuffer Arguments;
             internal GraphicsBuffer Regions;
             internal GraphicsBuffer Visible;
-            internal GraphicsBuffer Selection;
             internal GraphicsBuffer Populations;
             internal GraphicsBuffer Rules;
             internal GraphicsBuffer SelectGroups;
@@ -683,13 +694,17 @@ namespace LoogaSoft.Instancing
             internal int BucketCount;
             internal GraphicsBuffer History;
             private int[] _allocatedSplits = Array.Empty<int>();
+            // The largest planned split count of each population since the window start (Layout).
+            private int[] _peakSplits = Array.Empty<int>();
+            private double _windowStart = double.NaN;
+            private const double ShrinkSeconds = 30;
             private int[] _layoutVersions = Array.Empty<int>();
             private int[] _capacities = Array.Empty<int>();
             private int[] _listStarts = Array.Empty<int>();
             private int[] _listSizes = Array.Empty<int>();
             private int _argumentCount = -1;
 
-            internal long Bytes => Size(Arguments) + Size(Regions) + Size(Visible) + Size(Selection) +
+            internal long Bytes => Size(Arguments) + Size(Regions) + Size(Visible) +
                 Size(Populations) + Size(Rules) + Size(SelectGroups) + Size(CullGroups) + Size(Segments) +
                 Size(ClusterArguments) + Size(ClusterList) + Size(OcclusionStatistics);
 
@@ -726,8 +741,11 @@ namespace LoogaSoft.Instancing
             }
 
             // Grows the split counts to the plan, then lays out the arguments and lists again when a split count, a
-            // population capacity or a measured list size changed.
-            internal void Layout(List<Population> populations, int arenaSlots)
+            // population capacity or a measured list size changed. Every ShrinkSeconds the split counts shrink to the
+            // largest plan of that time, so a population that the view did not cull (for example one that virtual
+            // geometry draws) keeps no lists in it. A view sizes its lists from its own use, as Unreal builds the
+            // instance lists of a view from that view's culling.
+            internal void Layout(List<Population> populations)
             {
                 int count = populations.Count;
                 bool arguments = _allocatedSplits.Length != count;
@@ -736,23 +754,24 @@ namespace LoogaSoft.Instancing
                     Array.Resize(ref _allocatedSplits, count);
                     Array.Resize(ref _layoutVersions, count);
                     Array.Resize(ref _capacities, count);
+                    Array.Resize(ref _peakSplits, count);
                 }
+                double now = Time.realtimeSinceStartupAsDouble;
+                if (double.IsNaN(_windowStart)) _windowStart = now;
+                bool shrink = now - _windowStart >= ShrinkSeconds;
                 bool regions = arguments;
                 for (int index = 0; index < count; index++)
                 {
                     Population population = populations[index];
-                    int splits = Math.Max(Math.Max(1, _allocatedSplits[index]), PlannedSplits[index]);
+                    _peakSplits[index] = Math.Max(_peakSplits[index], PlannedSplits[index]);
+                    int splits = shrink ? _peakSplits[index] : Math.Max(_allocatedSplits[index], PlannedSplits[index]);
+                    if (shrink) _peakSplits[index] = PlannedSplits[index];
                     arguments |= splits != _allocatedSplits[index];
                     _allocatedSplits[index] = splits;
                     regions |= _layoutVersions[index] != population.LayoutVersion ||
                         _capacities[index] != population.Capacity;
                 }
-                if (Selection == null || Selection.count < Math.Max(1, arenaSlots) ||
-                    Selection.count > Math.Max(1, arenaSlots) * 2L + 1024)
-                {
-                    Selection?.Dispose();
-                    Selection = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, arenaSlots), 16);
-                }
+                if (shrink) _windowStart = now;
                 if (arguments) AllocateArguments(populations);
                 if (arguments || regions) LayoutLists(populations);
             }
@@ -819,7 +838,8 @@ namespace LoogaSoft.Instancing
                     throw new InvalidOperationException("The visible lists of a view exceed the buffer size limit.");
                 }
                 int entries = (int)Math.Max(1, total);
-                if (Visible == null || Visible.count < entries || Visible.count > entries * 2L)
+                // The lists already hold twice their demand, so the buffer keeps only a small margin over the layout.
+                if (Visible == null || Visible.count < entries || Visible.count > entries * 5L / 4 + 16384)
                 {
                     Visible?.Dispose();
                     Visible = new GraphicsBuffer(GraphicsBuffer.Target.Raw, entries, 4);
@@ -969,7 +989,6 @@ namespace LoogaSoft.Instancing
                 Arguments?.Dispose();
                 Regions?.Dispose();
                 Visible?.Dispose();
-                Selection?.Dispose();
                 Populations?.Dispose();
                 Rules?.Dispose();
                 SelectGroups?.Dispose();

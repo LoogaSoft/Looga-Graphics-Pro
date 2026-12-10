@@ -1215,6 +1215,7 @@ namespace LoogaSoft.Instancing
             _group?.Dispose();
             _group = null;
             _disabledHistory.Dispose();
+            ReleaseRetiredSelections();
             _noRegions.Dispose();
             _noSplitOverflow.Dispose();
             _noPageMarks.Dispose();
@@ -1503,6 +1504,29 @@ namespace LoogaSoft.Instancing
         {
             // Each callback owns an output slot until all cameras in the context have submitted.
             _viewCursor = 0;
+            ReleaseRetiredSelections();
+        }
+
+        // Selection buffers that a cull replaced. Queued culling commands of the context can still use them.
+        private readonly List<GraphicsBuffer> _retiredSelections = new();
+
+        private void ReleaseRetiredSelections()
+        {
+            foreach (GraphicsBuffer buffer in _retiredSelections) buffer.Dispose();
+            _retiredSelections.Clear();
+        }
+
+        // A selection buffer with at least the given entries (16 bytes each). The select pass writes it and the cull
+        // passes of the same view read it, so all views of a population (or all batch views of the arena) share one.
+        // Different populations keep different buffers, so the GPU can overlap their culls (memory stage M4a1). The
+        // buffer only grows: a storage rebuild releases a population selection, and an arena layout the arena selection.
+        private GraphicsBuffer EnsureSelection(ref GraphicsBuffer selection, int entries)
+        {
+            entries = Math.Max(1, entries);
+            if (selection != null && selection.count >= entries) return selection;
+            if (selection != null) _retiredSelections.Add(selection);
+            selection = new GraphicsBuffer(GraphicsBuffer.Target.Structured, entries, 16);
+            return selection;
         }
 
         // Property IDs of the culling shader. A name string is hashed again on each call, and the culling sets about
@@ -1869,7 +1893,8 @@ namespace LoogaSoft.Instancing
                     hierarchyDistance, hasOcclusion, hierarchyReach);
                 // Reject the view before the allocations and the command buffer.
                 // Each renderer gets one callback for each camera and shadow view, also when it is out of range.
-                // Cache splits select without the camera, so a camera distance never rejects a view with them.
+                // Cache splits select without the camera frustum, so the hierarchy decision never rejects a view with
+                // them (the cull shader still limits them to the shadow range).
                 if (!LastHierarchyDecision.Visible && cameraFreeSplits == 0)
                 {
                     _viewCursor++;
@@ -2148,8 +2173,9 @@ namespace LoogaSoft.Instancing
                         if (populationOcclusion) work.Occlusion++;
                         cmd.SetComputeIntParam(_shader, CullIds.SelectionMode, selectionMode);
                         cmd.SetComputeIntParam(_shader, CullIds.UseSpatialOrder, selectionMode >= 2 ? 1 : 0);
-                        view.EnsureSelection(selectionMode > 0 ? population.Capacity : 1);
-                        cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Selection, view.Selection);
+                        GraphicsBuffer selection = EnsureSelection(ref population.Selection,
+                            selectionMode > 0 ? population.Capacity : 1);
+                        cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Selection, selection);
                         if (selectionMode > 0)
                         {
                             cmd.BeginSample(selectSample);
@@ -2164,7 +2190,7 @@ namespace LoogaSoft.Instancing
                                 cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.ClusterArguments,
                                     batch.ClusterArguments);
                             }
-                            cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Selection, view.Selection);
+                            cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Selection, selection);
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Clusters, population.Clusters);
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Bounds, population.BoundsBuffer);
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.SpatialOrder, population.SpatialOrder);
@@ -2236,7 +2262,7 @@ namespace LoogaSoft.Instancing
                             SetPageMarks(cmd, cullPartsKernel);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Bounds, population.BoundsBuffer);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.InstanceData, population.Buffer);
-                            cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Selection, view.Selection);
+                            cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Selection, selection);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.LodHistory, history);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.MeshHistory, _disabledHistory);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.PartParameters, population.PartParameters);
@@ -2714,7 +2740,6 @@ namespace LoogaSoft.Instancing
             // Visible lists the buffers hold, one per shadow split, and the number the latest cull wrote.
             internal int AllocatedSplits;
             internal int OutputSplits = 1;
-            internal GraphicsBuffer Selection;
             internal Camera Camera;
             internal int Frame;
             // The renderer cull that wrote the view last. Diagnostics compare it with the cull of the view cursor.
@@ -2726,15 +2751,6 @@ namespace LoogaSoft.Instancing
             internal int SelectionMode;
             internal GraphicsBuffer LodHistory;
             internal readonly GraphicsBuffer[] MeshHistories;
-
-            internal void EnsureSelection(int capacity)
-            {
-                if (Selection == null || Selection.count < capacity)
-                {
-                    Selection?.Dispose();
-                    Selection = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 16);
-                }
-            }
 
             internal ViewBuffers(Population population)
             {
@@ -2845,7 +2861,6 @@ namespace LoogaSoft.Instancing
                 Visible?.Dispose();
                 Arguments.Dispose();
                 OcclusionStatistics.Dispose();
-                Selection?.Dispose();
                 Regions?.Dispose();
             }
         }
@@ -3094,6 +3109,8 @@ namespace LoogaSoft.Instancing
             internal GraphicsBuffer BoundsBuffer;
             internal GraphicsBuffer Clusters;
             internal GraphicsBuffer SpatialOrder;
+            // The cull selection of all views of the population (InstanceRenderer.EnsureSelection).
+            internal GraphicsBuffer Selection;
             internal long MappedUploadedBytes;
             internal long FallbackUploadedBytes;
             internal long UploadRangeCount;
@@ -3255,7 +3272,11 @@ namespace LoogaSoft.Instancing
             private bool _spatialOrderDirty = true;
             private int _lastSpatialSortFrame = -1000;
             private bool _resize;
+            // Previous transforms for motion vectors. Null until the first move (memory stage M4b2): a population that
+            // never moves reads its current matrices as previous ones, as Unreal keeps previous transforms only for
+            // primitives that move.
             private Matrix4x4[] _previous;
+            private readonly bool _motionHistory;
             private InstanceAppearance[] _appearance;
             private readonly HashSet<int> _moving = new();
             private readonly List<int> _uploadSlots = new();
@@ -3272,11 +3293,25 @@ namespace LoogaSoft.Instancing
             private readonly SphericalHarmonicsL2[] _probeSH = new SphericalHarmonicsL2[1];
             private readonly Vector4[] _probeOcclusion = new Vector4[1];
             private int MatrixArrays => _previous == null ? 2 : 4;
-            // Draw part to shared data block, and data block to the draw part that supplies its values.
+            // Draw part to shared matrix block, and matrix block to the draw part that supplies its values. Appearance
+            // and lighting have their own blocks (see MatrixBlocks).
             private readonly int[] _dataPart;
             private readonly int[] _dataSource;
+            private readonly int[] _appearancePart;
+            private readonly int[] _appearanceSource;
+            private readonly int[] _lightingPart;
+            private readonly int[] _lightingSource;
             private int DataParts => _dataSource.Length;
+            private int AppearanceParts => _appearanceSource.Length;
+            private int LightingParts => _lightingSource.Length;
             internal int DataPartOf(int part) => _dataPart[part];
+
+            internal void GetDataBlockCounts(out int matrices, out int appearance, out int lighting)
+            {
+                matrices = DataParts;
+                appearance = AppearanceParts;
+                lighting = LightingParts;
+            }
 
             private InstanceWindSource _wind;
             private NativeArray<Vector4> _windData;
@@ -3307,8 +3342,8 @@ namespace LoogaSoft.Instancing
                     {
                         bytes += (view.Visible == null ? 0 : view.Visible.count * 4L) + (view.Regions == null ? 0 : view.Regions.count * 8L) +
                             (long)view.AllocatedSplits * Prototype.PartCount * BucketsPerPart * 20;
-                        bytes += view.Selection == null ? 0 : view.Selection.count * 16L;
                     }
+                    bytes += Selection == null ? 0 : Selection.count * 16L;
                     return bytes + PartParameters.count * 64L +
                         (Clusters == null ? 0 : Clusters.count * 16L) +
                         (SpatialOrder == null ? 0 : SpatialOrder.count * 4L);
@@ -3325,13 +3360,15 @@ namespace LoogaSoft.Instancing
             {
                 if (capacity == 0) return 0;
                 int views = Mathf.Max(reservedViews, Views.Count);
-                long source = 64 + capacity * (48L + DataParts * (MatrixArrays * 48L +
-                    (_appearance == null ? 0 : 48L) + LightingFloats * 4L)) + capacity * EffectorBytesPerSlot +
+                long source = 64 + capacity * (48L + DataParts * MatrixArrays * 48L +
+                    (_appearance == null ? 0 : AppearanceParts * 48L) + LightingParts * LightingFloats * 4L) +
+                    capacity * EffectorBytesPerSlot +
                     (_wind == null ? 0 : _wind.PropertyIds.Length * 16L) +
                     (_crowns == null ? 0 : _crowns.Length * 16L);
                 // A view list starts at a quarter of the capacity (RegionSize) and follows the measured demand later.
                 long list = Math.Min(capacity, Math.Max(1024, capacity / 4));
-                long visibility = views * (Prototype.PartCount * (long)BucketsPerPart * (list * 4L + 20) + capacity * 16L);
+                // All views share one selection of the population.
+                long visibility = views * Prototype.PartCount * (long)BucketsPerPart * (list * 4L + 20) + capacity * 16L;
                 int streams = Prototype.AnimatedCrossFade ? 1 : 0;
                 foreach (var part in Prototype.Parts)
                 {
@@ -3349,20 +3386,16 @@ namespace LoogaSoft.Instancing
                 _gpuResident = gpuResident;
                 // Fully visible draws must not run the shader dither variant.
                 BucketsPerPart = prototype.CrossFade ? 4 : 2;
-                (_dataPart, _dataSource) = ShareInstanceData(prototype.Parts);
+                (_dataPart, _dataSource) = MatrixBlocks(prototype.Parts);
+                (_appearancePart, _appearanceSource) = AppearanceBlocks(prototype.Parts);
+                (_lightingPart, _lightingSource) = LightingBlocks(prototype.Parts);
                 foreach (var part in prototype.Parts)
                 {
                     if (part.Lod == 0 && part.MeshLevel == 0) Lod0Triangles += (int)(part.IndexCount / 3);
                     HasMeshLod |= part.MeshLevels > 1;
                     if (part.MeshLevels > 1) BucketsPerPart = 4;
                     // Static transforms have no history. Previous-matrix metadata then reads the current matrices.
-                    if (part.HasMotion && _previous == null && !staticTransforms)
-                    {
-                        // BRG metadata is immutable for the lifetime of a batch. Reserve
-                        // transform history before the first upload so the first moving
-                        // frame does not rebuild the batch after culling has started.
-                        _previous = Array.Empty<Matrix4x4>();
-                    }
+                    _motionHistory |= part.HasMotion && !staticTransforms;
                 }
                 _uploadRing = new InstanceUploadRing(shader, patchKernel);
                 var partData = new PartCullData[prototype.PartCount];
@@ -3452,31 +3485,47 @@ namespace LoogaSoft.Instancing
                 }
             }
 
-            // Parts with the same mesh, local transform, color and lightmap produce identical per-instance data.
-            // For example, mesh LOD levels of one renderer share one data block, and their batches read the same offsets.
-            private static (int[] DataPart, int[] DataSource) ShareInstanceData(InstancePrototype.Part[] parts)
+            // Each kind of per-instance data has its own blocks, keyed by the part values that it depends on (Unreal
+            // keeps one instance record for all LODs and sections of a mesh). Matrices depend on the local transform
+            // only, so all LODs and child meshes with one local transform share one matrix block. Appearance depends on
+            // the material color. Lighting also depends on the mesh, because legacy probes sample at the mesh center.
+            private static (int[] Block, int[] Source) MatrixBlocks(InstancePrototype.Part[] parts)
             {
-                var dataPart = new int[parts.Length];
-                var dataSource = new List<int>(parts.Length);
+                return ShareBlocks(parts, (a, b) => a.Local == b.Local);
+            }
+
+            private static (int[] Block, int[] Source) AppearanceBlocks(InstancePrototype.Part[] parts)
+            {
+                return ShareBlocks(parts, (a, b) => a.MaterialColor == b.MaterialColor);
+            }
+
+            private static (int[] Block, int[] Source) LightingBlocks(InstancePrototype.Part[] parts)
+            {
+                return ShareBlocks(parts, (a, b) => a.Mesh == b.Mesh && a.Local == b.Local &&
+                    a.LightmapIndex == b.LightmapIndex && a.LightmapST == b.LightmapST);
+            }
+
+            // The block of each part, and the first part (the source of the values) of each block.
+            private static (int[] Block, int[] Source) ShareBlocks(InstancePrototype.Part[] parts,
+                Func<InstancePrototype.Part, InstancePrototype.Part, bool> same)
+            {
+                var block = new int[parts.Length];
+                var source = new List<int>(parts.Length);
                 for (int part = 0; part < parts.Length; part++)
                 {
-                    dataPart[part] = -1;
-                    for (int data = 0; data < dataSource.Count; data++)
+                    block[part] = -1;
+                    for (int index = 0; index < source.Count; index++)
                     {
-                        InstancePrototype.Part other = parts[dataSource[data]];
-                        if (other.Mesh == parts[part].Mesh && other.Local == parts[part].Local &&
-                            other.MaterialColor == parts[part].MaterialColor && other.LightmapIndex == parts[part].LightmapIndex &&
-                            other.LightmapST == parts[part].LightmapST)
-                        {
-                            dataPart[part] = data;
-                            break;
-                        }
+                        if (!same(parts[source[index]], parts[part])) continue;
+
+                        block[part] = index;
+                        break;
                     }
-                    if (dataPart[part] >= 0) continue;
-                    dataPart[part] = dataSource.Count;
-                    dataSource.Add(part);
+                    if (block[part] >= 0) continue;
+                    block[part] = source.Count;
+                    source.Add(part);
                 }
-                return (dataPart, dataSource.ToArray());
+                return (block, source.ToArray());
             }
 
             internal bool PartHasMaterialViewFade(int part) => !ReferenceEquals(_fadeMaterials[part], null);
@@ -3655,12 +3704,22 @@ namespace LoogaSoft.Instancing
             internal void SetTransform(int slot, Matrix4x4 transform)
             {
                 AdvanceFrame(Time.frameCount);
+                if (_previous == null && _motionHistory) EnableMotionHistory();
                 if (_previous != null && _moving.Add(slot))
                 {
                     _previous[slot] = Transforms[slot];
                 }
                 Transforms[slot] = transform;
                 _spatialOrderDirty = true;
+            }
+
+            // BRG metadata cannot change for a batch, so the next upload rebuilds the storage and the batches with
+            // previous-matrix arrays (one rebuild, as after a capacity growth). The first moving frame uploads the
+            // old transforms as previous ones.
+            private void EnableMotionHistory()
+            {
+                _previous = (Matrix4x4[])Transforms.Clone();
+                _resize = true;
             }
 
             internal void MarkSpatialOrderDirty()
@@ -3814,8 +3873,8 @@ namespace LoogaSoft.Instancing
                 }
                 int matrixFloats = DataParts * Capacity * 12;
                 _appearanceOffset = 16 + matrixFloats * MatrixArrays;
-                _lightingOffset = _appearanceOffset + (_appearance == null ? 0 : DataParts * Capacity * 12);
-                _windOffset = _lightingOffset + DataParts * Capacity * LightingFloats;
+                _lightingOffset = _appearanceOffset + (_appearance == null ? 0 : AppearanceParts * Capacity * 12);
+                _windOffset = _lightingOffset + LightingParts * Capacity * LightingFloats;
                 _crowns = CanopyCrowns(out _hasCrown);
                 _crownOffset = _windOffset + (_wind == null ? 0 : _wind.PropertyIds.Length * 4);
                 int length = _crownOffset + (_crowns == null ? 0 : _crowns.Length * 4);
@@ -3870,7 +3929,8 @@ namespace LoogaSoft.Instancing
                         for (int channel = 0; channel < names.Length; channel++)
                         {
                             metadata[4 + channel] = new MetadataValue { NameID = Shader.PropertyToID(names[channel]),
-                                Value = 0x80000000u | (uint)((_appearanceOffset + (data * 3 + channel) * Capacity * 4) * 4) };
+                                Value = 0x80000000u | (uint)((_appearanceOffset + (_appearancePart[part] * 3 + channel) *
+                                    Capacity * 4) * 4) };
                         }
                     }
                     if (_wind != null)
@@ -3898,12 +3958,13 @@ namespace LoogaSoft.Instancing
                     if (Prototype.LegacyProbes)
                     {
                         metadata[lightingMetadata++] = new MetadataValue { NameID = Shader.PropertyToID("unity_SHCoefficients"),
-                            Value = 0x80000000u | (uint)((_lightingOffset + data * Capacity * LightingFloats) * 4) };
+                            Value = 0x80000000u | (uint)((_lightingOffset + _lightingPart[part] * Capacity * LightingFloats) * 4) };
                     }
                     if (Prototype.HasLightmaps)
                     {
                         metadata[lightingMetadata] = new MetadataValue { NameID = Shader.PropertyToID("unity_LightmapST"),
-                            Value = 0x80000000u | (uint)((_lightingOffset + data * Capacity * LightingFloats + (Prototype.LegacyProbes ? Capacity * 32 : 0)) * 4) };
+                            Value = 0x80000000u | (uint)((_lightingOffset + _lightingPart[part] * Capacity * LightingFloats +
+                                (Prototype.LegacyProbes ? Capacity * 32 : 0)) * 4) };
                     }
                     Batches[part] = _group.AddBatch(metadata, Buffer.bufferHandle);
                     metadata.Dispose();
@@ -3925,7 +3986,8 @@ namespace LoogaSoft.Instancing
                     }
                     _resize = false;
                 }
-                long bytesPerSlot = 48L + DataParts * (MatrixArrays * 48L + (_appearance == null ? 0 : 48L) + LightingFloats * 4L) +
+                long bytesPerSlot = 48L + DataParts * MatrixArrays * 48L + (_appearance == null ? 0 : AppearanceParts * 48L) +
+                    LightingParts * LightingFloats * 4L +
                     EffectorBytesPerSlot;
                 int limit = (int)Math.Min(Dirty.Count, (budget - bytes) / bytesPerSlot);
                 _uploadSlots.Clear();
@@ -3966,9 +4028,14 @@ namespace LoogaSoft.Instancing
                             Pack(previous, 16 + (DataParts * Capacity * 2 + data * Capacity + slot) * 12);
                             Pack(previous.inverse, 16 + (DataParts * Capacity * 3 + data * Capacity + slot) * 12);
                         }
-                        int lighting = _lightingOffset + data * Capacity * LightingFloats;
+                    }
+                    for (int block = 0; LightingFloats > 0 && block < LightingParts; block++)
+                    {
+                        int part = _lightingSource[block];
+                        int lighting = _lightingOffset + block * Capacity * LightingFloats;
                         if (Prototype.LegacyProbes)
                         {
+                            Matrix4x4 world = transform * Prototype.Parts[part].Local;
                             _probePositions[0] = world.MultiplyPoint3x4(Prototype.Parts[part].Mesh.bounds.center);
                             LightProbes.CalculateInterpolatedLightAndOcclusionProbes(_probePositions, _probeSH, _probeOcclusion);
                             var sh = new SHCoefficients(_probeSH[0], _probeOcclusion[0]);
@@ -3981,14 +4048,15 @@ namespace LoogaSoft.Instancing
                         {
                             PackVector(Prototype.Parts[part].LightmapST, lighting + (Prototype.LegacyProbes ? Capacity * 32 : 0) + slot * 4);
                         }
-                        if (_appearance != null)
-                        {
-                            var value = _appearance[slot];
-                            Color color = Prototype.Parts[part].MaterialColor * value.Tint;
-                            PackVector(QualitySettings.activeColorSpace == ColorSpace.Linear ? color.linear : color, _appearanceOffset + (data * 3 * Capacity + slot) * 4);
-                            PackVector(QualitySettings.activeColorSpace == ColorSpace.Linear ? value.LightmapColor.linear : value.LightmapColor, _appearanceOffset + ((data * 3 + 1) * Capacity + slot) * 4);
-                            PackVector(value.Custom, _appearanceOffset + ((data * 3 + 2) * Capacity + slot) * 4);
-                        }
+                    }
+                    for (int block = 0; _appearance != null && block < AppearanceParts; block++)
+                    {
+                        int part = _appearanceSource[block];
+                        var value = _appearance[slot];
+                        Color color = Prototype.Parts[part].MaterialColor * value.Tint;
+                        PackVector(QualitySettings.activeColorSpace == ColorSpace.Linear ? color.linear : color, _appearanceOffset + (block * 3 * Capacity + slot) * 4);
+                        PackVector(QualitySettings.activeColorSpace == ColorSpace.Linear ? value.LightmapColor.linear : value.LightmapColor, _appearanceOffset + ((block * 3 + 1) * Capacity + slot) * 4);
+                        PackVector(value.Custom, _appearanceOffset + ((block * 3 + 2) * Capacity + slot) * 4);
                     }
                     PackEffectors(slot);
                 }
@@ -4195,16 +4263,16 @@ namespace LoogaSoft.Instancing
                     }
                     if (_appearance != null)
                     {
-                        for (int channel = 0; channel < DataParts * 3; channel++)
+                        for (int channel = 0; channel < AppearanceParts * 3; channel++)
                         {
                             int offset = _appearanceOffset + (channel * Capacity + start) * 4;
                             _uploadSegments.Add(new InstanceUploadSegment(offset, offset, count * 4));
                         }
                     }
                     AddEffectorSegments(start, count);
-                    for (int data = 0; data < DataParts; data++)
+                    for (int block = 0; LightingFloats > 0 && block < LightingParts; block++)
                     {
-                        int lighting = _lightingOffset + data * Capacity * LightingFloats;
+                        int lighting = _lightingOffset + block * Capacity * LightingFloats;
                         if (Prototype.LegacyProbes)
                         {
                             int offset = lighting + start * 32;
@@ -4386,6 +4454,8 @@ namespace LoogaSoft.Instancing
                 BoundsBuffer?.Dispose();
                 ReleaseBatchBounds();
                 SpatialOrder?.Dispose();
+                Selection?.Dispose();
+                Selection = null;
                 Clusters?.Dispose();
                 Clusters = null;
                 ClusterDirty = true;

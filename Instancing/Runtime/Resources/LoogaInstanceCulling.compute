@@ -751,11 +751,16 @@ float4 SelectInstance(InstanceBounds item, CullContext c)
         float denominator = c.lod.y > 0 ? 1 : max(range, 0.0001);
         float diameterPixels = 2 * item.sphere.w * c.lod.x * c.quality.w / denominator;
         selected = selected && !(diameterPixels < c.quality.y);
-        selected = selected &&
+        // The range and the range fade, measured from the camera as in a shadow view of the camera.
+        bool inRange = !(range - item.sphere.w > c.lod.z) &&
             !(c.quality.z > 0 && item.state.w >= saturate((c.lod.z - max(0, range - item.sphere.w)) / c.quality.z));
-        // w = 1: the camera rules reject the instance, but a cache split holds it (it draws only there).
+        selected = selected && inRange;
+        // w = 1: the camera rules reject the instance, but a cache split holds it (it draws only there). A cache split
+        // selects without the camera view, but only inside the shadow range: the split boxes are in light space, so
+        // with a high camera a fine split holds ground far from the camera, and the shadows of instances beyond their
+        // range showed without them (far detail plants). Unreal also culls shadow casters by the camera distance.
         if (selected) selection = float4(1, range, item.lod.w * c.lod.x / denominator, 0);
-        else if (InCacheSplit(item.sphere, c, true)) selection = float4(1, range, 0, 1);
+        else if (inRange && InCacheSplit(item.sphere, c, true)) selection = float4(1, range, 0, 1);
     }
     return selection;
 }
@@ -833,8 +838,9 @@ void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeLi
             if (lane == 0)
             {
                 float4 cluster = _Clusters[dispatchIndex / 64];
+                // Cache splits also select inside the range only (SelectInstance).
                 _ClusterVisible = cluster.w >= 0 && InView(cluster, c.splitCount) &&
-                    (distance(cluster.xyz, _Camera.xyz) - cluster.w <= c.lod.z || InCacheSplit(cluster, c, false));
+                    distance(cluster.xyz, _Camera.xyz) - cluster.w <= c.lod.z;
             }
         }
         else
@@ -859,8 +865,7 @@ void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeLi
                 bool activeCluster = all(_ClusterMin[0] <= _ClusterMax[0]);
                 _Clusters[dispatchIndex / 64] = float4(center, activeCluster ? radius : -1);
                 _ClusterVisible = activeCluster && InView(float4(center, radius), c.splitCount) &&
-                    (distance(center, _Camera.xyz) - radius <= c.lod.z ||
-                        InCacheSplit(float4(center, radius), c, false));
+                    distance(center, _Camera.xyz) - radius <= c.lod.z;
             }
         }
         GroupMemoryBarrierWithGroupSync();

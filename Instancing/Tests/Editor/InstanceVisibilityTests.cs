@@ -159,6 +159,81 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        // A cache split selects without the camera view, but only inside the shadow range. Its box is in light space, so
+        // with a high camera it holds ground far from the camera. Before, it selected every instance in its box, and
+        // detail plants cast shadows far beyond their range, where the camera had culled them. Mode 2 also builds the
+        // cluster bounds, whose gate must reject clusters beyond the range.
+        [TestCase(1)]
+        [TestCase(2)]
+        public void CacheSplitSelectsOnlyInsideTheShadowRange(int selectionMode)
+        {
+            float[] distances = { 5, 20, 35, 50, 80, 120 };
+            const float range = 40;
+            const float radius = 0.5f;
+            var records = new BoundsRecord[distances.Length];
+            for (int i = 0; i < records.Length; i++)
+            {
+                records[i] = new BoundsRecord
+                {
+                    Sphere = new Vector4(0, 0, distances[i], radius),
+                    Lod = new Vector4(0, 0, distances[i], 2 * radius),
+                    State = new Vector4(1, 0, 1, 0)
+                };
+            }
+            var shader = Object.Instantiate(Resources.Load<ComputeShader>("LoogaInstanceCulling"));
+            using var bounds = new GraphicsBuffer(GraphicsBuffer.Target.Structured, records.Length, 48);
+            using var selection = new GraphicsBuffer(GraphicsBuffer.Target.Structured, records.Length, 16);
+            using var clusters = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
+            using var spatialOrder = new GraphicsBuffer(GraphicsBuffer.Target.Structured, records.Length, 4);
+            using var occlusionStatistics = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 2, 4);
+            try
+            {
+                bounds.SetData(records);
+                int select = shader.FindKernel("SelectVisibility");
+                shader.SetInt("_Count", records.Length);
+                shader.SetInt("_SelectionMode", selectionMode);
+                shader.SetInt("_UseSpatialOrder", 0);
+                shader.SetInt("_MeasureOcclusion", 0);
+                shader.SetInt("_BakedOccluderCount", 0);
+                // One split (plane 0, which holds everything) and one output split: a cache split without a size rule.
+                shader.SetInt("_PlaneCount", 1);
+                shader.SetInt("_SplitCount", 1);
+                shader.SetInt("_OutputSplits", 1);
+                var planes = new Vector4[16];
+                planes[0] = new Vector4(0, 1, 0, 1000);
+                shader.SetVectorArray("_Planes", planes);
+                var splits = new Vector4[16];
+                splits[0] = new Vector4(0, 1, 0, 0);
+                shader.SetVectorArray("_Splits", splits);
+                var rules = new Vector4[16];
+                rules[0] = new Vector4(0, 0, 0, -1);
+                shader.SetVectorArray("_SplitRules", rules);
+                shader.SetVector("_Camera", Vector4.zero);
+                shader.SetVector("_Lod", new Vector4(1, 0, range, 0));
+                // The minimum pixel size rejects every instance by the camera rules, so only the cache split selects.
+                shader.SetVector("_Quality", new Vector4(1, 1e6f, 0, 256));
+                shader.SetVector("_ViewFade", Vector4.zero);
+                shader.SetBuffer(select, "_Bounds", bounds);
+                shader.SetBuffer(select, "_Clusters", clusters);
+                shader.SetBuffer(select, "_Selection", selection);
+                shader.SetBuffer(select, "_SpatialOrder", spatialOrder);
+                shader.SetBuffer(select, "_OcclusionStatistics", occlusionStatistics);
+                shader.Dispatch(select, 1, 1, 1);
+                var selected = new Vector4[records.Length];
+                selection.GetData(selected);
+                for (int i = 0; i < records.Length; i++)
+                {
+                    bool inRange = distances[i] - radius <= range;
+                    Assert.AreEqual(inRange ? 1f : 0f, selected[i].x, "selected at " + distances[i] + " m");
+                    Assert.AreEqual(inRange ? 1f : 0f, selected[i].w, "cache split only at " + distances[i] + " m");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(shader);
+            }
+        }
+
         [TestCase(1f, 0f)]
         [TestCase(0.35f, 0f)]
         [TestCase(1f, 20f)]

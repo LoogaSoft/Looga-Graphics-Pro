@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- Looga Instancing cache splits (Looga Shadows cached levels and cache strips) select shadow casters only inside the
+  shadow range of the population, measured from the camera, with the same range fade as the other shadow views.
+  The split boxes are in light space, so with a high camera a fine split holds ground far from the camera. Before,
+  such a split drew every static caster in its box, and detail plants cast shadows far beyond their 40 m range,
+  where the camera had thinned or culled them (dark spots on far ground). Unreal also culls shadow casters by their
+  distance from the camera. The cluster pre-cull uses the range only, so shadow culls skip far clusters earlier
+  (Kubera World circle: light cull 1.08 -> 0.98 ms).
+- Looga Instancing slot capacities above 4,096 slots grow by an eighth, rounded up to 1,024-slot blocks. Before,
+  capacities up to 65,536 slots were powers of two and left up to half of the slots empty (Kubera World: 522,000
+  slots for 331,000 instances). Unreal allocates exact instance ranges in one scene buffer, so it keeps even less
+  empty space (parked: one shared Instancing storage buffer).
+- Looga Instancing keeps previous-frame matrices only for populations that move. A renderer that allows moves
+  reserved them for every population with motion-vector materials, also when nothing moved (Kubera World: 24.8 MB,
+  5.1 MB after the matrix blocks change). The first move of a population now rebuilds its storage and batches once
+  (as a capacity growth does) and uploads the old transforms as previous ones. Unreal also keeps previous transforms
+  only for primitives that move.
+- Looga Instancing batch views size their visible lists from their own use. Every 30 s the split count of each
+  population in a view shrinks to the largest plan of that time, so a population that the view did not cull (for
+  example one that virtual geometry draws) keeps no lists in it. Before, split counts only grew, and each population
+  kept at least one split of lists in every view. The visible buffer of a view now shrinks when it is more than
+  1.25 x its layout (was 2 x). Kubera World: batch visible lists 14.8 -> 8.5 MB, with no new list overflows.
+- Looga Instancing keeps one cull selection buffer for each population, shared by all its views, and one for the
+  arena of each renderer, shared by all batch views. The select pass writes the selection and the cull passes of the
+  same view read it, so a copy for each pooled view was not necessary. Before, each pooled view kept 16 bytes for
+  each slot of each population, and each batch view 16 bytes for each arena slot (Kubera World: 11 MB at rest, 19 MB
+  in flight). A buffer that a cull replaces stays alive until the end of the context, because culling commands run
+  later in the frame. One buffer for all populations was tested and cost about 0.3 ms GPU (the culls of different
+  populations could no longer overlap).
+- Looga Instancing stores each kind of per-instance data in blocks keyed by the part values that it depends on.
+  Matrices are shared by all parts with the same local transform. Before, the key also held the mesh, the material
+  color and the lightmap, so each LOD and child mesh kept its own copy of the same matrices. Appearance blocks are
+  keyed by the material color. Lighting blocks keep the old key, because legacy probes sample at the mesh center.
+  Unreal also keeps one instance record for all LODs and sections of a mesh. Kubera World: Jungle Tree Detailed 2
+  had 29 matrix blocks for one local transform (13.7 MB).
 - Wind on virtual geometry, step 3 (bounds and shadows): the culling grows the instance and cluster spheres and boxes
   of a moving wind instance by the largest move of its vertices this frame (`VgWindReach`: the sum of the moving
   levels' moves, the same bound as the 1 pixel rule, plus the interaction offset; as Nanite's skinned cluster bounds,
