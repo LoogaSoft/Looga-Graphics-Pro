@@ -102,6 +102,9 @@ namespace LoogaSoft.Instancing.Tests
                 int reset = shader.FindKernel("Reset");
                 int cull = shader.FindKernel("Cull");
                 int clamp = shader.FindKernel("ClampVisible");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(cull);
+                cullBuffers.Bind(clamp);
                 shader.SetInt("_Count", count);
                 shader.SetInt("_Capacity", count);
                 shader.SetInt("_Part", 0);
@@ -272,6 +275,8 @@ namespace LoogaSoft.Instancing.Tests
                 int reset = shader.FindKernel("Reset");
                 int select = shader.FindKernel("SelectVisibility");
                 int cull = shader.FindKernel("Cull");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(cull);
                 shader.SetInt("_Count", count);
                 shader.SetInt("_Capacity", count);
                 shader.SetInt("_Part", 0);
@@ -380,6 +385,8 @@ namespace LoogaSoft.Instancing.Tests
                 selection.SetData(new[] { new Vector4(1, 2, 0.5f, 0), new Vector4(1, 6, 0.3f, 0), new Vector4(1, 20, 0.1f, 0) });
                 int reset = shader.FindKernel("Reset");
                 int cull = shader.FindKernel("Cull");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(cull);
                 shader.SetInt("_Count", count);
                 shader.SetInt("_Capacity", count);
                 shader.SetInt("_BucketStride", 4);
@@ -471,6 +478,9 @@ namespace LoogaSoft.Instancing.Tests
                 int resetAll = shader.FindKernel("ResetAll");
                 int cull = shader.FindKernel("Cull");
                 int cullParts = shader.FindKernel("CullParts");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(cull);
+                cullBuffers.Bind(cullParts);
                 shader.SetInt("_Count", count);
                 shader.SetInt("_Capacity", count);
                 shader.SetInt("_BucketStride", 2);
@@ -649,6 +659,8 @@ namespace LoogaSoft.Instancing.Tests
                 shader.SetVectorArray("_Thresholds", new[] { new Vector4(0.2f, 0, 0, 0), Vector4.zero });
                 shader.SetVectorArray("_FadeWidths", new[] { Vector4.zero, Vector4.zero });
                 int kernel = shader.FindKernel(fusedParts ? "CullParts" : "Cull");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(kernel);
                 shader.SetBuffer(kernel, "_Bounds", bounds);
                 shader.SetBuffer(kernel, "_Selection", selection);
                 shader.SetBuffer(kernel, "_Visible", visible);

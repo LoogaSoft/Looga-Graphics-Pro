@@ -42,6 +42,9 @@ namespace LoogaSoft.Instancing.Tests
             Assert.IsNotNull(shader);
             int directKernel = shader.FindKernel(directKernelName);
             int groupedKernel = shader.FindKernel(groupedKernelName);
+            using var cullBuffers = new CullTestBuffers(shader);
+            cullBuffers.Bind(directKernel);
+            cullBuffers.Bind(groupedKernel);
             var boundsData = new BoundsData[Capacity];
             var selectionData = new Vector4[Capacity];
             var expected = new HashSet<uint>[Buckets];
