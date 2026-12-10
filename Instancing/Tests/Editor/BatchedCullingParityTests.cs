@@ -44,48 +44,15 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         // clusterCulling: the mesh LOD population has cached cluster bounds, so the renderer-wide path culls it over a
-        // list of visible clusters. A static pose gives the same lists as a cull of all slots.
+        // list of visible clusters. A static pose gives the same lists as a cull of all slots. The population kernels
+        // derive the bounds from the slot transforms (memory stage M4c) and the renderer-wide kernels read the CPU
+        // bounds, so this test also checks the derived bounds.
         [TestCase(false)]
         [TestCase(true)]
         public void BatchedListsMatchPopulationLists(bool clusterCulling)
         {
-            using var renderer = new InstanceRenderer(staticTransforms: true);
-            // Cached static casters make the shadow renderer cull fewer splits after the first render, so both paths
-            // must see the same split sets.
-            renderer.StaticShadowCaster = false;
-            renderer.AutomaticStaticShadowCasters = false;
-            int multiPart = renderer.Register(InstancePrototype.FromPrefab(CreateMultiPart()));
-            int crossFade = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(false)));
-            int animated = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(true)));
-            // Mesh LOD keeps the population kernels with renderer-wide lists. More than 4096 instances use the grouped
-            // cull, and both culls update the mesh LOD history in the renderer-wide path.
-            int meshLod = renderer.Register(InstancePrototype.FromPrefab(CreateMeshLodSource()));
-            AddInstances(renderer, multiPart, 300, 1);
-            AddInstances(renderer, crossFade, 400, 2);
-            AddInstances(renderer, animated, 200, 3);
-            AddInstances(renderer, meshLod, 5000, 4);
-            renderer.Flush();
-
-            var lightObject = new GameObject("Parity light");
-            _objects.Add(lightObject);
-            SceneManager.MoveGameObjectToScene(lightObject, _scene);
-            var light = lightObject.AddComponent<Light>();
-            light.type = LightType.Directional;
-            light.shadows = LightShadows.Hard;
-            lightObject.transform.rotation = Quaternion.Euler(50, 30, 0);
-
-            var target = new RenderTexture(512, 288, 24);
-            _objects.Add(target);
-            var cameraObject = new GameObject("Parity camera");
-            _objects.Add(cameraObject);
-            SceneManager.MoveGameObjectToScene(cameraObject, _scene);
-            var camera = cameraObject.AddComponent<Camera>();
-            camera.enabled = false;
-            camera.scene = _scene;
-            camera.cullingMask = 1;
-            camera.farClipPlane = 400;
-            camera.targetTexture = target;
-            camera.transform.SetPositionAndRotation(new Vector3(0, 4, -20), Quaternion.Euler(8, 10, 0));
+            using InstanceRenderer renderer = CreateParityRenderer();
+            Camera camera = CreateParityScene(out RenderTexture target);
 
             bool batchedCulling = InstanceRenderer.BatchedCulling;
             bool previousClusterCulling = InstanceRenderer.ClusterCulling;
@@ -112,6 +79,54 @@ namespace LoogaSoft.Instancing.Tests
                 InstanceRenderer.ClusterCulling = previousClusterCulling;
                 camera.targetTexture = null;
             }
+        }
+
+        // Four populations: multi-part, cross fade, animated cross fade and mesh LOD.
+        private InstanceRenderer CreateParityRenderer()
+        {
+            var renderer = new InstanceRenderer(staticTransforms: true);
+            // Cached static casters make the shadow renderer cull fewer splits after the first render, so both paths
+            // must see the same split sets.
+            renderer.StaticShadowCaster = false;
+            renderer.AutomaticStaticShadowCasters = false;
+            int multiPart = renderer.Register(InstancePrototype.FromPrefab(CreateMultiPart()));
+            int crossFade = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(false)));
+            int animated = renderer.Register(InstancePrototype.FromPrefab(CreateLodSource(true)));
+            // Mesh LOD keeps the population kernels with renderer-wide lists. More than 4096 instances use the grouped
+            // cull, and both culls update the mesh LOD history in the renderer-wide path.
+            int meshLod = renderer.Register(InstancePrototype.FromPrefab(CreateMeshLodSource()));
+            AddInstances(renderer, multiPart, 300, 1);
+            AddInstances(renderer, crossFade, 400, 2);
+            AddInstances(renderer, animated, 200, 3);
+            AddInstances(renderer, meshLod, 5000, 4);
+            renderer.Flush();
+            return renderer;
+        }
+
+        // A shadowed directional light and a camera that renders into target.
+        private Camera CreateParityScene(out RenderTexture target)
+        {
+            var lightObject = new GameObject("Parity light");
+            _objects.Add(lightObject);
+            SceneManager.MoveGameObjectToScene(lightObject, _scene);
+            var light = lightObject.AddComponent<Light>();
+            light.type = LightType.Directional;
+            light.shadows = LightShadows.Hard;
+            lightObject.transform.rotation = Quaternion.Euler(50, 30, 0);
+
+            target = new RenderTexture(512, 288, 24);
+            _objects.Add(target);
+            var cameraObject = new GameObject("Parity camera");
+            _objects.Add(cameraObject);
+            SceneManager.MoveGameObjectToScene(cameraObject, _scene);
+            var camera = cameraObject.AddComponent<Camera>();
+            camera.enabled = false;
+            camera.scene = _scene;
+            camera.cullingMask = 1;
+            camera.farClipPlane = 400;
+            camera.targetTexture = target;
+            camera.transform.SetPositionAndRotation(new Vector3(0, 4, -20), Quaternion.Euler(8, 10, 0));
+            return camera;
         }
 
         // The renderer-wide select tests the Hi-Z populations against the camera Hi-Z, as the population select does.

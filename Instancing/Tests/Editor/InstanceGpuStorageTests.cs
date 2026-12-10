@@ -11,13 +11,6 @@ namespace LoogaSoft.Instancing.Tests
 {
     public sealed class InstanceGpuStorageTests
     {
-        private struct BoundsRecord
-        {
-            public Vector4 Sphere;
-            public Vector4 Lod;
-            public Vector4 State;
-        }
-
         private Scene _scene;
         private GameObject _source;
         private Material _material;
@@ -71,6 +64,63 @@ namespace LoogaSoft.Instancing.Tests
             Assert.AreEqual(transforms.Length, gpu.GetResidentCount(gpuPrototype));
             Assert.AreEqual(transforms.Length, WorldCellTotal(gpu), "World cells must count every range slot.");
             AssertStorageEqual(cpu, cpuPrototype, gpu, gpuPrototype, transforms.Length);
+        }
+
+        // Derived bounds (memory stage M4c): the cull shader derives the bounds item of a slot from its transform and
+        // the prototype bounds (LoogaInstanceCulling DeriveItem). It must match the CPU bounds of the CPU upload: sphere
+        // and LOD within float tolerance; active, mirror, generation and stable fraction exact; and the page mark
+        // orientation within the packing precision. GPU range writes keep no bounds: their derived items must match
+        // those of a CPU upload of the same transforms. The data block 0 part of the source has a rotated,
+        // non-uniformly scaled local transform, so the inverse is used.
+        [Test]
+        public void DerivedBoundsMatchStoredBounds()
+        {
+            var transforms = new List<Matrix4x4>(CreateTransforms(31, 5));
+            for (int i = 0; i < 6; i++)
+            {
+                transforms.Add(Matrix4x4.TRS(new Vector3(40 * i - 100, 3 + i, 25 - 9 * i),
+                    Quaternion.Euler(15 * i - 30, 47 * i, 20 - 7 * i), Vector3.one * (0.6f + 0.45f * i)));
+            }
+            InstanceRenderer cpu = Track(new InstanceRenderer(staticTransforms: true));
+            int cpuPrototype = cpu.Register(InstancePrototype.FromPrefab(_source));
+            var handles = new List<InstanceHandle>();
+            foreach (Matrix4x4 transform in transforms)
+            {
+                handles.Add(cpu.Add(cpuPrototype, transform));
+            }
+            Assert.IsTrue(cpu.SetVisible(handles[2], false));
+            Assert.IsTrue(cpu.Remove(handles[5]));
+            cpu.Add(cpuPrototype, transforms[5]);
+            cpu.Flush();
+
+            InstanceRenderer gpu = CreateGpuRenderer(out int gpuPrototype);
+            Matrix4x4[] head = transforms.GetRange(0, 12).ToArray();
+            Matrix4x4[] tail = transforms.GetRange(12, transforms.Count - 12).ToArray();
+            InstanceRange first = AllocateAndWrite(gpu, gpuPrototype, head);
+            InstanceRange second = AllocateAndWrite(gpu, gpuPrototype, tail);
+            gpu.FlushBudget(long.MaxValue);
+            Assert.IsTrue(gpu.ReleaseRange(first));
+            gpu.FlushBudget(long.MaxValue);
+            InstanceRange again = AllocateAndWrite(gpu, gpuPrototype, head);
+            gpu.FlushBudget(long.MaxValue);
+
+            int orientations = AssertDerivedBounds(cpu, cpuPrototype, out int cpuInactive, out int cpuReused);
+            // A compaction can move the second range, so the reference holds the transforms in slot order.
+            var bySlot = new Matrix4x4[transforms.Count];
+            head.CopyTo(bySlot, gpu.GetRangeStart(again));
+            tail.CopyTo(bySlot, gpu.GetRangeStart(second));
+            InstanceRenderer reference = CreateCpuRenderer(out int referencePrototype, bySlot);
+            AssertStorageEqual(reference, referencePrototype, gpu, gpuPrototype, bySlot.Length);
+            int gpuReused = 0;
+            Vector4[] gpuItems = gpu.DeriveItems(gpuPrototype);
+            for (int slot = gpu.GetRangeStart(again); slot < gpu.GetRangeStart(again) + head.Length; slot++)
+            {
+                if (gpuItems[slot * 5 + 2].z >= 2) gpuReused++;
+            }
+            Assert.GreaterOrEqual(cpuInactive, 1, "The hidden CPU instance must derive as inactive.");
+            Assert.GreaterOrEqual(cpuReused, 1, "The CPU slot used again must keep its new generation.");
+            Assert.GreaterOrEqual(gpuReused, 1, "The GPU range written again must keep its new generation.");
+            Assert.GreaterOrEqual(orientations, 6, "The uniformly scaled transforms must give a page mark orientation.");
         }
 
         // Child meshes with one local transform share one matrix block. Unreal also keeps one instance record for all
@@ -165,11 +215,11 @@ namespace LoogaSoft.Instancing.Tests
             transforms[2] = Matrix4x4.zero;
             InstanceRenderer gpu = CreateGpuRenderer(out int prototype);
             AllocateAndWrite(gpu, prototype, transforms);
-            BoundsRecord[] bounds = ReadBounds(gpu, prototype, out _, out _);
-            Assert.AreEqual(Vector4.zero, bounds[2].State);
-            Assert.AreEqual(Vector4.zero, bounds[2].Sphere);
-            Assert.AreEqual(1f, bounds[1].State.x);
-            Assert.AreEqual(1f, bounds[3].State.x);
+            uint[] states = ReadSlotStates(gpu, prototype, out _, out _);
+            Assert.AreEqual(0u, states[2 * 2], "The zero transform must write an inactive slot state.");
+            Assert.AreEqual(0u, states[2 * 2 + 1]);
+            Assert.AreEqual(1u, states[1 * 2] & 1u);
+            Assert.AreEqual(1u, states[3 * 2] & 1u);
         }
 
         [Test]
@@ -203,13 +253,13 @@ namespace LoogaSoft.Instancing.Tests
             Assert.IsTrue(gpu.HasPendingUploads);
             gpu.FlushBudget(long.MaxValue);
             Assert.IsFalse(gpu.HasPendingUploads);
-            BoundsRecord[] bounds = ReadBounds(gpu, prototype, out _, out int highWater);
+            uint[] states = ReadSlotStates(gpu, prototype, out _, out int highWater);
             Assert.AreEqual(140, highWater);
             for (int slot = 0; slot < 40; slot++)
             {
-                Assert.AreEqual(0f, bounds[slot].State.x, $"Slot {slot}");
+                Assert.AreEqual(0u, states[slot * 2], $"Slot {slot}");
             }
-            Assert.AreEqual(1f, bounds[40].State.x);
+            Assert.AreEqual(1u, states[40 * 2] & 1u);
 
             Matrix4x4[] reused = CreateTransforms(30, 7);
             InstanceRange third = AllocateAndWrite(gpu, prototype, reused);
@@ -430,12 +480,14 @@ namespace LoogaSoft.Instancing.Tests
             return result;
         }
 
-        private static BoundsRecord[] ReadBounds(InstanceRenderer renderer, int prototype, out int capacity,
+        // Two uints for each slot: generation << 1 | active, and the stable fraction bits.
+        private static uint[] ReadSlotStates(InstanceRenderer renderer, int prototype, out int capacity,
             out int highWater)
         {
-            Assert.IsTrue(renderer.TryGetStorage(prototype, out _, out GraphicsBuffer bounds, out capacity, out highWater));
-            var result = new BoundsRecord[capacity];
-            bounds.GetData(result);
+            Assert.IsTrue(renderer.TryGetStorage(prototype, out _, out GraphicsBuffer slotState, out capacity,
+                out highWater));
+            var result = new uint[capacity * 2];
+            slotState.GetData(result);
             return result;
         }
 
@@ -451,8 +503,9 @@ namespace LoogaSoft.Instancing.Tests
             var actual = new float[gpuData.count];
             cpuData.GetData(expected);
             gpuData.GetData(actual);
-            BoundsRecord[] expectedBounds = ReadBounds(cpu, cpuPrototype, out _, out _);
-            BoundsRecord[] actualBounds = ReadBounds(gpu, gpuPrototype, out _, out _);
+            // The bounds that the cull derives from the matrices and slot states.
+            Vector4[] expectedItems = cpu.DeriveItems(cpuPrototype);
+            Vector4[] actualItems = gpu.DeriveItems(gpuPrototype);
             // World and inverse matrices for two data blocks.
             const int arrays = 4;
             for (int array = 0; array < arrays; array++)
@@ -470,12 +523,60 @@ namespace LoogaSoft.Instancing.Tests
             }
             for (int slot = 0; slot < count; slot++)
             {
-                AssertVector(expectedBounds[slot].Sphere, actualBounds[slot].Sphere, $"Sphere {slot}");
-                AssertVector(expectedBounds[slot].Lod, actualBounds[slot].Lod, $"LOD {slot}");
-                Assert.AreEqual(expectedBounds[slot].State.x, actualBounds[slot].State.x, $"Active {slot}");
-                Assert.AreEqual(expectedBounds[slot].State.y, actualBounds[slot].State.y, $"Flip {slot}");
-                Assert.AreEqual(expectedBounds[slot].State.w, actualBounds[slot].State.w, $"Visibility key {slot}");
+                AssertVector(expectedItems[slot * 5], actualItems[slot * 5], $"Sphere {slot}");
+                AssertVector(expectedItems[slot * 5 + 1], actualItems[slot * 5 + 1], $"LOD {slot}");
+                Vector4 expectedState = expectedItems[slot * 5 + 2];
+                Vector4 actualState = actualItems[slot * 5 + 2];
+                Assert.AreEqual(expectedState.x, actualState.x, $"Active {slot}");
+                Assert.AreEqual(expectedState.y, actualState.y, $"Flip {slot}");
+                Assert.AreEqual(expectedState.w, actualState.w, $"Visibility key {slot}");
             }
+        }
+
+        // Compares the derived item of each slot below the high water mark of a CPU-storage prototype with its CPU
+        // bounds. Returns the number of slots with a page mark orientation, the inactive slots and the reused slots.
+        private static int AssertDerivedBounds(InstanceRenderer renderer, int prototype, out int inactive,
+            out int reused)
+        {
+            Vector4[] cpuBounds = renderer.ReadCpuBounds(prototype);
+            Assert.IsNotNull(cpuBounds, "CPU storage keeps CPU bounds.");
+            int highWater = cpuBounds.Length / 3;
+            Vector4[] derived = renderer.DeriveItems(prototype);
+            Assert.AreEqual(highWater * 5, derived.Length);
+            int orientations = 0;
+            inactive = 0;
+            reused = 0;
+            for (int slot = 0; slot < highWater; slot++)
+            {
+                Vector4 state = derived[slot * 5 + 2];
+                Vector4 stored = cpuBounds[slot * 3 + 2];
+                if (stored.x == 0)
+                {
+                    Assert.AreEqual(0f, state.x, $"Inactive {slot}");
+                    inactive++;
+                    continue;
+                }
+                AssertVector(cpuBounds[slot * 3], derived[slot * 5], $"Sphere {slot}");
+                AssertVector(cpuBounds[slot * 3 + 1], derived[slot * 5 + 1], $"LOD {slot}");
+                Assert.AreEqual(1f, state.x, $"Active {slot}");
+                // The CPU state also packs the orientation: the mirror flag is bit 0 of y.
+                Assert.AreEqual((int)stored.y & 1, (int)state.y, $"Mirror {slot}");
+                Assert.AreEqual(stored.z, state.z, $"Generation {slot}");
+                Assert.AreEqual(stored.w, state.w, $"Stable fraction {slot}");
+                if (state.z >= 2) reused++;
+
+                Vector4 fromTransform = derived[slot * 5 + 3];
+                Vector4 packed = derived[slot * 5 + 4];
+                Assert.AreEqual(packed.w > 0, fromTransform.w > 0, $"Orientation present {slot}");
+                if (packed.w <= 0) continue;
+                orientations++;
+                // The packed scale rounds up by at most one code (2^(16 / 16383)); the rotation has 10-bit components.
+                Assert.That(fromTransform.w, Is.EqualTo(packed.w).Within(packed.w * 0.002f), $"Orientation scale {slot}");
+                float probe = new Vector3(0.3f, 0.5f, 0.7f).magnitude * packed.w;
+                Assert.That(((Vector3)fromTransform - (Vector3)packed).magnitude, Is.LessThan(probe * 0.01f),
+                    $"Orientation axes {slot}");
+            }
+            return orientations;
         }
 
         private static void AssertVector(Vector4 expected, Vector4 actual, string message)

@@ -29,6 +29,8 @@ namespace LoogaSoft.Instancing.Tests
             try
             {
                 int updateLod = shader.FindKernel("UpdateLod");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(updateLod);
                 shader.SetInt("_Count", 1);
                 shader.SetInt("_LodCount", 1);
                 shader.SetVector("_Lod", new Vector4(1, 0, 1000, 0));
@@ -193,6 +195,8 @@ namespace LoogaSoft.Instancing.Tests
             {
                 bounds.SetData(records);
                 int select = shader.FindKernel("SelectVisibility");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(select);
                 shader.SetInt("_Count", records.Length);
                 shader.SetInt("_SelectionMode", selectionMode);
                 shader.SetInt("_UseSpatialOrder", 0);
@@ -276,6 +280,7 @@ namespace LoogaSoft.Instancing.Tests
                 int select = shader.FindKernel("SelectVisibility");
                 int cull = shader.FindKernel("Cull");
                 using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(select);
                 cullBuffers.Bind(cull);
                 shader.SetInt("_Count", count);
                 shader.SetInt("_Capacity", count);

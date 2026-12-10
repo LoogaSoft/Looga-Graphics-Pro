@@ -27,6 +27,7 @@
 #pragma kernel SelectVisibilityOcclusionList
 #pragma kernel CullList
 #pragma kernel CullGroupedList
+#pragma kernel DeriveItems
 #pragma target 5.0
 
 ByteAddressBuffer _PatchSource;
@@ -212,61 +213,6 @@ float3 InverseRotate(float4 rotation, float3 v)
     return v + rotation.w * t + cross(t, rotation.xyz);
 }
 
-// Marks the resident pages under the bounds. False when the view marks pages and none is there (the instance draws
-// nothing into it). A sphere on several pages of a part with caster boxes marks the pages of the boxes.
-bool MarkPages(InstanceBounds item, int casterBoxes, uint part, int split)
-{
-    float4 info = _PageMarkViews[split * 3 + 2];
-    if (info.w == 0) return true;
-    float4 rowX = _PageMarkViews[split * 3];
-    float4 rowY = _PageMarkViews[split * 3 + 1];
-    float4 sphere = item.sphere;
-    float2 center = float2(dot(rowX, float4(sphere.xyz, 1)), dot(rowY, float4(sphere.xyz, 1)));
-    float2 reach = float2(length(rowX.xyz), length(rowY.xyz)) * sphere.w + PAGE_MARK_MARGIN;
-    int2 firstPage;
-    int2 lastPage;
-    if (!PageRect(info, center, reach, firstPage, lastPage)) return false;
-
-    uint2 boxes = 0;
-    float4 rotation = 0;
-    float scale = 0;
-    if (casterBoxes >= 0 && any(firstPage != lastPage))
-    {
-        boxes = (uint2)_CasterBoxes[(uint)casterBoxes + part].xy;
-        scale = UnpackOrientation(item.state, rotation);
-    }
-    bool testsBoxes = boxes.y != 0 && scale != 0;
-    int2 low = (int2)floor(center - reach) + (int2)info.xy;
-    int2 high = (int2)floor(center + reach) + (int2)info.xy;
-    bool resident = MarkPageRect(info, firstPage, lastPage, !testsBoxes, low, high);
-    if (!testsBoxes || !resident) return resident;
-
-    // The level rows for vectors in prototype space.
-    float3 axisX = InverseRotate(rotation, rowX.xyz) * scale;
-    float3 axisY = InverseRotate(rotation, rowY.xyz) * scale;
-    resident = false;
-    [loop]
-    for (uint box = 0; box < min(boxes.y, CASTER_BOX_LIMIT); box++)
-    {
-        float3 offset = _CasterBoxes[boxes.x + box * 2].xyz;
-        float3 extents = _CasterBoxes[boxes.x + box * 2 + 1].xyz;
-        float2 boxCenter = center + float2(dot(axisX, offset), dot(axisY, offset));
-        // The tolerance also covers the rotation error of the centre.
-        float2 boxReach = float2(dot(abs(axisX), extents), dot(abs(axisY), extents)) +
-            (CASTER_BOX_TOLERANCE - 1) * reach + PAGE_MARK_MARGIN;
-        int2 firstBoxPage;
-        int2 lastBoxPage;
-        // Nested tests: && evaluates both sides in HLSL.
-        if (PageRect(info, boxCenter, boxReach, firstBoxPage, lastBoxPage))
-        {
-            int2 boxLow = (int2)floor(boxCenter - boxReach) + (int2)info.xy;
-            int2 boxHigh = (int2)floor(boxCenter + boxReach) + (int2)info.xy;
-            if (MarkPageRect(info, firstBoxPage, lastBoxPage, true, boxLow, boxHigh)) resident = true;
-        }
-    }
-    return resident;
-}
-
 // First entry of the population in _BucketDemand. The renderer keeps the demand of all populations in one buffer.
 int _BucketDemandBase;
 int _BucketCount;
@@ -333,9 +279,16 @@ struct CullContext
     uint selectionBase;
     uint historyBase;
     uint argumentBase;
+    // Derived bounds (LoadItem): the population kernels. The renderer-wide kernels and the direct-dispatch tests read
+    // stored bounds (_Bounds).
+    bool derivedBounds;
+    // The page marks of derived bounds take the orientation from the slot transform (CPU-storage populations).
+    bool derivedOrientation;
 };
 
 int _CasterBoxHeader;
+int _DerivedBounds;
+int _DerivedOrientation;
 
 CullContext GlobalContext()
 {
@@ -362,6 +315,8 @@ CullContext GlobalContext()
     c.selectionBase = 0;
     c.historyBase = 0;
     c.argumentBase = (uint)_ArgumentBase;
+    c.derivedBounds = _DerivedBounds != 0;
+    c.derivedOrientation = _DerivedOrientation != 0;
     return c;
 }
 
@@ -418,6 +373,174 @@ PartTransform LoadPartTransform(uint index, uint dataPart)
     transform.z = asfloat(_InstanceData.Load3(address + 24));
     transform.t = asfloat(_InstanceData.Load3(address + 36));
     return transform;
+}
+
+// Derived bounds (memory stage M4c). A population keeps no stored bounds, only 8 B per slot: x = generation << 1 |
+// active, y = the 24 stable fraction bits of the position hash (0 = inactive). The bounds item comes from the slot
+// transform and the prototype bounds, as the CPU upload computes its bounds (InstancePrototype.TransformBounds).
+// Instance data block 0 holds transform x local transform of its part, so the slot transform is that block times the
+// inverse local transform (identity for nearly all prototypes). Unreal also derives instance bounds at cull time.
+StructuredBuffer<uint2> _SlotState;
+float4 _DerivedCenter;
+float4 _DerivedExtents;
+// xyz: prototype LOD center. w: prototype LOD size.
+float4 _DerivedLod;
+// The rows of the inverse local transform of instance data block 0.
+float4 _DerivedInverse[3];
+
+struct SlotTransform
+{
+    float3x3 rotation;
+    float3 translation;
+};
+
+SlotTransform LoadSlotTransform(uint index)
+{
+    PartTransform part = LoadPartTransform(index, 0);
+    float3x3 block = transpose(float3x3(part.x, part.y, part.z));
+    float3x3 inverse = float3x3(_DerivedInverse[0].xyz, _DerivedInverse[1].xyz, _DerivedInverse[2].xyz);
+    SlotTransform slot;
+    slot.rotation = mul(block, inverse);
+    slot.translation = mul(block, float3(_DerivedInverse[0].w, _DerivedInverse[1].w, _DerivedInverse[2].w)) + part.t;
+    return slot;
+}
+
+InstanceBounds DeriveItem(uint index)
+{
+    InstanceBounds item = (InstanceBounds)0;
+    uint2 state = _SlotState[index];
+    if ((state.x & 1u) == 0) return item;
+    SlotTransform slot = LoadSlotTransform(index);
+    float3x3 r = slot.rotation;
+    float3 extents = mul(abs(r), _DerivedExtents.xyz);
+    item.sphere = float4(mul(r, _DerivedCenter.xyz) + slot.translation, length(extents));
+    float scale = max(length(float3(r[0][0], r[1][0], r[2][0])),
+        max(length(float3(r[0][1], r[1][1], r[2][1])), length(float3(r[0][2], r[1][2], r[2][2]))));
+    item.lod = float4(mul(r, _DerivedLod.xyz) + slot.translation, _DerivedLod.w * scale);
+    float determinant = dot(r[0], cross(r[1], r[2]));
+    item.state = float4(1, determinant < 0 ? 1 : 0, (float)(state.x >> 1), (state.y & 0x00ffffffu) / 16777216.0);
+    return item;
+}
+
+// The bounds item of a population slot: derived, or stored at c.boundsBase.
+InstanceBounds LoadItem(CullContext c, uint index)
+{
+    // HLSL has no conditional operator for structs.
+    InstanceBounds item;
+    if (c.derivedBounds) item = DeriveItem(index);
+    else item = _Bounds[c.boundsBase + index];
+    return item;
+}
+
+// x: 1 for an active slot, else 0. y: the slot generation (state.z of the item). Derived bounds read only the 8 B slot
+// state, not the transform.
+float2 LoadSlotGeneration(CullContext c, uint index)
+{
+    float2 value;
+    if (c.derivedBounds)
+    {
+        uint state = _SlotState[index].x;
+        value = (state & 1u) != 0 ? float2(1, (float)(state >> 1)) : float2(0, 0);
+    }
+    else
+    {
+        float4 state = _Bounds[c.boundsBase + index].state;
+        value = state.x != 0 ? float2(1, state.z) : float2(0, 0);
+    }
+    return value;
+}
+
+// The uniform scale of a rotation and uniform scale, or 0 for any other transform (the rules of
+// InstanceCasterBoxes.PackOrientation). Derived bounds take the page mark orientation from the transform itself:
+// mul(v, rotation) is the stored path's InverseRotate(rotation, v) * scale.
+float OrientationScale(float3x3 r)
+{
+    float3 x = float3(r[0][0], r[1][0], r[2][0]);
+    float3 y = float3(r[0][1], r[1][1], r[2][1]);
+    float3 z = float3(r[0][2], r[1][2], r[2][2]);
+    float scale = length(x);
+    if (!(scale > 0)) return 0;
+    float tolerance = 0.005;
+    if (abs(length(y) - scale) > scale * tolerance || abs(length(z) - scale) > scale * tolerance) return 0;
+    x /= scale;
+    y = normalize(y);
+    z = normalize(z);
+    if (abs(dot(x, y)) > tolerance || abs(dot(y, z)) > tolerance || abs(dot(z, x)) > tolerance) return 0;
+    if (dot(cross(x, y), z) < 0) return 0;
+    float octaves = log2(scale);
+    return octaves < -8 || octaves > 8 ? 0 : scale;
+}
+
+// Marks the resident pages under the bounds. False when the view marks pages and none is there (the instance draws
+// nothing into it). A sphere on several pages of a part with caster boxes marks the pages of the boxes. index is the
+// slot of the population: derived bounds take the orientation from its transform.
+bool MarkPages(CullContext c, InstanceBounds item, uint index, uint part, int split)
+{
+    float4 info = _PageMarkViews[split * 3 + 2];
+    if (info.w == 0) return true;
+    float4 rowX = _PageMarkViews[split * 3];
+    float4 rowY = _PageMarkViews[split * 3 + 1];
+    float4 sphere = item.sphere;
+    float2 center = float2(dot(rowX, float4(sphere.xyz, 1)), dot(rowY, float4(sphere.xyz, 1)));
+    float2 reach = float2(length(rowX.xyz), length(rowY.xyz)) * sphere.w + PAGE_MARK_MARGIN;
+    int2 firstPage;
+    int2 lastPage;
+    if (!PageRect(info, center, reach, firstPage, lastPage)) return false;
+
+    uint2 boxes = 0;
+    float scale = 0;
+    // The level rows for vectors in prototype space.
+    float3 axisX = 0;
+    float3 axisY = 0;
+    if (c.casterBoxes >= 0 && any(firstPage != lastPage))
+    {
+        boxes = (uint2)_CasterBoxes[(uint)c.casterBoxes + part].xy;
+        if (c.derivedBounds)
+        {
+            // GPU-storage populations have no orientation (their stored bounds had none either).
+            if (c.derivedOrientation)
+            {
+                float3x3 r = LoadSlotTransform(index).rotation;
+                scale = OrientationScale(r);
+                axisX = mul(rowX.xyz, r);
+                axisY = mul(rowY.xyz, r);
+            }
+        }
+        else
+        {
+            float4 rotation;
+            scale = UnpackOrientation(item.state, rotation);
+            axisX = InverseRotate(rotation, rowX.xyz) * scale;
+            axisY = InverseRotate(rotation, rowY.xyz) * scale;
+        }
+    }
+    bool testsBoxes = boxes.y != 0 && scale != 0;
+    int2 low = (int2)floor(center - reach) + (int2)info.xy;
+    int2 high = (int2)floor(center + reach) + (int2)info.xy;
+    bool resident = MarkPageRect(info, firstPage, lastPage, !testsBoxes, low, high);
+    if (!testsBoxes || !resident) return resident;
+
+    resident = false;
+    [loop]
+    for (uint box = 0; box < min(boxes.y, CASTER_BOX_LIMIT); box++)
+    {
+        float3 offset = _CasterBoxes[boxes.x + box * 2].xyz;
+        float3 extents = _CasterBoxes[boxes.x + box * 2 + 1].xyz;
+        float2 boxCenter = center + float2(dot(axisX, offset), dot(axisY, offset));
+        // The tolerance also covers the rotation error of the centre.
+        float2 boxReach = float2(dot(abs(axisX), extents), dot(abs(axisY), extents)) +
+            (CASTER_BOX_TOLERANCE - 1) * reach + PAGE_MARK_MARGIN;
+        int2 firstBoxPage;
+        int2 lastBoxPage;
+        // Nested tests: && evaluates both sides in HLSL.
+        if (PageRect(info, boxCenter, boxReach, firstBoxPage, lastBoxPage))
+        {
+            int2 boxLow = (int2)floor(boxCenter - boxReach) + (int2)info.xy;
+            int2 boxHigh = (int2)floor(boxCenter + boxReach) + (int2)info.xy;
+            if (MarkPageRect(info, firstBoxPage, lastBoxPage, true, boxLow, boxHigh)) resident = true;
+        }
+    }
+    return resident;
 }
 
 // splitMetric is a split's mesh LOD metric, or zero to select for the camera only.
@@ -552,7 +675,7 @@ void StoreTransition(uint index, int selected, float generation)
 // Stores the LOD transition of one slot. index is the slot of the population.
 void UpdateSlotLod(uint index, CullContext c)
 {
-    InstanceBounds item = _Bounds[c.boundsBase + index];
+    InstanceBounds item = LoadItem(c, index);
     if (item.state.x == 0) return;
     float range = distance(item.lod.xyz, _Camera.xyz);
     float ratio = item.lod.w * c.lod.x / (c.lod.y > 0 ? 1 : max(range, 0.0001));
@@ -572,9 +695,11 @@ void UpdateLod(uint3 id : SV_DispatchThreadID)
 void UpdateMeshLod(uint3 id : SV_DispatchThreadID)
 {
     uint index = id.x;
-    if (index >= (uint)_Count || _Bounds[index].state.x == 0) return;
+    if (index >= (uint)_Count) return;
+    float2 slot = LoadSlotGeneration(GlobalContext(), index);
+    if (slot.x == 0) return;
     StoreTransition(index, SelectMeshLevel(index, _PartData, _MeshLevels, _MeshSelection,
-        _MeshCenter.xyz, _MeshExtents.xyz), _Bounds[index].state.z);
+        _MeshCenter.xyz, _MeshExtents.xyz), slot.y);
 }
 
 // 1: Cull and CullGrouped update the mesh LOD history of their part first, as UpdateMeshLod does, so the history
@@ -588,23 +713,23 @@ int _HistoryFrame;
 void UpdateSlotMeshHistory(uint index)
 {
     if (_UpdateMeshHistory == 0 || _MeshFade == 0 || index >= (uint)_Count) return;
-    float4 state = _Bounds[index].state;
-    if (state.x == 0) return;
+    float2 slot = LoadSlotGeneration(GlobalContext(), index);
+    if (slot.x == 0) return;
     int selected = SelectMeshLevel(index, _PartData, _MeshLevels, _MeshSelection, _MeshCenter.xyz, _MeshExtents.xyz);
     uint2 history = _MeshHistory[index];
     if (_UpdateMeshHistory == 2)
     {
-        uint generation = TransitionGeneration(state.z) & 0xFFFFFF;
+        uint generation = TransitionGeneration(slot.y) & 0xFFFFFF;
         uint frame = (uint)_HistoryFrame & 255;
         uint stored = history.y >> 24;
         bool continuous = (history.y & 0xFFFFFF) == generation &&
             (stored == frame || stored == ((frame + 255) & 255));
-        history = NextTransition(uint2(history.x, continuous ? TransitionGeneration(state.z) : 0), selected, state.z);
+        history = NextTransition(uint2(history.x, continuous ? TransitionGeneration(slot.y) : 0), selected, slot.y);
         history.y = generation | (frame << 24);
     }
     else
     {
-        history = NextTransition(history, selected, state.z);
+        history = NextTransition(history, selected, slot.y);
     }
     _MeshHistory[index] = history;
 }
@@ -830,7 +955,7 @@ void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeLi
     uint index = valid && _UseSpatialOrder != 0 ? _SpatialOrder[dispatchIndex] : dispatchIndex;
     InstanceBounds item = (InstanceBounds)0;
     // Cached clusters reject most groups before a lane needs its bounds.
-    if (valid && _SelectionMode != 3) item = _Bounds[index];
+    if (valid && _SelectionMode != 3) item = LoadItem(c, index);
     if (_SelectionMode > 1)
     {
         if (_SelectionMode == 3)
@@ -881,7 +1006,7 @@ void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeLi
             _Selection[index] = 0;
             return;
         }
-        if (valid && _SelectionMode == 3) item = _Bounds[index];
+        if (valid && _SelectionMode == 3) item = LoadItem(c, index);
     }
     if (valid)
     {
@@ -925,8 +1050,8 @@ struct CullInput
 };
 
 // Returns false for a slot that the selection rejects. Most slots are rejected, so the selection (16 bytes) comes
-// before the bounds (48 bytes), the transform and the mesh LOD history. index is the slot of the population.
-// c.boundsBase and c.selectionBase move it into renderer-wide buffers.
+// before the bounds (the derived item, or 48 stored bytes), the transform and the mesh LOD history. index is the
+// slot of the population. c.boundsBase and c.selectionBase move it into renderer-wide buffers.
 bool LoadCullInput(CullContext c, uint index, uint dataPart, int meshLevels, float4 meshSelection,
     bool meshFadeEnabled, out CullInput input)
 {
@@ -934,11 +1059,11 @@ bool LoadCullInput(CullContext c, uint index, uint dataPart, int meshLevels, flo
     if (c.selectionMode > 0)
     {
         input.selection = _Selection[c.selectionBase + index];
-        if (input.selection.x != 0) input.item = _Bounds[c.boundsBase + index];
+        if (input.selection.x != 0) input.item = LoadItem(c, index);
     }
     else
     {
-        input.item = _Bounds[c.boundsBase + index];
+        input.item = LoadItem(c, index);
         input.selection = SelectInstance(input.item, c);
     }
     bool selected = input.selection.x != 0;
@@ -1057,7 +1182,7 @@ bool CullSplitPart(CullContext c, CullInput input, uint index, uint part, int pa
         visible = true;
     }
     while (false);
-    if (visible && split >= 0 && _PageMarksEnabled != 0) visible = MarkPages(input.item, c.casterBoxes, part, split);
+    if (visible && split >= 0 && _PageMarksEnabled != 0) visible = MarkPages(c, input.item, index, part, split);
     return visible;
 }
 
@@ -1334,6 +1459,8 @@ CullContext BatchContext(BatchPopulation population)
     c.selectionBase = population.layout.x;
     c.historyBase = population.layout.x;
     c.argumentBase = population.layout.z;
+    c.derivedBounds = false;
+    c.derivedOrientation = false;
     return c;
 }
 
@@ -1515,4 +1642,33 @@ void CullGroupedList(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint index;
     bool valid = ListedSlot(group.x, lane, index);
     CullGroupedSlot(index, valid, lane);
+}
+
+// Test kernel (InstanceGpuStorageTests): for each slot below _Count, the derived item (sphere, LOD, state), the derived
+// orientation of a probe vector and its scale, and the same from the bounds that the test binds (UnpackOrientation).
+RWStructuredBuffer<float4> _DerivedItems;
+
+[numthreads(64, 1, 1)]
+void DeriveItems(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+    if (index >= (uint)_Count) return;
+    InstanceBounds item = DeriveItem(index);
+    float3 probe = float3(0.3, 0.5, 0.7);
+    float4 derived = 0;
+    float4 stored = 0;
+    if (item.state.x != 0)
+    {
+        float3x3 r = LoadSlotTransform(index).rotation;
+        float scale = OrientationScale(r);
+        derived = float4(scale > 0 ? mul(probe, r) : 0, scale);
+        float4 rotation;
+        float storedScale = UnpackOrientation(_Bounds[index].state, rotation);
+        stored = float4(storedScale > 0 ? InverseRotate(rotation, probe) * storedScale : 0, storedScale);
+    }
+    _DerivedItems[index * 5] = item.sphere;
+    _DerivedItems[index * 5 + 1] = item.lod;
+    _DerivedItems[index * 5 + 2] = item.state;
+    _DerivedItems[index * 5 + 3] = derived;
+    _DerivedItems[index * 5 + 4] = stored;
 }

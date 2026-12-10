@@ -110,6 +110,8 @@ namespace LoogaSoft.Instancing.Tests
                 bounds.SetData(new[] { new Vector4(x, 0, z, radius), new Vector4(x, 0, z, radius), new Vector4(1, 0, 1, 0) });
                 spatialOrder.SetData(new uint[] { 0 });
                 int kernel = shader.FindKernel("SelectVisibility");
+                using var cullBuffers = new CullTestBuffers(shader);
+                cullBuffers.Bind(kernel);
                 shader.SetInt("_Count", 1);
                 shader.SetInt("_SelectionMode", 1);
                 shader.SetInt("_UseSpatialOrder", 0);

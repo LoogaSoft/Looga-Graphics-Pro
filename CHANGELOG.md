@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Looga Instancing populations keep no GPU bounds. The population culls derive the bounds of each slot at cull time
+  from its transform (instance data block 0 times the inverse part-0 local transform) and the prototype bounds, as
+  Unreal's GPUScene does. An 8-byte slot state replaces the 48-byte bounds: the active bit, the slot generation and
+  the stable fraction of the position hash. The CPU upload and the GPU write kernels (`LoogaInstanceWrite`) store only
+  the slot state. The select, cull, LOD and mesh LOD kernels read the derived item (`LoadItem`); the LOD history
+  kernels read only the slot state. Shadow page marks of CPU-storage populations take the caster box orientation from
+  the transform instead of the packed orientation. The renderer-wide (arena) kernels still read stored bounds, which
+  the CPU keeps for them and for the spatial order. Test access: `TryGetStorage` returns the slot state buffer,
+  `DeriveItems`, `ReadCpuBounds`. Kubera World: Instancing GPU memory 79.7 -> 61.5 MB (bounds 18.9 MB -> slot state
+  3.1 MB). Circle at 63 m/s: GPU frame median unchanged (8.1 ms), camera cull 0.272 -> 0.281 ms, light cull 0.991 ->
+  1.007 ms, no new shadow page refills or list overflows. Test: `DerivedBoundsMatchStoredBounds`.
 - Looga Instancing cache splits (Looga Shadows cached levels and cache strips) select shadow casters only inside the
   shadow range of the population, measured from the camera, with the same range fade as the other shadow views.
   The split boxes are in light space, so with a high camera a fine split holds ground far from the camera. Before,

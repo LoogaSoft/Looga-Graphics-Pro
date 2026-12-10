@@ -6,13 +6,7 @@
 
 // GPU-resident storage. The layout matches the CPU upload path in InstanceRenderer.Population.
 // Matrix array a, slot s starts at float (16 + (a * capacity + s) * 12). Each matrix stores four columns of three rows.
-
-struct InstanceBounds
-{
-    float4 sphere;
-    float4 lod;
-    float4 state; // Active, winding flip, generation, stable visibility fraction.
-};
+// The cull derives the bounds of a slot from its matrix and the slot state (LoogaInstanceCulling DeriveItem).
 
 struct SourceTransform
 {
@@ -33,16 +27,15 @@ StructuredBuffer<float4> _WriteParts; // Six rows for each data part: local matr
 StructuredBuffer<uint4> _ClearRanges; // First slot, count, unused, unused.
 StructuredBuffer<uint4> _MoveRanges; // Source slot, destination slot, count, unused.
 RWByteAddressBuffer _WriteData;
-RWStructuredBuffer<InstanceBounds> _WriteBounds;
+// The slot state of derived bounds (LoogaInstanceCulling DeriveItem): x = generation << 1 | active, y = the 24 stable
+// fraction bits of the position hash. 0 = inactive.
+RWStructuredBuffer<uint2> _WriteSlotState;
 RWStructuredBuffer<uint> _WriteSpatialOrder;
 ByteAddressBuffer _RelayoutData;
-StructuredBuffer<InstanceBounds> _RelayoutBounds;
+StructuredBuffer<uint2> _RelayoutSlotState;
 int _WriteCapacity;
 int _WriteDataParts;
 int _WriteRangeCount;
-float4 _WriteBoundsCenter;
-float4 _WriteBoundsExtents;
-float4 _WriteLodCenter; // xyz: prototype LOD center. w: prototype LOD size.
 int _RelayoutCapacity;
 int _RelayoutArrays;
 
@@ -50,11 +43,6 @@ uint Hash(uint value)
 {
     value ^= value >> 16; value *= 0x7feb352du; value ^= value >> 15;
     value *= 0x846ca68bu; return value ^ (value >> 16);
-}
-
-float StableFraction(uint value)
-{
-    return (Hash(value) & 0x00ffffffu) / 16777216.0;
 }
 
 Affine Multiply(Affine a, Affine b)
@@ -113,22 +101,13 @@ void WriteRanges(uint3 id : SV_DispatchThreadID)
     // Zero or invalid transforms are inactive slots. Culling never reads their matrices.
     if (!finite || abs(determinant) < 0.000001)
     {
-        _WriteBounds[slot] = (InstanceBounds)0;
+        _WriteSlotState[slot] = 0;
         return;
     }
-    float3x3 r = transform.rotation;
-    InstanceBounds bounds;
-    float3 center = mul(r, _WriteBoundsCenter.xyz) + transform.translation;
-    float3 extents = mul(abs(r), _WriteBoundsExtents.xyz);
-    bounds.sphere = float4(center, length(extents));
-    float scale = max(length(float3(r[0][0], r[1][0], r[2][0])),
-        max(length(float3(r[0][1], r[1][1], r[2][1])), length(float3(r[0][2], r[1][2], r[2][2]))));
-    bounds.lod = float4(mul(r, _WriteLodCenter.xyz) + transform.translation, _WriteLodCenter.w * scale);
     // The same position hash as InstanceRenderer.Population.InitializeSlot keeps density thinning stable.
     uint key = asuint(transform.translation.x) * 73856093u ^ asuint(transform.translation.y) * 19349663u ^
         asuint(transform.translation.z) * 83492791u;
-    bounds.state = float4(1, determinant < 0 ? 1 : 0, range.w, StableFraction(key));
-    _WriteBounds[slot] = bounds;
+    _WriteSlotState[slot] = uint2(range.w << 1 | 1u, Hash(key) & 0x00ffffffu);
     Affine inverse = Invert(transform, determinant);
     for (uint data = 0; data < (uint)_WriteDataParts; data++)
     {
@@ -144,7 +123,8 @@ void ClearRanges(uint3 id : SV_DispatchThreadID)
     uint4 range = _ClearRanges[id.y];
     if (id.x >= range.y) return;
     uint slot = range.x + id.x;
-    if (slot < (uint)_WriteCapacity) _WriteBounds[slot] = (InstanceBounds)0;
+    if (slot >= (uint)_WriteCapacity) return;
+    _WriteSlotState[slot] = 0;
 }
 
 // New storage starts inactive, with identity spatial order. Each range is spatially coherent.
@@ -154,7 +134,7 @@ void InitializeStorage(uint3 id : SV_DispatchThreadID)
     uint slot = id.x;
     if (slot >= (uint)_WriteCapacity) return;
     _WriteSpatialOrder[slot] = slot;
-    _WriteBounds[slot] = (InstanceBounds)0;
+    _WriteSlotState[slot] = 0;
 }
 
 // Copy written ranges from the previous storage. Group y selects the range.
@@ -167,7 +147,7 @@ void MoveRanges(uint3 id : SV_DispatchThreadID)
     if (id.x >= move.z) return;
     uint source = move.x + id.x;
     uint destination = move.y + id.x;
-    _WriteBounds[destination] = _RelayoutBounds[source];
+    _WriteSlotState[destination] = _RelayoutSlotState[source];
     for (uint array = 0; array < (uint)_RelayoutArrays; array++)
     {
         uint from = (16 + (array * (uint)_RelayoutCapacity + source) * 12) * 4;

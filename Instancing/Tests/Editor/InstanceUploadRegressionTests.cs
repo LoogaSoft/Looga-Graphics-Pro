@@ -12,13 +12,6 @@ namespace LoogaSoft.Instancing.Tests
 {
     public sealed class InstanceUploadRegressionTests
     {
-        private struct BoundsRecord
-        {
-            public Vector4 Sphere;
-            public Vector4 Lod;
-            public Vector4 State;
-        }
-
         [Test]
         public void FlushUploadsTransformsAndPreservesAdjacentSlotAfterUpdate()
         {
@@ -72,12 +65,14 @@ namespace LoogaSoft.Instancing.Tests
                 AssertPackedMatrix(before, capacity, 1, 0, adjacent);
                 AssertPackedMatrix(before, capacity, 0, 1, initial.inverse);
                 AssertPackedMatrix(before, capacity, 1, 1, adjacent.inverse);
-                GraphicsBuffer boundsBuffer = GetPopulationBoundsBuffer(renderer, prototypeIndex);
-                BoundsRecord[] boundsBefore = ReadBounds(boundsBuffer);
-                Assert.That(boundsBefore[0].Sphere.x, Is.EqualTo(initial.m03).Within(0.0001f));
-                Assert.That(boundsBefore[1].Sphere.x, Is.EqualTo(adjacent.m03).Within(0.0001f));
+                // The cull derives the bounds from the matrices and the slot states (memory stage M4c). Five vectors
+                // for each slot: sphere, LOD, state and two orientation probes.
+                Vector4[] boundsBefore = renderer.DeriveItems(prototypeIndex);
+                Assert.That(boundsBefore[0].x, Is.EqualTo(initial.m03).Within(0.0001f));
+                Assert.That(boundsBefore[5].x, Is.EqualTo(adjacent.m03).Within(0.0001f));
                 long fallbackBefore = renderer.FallbackUploadedBytes;
-                Assert.That(fallbackBefore, Is.GreaterThanOrEqualTo(2 * 48L));
+                // The slot states (8 bytes for each slot) use SetData.
+                Assert.That(fallbackBefore, Is.GreaterThanOrEqualTo(2 * 8L));
                 long mappedBefore = renderer.MappedUploadedBytes;
                 Assert.Greater(mappedBefore, 2 * 48L,
                     "The initial upload must exercise the raw-buffer compute patch path.");
@@ -95,13 +90,13 @@ namespace LoogaSoft.Instancing.Tests
                 AssertPackedMatrix(after, capacity, 1, 0, adjacent);
                 AssertPackedMatrix(after, capacity, 0, 1, updated.inverse);
                 AssertPackedMatrix(after, capacity, 1, 1, adjacent.inverse);
-                BoundsRecord[] boundsAfter = ReadBounds(boundsBuffer);
-                Assert.That(boundsAfter[0].Sphere.x, Is.EqualTo(updated.m03).Within(0.0001f));
-                Assert.That(boundsAfter[0].Sphere.z, Is.EqualTo(updated.m23).Within(0.0001f));
-                Assert.That(boundsAfter[1].Sphere, Is.EqualTo(boundsBefore[1].Sphere));
-                Assert.That(boundsAfter[1].Lod, Is.EqualTo(boundsBefore[1].Lod));
-                Assert.That(boundsAfter[1].State, Is.EqualTo(boundsBefore[1].State));
-                Assert.That(renderer.FallbackUploadedBytes - fallbackBefore, Is.GreaterThanOrEqualTo(48L));
+                Vector4[] boundsAfter = renderer.DeriveItems(prototypeIndex);
+                Assert.That(boundsAfter[0].x, Is.EqualTo(updated.m03).Within(0.0001f));
+                Assert.That(boundsAfter[0].z, Is.EqualTo(updated.m23).Within(0.0001f));
+                Assert.That(boundsAfter[5], Is.EqualTo(boundsBefore[5]), "Sphere of the adjacent slot");
+                Assert.That(boundsAfter[6], Is.EqualTo(boundsBefore[6]), "LOD of the adjacent slot");
+                Assert.That(boundsAfter[7], Is.EqualTo(boundsBefore[7]), "State of the adjacent slot");
+                Assert.That(renderer.FallbackUploadedBytes - fallbackBefore, Is.GreaterThanOrEqualTo(8L));
                 Assert.Greater(renderer.MappedUploadedBytes - mappedBefore, 48L,
                     "The update must exercise the raw-buffer compute patch path.");
             }
@@ -145,27 +140,6 @@ namespace LoogaSoft.Instancing.Tests
             Assert.IsNotNull(buffer);
             Assert.IsTrue(buffer.IsValid());
             return buffer;
-        }
-
-        private static GraphicsBuffer GetPopulationBoundsBuffer(InstanceRenderer renderer, int prototypeIndex)
-        {
-            BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            FieldInfo populationsField = typeof(InstanceRenderer).GetField("_populations", flags);
-            Assert.IsNotNull(populationsField);
-            object population = ((IList)populationsField.GetValue(renderer))[prototypeIndex];
-            FieldInfo bufferField = population.GetType().GetField("BoundsBuffer", flags);
-            Assert.IsNotNull(bufferField);
-            GraphicsBuffer buffer = (GraphicsBuffer)bufferField.GetValue(population);
-            Assert.IsNotNull(buffer);
-            Assert.IsTrue(buffer.IsValid());
-            return buffer;
-        }
-
-        private static BoundsRecord[] ReadBounds(GraphicsBuffer buffer)
-        {
-            var data = new BoundsRecord[buffer.count];
-            buffer.GetData(data);
-            return data;
         }
 
         private static float[] ReadBuffer(GraphicsBuffer buffer)

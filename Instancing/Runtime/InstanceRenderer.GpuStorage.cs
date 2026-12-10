@@ -191,7 +191,7 @@ namespace LoogaSoft.Instancing
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteSource", transforms);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteRanges", _rangeDescriptors);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteData", population.Buffer);
-                    cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteBounds", population.BoundsBuffer);
+                    cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteSlotState", population.SlotState);
                     cmd.DispatchCompute(_writeShader, _writeRangesKernel, (largest + 63) / 64, ranges, 1);
                     cmd.EndSample(StorageGpuSample);
                     Graphics.ExecuteCommandBuffer(cmd);
@@ -287,7 +287,8 @@ namespace LoogaSoft.Instancing
                     clearCommands.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
                     clearCommands.SetComputeIntParam(_writeShader, "_WriteRangeCount", clears);
                     clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_ClearRanges", _rangeDescriptors);
-                    clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_WriteBounds", population.BoundsBuffer);
+                    clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_WriteSlotState",
+                        population.SlotState);
                     clearCommands.DispatchCompute(_writeShader, _clearRangesKernel,
                         (population.LargestPendingClear + 63) / 64, clears, 1);
                     clearCommands.EndSample(StorageGpuSample);
@@ -302,7 +303,7 @@ namespace LoogaSoft.Instancing
             population.ClusterDirty = true;
             if (!population.RebuildPending) return;
             int moves = population.PlanRebuild(this, out int largest);
-            int oldCapacity = population.DetachStorage(out GraphicsBuffer oldData, out GraphicsBuffer oldBounds);
+            int oldCapacity = population.DetachStorage(out GraphicsBuffer oldData, out GraphicsBuffer oldSlotState);
             CommandBuffer cmd = CommandBufferPool.Get("Looga Instances.Rebuild Ranges");
             try
             {
@@ -311,7 +312,7 @@ namespace LoogaSoft.Instancing
                 population.CreateStorage();
                 cmd.BeginSample(StorageGpuSample);
                 cmd.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
-                cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteBounds", population.BoundsBuffer);
+                cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteSlotState", population.SlotState);
                 cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteSpatialOrder", population.SpatialOrder);
                 cmd.DispatchCompute(_writeShader, _initializeKernel, (population.Capacity + 63) / 64, 1, 1);
                 if (moves > 0 && oldData != null)
@@ -322,9 +323,9 @@ namespace LoogaSoft.Instancing
                     cmd.SetComputeIntParam(_writeShader, "_RelayoutArrays", population.MatrixArrayCount);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_MoveRanges", _rangeDescriptors);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutData", oldData);
-                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutBounds", oldBounds);
+                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutSlotState", oldSlotState);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteData", population.Buffer);
-                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteBounds", population.BoundsBuffer);
+                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteSlotState", population.SlotState);
                     cmd.DispatchCompute(_writeShader, _moveRangesKernel, (largest + 63) / 64, moves, 1);
                 }
                 cmd.EndSample(StorageGpuSample);
@@ -335,7 +336,7 @@ namespace LoogaSoft.Instancing
                 CommandBufferPool.Release(cmd);
                 // Unity defers the native release until submitted GPU work no longer uses the buffers.
                 oldData?.Dispose();
-                oldBounds?.Dispose();
+                oldSlotState?.Dispose();
             }
         }
 
@@ -404,15 +405,58 @@ namespace LoogaSoft.Instancing
         }
 
         /// <summary>Test access to storage buffers. The buffers change when capacity changes.</summary>
-        internal bool TryGetStorage(int prototype, out GraphicsBuffer data, out GraphicsBuffer bounds,
+        internal bool TryGetStorage(int prototype, out GraphicsBuffer data, out GraphicsBuffer slotState,
             out int capacity, out int highWater)
         {
             Population population = _populations[prototype];
             data = population.Buffer;
-            bounds = population.BoundsBuffer;
+            slotState = population.SlotState;
             capacity = population.Capacity;
             highWater = population.HighWater;
             return data != null;
+        }
+
+        /// <summary>
+        /// Test access to the derived bounds of one prototype (LoogaInstanceCulling DeriveItems): five vectors for each
+        /// slot below the high water mark (sphere, LOD, state, derived orientation probe, and the orientation probe of
+        /// the CPU bounds, which pack it; zero for GPU storage).
+        /// </summary>
+        internal Vector4[] DeriveItems(int prototype)
+        {
+            Population population = _populations[prototype];
+            if (population.Buffer == null || population.HighWater == 0) return Array.Empty<Vector4>();
+            int kernel = _shader.FindKernel("DeriveItems");
+            using var items = new GraphicsBuffer(GraphicsBuffer.Target.Structured, population.HighWater * 5, 16);
+            using GraphicsBuffer stored = population.CreateCpuBoundsBuffer();
+            var cmd = new CommandBuffer { name = "Looga Instances.Derive Items" };
+            try
+            {
+                cmd.SetComputeIntParam(_shader, CullIds.Count, population.HighWater);
+                cmd.SetComputeIntParam(_shader, CullIds.Capacity, population.Capacity);
+                population.SetDerivedBounds(cmd, _shader);
+                cmd.SetComputeBufferParam(_shader, kernel, CullIds.InstanceData, population.Buffer);
+                cmd.SetComputeBufferParam(_shader, kernel, CullIds.SlotState, population.SlotState);
+                cmd.SetComputeBufferParam(_shader, kernel, CullIds.Bounds, stored);
+                cmd.SetComputeBufferParam(_shader, kernel, "_DerivedItems", items);
+                cmd.DispatchCompute(_shader, kernel, (population.HighWater + 63) / 64, 1, 1);
+                Graphics.ExecuteCommandBuffer(cmd);
+            }
+            finally
+            {
+                cmd.Release();
+            }
+            var result = new Vector4[population.HighWater * 5];
+            items.GetData(result);
+            return result;
+        }
+
+        /// <summary>
+        /// Test access to the CPU bounds of one prototype (the arena and the spatial order use them): sphere, LOD and
+        /// state for each slot below the high water mark. Null for GPU storage, which keeps no bounds.
+        /// </summary>
+        internal Vector4[] ReadCpuBounds(int prototype)
+        {
+            return _populations[prototype].CopyCpuBounds();
         }
 
         /// <summary>Test access to the matrix, appearance and lighting block counts of one prototype.</summary>
@@ -704,13 +748,13 @@ namespace LoogaSoft.Instancing
             }
 
             // Remove batches and views. The caller keeps the old source buffers for the move pass.
-            internal int DetachStorage(out GraphicsBuffer data, out GraphicsBuffer bounds)
+            internal int DetachStorage(out GraphicsBuffer data, out GraphicsBuffer slotState)
             {
                 data = Buffer;
-                bounds = BoundsBuffer;
+                slotState = SlotState;
                 int capacity = _storageCapacity;
                 Buffer = null;
-                BoundsBuffer = null;
+                SlotState = null;
                 ReleaseBuffers();
                 if (data != null)
                 {
@@ -727,11 +771,6 @@ namespace LoogaSoft.Instancing
             internal void BindWriteParameters(CommandBuffer cmd, ComputeShader shader, int kernel)
             {
                 cmd.SetComputeIntParam(shader, "_WriteDataParts", DataParts);
-                cmd.SetComputeVectorParam(shader, "_WriteBoundsCenter", Prototype.Bounds.center);
-                cmd.SetComputeVectorParam(shader, "_WriteBoundsExtents", Prototype.Bounds.extents);
-                Vector3 lodCenter = Prototype.LodCenter;
-                cmd.SetComputeVectorParam(shader, "_WriteLodCenter",
-                    new Vector4(lodCenter.x, lodCenter.y, lodCenter.z, Prototype.LodSize));
                 cmd.SetComputeBufferParam(shader, kernel, "_WriteParts", _partTransforms);
             }
 

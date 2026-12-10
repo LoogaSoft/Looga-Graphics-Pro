@@ -237,6 +237,9 @@ namespace LoogaSoft.Instancing
         private readonly int _clampVisible;
         // Bound as _BucketRegions when a view uses full-capacity lists.
         private readonly GraphicsBuffer _noRegions;
+        // Bound as _Bounds in the population kernels, which derive the bounds of each slot (memory stage M4c). Only the
+        // renderer-wide kernels read stored bounds (_batchBounds).
+        private readonly GraphicsBuffer _noBounds;
         // Bound as the split overflow flags in culls that do not record them (see InstanceShadowSplits.SetViewCull).
         private readonly GraphicsBuffer _noSplitOverflow;
         // Bound as the shadow page marks and their views in culls that mark no pages.
@@ -596,6 +599,7 @@ namespace LoogaSoft.Instancing
             }
             _disabledHistory = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8);
             _noRegions = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8);
+            _noBounds = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 48);
             _noSplitOverflow = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4);
             _noPageMarks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4);
             _noPageMarkViews = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
@@ -1217,6 +1221,7 @@ namespace LoogaSoft.Instancing
             _disabledHistory.Dispose();
             ReleaseRetiredSelections();
             _noRegions.Dispose();
+            _noBounds.Dispose();
             _noSplitOverflow.Dispose();
             _noPageMarks.Dispose();
             _noPageMarkViews.Dispose();
@@ -1575,6 +1580,13 @@ namespace LoogaSoft.Instancing
             internal static readonly int FadeWidths = Shader.PropertyToID("_FadeWidths");
             internal static readonly int HistoryFrame = Shader.PropertyToID("_HistoryFrame");
             internal static readonly int InstanceData = Shader.PropertyToID("_InstanceData");
+            internal static readonly int DerivedCenter = Shader.PropertyToID("_DerivedCenter");
+            internal static readonly int DerivedExtents = Shader.PropertyToID("_DerivedExtents");
+            internal static readonly int DerivedLod = Shader.PropertyToID("_DerivedLod");
+            internal static readonly int DerivedInverse = Shader.PropertyToID("_DerivedInverse");
+            internal static readonly int DerivedBounds = Shader.PropertyToID("_DerivedBounds");
+            internal static readonly int DerivedOrientation = Shader.PropertyToID("_DerivedOrientation");
+            internal static readonly int SlotState = Shader.PropertyToID("_SlotState");
             internal static readonly int Lod = Shader.PropertyToID("_Lod");
             internal static readonly int LodCount = Shader.PropertyToID("_LodCount");
             internal static readonly int LodHistory = Shader.PropertyToID("_LodHistory");
@@ -2128,6 +2140,12 @@ namespace LoogaSoft.Instancing
                         cmd.SetComputeIntParam(_shader, CullIds.Count, population.HighWater);
                         cmd.SetComputeIntParam(_shader, CullIds.Capacity, population.Capacity);
                         cmd.SetComputeIntParam(_shader, CullIds.BucketStride, population.BucketsPerPart);
+                        // The population kernels derive the bounds of each slot from its transform (memory stage M4c).
+                        cmd.SetComputeIntParam(_shader, CullIds.DerivedBounds, 1);
+                        // Shadow page marks test caster boxes with the orientation of CPU-storage instances only, as
+                        // the orientation that the CPU upload packed into stored bounds before.
+                        cmd.SetComputeIntParam(_shader, CullIds.DerivedOrientation, _gpuResident ? 0 : 1);
+                        population.SetDerivedBounds(cmd, _shader);
                         int selectionMode = Mathf.Clamp((int)populationMode, 0, 3);
                         if (population.Prototype.PartCount > 1)
                         {
@@ -2192,7 +2210,9 @@ namespace LoogaSoft.Instancing
                             }
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Selection, selection);
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Clusters, population.Clusters);
-                            cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Bounds, population.BoundsBuffer);
+                            cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.Bounds, _noBounds);
+                            cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.SlotState, population.SlotState);
+                            cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.InstanceData, population.Buffer);
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.SpatialOrder, population.SpatialOrder);
                             cmd.SetComputeBufferParam(_shader, selectKernel, CullIds.OcclusionStatistics, view.OcclusionStatistics);
                             cmd.SetComputeIntParam(_shader, CullIds.MeasureOcclusion,
@@ -2233,7 +2253,9 @@ namespace LoogaSoft.Instancing
                         if (animated)
                         {
                             cmd.SetComputeBufferParam(_shader, _updateLod, CullIds.LodHistory, history);
-                            cmd.SetComputeBufferParam(_shader, _updateLod, CullIds.Bounds, population.BoundsBuffer);
+                            cmd.SetComputeBufferParam(_shader, _updateLod, CullIds.Bounds, _noBounds);
+                            cmd.SetComputeBufferParam(_shader, _updateLod, CullIds.SlotState, population.SlotState);
+                            cmd.SetComputeBufferParam(_shader, _updateLod, CullIds.InstanceData, population.Buffer);
                             cmd.BeginSample(lodSample);
                             if (measure) cmd.BeginSample(SectionSample(CullSection.Lod, shadow));
                             cmd.DispatchCompute(_shader, _updateLod, (population.HighWater + 63) / 64, 1, 1);
@@ -2247,7 +2269,8 @@ namespace LoogaSoft.Instancing
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Visible, visibleList);
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.BucketRegions, regions);
                         SetPageMarks(cmd, cullKernel);
-                        cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Bounds, population.BoundsBuffer);
+                        cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.Bounds, _noBounds);
+                        cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.SlotState, population.SlotState);
                         cmd.SetComputeBufferParam(_shader, cullKernel, CullIds.InstanceData, population.Buffer);
                         float meshMetric = 2 * (lod.isOrthographic ? lod.orthoSize : Mathf.Tan(lod.fieldOfView * Mathf.Deg2Rad * 0.5f));
                         cmd.SetComputeFloatParam(_shader, CullIds.MeshMetric, QualitySettings.meshLodThreshold * meshMetric /
@@ -2260,7 +2283,8 @@ namespace LoogaSoft.Instancing
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Visible, visibleList);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.BucketRegions, regions);
                             SetPageMarks(cmd, cullPartsKernel);
-                            cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Bounds, population.BoundsBuffer);
+                            cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Bounds, _noBounds);
+                            cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.SlotState, population.SlotState);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.InstanceData, population.Buffer);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.Selection, selection);
                             cmd.SetComputeBufferParam(_shader, cullPartsKernel, CullIds.LodHistory, history);
@@ -2318,7 +2342,9 @@ namespace LoogaSoft.Instancing
                             if (meshFade && batch == null)
                             {
                                 cmd.SetComputeBufferParam(_shader, _updateMeshLod, CullIds.LodHistory, meshHistory);
-                                cmd.SetComputeBufferParam(_shader, _updateMeshLod, CullIds.Bounds, population.BoundsBuffer);
+                                cmd.SetComputeBufferParam(_shader, _updateMeshLod, CullIds.Bounds, _noBounds);
+                                cmd.SetComputeBufferParam(_shader, _updateMeshLod, CullIds.SlotState,
+                                    population.SlotState);
                                 cmd.SetComputeBufferParam(_shader, _updateMeshLod, CullIds.InstanceData, population.Buffer);
                                 cmd.BeginSample(lodSample);
                                 if (measure) cmd.BeginSample(SectionSample(CullSection.Lod, shadow));
@@ -3106,7 +3132,9 @@ namespace LoogaSoft.Instancing
             internal int HighWater;
             internal int Capacity;
             internal GraphicsBuffer Buffer;
-            internal GraphicsBuffer BoundsBuffer;
+            // The slot state of derived bounds (memory stage M4c): 8 B per slot (SlotStateValue). The cull derives the
+            // bounds of a slot from its transform; only the CPU keeps bounds (_bounds: spatial order and the arena).
+            internal GraphicsBuffer SlotState;
             internal GraphicsBuffer Clusters;
             internal GraphicsBuffer SpatialOrder;
             // The cull selection of all views of the population (InstanceRenderer.EnsureSelection).
@@ -3265,6 +3293,9 @@ namespace LoogaSoft.Instancing
             }
             private float[] _packed;
             private GpuBounds[] _bounds;
+            private SlotStateValue[] _slotState;
+            // The rows of the inverse local transform of instance data block 0 (SetDerivedBounds).
+            private readonly Vector4[] _derivedInverse = new Vector4[3];
             private uint[] _spatialOrder = Array.Empty<uint>();
             private SpatialEntry[] _spatialEntries = Array.Empty<SpatialEntry>();
             private SpatialEntry[] _spatialScratch = Array.Empty<SpatialEntry>();
@@ -3337,7 +3368,8 @@ namespace LoogaSoft.Instancing
                 get
                 {
                     if (Buffer == null) return 0;
-                    long bytes = (long)Buffer.count * 4 + (long)BoundsBuffer.count * 48 + (long)_histories.Count * Capacity * 8;
+                    long bytes = (long)Buffer.count * 4 + (long)SlotState.count * 8 +
+                        (long)_histories.Count * Capacity * 8;
                     foreach (var view in Views)
                     {
                         bytes += (view.Visible == null ? 0 : view.Visible.count * 4L) + (view.Regions == null ? 0 : view.Regions.count * 8L) +
@@ -3360,7 +3392,7 @@ namespace LoogaSoft.Instancing
             {
                 if (capacity == 0) return 0;
                 int views = Mathf.Max(reservedViews, Views.Count);
-                long source = 64 + capacity * (48L + DataParts * MatrixArrays * 48L +
+                long source = 64 + capacity * (8L + DataParts * MatrixArrays * 48L +
                     (_appearance == null ? 0 : AppearanceParts * 48L) + LightingParts * LightingFloats * 4L) +
                     capacity * EffectorBytesPerSlot +
                     (_wind == null ? 0 : _wind.PropertyIds.Length * 16L) +
@@ -3387,6 +3419,8 @@ namespace LoogaSoft.Instancing
                 // Fully visible draws must not run the shader dither variant.
                 BucketsPerPart = prototype.CrossFade ? 4 : 2;
                 (_dataPart, _dataSource) = MatrixBlocks(prototype.Parts);
+                Matrix4x4 inverseLocal = prototype.Parts[_dataSource[0]].Local.inverse;
+                for (int row = 0; row < 3; row++) _derivedInverse[row] = inverseLocal.GetRow(row);
                 (_appearancePart, _appearanceSource) = AppearanceBlocks(prototype.Parts);
                 (_lightingPart, _lightingSource) = LightingBlocks(prototype.Parts);
                 foreach (var part in prototype.Parts)
@@ -3666,6 +3700,7 @@ namespace LoogaSoft.Instancing
                     _resize = false;
                     _packed = null;
                     _bounds = null;
+                    _slotState = null;
                 }
                 else
                 {
@@ -3884,17 +3919,18 @@ namespace LoogaSoft.Instancing
                 StorageVersion++;
                 // The upload compute shader requires a GPU-writable destination.
                 Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Raw, length, 4);
-                BoundsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 48);
+                SlotState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 8);
                 SpatialOrder = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 4);
                 if (_gpuResident)
                 {
-                    // The relayout pass fills bounds and spatial order. The header stays zero for BRG defaults.
+                    // The relayout pass fills the slot states and spatial order. The header stays zero for BRG defaults.
                     Buffer.SetData(HeaderZeros, 0, 0, 16);
                 }
                 else
                 {
                     _packed = new float[length];
                     _bounds = new GpuBounds[Capacity];
+                    _slotState = new SlotStateValue[Capacity];
                     SpatialOrder.SetData(_spatialOrder, 0, 0, Capacity);
                     Buffer.SetData(_packed, 0, 0, 16);
                 }
@@ -3986,7 +4022,7 @@ namespace LoogaSoft.Instancing
                     }
                     _resize = false;
                 }
-                long bytesPerSlot = 48L + DataParts * MatrixArrays * 48L + (_appearance == null ? 0 : AppearanceParts * 48L) +
+                long bytesPerSlot = 8L + DataParts * MatrixArrays * 48L + (_appearance == null ? 0 : AppearanceParts * 48L) +
                     LightingParts * LightingFloats * 4L +
                     EffectorBytesPerSlot;
                 int limit = (int)Math.Min(Dirty.Count, (budget - bytes) / bytesPerSlot);
@@ -4015,6 +4051,12 @@ namespace LoogaSoft.Instancing
                         State = new Vector4(Active[slot] && Visible[slot] ? 1 + orientationLow : 0,
                             (transform.determinant < 0 ? 1 : 0) + 2 * orientationHigh, Generations[slot],
                             StableFraction(VisibilityKeys[slot]))
+                    };
+                    _slotState[slot] = new SlotStateValue
+                    {
+                        X = Active[slot] && Visible[slot] ? Generations[slot] << 1 | 1u : 0u,
+                        // The fraction holds 24 bits, so the product is exact.
+                        Y = (uint)(StableFraction(VisibilityKeys[slot]) * 16777216f)
                     };
                     for (int data = 0; data < DataParts; data++)
                     {
@@ -4242,7 +4284,7 @@ namespace LoogaSoft.Instancing
                 return _windData.Length * 16L;
             }
 
-            // Upload every range with one ring patch. Bounds use one SetData call per range.
+            // Upload every range with one ring patch. Slot states use one SetData call per range.
             private long UploadRanges()
             {
                 long mapped = 0;
@@ -4253,9 +4295,9 @@ namespace LoogaSoft.Instancing
                     int start = range.x;
                     int count = range.y;
                     UploadRangeCount++;
-                    BoundsBuffer.SetData(_bounds, start, start, count);
+                    SlotState.SetData(_slotState, start, start, count);
                     UploadBatchBounds(start, count);
-                    fallback += count * 48L;
+                    fallback += count * 8L;
                     for (int array = 0; array < DataParts * MatrixArrays; array++)
                     {
                         int offset = 16 + (array * Capacity + start) * 12;
@@ -4451,7 +4493,7 @@ namespace LoogaSoft.Instancing
                     }
                 }
                 Buffer?.Dispose();
-                BoundsBuffer?.Dispose();
+                SlotState?.Dispose();
                 ReleaseBatchBounds();
                 SpatialOrder?.Dispose();
                 Selection?.Dispose();
@@ -4460,7 +4502,7 @@ namespace LoogaSoft.Instancing
                 Clusters = null;
                 ClusterDirty = true;
                 Buffer = null;
-                BoundsBuffer = null;
+                SlotState = null;
                 SpatialOrder = null;
                 foreach (ViewBuffers view in Views)
                 {
@@ -4516,6 +4558,50 @@ namespace LoogaSoft.Instancing
                 internal Vector4 Sphere;
                 internal Vector4 Lod;
                 internal Vector4 State;
+            }
+
+            // Test access (DeriveItems): the CPU bounds below the high water mark as InstanceBounds, or zeros for GPU
+            // storage. The caller disposes the buffer.
+            internal GraphicsBuffer CreateCpuBoundsBuffer()
+            {
+                var buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, HighWater), 48);
+                buffer.SetData(_bounds ?? new GpuBounds[buffer.count], 0, 0, buffer.count);
+                return buffer;
+            }
+
+            // Test access: sphere, LOD and state of the CPU bounds of each slot below the high water mark, or null for
+            // GPU storage.
+            internal Vector4[] CopyCpuBounds()
+            {
+                if (_bounds == null) return null;
+                var result = new Vector4[HighWater * 3];
+                for (int slot = 0; slot < HighWater; slot++)
+                {
+                    result[slot * 3] = _bounds[slot].Sphere;
+                    result[slot * 3 + 1] = _bounds[slot].Lod;
+                    result[slot * 3 + 2] = _bounds[slot].State;
+                }
+                return result;
+            }
+
+            // X = generation << 1 | active, Y = the 24 stable fraction bits (LoogaInstanceCulling DeriveItem).
+            private struct SlotStateValue
+            {
+                internal uint X;
+                internal uint Y;
+            }
+
+            // The constants of derived bounds (LoogaInstanceCulling DeriveItem): the prototype bounds, the LOD center and
+            // size, and the inverse local transform of instance data block 0.
+            internal void SetDerivedBounds(CommandBuffer cmd, ComputeShader shader)
+            {
+                Bounds bounds = Prototype.Bounds;
+                cmd.SetComputeVectorParam(shader, CullIds.DerivedCenter, bounds.center);
+                cmd.SetComputeVectorParam(shader, CullIds.DerivedExtents, bounds.extents);
+                Vector3 lodCenter = Prototype.LodCenter;
+                cmd.SetComputeVectorParam(shader, CullIds.DerivedLod,
+                    new Vector4(lodCenter.x, lodCenter.y, lodCenter.z, Prototype.LodSize));
+                cmd.SetComputeVectorArrayParam(shader, CullIds.DerivedInverse, _derivedInverse);
             }
         }
     }
