@@ -124,6 +124,8 @@ Shader "LoogaSoft/Foliage"
             }
 
             HLSLPROGRAM
+            // Terrain surface cache as the ground color when no runtime virtual texture exists (LoogaFoliageGround).
+            #pragma multi_compile_fragment _ LOOGA_GROUND_CACHE
             #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
             #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageGBufferPass.hlsl"
@@ -220,6 +222,8 @@ Shader "LoogaSoft/Foliage"
             Cull [_Cull]
 
             HLSLPROGRAM
+            // Terrain surface cache as the ground color when no runtime virtual texture exists (LoogaFoliageGround).
+            #pragma multi_compile_fragment _ LOOGA_GROUND_CACHE
             #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
             #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageForwardPass.hlsl"

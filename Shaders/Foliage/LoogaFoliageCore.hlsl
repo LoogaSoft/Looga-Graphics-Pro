@@ -144,6 +144,25 @@ void LoogaFoliageGround(float3 world, inout half3 albedo, inout half3 normal, in
 {
     if (_RvtGroundParams.x <= 0 && _RvtGroundParams.y <= 0) return;
     LoogaRuntimeVirtualTextureSample ground = LoogaRvtSample(world);
+#if defined(LOOGA_GROUND_CACHE) && !defined(LOOGA_FOLIAGE_VG_RESOLVE)
+    // Without a runtime virtual texture, the terrain surface cache (Looga Terrain virtual texture pages) gives the
+    // ground color. The height above the instance pivot replaces the ground height, so the plant takes the ground
+    // color at its root and keeps its own color from the fade height up.
+    UNITY_BRANCH
+    if (ground.coverage <= 0.001 && _RvtGroundParams.x > 0)
+    {
+        float4 cachedColor;
+        float4 cachedNormal;
+        float4 cachedEmission;
+        if (VegetationGroundCache(world.xz, cachedColor, cachedNormal, cachedEmission))
+        {
+            float pivotY = UNITY_MATRIX_M._m13;
+            float rootProximity = saturate(1 - abs(world.y - pivotY - _RvtGroundParams.w) / max(_RvtGroundParams.z, 0.001));
+            albedo = lerp(albedo, (half3)cachedColor.rgb, (half)(rootProximity * saturate(_RvtGroundParams.x)));
+        }
+        return;
+    }
+#endif
     float proximity = saturate(1 - abs(world.y - ground.height - _RvtGroundParams.w) / max(_RvtGroundParams.z, 0.001));
     float coverage = ground.coverage * ground.mask * proximity;
     float blend = coverage * saturate(_RvtGroundParams.x);

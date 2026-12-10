@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Looga Foliage: the ground blend (`_RvtGroundParams`) falls back to the terrain surface cache (`LOOGA_GROUND_CACHE`,
+  Looga Terrain virtual texture pages through `TerrainGroundCacheBindings`) when no runtime virtual texture covers the
+  pixel. The plant takes the ground color at its root and keeps its own color from the fade height (`z`) up; the
+  height is measured from the instance pivot. Color only (no normal blend) on this path. The keyword is compiled only
+  into the G-buffer and forward passes of `Looga Foliage.shader`; virtual geometry resolve passes do not use it.
 - Looga Instancing populations keep no GPU bounds. The population culls derive the bounds of each slot at cull time
   from its transform (instance data block 0 times the inverse part-0 local transform) and the prototype bounds, as
   Unreal's GPUScene does. An 8-byte slot state replaces the 48-byte bounds: the active bit, the slot generation and
