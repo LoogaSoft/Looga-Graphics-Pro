@@ -64,6 +64,9 @@ Shader "Hidden/Looga/Light Shafts"
     {
         float2 uv = input.texcoord;
         float3 color = SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, uv, 0).rgb;
+        // A pixel that is not a number or infinite blooms nothing. Else the radial blurs spread it along the line away
+        // from the sun, and the bloom adds it to the scene as a row of black blocks.
+        if (AnyIsNaN(color) || AnyIsInf(color)) color = 0.0;
         // Only light brighter than the threshold blooms; brighter than the maximum is scaled down to it.
         float luminance = max(dot(color, float3(0.3, 0.59, 0.11)), 6.10352e-5);
         float adjusted = clamp(luminance - _LoogaLightShaftTint.a, 0.0, _LoogaLightShaftSun.w);

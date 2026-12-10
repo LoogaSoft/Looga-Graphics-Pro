@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Looga Atmosphere light shafts: the bloom downsample (`Looga Light Shafts.shader`, `FragDownsampleBloom`) treats a
+  scene color that is not a number or infinite as black. Before, one such pixel (a rare virtual geometry voxel brick
+  pixel at a tree) went into the half-size bloom image, the three radial blurs spread it along the line away
+  from the sun, and the bloom added it to the scene as a row of black blocks that grew toward the camera. Kubera World
+  Scene view: 8 to 11 of 100 frames with up to 2,884 NaN pixels before, only the 1-pixel source after.
+- Virtual geometry voxel bricks: `VgBrickPixelVoxel` (`LoogaVgData.hlsl`) always returns an occupied voxel. It
+  rebuilds the voxel of a brick pixel from the stored depth and follows the pixel ray for at most 3 voxels. When that
+  found no occupied voxel, it returned the empty start voxel. An empty voxel has no values: its rank is the rank of the
+  next occupied voxel, and after the last occupied voxel of the cluster it is one past the end. The resolve then read
+  the vertex channels past the voxel cluster (`VgReadAttribute` does not clamp, `VgLoadVoxel` does), and a float or
+  half UV code from other data could be infinite or not a number. The triangle tangent and the normal took it into
+  GBuffer2 and GBuffer3, which gave the 1-pixel NaN source of the light shaft blocks above. Now the nearest occupied
+  voxel to the point is the voxel (`VgNearestOccupiedVoxel`); the resolve and the material bin classification both
+  use it. The walk missed on about 2 to 3 % of the brick pixels (the point is a few millimetres off
+  far from the world origin); those pixels took the values of a neighbour voxel in index order before. Kubera World
+  Scene view (5809, 356, 1069): 28 of 200 frames with NaN pixels before, 0 of 300 after.
 - Looga Foliage: the ground blend (`_RvtGroundParams`) falls back to the terrain surface cache (`LOOGA_GROUND_CACHE`,
   Looga Terrain virtual texture pages through `TerrainGroundCacheBindings`) when no runtime virtual texture covers the
   pixel. The plant takes the ground color at its root and keeps its own color from the fade height (`z`) up; the

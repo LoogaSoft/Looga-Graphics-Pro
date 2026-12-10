@@ -610,9 +610,41 @@ float4 _VgBrickRasterSize;
 // How far past the entry face of its voxel a brick pixel looks for the voxel, in voxels.
 #define VG_BRICK_VOXEL_NUDGE 0.05
 
+// The occupied voxel of a brick whose center is nearest to a point in grid units of the brick. A brick has at least one
+// occupied voxel.
+uint VgNearestOccupiedVoxel(uint2 mask, float3 position)
+{
+    uint nearest = mask.x != 0u ? firstbitlow(mask.x) : 32u + firstbitlow(mask.y);
+    float nearestDistance = 3.0e38;
+    [loop]
+    for (uint word = 0u; word < VG_BRICK_MASK_WORDS; word++)
+    {
+        uint bits = word == 0u ? mask.x : mask.y;
+        // Each step clears one bit: at most 32 steps.
+        [loop]
+        for (uint bitStep = 0u; bitStep < 32u && bits != 0u; bitStep++)
+        {
+            uint index = word * 32u + firstbitlow(bits);
+            bits &= bits - 1u;
+            float3 offset = float3(index % VG_BRICK_SIZE, (index / VG_BRICK_SIZE) % VG_BRICK_SIZE,
+                index / (VG_BRICK_SIZE * VG_BRICK_SIZE)) + 0.5 - position;
+            float squared = dot(offset, offset);
+            if (squared < nearestDistance)
+            {
+                nearestDistance = squared;
+                nearest = index;
+            }
+        }
+    }
+    return nearest;
+}
+
 // The voxel index in its brick of a brick pixel. The depth is where the pixel ray of the brick raster enters the solid
 // voxel where it stops (VgMarchBrick), so the voxel is the first occupied voxel from a point a little past that entry.
 // Near a voxel edge the point can fall into an empty neighbour: the search then follows the ray for at most 3 voxels.
+// When that finds no occupied voxel (the point is off by more, for example on a grazing ray), the nearest occupied voxel
+// is the voxel. The result is always occupied: an empty voxel has no values, and its rank is the rank of another voxel,
+// or one past the last voxel of the cluster.
 uint VgBrickPixelVoxel(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick, uint2 pixel, float depth)
 {
     float2 ndc = float2((pixel.x + 0.5) / _VgBrickRasterSize.x * 2.0 - 1.0,
@@ -628,7 +660,6 @@ uint VgBrickPixelVoxel(VgInstanceRecord instance, VgClusterRecord cluster, VgBri
     direction *= rsqrt(max(dot(direction, direction), 1e-20));
     float3 position = start + direction * VG_BRICK_VOXEL_NUDGE;
     int3 voxel = clamp((int3)floor(position), 0, (int)VG_BRICK_SIZE - 1);
-    uint found = VgVoxelIndex((uint3)voxel);
     int3 stepVoxel = int3(direction.x >= 0.0 ? 1 : -1, direction.y >= 0.0 ? 1 : -1, direction.z >= 0.0 ? 1 : -1);
     float3 inverse = 1.0 / (abs(direction) > 1e-12 ? direction : (direction >= 0.0 ? 1e-12 : -1e-12));
     float3 tMax = ((float3)voxel + (float3)max(stepVoxel, 0) - position) * inverse;
@@ -658,7 +689,7 @@ uint VgBrickPixelVoxel(VgInstanceRecord instance, VgClusterRecord cluster, VgBri
             tMax.z += tDelta.z;
         }
     }
-    return found;
+    return VgNearestOccupiedVoxel(mask, position);
 }
 
 // The object-space center of a voxel of a brick.
