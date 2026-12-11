@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace LoogaSoft.VirtualGeometry
@@ -132,9 +133,16 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// Words of the statistics buffer (word 8: the largest brick list count; 9 and 10: the part instances of the main
         /// and the post pass; 11: the dropped part instances; from <see cref="StatisticsListWord"/>: the count of each
-        /// list).
+        /// list; <see cref="HierarchyNodesWord"/> and the next word: the largest node entry and candidate cluster counts of
+        /// the hierarchy traversal).
         /// </summary>
-        public const int StatisticsWords = StatisticsListWord + VgFrameBuffers.MaximumLists;
+        public const int StatisticsWords = HierarchyNodesWord + 2;
+
+        /// <summary>
+        /// The statistics word of the largest node entry count of a hierarchy traversal pass; the next word holds the
+        /// largest candidate cluster count (LoogaVgCull.compute VgPrepareCandidates).
+        /// </summary>
+        public const int HierarchyNodesWord = StatisticsListWord + VgFrameBuffers.MaximumLists;
 
         /// <summary>The statistics word of the count of list 0 (LoogaVgCull.compute VgStatisticsListWord).</summary>
         public const int StatisticsListWord = 12;
@@ -157,11 +165,50 @@ namespace LoogaSoft.VirtualGeometry
         private readonly VgFrameBuffers _frame;
 
         // Dispatches of three words: main selection, main software raster, post selection, deferred clusters, post
-        // software raster, main brick raster, post brick raster, part selection (of the current pass).
-        private const int SelectArgumentWords = 24;
+        // software raster, main brick raster, post brick raster, part selection, span selection, unused, candidate
+        // clusters (of the current pass).
+        private const int SelectArgumentWords = 33;
+
+        // The byte offset of the candidate cluster dispatch (LoogaVgCull.compute VG_CANDIDATE_DISPATCH).
+        private const int CandidateDispatchOffset = 120;
+
+        // The level argument slots of the hierarchy traversal (LoogaVgCull.compute VG_LEVEL_SLOTS, VG_LEVEL_SLOT_BYTES):
+        // 8 words each (x, y, z groups, entry count, first entry), one buffer for the even and one for the odd levels.
+        private const int LevelSlots = VgScene.MaximumHierarchyLevels + 2;
+        private const int LevelSlotWords = 8;
+
+        // The first capacities of the node entry and candidate cluster lists of a view, and the largest. The lists grow
+        // from the statistics readback (GrowHierarchyLists).
+        private const int InitialNodeCapacity = 16384;
+        private const int InitialCandidateCapacity = 65536;
+        private const int MaximumHierarchyEntries = 1 << 24;
+        private static readonly int NodesId = Shader.PropertyToID("_VgNodes");
+        private static readonly int CandidatesId = Shader.PropertyToID("_VgCandidates");
+        private static readonly int NodeCapacityId = Shader.PropertyToID("_VgNodeCapacity");
+        private static readonly int CandidateCapacityId = Shader.PropertyToID("_VgCandidateCapacity");
+        private static readonly int HierarchyLevelId = Shader.PropertyToID("_VgHierarchyLevel");
+        private static readonly int LevelArgsEvenId = Shader.PropertyToID("_VgLevelArgsEven");
+        private static readonly int LevelArgsOddId = Shader.PropertyToID("_VgLevelArgsOdd");
+        private static readonly int LevelArgsReadId = Shader.PropertyToID("_VgLevelArgsRead");
+        private static readonly int LevelArgsNextId = Shader.PropertyToID("_VgLevelArgsNext");
+        // The header words before the first entry of both lists (LoogaVgCull.compute VG_HIERARCHY_HEADER_BYTES).
+        private const int HierarchyHeaderWords = 4;
 
         // The byte offset of the part selection dispatch in the select arguments.
         private const int PartDispatchOffset = 84;
+
+        // The byte offset of the span selection dispatch in the select arguments (VgPrepareSpans).
+        private const int SpanDispatchOffset = 96;
+
+        /// <summary>
+        /// The spans of long selection scans that one pass can list (LoogaVgCull.compute _VgSpans: VgSelectClusters lists
+        /// the rest of a long scan as spans of 16 chunks of 64 clusters, VgSelectSpans selects them with one group each).
+        /// A span past it stays with the group that found it. 16384 spans hold the scans of about 270 instances of a mesh
+        /// of 60 k clusters, each in full view.
+        /// </summary>
+        internal const int SpanCapacity = 16384;
+        private static readonly int SpansId = Shader.PropertyToID("_VgSpans");
+        private static readonly int SpanCapacityId = Shader.PropertyToID("_VgSpanCapacity");
 
         // The record views of the scene buffers (16-byte rows). The mesh pool has only this view (VgScene.CreatePool).
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
@@ -263,6 +310,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int TileMasksId = Shader.PropertyToID("_VgTileMasks");
         private static readonly int BinTilesId = Shader.PropertyToID("_VgBinTiles");
         private static readonly int BinArgumentsId = Shader.PropertyToID("_VgBinArguments");
+        private static readonly int BinDispatchId = Shader.PropertyToID("_VgBinDispatch");
         private static readonly int ClassifyParametersId = Shader.PropertyToID("_VgClassifyParameters");
         private static readonly int ClassifySizeId = Shader.PropertyToID("_VgClassifySize");
 
@@ -275,12 +323,33 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _postKernel;
         private readonly int _preparePartsKernel;
         private readonly int _partsKernel;
+        private readonly int _prepareSpansKernel;
+        private readonly int _spansKernel;
+        // The hierarchy traversal kernels (-1 while a shader import and the script reload disagree).
+        private readonly int _prepareNodesKernel;
+        private readonly int _nodesKernel;
+        private readonly int _prepareCandidatesKernel;
+        private readonly int _candidatesKernel;
+        private GraphicsBuffer _nodes;
+        private GraphicsBuffer _candidates;
+        // The level arguments of the even and the odd levels (dispatch arguments, read and written by the traversal).
+        private GraphicsBuffer[] _levelArguments;
+        private int _nodeCapacity = InitialNodeCapacity;
+        private int _candidateCapacity = InitialCandidateCapacity;
         private readonly int _finishKernel;
         // LoogaVgCull.compute: wave appends for the hardware-only raster (see the shader).
         private readonly LocalKeyword _waveAppend;
         private bool _waveAppendEnabled;
         private readonly int _hzbFromDepthKernel;
         private readonly int _hzbMipKernel;
+        private readonly int _brickIndexedArgsKernel;
+        private GraphicsBuffer _brickIndexedArguments;
+        private RenderTexture _pixelBins;
+        /// <summary>The pixel bins of the resolve (LoogaVgResolve.hlsl, LoogaVgClassify.compute).</summary>
+        internal static readonly int PixelBinsId = Shader.PropertyToID("_VgPixelBins");
+        /// <summary>1 while _VgPixelBins holds this frame's classification, 0 with the placeholder.</summary>
+        internal static readonly int PixelBinsValidId = Shader.PropertyToID("_VgPixelBinsValid");
+        private static readonly int BrickIndexedArgsId = Shader.PropertyToID("_VgBrickIndexedArgs");
         private readonly ComputeShader _rasterShader;
         private readonly int _rasterClearKernel;
         private readonly int _rasterKernel;
@@ -290,6 +359,13 @@ namespace LoogaSoft.VirtualGeometry
         // The large bricks of a pass (word 0 the count, then brick list entries) and their dispatch
         // (LoogaVgRaster.compute VgRasterBricks, VgBrickLargeArgs, VgRasterLargeBricks).
         private GraphicsBuffer _brickLarge;
+        private GraphicsBuffer _spans;
+
+        // The span list of the selection (LoogaVgCull.compute _VgSpans), created on first use.
+        private GraphicsBuffer Spans => _spans ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1 + SpanCapacity * 2, 4)
+        {
+            name = "Looga VG Select Spans"
+        };
         private GraphicsBuffer _brickLargeArgs;
         // Raster bins (LoogaVgRaster.compute VgRasterBin*): with alpha passes, the entries of the software list of a pass
         // sorted by raster bin, so each alpha pass draws only its entries (as Nanite's raster bins).
@@ -385,6 +461,13 @@ namespace LoogaSoft.VirtualGeometry
             _postKernel = shader.FindKernel("VgPostClusters");
             _preparePartsKernel = shader.FindKernel("VgPrepareParts");
             _partsKernel = shader.FindKernel("VgSelectParts");
+            _prepareSpansKernel = shader.FindKernel("VgPrepareSpans");
+            _spansKernel = shader.FindKernel("VgSelectSpans");
+            bool hierarchy = shader.HasKernel("VgSelectCandidates");
+            _prepareNodesKernel = hierarchy ? shader.FindKernel("VgPrepareNodes") : -1;
+            _nodesKernel = hierarchy ? shader.FindKernel("VgSelectNodes") : -1;
+            _prepareCandidatesKernel = hierarchy ? shader.FindKernel("VgPrepareCandidates") : -1;
+            _candidatesKernel = hierarchy ? shader.FindKernel("VgSelectCandidates") : -1;
             _finishKernel = shader.FindKernel("VgFinish");
             _maskedBinStartKernel = shader.FindKernel("VgMaskedBinStart");
             _maskedBinCountKernel = shader.FindKernel("VgMaskedBinCount");
@@ -393,6 +476,8 @@ namespace LoogaSoft.VirtualGeometry
             _waveAppend = new LocalKeyword(shader, "VG_WAVE_APPEND");
             _hzbFromDepthKernel = shader.FindKernel("VgBuildHzbFromDepth");
             _hzbMipKernel = shader.FindKernel("VgBuildHzbMip");
+            // Missing while a shader import and the script reload disagree: the brick shadow casters then draw unindexed.
+            _brickIndexedArgsKernel = shader.HasKernel("VgBrickIndexedArgs") ? shader.FindKernel("VgBrickIndexedArgs") : -1;
             _rasterShader = rasterShader;
             if (rasterShader != null)
             {
@@ -425,6 +510,10 @@ namespace LoogaSoft.VirtualGeometry
             BinData = new GraphicsBuffer(GraphicsBuffer.Target.Raw, BinDataWords, 4) { name = "Looga VG Bin Data" };
             BinArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
                 VgScene.MaximumMaterialBins * 4, 4) { name = "Looga VG Bin Arguments" };
+            BinDispatch = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+                VgScene.MaximumMaterialBins * 3, 4) { name = "Looga VG Bin Dispatch" };
+            // Zero, as the draw arguments: a dispatch of an unwritten record must dispatch nothing.
+            BinDispatch.SetData(new uint[BinDispatch.count]);
             _noMask = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, 4) { name = "Looga VG No Shadow Mask" };
             _noPageMasks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4) { name = "Looga VG No Page Masks" };
             _noBinTiles = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, 4) { name = "Looga VG No Bin Tiles" };
@@ -456,6 +545,8 @@ namespace LoogaSoft.VirtualGeometry
             _maskedBinFlags.SetData(_maskedBinWords);
             SelectArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
                 SelectArgumentWords, 4) { name = "Looga VG Select Arguments" };
+            // Zero dispatches until a prepare kernel writes them: a new buffer has undefined contents.
+            SelectArguments.SetData(new uint[SelectArgumentWords]);
             Statistics = new GraphicsBuffer(GraphicsBuffer.Target.Raw, StatisticsWords, 4)
             {
                 name = "Looga VG Statistics"
@@ -520,6 +611,9 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The resolve draw arguments of each material bin (4 words: 6 vertices per tile, tiles, 0, 0).</summary>
         public GraphicsBuffer BinArguments { get; }
+
+        /// <summary>The compute shading dispatch of each material bin (3 words: one group per tile, 1, 1).</summary>
+        public GraphicsBuffer BinDispatch { get; }
 
         /// <summary>The last render (Time.renderedFrameCount) of the view, for the release of unused views.</summary>
         public int LastFrame { get; set; }
@@ -674,8 +768,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 if ((steps & VgStandaloneSteps.ClusterSelect) != 0)
                 {
-                    BindKernel(cmd, _selectKernel, scene);
-                    cmd.DispatchCompute(_shader, _selectKernel, SelectArguments, 0);
+                    RecordSelect(cmd, scene, 0);
                     RecordParts(cmd, scene);
                 }
             }
@@ -730,8 +823,7 @@ namespace LoogaSoft.VirtualGeometry
             // Another view can record between the main pass and the post pass of this view.
             cmd.SetKeyword(_shader, _waveAppend, _waveAppendEnabled);
             Dispatch(cmd, _preparePostKernel, scene, 1);
-            BindKernel(cmd, _selectKernel, scene);
-            cmd.DispatchCompute(_shader, _selectKernel, SelectArguments, 24);
+            RecordSelect(cmd, scene, 24);
             BindKernel(cmd, _postKernel, scene);
             cmd.DispatchCompute(_shader, _postKernel, SelectArguments, 36);
             RecordParts(cmd, scene);
@@ -866,6 +958,122 @@ namespace LoogaSoft.VirtualGeometry
 
         // The assembly part pass of the current selection pass: the clusters of the part instances that the cluster
         // selection added (LoogaVgCull.compute VgSelectParts).
+        // The cluster selection of the instances of a pass: the hierarchy traversal while a resident mesh has a cluster
+        // hierarchy, else the scan (dispatch at selectOffset in the select arguments); then the spans of the long scans.
+        private void RecordSelect(CommandBuffer cmd, VgScene scene, int selectOffset)
+        {
+            int levels = scene.HierarchyLevels;
+            bool hierarchy = levels > 0 && _candidatesKernel >= 0;
+            // With the hierarchy, only the instances of meshes without a hierarchy list spans.
+            bool spans = !hierarchy || scene.ScanMeshCount > 0;
+            if (spans)
+            {
+                cmd.SetBufferData(Spans, ZeroWord, 0, 0, 1);
+            }
+            if (hierarchy)
+            {
+                RecordHierarchy(cmd, scene, levels);
+                if (!spans) return;
+            }
+            else
+            {
+                BindKernel(cmd, _selectKernel, scene);
+                cmd.DispatchCompute(_shader, _selectKernel, SelectArguments, (uint)selectOffset);
+            }
+            Dispatch(cmd, _prepareSpansKernel, scene, 1);
+            BindKernel(cmd, _spansKernel, scene);
+            cmd.DispatchCompute(_shader, _spansKernel, SelectArguments, (uint)SpanDispatchOffset);
+        }
+
+        // The cluster hierarchy traversal of the instances of a pass (as Unreal Nanite: one dispatch for each node level,
+        // each level writes the arguments of the next), then the candidate clusters. The instances of meshes without a
+        // hierarchy list the spans of their scan in level 0. The kernels are bound once: only the level and its argument
+        // buffers change between the levels.
+        private void RecordHierarchy(CommandBuffer cmd, VgScene scene, int levels)
+        {
+            EnsureHierarchyLists();
+            cmd.SetComputeIntParam(_shader, NodeCapacityId, _nodeCapacity);
+            cmd.SetComputeIntParam(_shader, CandidateCapacityId, _candidateCapacity);
+            BindHierarchyKernel(cmd, _prepareNodesKernel, scene);
+            cmd.SetComputeBufferParam(_shader, _prepareNodesKernel, LevelArgsEvenId, _levelArguments[0]);
+            cmd.SetComputeBufferParam(_shader, _prepareNodesKernel, LevelArgsOddId, _levelArguments[1]);
+            cmd.DispatchCompute(_shader, _prepareNodesKernel, 1, 1, 1);
+            BindHierarchyKernel(cmd, _nodesKernel, scene);
+            for (int level = 0; level < levels; level++)
+            {
+                GraphicsBuffer current = _levelArguments[level & 1];
+                cmd.SetComputeIntParam(_shader, HierarchyLevelId, level);
+                cmd.SetComputeBufferParam(_shader, _nodesKernel, LevelArgsReadId, current);
+                cmd.SetComputeBufferParam(_shader, _nodesKernel, LevelArgsNextId, _levelArguments[(level + 1) & 1]);
+                cmd.DispatchCompute(_shader, _nodesKernel, current, (uint)(level * LevelSlotWords * 4));
+            }
+            BindHierarchyKernel(cmd, _prepareCandidatesKernel, scene);
+            cmd.DispatchCompute(_shader, _prepareCandidatesKernel, 1, 1, 1);
+            BindHierarchyKernel(cmd, _candidatesKernel, scene);
+            cmd.DispatchCompute(_shader, _candidatesKernel, SelectArguments, (uint)CandidateDispatchOffset);
+        }
+
+        private void BindHierarchyKernel(CommandBuffer cmd, int kernel, VgScene scene)
+        {
+            BindKernel(cmd, kernel, scene);
+            cmd.SetComputeBufferParam(_shader, kernel, NodesId, _nodes);
+            cmd.SetComputeBufferParam(_shader, kernel, CandidatesId, _candidates);
+        }
+
+        // The node and candidate lists at their capacities (two words for each entry after the header), and the level
+        // arguments.
+        private void EnsureHierarchyLists()
+        {
+            if (_levelArguments == null)
+            {
+                _levelArguments = new GraphicsBuffer[2];
+                for (int index = 0; index < 2; index++)
+                {
+                    _levelArguments[index] = new GraphicsBuffer(
+                        GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, LevelSlots * LevelSlotWords, 4)
+                    {
+                        name = "Looga VG Hierarchy Level Arguments"
+                    };
+                    // Zero dispatches until the first pass writes them: a new buffer has undefined contents.
+                    _levelArguments[index].SetData(new uint[LevelSlots * LevelSlotWords]);
+                }
+            }
+            int nodeWords = HierarchyHeaderWords + _nodeCapacity * 2;
+            if (_nodes == null || _nodes.count != nodeWords)
+            {
+                _nodes?.Release();
+                _nodes = new GraphicsBuffer(GraphicsBuffer.Target.Raw, nodeWords, 4) { name = "Looga VG Hierarchy Nodes" };
+            }
+            int candidateWords = HierarchyHeaderWords + _candidateCapacity * 2;
+            if (_candidates == null || _candidates.count != candidateWords)
+            {
+                _candidates?.Release();
+                _candidates = new GraphicsBuffer(GraphicsBuffer.Target.Raw, candidateWords, 4)
+                {
+                    name = "Looga VG Hierarchy Candidates"
+                };
+            }
+        }
+
+        /// <summary>
+        /// Grows the node and candidate lists of the hierarchy traversal to the needs of a frame (statistics words from
+        /// <see cref="HierarchyNodesWord"/>). The lists only grow. True when a list grew: that frame dropped entries, so
+        /// some of its clusters did not draw.
+        /// </summary>
+        internal bool GrowHierarchyLists(ReadOnlySpan<uint> words)
+        {
+            if (words.Length < HierarchyNodesWord + 2) return false;
+
+            int nodes = VgCapacity.Grow(_nodeCapacity, (int)Math.Min(words[HierarchyNodesWord], int.MaxValue),
+                MaximumHierarchyEntries);
+            int candidates = VgCapacity.Grow(_candidateCapacity,
+                (int)Math.Min(words[HierarchyNodesWord + 1], int.MaxValue), MaximumHierarchyEntries);
+            bool grew = nodes != _nodeCapacity || candidates != _candidateCapacity;
+            _nodeCapacity = nodes;
+            _candidateCapacity = candidates;
+            return grew;
+        }
+
         private void RecordParts(CommandBuffer cmd, VgScene scene)
         {
             if (scene.AssemblyMeshCount == 0) return;
@@ -1188,6 +1396,61 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetBufferData(_brickBinFlags, _brickBinBits);
         }
 
+        /// <summary>
+        /// The material bin of each pixel of the last tile classification (<see cref="RecordClassify"/>): 0 = none,
+        /// else bits 0-8 = bin + 1, bits 9-15 = voxel + 1 of a brick pixel (0 = none). Null before the first
+        /// classification.
+        /// </summary>
+        internal RenderTexture PixelBins => _pixelBins;
+
+        private void EnsurePixelBins(int width, int height)
+        {
+            if (_pixelBins != null && _pixelBins.width == width && _pixelBins.height == height) return;
+
+            ReleasePixelBins();
+            _pixelBins = new RenderTexture(new RenderTextureDescriptor(width, height, GraphicsFormat.R16_UInt, 0)
+            {
+                enableRandomWrite = true
+            })
+            {
+                name = "Looga VG Pixel Bins"
+            };
+            _pixelBins.Create();
+        }
+
+        private void ReleasePixelBins()
+        {
+            if (_pixelBins == null) return;
+
+            _pixelBins.Release();
+            UnityEngine.Object.DestroyImmediate(_pixelBins);
+            _pixelBins = null;
+        }
+
+        /// <summary>
+        /// Writes the indexed draw arguments of the brick shadow casters of this view (<see cref="BrickIndexedArguments"/>,
+        /// VgBrickIndexedArgs of LoogaVgCull.compute) from the main brick list. Call after the main pass recorded its
+        /// lists. False (and no arguments) while the compute shader has no such kernel.
+        /// </summary>
+        internal bool RecordBrickIndexedArguments(CommandBuffer cmd)
+        {
+            if (_brickIndexedArgsKernel < 0) return false;
+
+            _brickIndexedArguments ??= new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+                5, 4) { name = "Looga VG Brick Shadow Arguments" };
+            cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, DrawArgumentsId, DrawArguments);
+            cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, BrickIndexedArgsId, _brickIndexedArguments);
+            SetInts(cmd, _shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
+            cmd.DispatchCompute(_shader, _brickIndexedArgsKernel, 1, 1, 1);
+            return true;
+        }
+
+        /// <summary>
+        /// The indexed draw arguments of the brick shadow casters (index count, voxel cluster count, 0, 0, 0). Null before
+        /// <see cref="RecordBrickIndexedArguments"/> wrote them.
+        /// </summary>
+        internal GraphicsBuffer BrickIndexedArguments => _brickIndexedArguments;
+
         /// <summary>The bin flags of <see cref="PrepareBrickBins"/>. Null before the first call.</summary>
         internal GraphicsBuffer BrickBinFlags => _brickBinFlags;
 
@@ -1305,10 +1568,13 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_classifyShader, VisibilityFromBufferId, VisibilityFromBuffer ? 1 : 0);
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, BinDataId, BinData);
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, TileMasksId, _frame.TileMasks);
+            EnsurePixelBins(width, height);
+            cmd.SetComputeTextureParam(_classifyShader, _classifyTilesKernel, PixelBinsId, _pixelBins);
             cmd.DispatchCompute(_classifyShader, _classifyTilesKernel, tilesAcross, tilesDown, 1);
 
             cmd.SetComputeBufferParam(_classifyShader, _classifyPrefixKernel, BinDataId, BinData);
             cmd.SetComputeBufferParam(_classifyShader, _classifyPrefixKernel, BinArgumentsId, BinArguments);
+            cmd.SetComputeBufferParam(_classifyShader, _classifyPrefixKernel, BinDispatchId, BinDispatch);
             cmd.DispatchCompute(_classifyShader, _classifyPrefixKernel, 1, 1, 1);
 
             cmd.SetComputeBufferParam(_classifyShader, _classifyScatterKernel, BinDataId, BinData);
@@ -1390,8 +1656,23 @@ namespace LoogaSoft.VirtualGeometry
             _brickBinFlags = null;
             _brickLarge?.Release();
             _brickLarge = null;
+            _spans?.Release();
+            _spans = null;
+            _nodes?.Release();
+            _nodes = null;
+            _candidates?.Release();
+            _candidates = null;
+            if (_levelArguments != null)
+            {
+                _levelArguments[0].Release();
+                _levelArguments[1].Release();
+                _levelArguments = null;
+            }
             _brickLargeArgs?.Release();
             _brickLargeArgs = null;
+            _brickIndexedArguments?.Release();
+            _brickIndexedArguments = null;
+            ReleasePixelBins();
             _rasterBins?.Release();
             _rasterBins = null;
             _rasterBinArgs?.Release();
@@ -1403,6 +1684,7 @@ namespace LoogaSoft.VirtualGeometry
             Statistics.Release();
             BinData.Release();
             BinArguments.Release();
+            BinDispatch.Release();
             if (_hzb != null)
             {
                 _hzb.Release();
@@ -1535,6 +1817,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, kernel, VisibleId, _frame.Visible);
             cmd.SetComputeBufferParam(_shader, kernel, StatisticsId, Statistics);
             cmd.SetComputeBufferParam(_shader, kernel, ShadowMaskId, _shadowMask ?? _noMask);
+            cmd.SetComputeBufferParam(_shader, kernel, SpansId, Spans);
+            cmd.SetComputeIntParam(_shader, SpanCapacityId, SpanCapacity);
             cmd.SetComputeBufferParam(_shader, kernel, PageMasksId, _pageMasks ?? _noPageMasks);
             cmd.SetComputeBufferParam(_shader, kernel, PageRectsId, _pageRects ?? _noPageMasks);
             cmd.SetComputeTextureParam(_shader, kernel, HzbId, _hzb);

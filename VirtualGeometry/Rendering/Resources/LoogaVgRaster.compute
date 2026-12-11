@@ -414,11 +414,14 @@ bool LoadBrickCluster(uint entry, out uint2 visible, out VgInstanceRecord instan
     return VgIsBrick(cluster);
 }
 
-// The screen rectangle (first pixel and extent) of a brick of a voxel cluster. False when it draws nothing.
-bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick, out int2 first, out uint2 extent)
+// The screen rectangle (first pixel and extent) of a brick of a voxel cluster and the device depth of its nearest box
+// corner (reversed Z: the largest). False when it draws nothing.
+bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick, out int2 first, out uint2 extent,
+    out float nearDepth)
 {
     first = 0;
     extent = 0u;
+    nearDepth = 0.0;
     float3 center;
     float3 halfSize;
     VgBrickBox(cluster, brick, center, halfSize);
@@ -434,6 +437,7 @@ bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick
         float4 clip = mul(_VgRasterViewProj, float4(positionWS, 1.0));
         if (clip.w <= 1e-5) return false;
         float2 ndc = clip.xy / clip.w;
+        nearDepth = max(nearDepth, clip.z / clip.w);
         float2 screen = float2((ndc.x * 0.5 + 0.5) * _VgRasterSize.x, (0.5 - ndc.y * 0.5) * _VgRasterSize.y);
         low = min(low, screen);
         high = max(high, screen);
@@ -447,44 +451,196 @@ bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick
     return true;
 }
 
-// Casts the rays of the rectangle pixels startIndex, startIndex + stride, ... through a brick.
+// Casts the ray of one pixel (target = its index in the raster target) through a brick (its origin and voxel mask, the
+// world to object rows of its placed instance) and writes the hit.
+void MarchBrickPixel(int2 pixel, uint target, float3x4 worldToObject, float3 origin, uint2 mask, float edge, uint id)
+{
+    float2 ndc = float2((pixel.x + 0.5) / _VgRasterSize.x * 2.0 - 1.0, 1.0 - (pixel.y + 0.5) / _VgRasterSize.y * 2.0);
+    // Two points of the ray (reversed Z: device depth 1 is the near plane). P(t) = nearWS + t * stepWS. The second
+    // point is far along the ray (VG_BRICK_RAY_FAR_DEPTH): two points close to the camera (depth 0.5 is twice the
+    // near distance) are about a millimetre apart in float precision far from the world origin, which turned the
+    // ray direction by pixels at a few hundred metres.
+    float3 nearWS = VgRayPoint(ndc, 1.0);
+    float3 stepWS = VgRayPoint(ndc, VG_BRICK_RAY_FAR_DEPTH) - nearWS;
+    // The ray in grid units of the brick (one unit = one voxel). The instance transform is affine, so t is the same.
+    float3 start = (mul(worldToObject, float4(nearWS, 1.0)) - origin) / edge;
+    float3 direction = mul((float3x3)worldToObject, stepWS) / edge;
+    VgBrick brick = (VgBrick)0;
+    brick.mask = mask;
+    float t;
+    uint voxelIndex;
+    if (!VgMarchBrick(brick, start, direction, t, voxelIndex)) return;
+
+    float4 clip = mul(_VgRasterViewProj, float4(nearWS + stepWS * t, 1.0));
+    float depth = clip.z / clip.w;
+    if (depth > 0.0 && depth <= 1.0)
+    {
+        uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
+        InterlockedMax(_VgRasterTarget[target], packed);
+    }
+}
+
+// Casts the rays of the rectangle pixels startIndex, startIndex + stride, ... through a brick. As Unreal Nanite (UE 5.8
+// NaniteRasterizer.usf ClusterTraceBricks, OcclusionTestPixel), a pixel first tests the nearest depth of the brick box
+// against the target and casts no ray when the target is already nearer: in a forest most brick pixels are behind
+// nearer crowns.
 void RasterBrickPixels(uint entry, uint brickIndex, uint2 visible, VgInstanceRecord instance, VgClusterRecord cluster,
-    VgBrick brick, int2 first, uint2 extent, uint startIndex, uint stride)
+    VgBrick brick, int2 first, uint2 extent, float nearDepth, uint startIndex, uint stride)
 {
     float edge = VgVoxelEdge(cluster);
     uint width = (uint)_VgRasterSize.x;
     uint id = VgBrickPixelId(_VgRasterBrickPass, entry, brickIndex);
-    float3x3 toObject = (float3x3)instance.worldToObject;
     for (uint index = startIndex; index < extent.x * extent.y; index += stride)
     {
         int2 pixel = first + int2(index % extent.x, index / extent.x);
-        float2 ndc = float2((pixel.x + 0.5) / _VgRasterSize.x * 2.0 - 1.0, 1.0 - (pixel.y + 0.5) / _VgRasterSize.y * 2.0);
-        // Two points of the ray (reversed Z: device depth 1 is the near plane). P(t) = nearWS + t * stepWS. The second
-        // point is far along the ray (VG_BRICK_RAY_FAR_DEPTH): two points close to the camera (depth 0.5 is twice the
-        // near distance) are about a millimetre apart in float precision far from the world origin, which turned the
-        // ray direction by pixels at a few hundred metres.
-        float3 nearWS = VgRayPoint(ndc, 1.0);
-        float3 stepWS = VgRayPoint(ndc, VG_BRICK_RAY_FAR_DEPTH) - nearWS;
-        // The ray in grid units of the brick (one unit = one voxel). The instance transform is affine, so t is the same.
-        float3 start = (mul(instance.worldToObject, float4(nearWS, 1.0)).xyz - brick.origin) / edge;
-        float3 direction = mul(toObject, stepWS) / edge;
-        float t;
-        uint voxelIndex;
-        if (!VgMarchBrick(brick, start, direction, t, voxelIndex)) continue;
+        uint target = (uint)pixel.y * width + (uint)pixel.x;
+        if (asfloat((uint)(_VgRasterTarget[target] >> 32)) > nearDepth) continue;
 
-        float4 clip = mul(_VgRasterViewProj, float4(nearWS + stepWS * t, 1.0));
-        float depth = clip.z / clip.w;
-        if (depth > 0.0 && depth <= 1.0)
-        {
-            uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
-            InterlockedMax(_VgRasterTarget[(uint)pixel.y * width + (uint)pixel.x], packed);
-        }
+        MarchBrickPixel(pixel, target, (float3x4)instance.worldToObject, brick.origin, brick.mask, edge, id);
     }
 }
 
-// One group for each voxel cluster of the brick list, one thread for each brick (64 threads, so a thread may take two
-// bricks): a small brick (at most VG_SMALL_BRICK_PIXELS) draws in its thread; a large brick goes to _VgBrickLarge.
-[numthreads(64, 1, 1)]
+// The pixel sharing of VgRasterBricks (as Unreal Nanite BRICK_TRACE_WORK_REDISTRIBUTION, UE 5.8 NaniteRasterizer.usf
+// ClusterTraceBricks): one brick per thread costs as much as the largest brick of the wave, so the group takes the
+// small bricks of a round (one for each thread), lists their pixel counts as a prefix sum, and each thread takes one
+// pixel at a time from the whole round. A pixel that passes the early depth test goes into a queue; when the queue
+// holds a full group of pixels, every thread casts one ray. VG_BRICK_GROUP threads; the queue holds two groups.
+#define VG_BRICK_GROUP 64u
+#define VG_BRICK_QUEUE 128u
+// The bricks of the round: the world to object rows of the placed instance, the origin (w = the nearest depth of the
+// box), the rectangle (x = first pixel x | y << 16, y = width) and the voxel mask (zw), the end of the pixels of each
+// brick in the round (the inclusive prefix sum of the pixel counts).
+groupshared float4 VgBrickToObject[VG_BRICK_GROUP * 3u];
+groupshared float4 VgBrickOrigin[VG_BRICK_GROUP];
+groupshared uint4 VgBrickRect[VG_BRICK_GROUP];
+groupshared uint VgBrickEnd[VG_BRICK_GROUP];
+// The pixels that passed the early depth test: brick of the round | pixel index in its rectangle << 6.
+groupshared uint VgBrickQueue[VG_BRICK_QUEUE];
+groupshared uint VgBrickQueueCount;
+
+// Casts the ray of one queued pixel of the round that starts at brick roundStart.
+void MarchQueuedBrickPixel(uint queued, uint entry, uint roundStart, float edge)
+{
+    uint owner = queued & (VG_BRICK_GROUP - 1u);
+    uint index = queued >> 6;
+    uint4 rect = VgBrickRect[owner];
+    int2 pixel = int2(rect.x & 0xFFFFu, rect.x >> 16) + int2(index % rect.y, index / rect.y);
+    uint target = (uint)pixel.y * (uint)_VgRasterSize.x + (uint)pixel.x;
+    float3x4 worldToObject = float3x4(VgBrickToObject[owner * 3u], VgBrickToObject[owner * 3u + 1u],
+        VgBrickToObject[owner * 3u + 2u]);
+    MarchBrickPixel(pixel, target, worldToObject, VgBrickOrigin[owner].xyz, rect.zw, edge,
+        VgBrickPixelId(_VgRasterBrickPass, entry, roundStart + owner));
+}
+
+// The small bricks of a voxel cluster with shared pixels (one round of VG_BRICK_GROUP bricks at a time); the large
+// bricks go to _VgBrickLarge.
+void RasterBricksShared(uint entry, uint thread, uint2 visible, VgInstanceRecord instance, VgClusterRecord cluster)
+{
+    uint bricks = VgBrickCount(cluster);
+    float edge = VgVoxelEdge(cluster);
+    uint width = (uint)_VgRasterSize.x;
+    if (thread == 0u) VgBrickQueueCount = 0u;
+    for (uint roundStart = 0u; roundStart < bricks; roundStart += VG_BRICK_GROUP)
+    {
+        uint brickIndex = roundStart + thread;
+        uint pixels = 0u;
+        if (brickIndex < bricks)
+        {
+            VgBrick brick = VgLoadBrick(cluster, brickIndex);
+            // A brick of a wind instance moves rigidly with its bone.
+            VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
+            int2 first;
+            uint2 extent;
+            float nearDepth;
+            if (BrickRect(placed, cluster, brick, first, extent, nearDepth))
+            {
+                if (extent.x * extent.y > VG_SMALL_BRICK_PIXELS)
+                {
+                    uint slot;
+                    _VgBrickLarge.InterlockedAdd(0, 1u, slot);
+                    if (slot < VgLargeBrickCapacity())
+                    {
+                        _VgBrickLarge.Store((slot + 1u) * 4u, (entry << 7) | brickIndex);
+                    }
+                }
+                else
+                {
+                    pixels = extent.x * extent.y;
+                    VgBrickToObject[thread * 3u] = placed.worldToObject[0];
+                    VgBrickToObject[thread * 3u + 1u] = placed.worldToObject[1];
+                    VgBrickToObject[thread * 3u + 2u] = placed.worldToObject[2];
+                    VgBrickOrigin[thread] = float4(brick.origin, nearDepth);
+                    VgBrickRect[thread] = uint4((uint)first.x | ((uint)first.y << 16), extent.x, brick.mask);
+                }
+            }
+        }
+        // The inclusive prefix sum of the pixel counts.
+        VgBrickEnd[thread] = pixels;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint offset = 1u; offset < VG_BRICK_GROUP; offset <<= 1)
+        {
+            uint add = thread >= offset ? VgBrickEnd[thread - offset] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            VgBrickEnd[thread] += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint total = VgBrickEnd[VG_BRICK_GROUP - 1u];
+
+        for (uint pixelStart = 0u; pixelStart < total; pixelStart += VG_BRICK_GROUP)
+        {
+            uint index = pixelStart + thread;
+            if (index < total)
+            {
+                // The brick of the pixel: the first brick whose end is past the index (empty bricks end where the next
+                // one starts, so they are never chosen).
+                uint owner = 0u;
+                [unroll]
+                for (uint span = VG_BRICK_GROUP / 2u; span > 0u; span >>= 1)
+                {
+                    if (VgBrickEnd[owner + span - 1u] <= index) owner += span;
+                }
+                uint local = index - (owner > 0u ? VgBrickEnd[owner - 1u] : 0u);
+                uint4 rect = VgBrickRect[owner];
+                int2 pixel = int2(rect.x & 0xFFFFu, rect.x >> 16) + int2(local % rect.y, local / rect.y);
+                uint target = (uint)pixel.y * width + (uint)pixel.x;
+                if (asfloat((uint)(_VgRasterTarget[target] >> 32)) <= VgBrickOrigin[owner].w)
+                {
+                    uint slot;
+                    InterlockedAdd(VgBrickQueueCount, 1u, slot);
+                    VgBrickQueue[slot] = owner | (local << 6);
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            uint queued = VgBrickQueueCount;
+            // Every thread reads the count before the next pixels or the queue shift change it.
+            GroupMemoryBarrierWithGroupSync();
+            if (queued >= VG_BRICK_GROUP)
+            {
+                MarchQueuedBrickPixel(VgBrickQueue[thread], entry, roundStart, edge);
+                uint rest = queued - VG_BRICK_GROUP;
+                uint moved = thread < rest ? VgBrickQueue[VG_BRICK_GROUP + thread] : 0u;
+                GroupMemoryBarrierWithGroupSync();
+                if (thread < rest) VgBrickQueue[thread] = moved;
+                if (thread == 0u) VgBrickQueueCount = rest;
+                GroupMemoryBarrierWithGroupSync();
+            }
+        }
+        // The rest of the queue, then the next round may write the brick records.
+        uint queued = VgBrickQueueCount;
+        if (thread < queued)
+        {
+            MarchQueuedBrickPixel(VgBrickQueue[thread], entry, roundStart, edge);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (thread == 0u) VgBrickQueueCount = 0u;
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// One group for each voxel cluster of the brick list: the group shares the pixels of the small bricks (at most
+// VG_SMALL_BRICK_PIXELS, RasterBricksShared); a large brick goes to _VgBrickLarge.
+[numthreads(VG_BRICK_GROUP, 1, 1)]
 void VgRasterBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
@@ -496,28 +652,7 @@ void VgRasterBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     VgClusterRecord cluster;
     if (!LoadBrickCluster(entry, visible, instance, cluster)) return;
 
-    uint bricks = VgBrickCount(cluster);
-    for (uint brickIndex = thread; brickIndex < bricks; brickIndex += 64u)
-    {
-        VgBrick brick = VgLoadBrick(cluster, brickIndex);
-        // A brick of a wind instance moves rigidly with its bone.
-        VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
-        int2 first;
-        uint2 extent;
-        if (!BrickRect(placed, cluster, brick, first, extent)) continue;
-
-        if (extent.x * extent.y > VG_SMALL_BRICK_PIXELS)
-        {
-            uint slot;
-            _VgBrickLarge.InterlockedAdd(0, 1u, slot);
-            if (slot < VgLargeBrickCapacity())
-            {
-                _VgBrickLarge.Store((slot + 1u) * 4u, (entry << 7) | brickIndex);
-            }
-            continue;
-        }
-        RasterBrickPixels(entry, brickIndex, visible, placed, cluster, brick, first, extent, 0u, 1u);
-    }
+    RasterBricksShared(entry, thread, visible, instance, cluster);
 }
 
 // One thread: the dispatch of the large bricks.
@@ -547,9 +682,10 @@ void VgRasterLargeBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
     int2 first;
     uint2 extent;
-    if (!BrickRect(placed, cluster, brick, first, extent)) return;
+    float nearDepth;
+    if (!BrickRect(placed, cluster, brick, first, extent, nearDepth)) return;
 
-    RasterBrickPixels(entry, brickIndex, visible, placed, cluster, brick, first, extent, thread, 64u);
+    RasterBrickPixels(entry, brickIndex, visible, placed, cluster, brick, first, extent, nearDepth, thread, 64u);
 }
 
 // One thread: the start of the binning of a set (_VgRasterBinSet, list _VgRasterList): the dispatch of the count and the

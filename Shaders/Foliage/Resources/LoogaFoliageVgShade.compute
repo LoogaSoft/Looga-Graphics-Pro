@@ -1,0 +1,23 @@
+// Looga virtual geometry: compute shading of the LoogaSoft/Foliage material bins (LoogaFoliageVgShadeKernel.hlsl).
+// The defines and keywords mirror the VgResolve pass of Looga Foliage.shader: keep them in step.
+#pragma kernel VgShadeTiles
+#pragma multi_compile_local _ _USE_BACKLIGHTING
+#pragma multi_compile_local _ _MASKMAP
+#pragma multi_compile_local _ _LOOGA_COVERING
+#pragma multi_compile _ LOOGA_GROUND_CACHE
+#pragma dynamic_branch_local _ _RECEIVE_SHADOWS_OFF
+#pragma dynamic_branch_local _ _SPECULARHIGHLIGHTS_OFF
+#pragma dynamic_branch_local _ _ENVIRONMENTREFLECTIONS_OFF
+// No variants for screen irradiance, decals, probe volumes, SH modes, shadow mask or rendering layers: with one of them
+// on, VgComputeShading draws the VgResolve pass instead (VgComputeShading.Supported).
+#pragma multi_compile _ _GBUFFER_NORMALS_OCT
+#define _MAIN_LIGHT_SHADOWS_CASCADE 1
+#define LOOGA_FOLIAGE_CANOPY_DEPTH 1
+#define LOOGA_FOLIAGE_THIN_LEAF 1
+#define LOOGA_FOLIAGE_GRADE 1
+#define LOOGA_FOLIAGE_LEAF_VARIATION 1
+#define LOOGA_FOLIAGE_GLOW 1
+#define LOOGA_FOLIAGE_VG_RESOLVE 1
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageCore.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShadeKernel.hlsl"

@@ -6,10 +6,10 @@
 // LoogaVgData.hlsl first.
 //
 // The march runs through one brick of a voxel cluster (VgLoadBrick). The ray is in grid units of the brick (one unit =
-// one voxel, origin at voxel (0, 0, 0) of the brick). It enters the 4^3 grid, then a DDA visits at most
-// VG_BRICK_MAX_STEPS voxels and stops in the first occupied voxel. As Unreal Nanite (UE 5.8 NaniteRasterizer.usf
-// ProcessBrickPixel, a fixed-function voxel bin for every material), each occupied voxel is solid: the material does not
-// cut voxels, also not the alpha of a masked material. A solid canopy occludes what is behind it.
+// one voxel, origin at voxel (0, 0, 0) of the brick). It enters the bounds of the occupied voxels of the 4^3 grid, then
+// a DDA visits at most VG_BRICK_MAX_STEPS voxels and stops in the first occupied voxel. As Unreal Nanite (UE 5.8
+// NaniteRasterizer.usf ProcessBrickPixel, a fixed-function voxel bin for every material), each occupied voxel is solid:
+// the material does not cut voxels, also not the alpha of a masked material. A solid canopy occludes what is behind it.
 
 // The most voxels on a ray through the 4^3 grid (3 x 4).
 #define VG_BRICK_MAX_STEPS 12u
@@ -20,16 +20,20 @@ bool VgMarchBrick(VgBrick brick, float3 start, float3 direction, out float hitT,
 {
     hitT = 0.0;
     hitVoxel = 0u;
+    // The ray runs through the bounds of the occupied voxels (VgMaskBounds), as the brick bounds of Unreal Nanite.
+    float3 lowVoxel;
+    float3 highVoxel;
+    VgMaskBounds(brick.mask, lowVoxel, highVoxel);
     float3 inverse = 1.0 / (abs(direction) > 1e-12 ? direction : (direction >= 0.0 ? 1e-12 : -1e-12));
-    float3 a = -start * inverse;
-    float3 b = ((float)VG_BRICK_SIZE - start) * inverse;
+    float3 a = (lowVoxel - start) * inverse;
+    float3 b = (highVoxel - start) * inverse;
     float enter = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
     float leave = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z));
     if (!(leave > enter)) return false;
 
     // DDA from the entry voxel.
     float3 entryPoint = start + direction * enter;
-    int3 voxel = clamp((int3)floor(entryPoint), 0, (int)VG_BRICK_SIZE - 1);
+    int3 voxel = clamp((int3)floor(entryPoint), (int3)lowVoxel, (int3)highVoxel - 1);
     int3 stepVoxel = int3(direction.x >= 0.0 ? 1 : -1, direction.y >= 0.0 ? 1 : -1, direction.z >= 0.0 ? 1 : -1);
     float3 nextBoundary = (float3)voxel + (float3)max(stepVoxel, 0);
     float3 tMax = (nextBoundary - start) * inverse;

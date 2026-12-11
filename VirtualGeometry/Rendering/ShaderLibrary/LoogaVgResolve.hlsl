@@ -235,8 +235,9 @@ float3 VgResolveCornerNormalOS(VgResolvePixel p, VgAttributeLayout layout, uint 
 }
 
 // A brick pixel (VgLoadResolvePixel): the voxel (from the pixel ray, VgBrickPixelVoxel) as all three corners, the
-// position from the depth, its steps from the next pixels at the same depth.
-bool VgLoadBrickPixel(float2 pixel, uint2 visibility, inout VgResolvePixel p)
+// position from the depth, its steps from the next pixels at the same depth. knownVoxel: voxel + 1 from the tile
+// classification (_VgPixelBins), 0 = find it here; a known voxel also passed the bin test there.
+bool VgLoadBrickPixel(float2 pixel, uint2 visibility, uint knownVoxel, inout VgResolvePixel p)
 {
     p.isBrick = true;
     p.cardToObject = float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
@@ -250,12 +251,13 @@ bool VgLoadBrickPixel(float2 pixel, uint2 visibility, inout VgResolvePixel p)
     VgBrick brick = VgLoadBrick(p.cluster, VgBrickIdBrick(visibility.x));
     // A brick of a wind instance moves rigidly with its bone (as in the brick raster).
     p.instance = VgWindBrickInstance(p.instance, p.instanceSlot, p.clusterId, p.cluster, brick);
-    p.voxelIndex = VgBrickPixelVoxel(p.instance, p.cluster, brick, (uint2)pixel, p.depth);
+    p.voxelIndex = knownVoxel != 0u ? min(knownVoxel - 1u, VG_BRICK_VOXELS - 1u) :
+        VgBrickPixelVoxel(p.instance, p.cluster, brick, (uint2)pixel, p.depth);
     p.voxelCenter = VgVoxelCenter(p.cluster, brick, p.voxelIndex);
     uint rank = VgBrickRank(brick, p.voxelIndex);
     p.voxel = VgLoadVoxel(p.cluster, rank);
     p.materialSlot = p.voxel.materialSlot;
-    if (_VgResolveMode != VG_RESOLVE_FULL_SCREEN &&
+    if (knownVoxel == 0u && _VgResolveMode != VG_RESOLVE_FULL_SCREEN &&
         VgMaterialBin(VgInstanceMaterialSet(p.instanceSlot), p.materialSlot) != _VgResolveBin)
     {
         return false;
@@ -277,12 +279,27 @@ bool VgLoadBrickPixel(float2 pixel, uint2 visibility, inout VgResolvePixel p)
 
 // Loads the visible triangle of a pixel and computes its weights and world position. False when no virtual geometry
 // covers the pixel. pixel is SV_POSITION.xy (the pixel center).
+// The bin of each pixel from the tile classification (VgView.PixelBins, LoogaVgClassify.compute): 0 = not known, else
+// bits 0-8 = bin + 1 and bits 9-15 = voxel + 1 of a brick pixel (0 = none). _VgPixelBinsValid = 0: no classification
+// this frame (a placeholder is bound), every pixel takes its own bin test. As Nanite shades each pixel once (shade
+// binning), a bin draw skips the pixels of the other bins of its tiles before their record loads, and a brick pixel
+// takes the voxel that the classification found.
+Texture2D<uint> _VgPixelBins;
+uint _VgPixelBinsValid;
+
 bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
 {
     p = (VgResolvePixel)0;
+    uint binCode = 0u;
+    [branch]
+    if (_VgResolveMode == VG_RESOLVE_TILES && _VgPixelBinsValid != 0u)
+    {
+        binCode = _VgPixelBins.Load(int3((int2)pixel, 0));
+        if (binCode != 0u && (binCode & 511u) - 1u != _VgResolveBin) return false;
+    }
     uint2 visibility = VgLoadVisibility((uint2)pixel);
     if (visibility.x == 0u) return false;
-    if (VgIsBrickId(visibility.x)) return VgLoadBrickPixel(pixel, visibility, p);
+    if (VgIsBrickId(visibility.x)) return VgLoadBrickPixel(pixel, visibility, binCode >> 9, p);
 
     p.visibleEntry = (visibility.x >> 7) - 1u;
     p.clusterTriangle = visibility.x & 127u;

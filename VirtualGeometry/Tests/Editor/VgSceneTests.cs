@@ -710,6 +710,48 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 if (cluster.IsBrick) brickError = Math.Min(brickError, cluster.LodError);
             }
             Assert.That(BitConverter.Int32BitsToSingle((int)table[28]), Is.EqualTo(brickError), "smallest brick error");
+            if (mesh.Assembly == null) CheckHierarchyWords(scene, mesh, table, offset + expected.Count);
+        }
+
+        // The cluster hierarchy follows the streams (LoogaVgCull.compute VgSelectNodes): table word 29 is its first word,
+        // word 30 the node count | depth << 24; each child holds its spheres, errors, the child node or first leaf entry
+        // and the node marker or leaf cluster count; then the leaf entries.
+        private static void CheckHierarchyWords(VgScene scene, VgMeshData mesh, uint[] table, int start)
+        {
+            VgClusterHierarchy hierarchy = VgClusterHierarchy.Build(mesh.Clusters);
+            Assert.That(table[29], Is.EqualTo((uint)start), "hierarchy start");
+            Assert.That(table[30], Is.EqualTo((uint)hierarchy.NodeCount | (uint)hierarchy.Depth << 24), "nodes, depth");
+            int childWords = VgScene.HierarchyChildWords;
+            int nodeWords = hierarchy.NodeCount * VgClusterHierarchy.Fanout * childWords;
+            // Whole 16-byte rows: the pool is a structured buffer of rows.
+            var words = new uint[(nodeWords + hierarchy.Clusters.Length + 3) / 4 * 4];
+            scene.MeshData.GetData(words, 0, start, words.Length);
+            float Float(int word) => BitConverter.Int32BitsToSingle((int)words[word]);
+            for (int node = 0; node < hierarchy.NodeCount; node++)
+            {
+                for (int index = 0; index < VgClusterHierarchy.Fanout; index++)
+                {
+                    int word = (node * VgClusterHierarchy.Fanout + index) * childWords;
+                    if (index >= hierarchy.ChildCounts[node])
+                    {
+                        Assert.That(words[word + 15], Is.Zero, "an unused child is zero");
+                        continue;
+                    }
+                    VgClusterHierarchy.Child child = hierarchy.Children[node * VgClusterHierarchy.Fanout + index];
+                    Assert.That(new Vector4(Float(word), Float(word + 1), Float(word + 2), Float(word + 3)),
+                        Is.EqualTo(child.Bounds), "bounds");
+                    Assert.That(Float(word + 7), Is.EqualTo(child.LodBounds.w), "LOD sphere radius");
+                    Assert.That(Float(word + 11), Is.EqualTo(child.ParentBounds.w), "parent sphere radius");
+                    Assert.That(Float(word + 12), Is.EqualTo(child.MinLodError), "smallest LOD error");
+                    Assert.That(Float(word + 13), Is.EqualTo(child.MaxParentError), "largest parent error");
+                    Assert.That(words[word + 14], Is.EqualTo((uint)(child.IsLeaf ? child.ClusterStart : child.Node)));
+                    Assert.That(words[word + 15], Is.EqualTo(child.IsLeaf ? (uint)child.ClusterCount : 0xFFFFFFFFu));
+                }
+            }
+            for (int entry = 0; entry < hierarchy.Clusters.Length; entry++)
+            {
+                Assert.That(words[nodeWords + entry], Is.EqualTo((uint)hierarchy.Clusters[entry]), "leaf entry");
+            }
         }
 
         private double FlushTime(VgMeshData rock, int instances)

@@ -25,7 +25,8 @@ namespace LoogaSoft.VirtualGeometry
     /// mesh.</item>
     /// <item><see cref="MeshTable"/>: <see cref="MeshEntryWords"/> words per mesh slot: the stream starts in
     /// <see cref="MeshData"/>, the format values, the object box and sphere, the vertex fields, the smallest error of
-    /// its voxel clusters (<see cref="NoBrickError"/> without voxel clusters).</item>
+    /// its voxel clusters (<see cref="NoBrickError"/> without voxel clusters), the first word of the cluster hierarchy in
+    /// <see cref="MeshData"/> (word 29, 0 without a hierarchy) and its node count | depth &lt;&lt; 24 (word 30).</item>
     /// <item><see cref="Instances"/>: <see cref="InstanceWords"/> words per instance slot: object-to-world and
     /// world-to-object rows (3 x 4 each), the mesh slot (<see cref="DeadMesh"/> for a free slot), the material set,
     /// the flags, the rendering layer mask and the custom data (4 floats).</item>
@@ -75,6 +76,18 @@ namespace LoogaSoft.VirtualGeometry
         /// moving shadow casters then has no voxel limit (LoogaVgCull.compute, MeshErrorLimit).
         /// </summary>
         internal const float NoBrickError = 1e30f;
+
+        /// <summary>
+        /// The most node levels of a cluster hierarchy that the selection traverses (one dispatch for each level). A mesh
+        /// with a deeper hierarchy gets none and keeps the cluster scan.
+        /// </summary>
+        internal const int MaximumHierarchyLevels = 24;
+
+        /// <summary>The words of one child of a hierarchy node in the mesh pool (LoogaVgCull.compute).</summary>
+        internal const int HierarchyChildWords = 16;
+
+        // The last word of a hierarchy child that is a node (a leaf holds its cluster count there).
+        private const uint HierarchyNodeMarker = 0xFFFFFFFFu;
 
         /// <summary>The words of one instance record.</summary>
         internal const int InstanceWords = 32;
@@ -188,6 +201,10 @@ namespace LoogaSoft.VirtualGeometry
             // The part meshes of an assembly mesh (VgMeshData.Assembly), each acquired once by it, else null. A null
             // element is an empty part.
             public MeshEntry[] Parts;
+            // The cluster hierarchy until the upload (null for an assembly mesh, a part mesh and a mesh whose hierarchy
+            // is deeper than MaximumHierarchyLevels), and its depth (0 without a hierarchy).
+            public VgClusterHierarchy Hierarchy;
+            public int HierarchyDepth;
         }
 
         private sealed class MaterialSet
@@ -406,6 +423,34 @@ namespace LoogaSoft.VirtualGeometry
         public int AssemblyMeshCount { get; private set; }
 
         /// <summary>
+        /// The node levels of the deepest cluster hierarchy of the resident meshes (0 when no mesh has one): the level
+        /// dispatches of the hierarchy traversal (LoogaVgCull.compute VgSelectNodes).
+        /// </summary>
+        internal int HierarchyLevels
+        {
+            get
+            {
+                for (int depth = MaximumHierarchyLevels; depth > 0; depth--)
+                {
+                    if (_hierarchyDepths[depth] > 0) return depth;
+                }
+                return 0;
+            }
+        }
+
+        /// <summary>
+        /// The number of resident meshes without a cluster hierarchy (assembly meshes, part meshes, empty or very deep
+        /// meshes). The hierarchy traversal runs the span pass of their scan only while it is above 0.
+        /// </summary>
+        internal int ScanMeshCount { get; private set; }
+
+        /// <summary>The time of all cluster hierarchy builds of this scene in milliseconds (upload cost).</summary>
+        internal double HierarchyBuildMilliseconds { get; private set; }
+
+        // The resident meshes with a cluster hierarchy of each depth.
+        private readonly int[] _hierarchyDepths = new int[MaximumHierarchyLevels + 1];
+
+        /// <summary>
         /// The words of the card record of an assembly card (LoogaVgData.hlsl VgLoadCard): 21 rows of four words.
         /// </summary>
         internal const int CardRecordWords = 21 * RowWords;
@@ -518,14 +563,15 @@ namespace LoogaSoft.VirtualGeometry
             }
             CheckMaterials(instance.Materials, instance.Mesh.MaterialCount, instance.Mesh.OpaqueLeafSlots);
             CheckMeshData(instance.Mesh);
-            CheckMeshBudget(instance.Mesh);
+            VgClusterHierarchy hierarchy = NewMeshHierarchy(instance.Mesh);
+            CheckMeshBudget(instance.Mesh, hierarchy);
 
             int handle = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
             if (handle >= _instanceCapacity)
             {
                 GrowInstances(Math.Max(MinimumInstances, _instanceCapacity * 2));
             }
-            MeshEntry mesh = AcquireMesh(instance.Mesh);
+            MeshEntry mesh = AcquireMesh(instance.Mesh, hierarchy);
             _instanceMeshes[handle] = mesh;
             _instanceMaterialSets[handle] = AcquireMaterialSet(instance.Materials, instance.Mesh.OpaqueLeafSlots);
             uint flags = (instance.CastShadows ? CastShadowsFlag : 0u) |
@@ -759,21 +805,22 @@ namespace LoogaSoft.VirtualGeometry
 
         #region Meshes
         // Whole cluster records: every range starts at a multiple of 32 words (the pool sizes are too).
-        private static int MeshWordsOf(VgMeshData data)
+        private static int MeshWordsOf(VgMeshData data, VgClusterHierarchy hierarchy)
         {
             int words = data.Clusters.Length * ClusterWords + RowAligned(data.Positions.Length) +
                 RowAligned(data.Attributes.Length) + RowAligned(data.AttributeRanges.Length) +
                 RowAligned(data.Triangles.Length) +
-                (data.Assembly != null ? data.Assembly.CardCount * RecordWords(data.Assembly) : 0);
+                (data.Assembly != null ? data.Assembly.CardCount * RecordWords(data.Assembly) : 0) +
+                (hierarchy != null ? RowAligned(HierarchyWordCount(hierarchy)) : 0);
             return Math.Max(ClusterWords, (words + ClusterWords - 1) / ClusterWords * ClusterWords);
         }
 
         // A new mesh must fit the pool budget. Checked before any state changes.
-        private void CheckMeshBudget(VgMeshData data)
+        private void CheckMeshBudget(VgMeshData data, VgClusterHierarchy hierarchy)
         {
             if (MeshPoolBudgetBytes <= 0 || _meshesByHash.ContainsKey(data.SourceHash)) return;
 
-            long words = MeshWordsOf(data);
+            long words = MeshWordsOf(data, hierarchy);
             if ((_meshWordsTotal + words) * 4L <= MeshPoolBudgetBytes) return;
 
             throw new InvalidOperationException($"The virtual geometry mesh pool budget " +
@@ -793,7 +840,25 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        private MeshEntry AcquireMesh(VgMeshData data)
+        // The cluster hierarchy of a mesh that is not resident yet (as the Unreal Nanite hierarchy, built from the cluster
+        // records: VgClusterHierarchy), or null: an assembly mesh keeps the cluster scan (its card references select parts),
+        // and so does a hierarchy deeper than the level dispatches.
+        private VgClusterHierarchy NewMeshHierarchy(VgMeshData data)
+        {
+            if (_meshesByHash.ContainsKey(data.SourceHash) || data.Assembly != null || data.Clusters.Length == 0)
+            {
+                return null;
+            }
+
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            VgClusterHierarchy hierarchy = VgClusterHierarchy.Build(data.Clusters);
+            HierarchyBuildMilliseconds += (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 /
+                System.Diagnostics.Stopwatch.Frequency;
+            return hierarchy.Depth <= MaximumHierarchyLevels ? hierarchy : null;
+        }
+
+        // hierarchy: the cluster hierarchy of a new mesh (NewMeshHierarchy), not used for a resident mesh.
+        private MeshEntry AcquireMesh(VgMeshData data, VgClusterHierarchy hierarchy)
         {
             if (!_meshesByHash.TryGetValue(data.SourceHash, out MeshEntry entry))
             {
@@ -805,12 +870,22 @@ namespace LoogaSoft.VirtualGeometry
                     Hash = data.SourceHash,
                     Bounds = data.Bounds,
                     MaterialCount = data.MaterialCount,
-                    Words = MeshWordsOf(data),
+                    Words = MeshWordsOf(data, hierarchy),
                     HasBricks = data.HasBricks,
                     OpaqueLeafSlots = data.OpaqueLeafSlots,
-                    Parts = parts
+                    Parts = parts,
+                    Hierarchy = hierarchy,
+                    HierarchyDepth = hierarchy?.Depth ?? 0
                 };
                 if (parts != null) AssemblyMeshCount++;
+                if (entry.HierarchyDepth > 0)
+                {
+                    _hierarchyDepths[entry.HierarchyDepth]++;
+                }
+                else
+                {
+                    ScanMeshCount++;
+                }
                 _meshWordsTotal += entry.Words;
                 entry.Slot = _freeMeshSlots.Count > 0 ? _freeMeshSlots.Pop() : _meshSlots.Count;
                 if (entry.Slot == _meshSlots.Count)
@@ -837,6 +912,14 @@ namespace LoogaSoft.VirtualGeometry
             _meshesByHash.Remove(entry.Hash);
             _pendingMeshes.Remove(entry);
             if (entry.HasBricks) BrickMeshCount--;
+            if (entry.HierarchyDepth > 0)
+            {
+                _hierarchyDepths[entry.HierarchyDepth]--;
+            }
+            else
+            {
+                ScanMeshCount--;
+            }
             _meshWordsTotal -= entry.Words;
             if (entry.Offset >= 0)
             {
@@ -865,7 +948,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (data == null) continue;
 
                 CheckMeshData(data);
-                parts[part] = AcquireMesh(data);
+                parts[part] = AcquireMesh(data, null);
             }
             return parts;
         }
@@ -920,6 +1003,7 @@ namespace LoogaSoft.VirtualGeometry
             int cardBase = entry.Parts == null ? 0 : data.Assembly.IsRigid ?
                 WriteRigidRecords(data, entry.Parts, ref cursor) :
                 WriteCardRecords(data.Assembly, entry.Parts, ref cursor);
+            int hierarchyBase = entry.Hierarchy != null ? WriteStream(HierarchyWords(entry.Hierarchy), ref cursor) : 0;
             if (clusterWords > 0)
             {
                 _meshData.SetData(GpuClusterWords(data, positionBase, attributeBase, triangleBase, cardBase), 0, offset,
@@ -952,8 +1036,50 @@ namespace LoogaSoft.VirtualGeometry
                     (uint)(byte)item.Precision << 24;
             }
             table[28] = FloatBits(SmallestBrickError(data));
+            if (entry.Hierarchy != null)
+            {
+                table[29] = (uint)hierarchyBase;
+                table[30] = (uint)entry.Hierarchy.NodeCount | (uint)entry.Hierarchy.Depth << 24;
+            }
             _meshTable.SetData(table, 0, entry.Slot * MeshEntryWords, MeshEntryWords);
             entry.Data = null;
+            entry.Hierarchy = null;
+        }
+
+        // The words of a cluster hierarchy in the mesh pool: its children, then its leaf entries.
+        private static int HierarchyWordCount(VgClusterHierarchy hierarchy)
+        {
+            return hierarchy.NodeCount * VgClusterHierarchy.Fanout * HierarchyChildWords + hierarchy.Clusters.Length;
+        }
+
+        // The GPU copy of a cluster hierarchy (LoogaVgCull.compute VgSelectNodes): for each node Fanout children of
+        // HierarchyChildWords words (culling sphere, LOD sphere, parent sphere, smallest LOD error, largest parent error,
+        // the child node or the first leaf entry, HierarchyNodeMarker or the leaf cluster count; an unused child stays
+        // zero), then the mesh cluster index of each leaf entry.
+        private static uint[] HierarchyWords(VgClusterHierarchy hierarchy)
+        {
+            var words = new uint[HierarchyWordCount(hierarchy)];
+            for (int node = 0; node < hierarchy.NodeCount; node++)
+            {
+                for (int index = 0; index < hierarchy.ChildCounts[node]; index++)
+                {
+                    VgClusterHierarchy.Child child = hierarchy.Children[node * VgClusterHierarchy.Fanout + index];
+                    int start = (node * VgClusterHierarchy.Fanout + index) * HierarchyChildWords;
+                    WriteVector4(words, start, child.Bounds);
+                    WriteVector4(words, start + 4, child.LodBounds);
+                    WriteVector4(words, start + 8, child.ParentBounds);
+                    words[start + 12] = FloatBits(child.MinLodError);
+                    words[start + 13] = FloatBits(child.MaxParentError);
+                    words[start + 14] = (uint)(child.IsLeaf ? child.ClusterStart : child.Node);
+                    words[start + 15] = child.IsLeaf ? (uint)child.ClusterCount : HierarchyNodeMarker;
+                }
+            }
+            int leaves = hierarchy.NodeCount * VgClusterHierarchy.Fanout * HierarchyChildWords;
+            for (int entry = 0; entry < hierarchy.Clusters.Length; entry++)
+            {
+                words[leaves + entry] = (uint)hierarchy.Clusters[entry];
+            }
+            return words;
         }
 
         // The smallest level-of-detail error of the voxel clusters of a mesh, or NoBrickError. A cut under it selects no

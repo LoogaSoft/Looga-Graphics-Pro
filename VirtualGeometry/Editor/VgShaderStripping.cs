@@ -29,12 +29,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
 
         /// <summary>
         /// True when a build without the feature removes this shader pass: a virtual geometry pass of a material
-        /// (resolve, masked visibility, masked shadow) or a pass of a hidden virtual geometry shader.
+        /// (resolve, masked visibility, masked shadow, compute shading copy) or a pass of a hidden virtual geometry shader.
         /// </summary>
         public static bool IsVirtualGeometryPass(string shaderName, string passName)
         {
             return passName == VgScene.ResolvePassName || passName == VgScene.MaskedVisibilityPassName ||
-                passName == VgScene.MaskedShadowPassName || shaderName == "Hidden/Looga/Virtual Geometry" ||
+                passName == VgScene.MaskedShadowPassName || passName == VgMaterials.ShadeCopyPassName ||
+                shaderName == "Hidden/Looga/Virtual Geometry" ||
                 shaderName == "Hidden/Looga/Virtual Geometry Atomic";
         }
 

@@ -515,11 +515,32 @@ VgBrick VgLoadBrick(VgClusterRecord cluster, uint brick)
     return result;
 }
 
-// The object-space box of a brick: its cube, clipped to the box of the occupied voxels of its cluster.
+// The bounds of the occupied voxels of a brick mask in voxels (low 0 to 3, high 1 to 4), as the brick bounds of Unreal
+// Nanite (UE 5.8 NaniteEncode.cpp BlockBounds). The voxel index is x + 4 (y + 4 z): 16 bits for each z plane. An empty
+// mask gives an empty box at 0.
+void VgMaskBounds(uint2 mask, out float3 low, out float3 high)
+{
+    uint zBits = ((mask.x & 0xFFFFu) != 0u ? 1u : 0u) | ((mask.x >> 16) != 0u ? 2u : 0u) |
+        ((mask.y & 0xFFFFu) != 0u ? 4u : 0u) | ((mask.y >> 16) != 0u ? 8u : 0u);
+    uint plane = (mask.x | (mask.x >> 16) | mask.y | (mask.y >> 16)) & 0xFFFFu;
+    uint yBits = ((plane & 0xFu) != 0u ? 1u : 0u) | ((plane & 0xF0u) != 0u ? 2u : 0u) |
+        ((plane & 0xF00u) != 0u ? 4u : 0u) | ((plane & 0xF000u) != 0u ? 8u : 0u);
+    uint xBits = (plane | (plane >> 4) | (plane >> 8) | (plane >> 12)) & 0xFu;
+    uint3 bits = uint3(xBits, yBits, zBits);
+    low = zBits != 0u ? (float3)firstbitlow(bits) : 0.0;
+    high = zBits != 0u ? (float3)firstbithigh(bits) + 1.0 : 0.0;
+}
+
+// The object-space box of a brick: the bounds of its occupied voxels, clipped to the box of the occupied voxels of its
+// cluster.
 void VgBrickBox(VgClusterRecord cluster, VgBrick brick, out float3 center, out float3 extent)
 {
-    float3 low = max(brick.origin, cluster.boxCenter - cluster.boxExtent);
-    float3 high = min(brick.origin + (float)VG_BRICK_SIZE * VgVoxelEdge(cluster), cluster.boxCenter + cluster.boxExtent);
+    float edge = VgVoxelEdge(cluster);
+    float3 lowVoxel;
+    float3 highVoxel;
+    VgMaskBounds(brick.mask, lowVoxel, highVoxel);
+    float3 low = max(brick.origin + lowVoxel * edge, cluster.boxCenter - cluster.boxExtent);
+    float3 high = min(brick.origin + highVoxel * edge, cluster.boxCenter + cluster.boxExtent);
     high = max(high, low);
     center = (low + high) * 0.5;
     extent = (high - low) * 0.5;

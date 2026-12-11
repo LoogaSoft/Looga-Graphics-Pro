@@ -144,6 +144,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             var cameraObject = new GameObject("VgBrickSelectionTests camera") { hideFlags = HideFlags.HideAndDontSave };
             var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
             using var depths = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Size * Size, 4);
+            using GraphicsBuffer indices = VgShadowCaster.CreateBrickIndices();
             try
             {
                 using var scene = new VgScene { ChangeSink = null };
@@ -168,32 +169,60 @@ namespace LoogaSoft.VirtualGeometry.Tests
                     "box vertices of the brick slots of the brick list");
                 Assert.That(words[list * 4 + 1], Is.GreaterThan(0u), "bricks selected");
 
-                // The light looks along the camera: _LightDirection points toward the light.
+                // The light looks along the camera: _LightDirection points toward the light. indexed: the indexed box
+                // draw of VgShadowCaster (8 shared corners for each brick slot, hardware culling); else one vertex for
+                // each box vertex.
                 Bounds bounds = data.Bounds;
                 float half = bounds.extents.magnitude * 1.1f;
-                using var cmd = new CommandBuffer { name = "VgBrickSelectionTests shadow bricks" };
-                view.PrepareBrickBins(cmd, scene);
-                view.BindForShadowDraws(cmd, scene);
-                cmd.SetRenderTarget(depth);
-                cmd.ClearRenderTarget(true, false, Color.clear);
-                cmd.SetViewProjectionMatrices(camera.worldToCameraMatrix,
-                    Matrix4x4.Ortho(-half, half, -half, half, 0.1f, distance + 2f * half));
-                cmd.SetGlobalVector("_LightDirection", -camera.transform.forward);
-                cmd.SetGlobalVector("_ShadowBias", Vector4.zero);
-                var properties = new MaterialPropertyBlock();
-                VgShadowCaster.SetBrickDraw(view, properties);
-                cmd.DrawProceduralIndirect(Matrix4x4.identity, vgMaterial, pass, MeshTopology.Triangles, view.DrawArguments,
-                    VgView.ListArgumentsOffset(list), properties);
-                int kernel = readShader.FindKernel("VgReadDepth");
-                cmd.SetComputeTextureParam(readShader, kernel, "_VgTestDepth", depth, 0, RenderTextureSubElement.Depth);
-                cmd.SetComputeBufferParam(readShader, kernel, "_VgTestDepthOut", depths);
-                cmd.SetComputeIntParam(readShader, "_VgTestDepthWidth", Size);
-                cmd.SetComputeIntParam(readShader, "_VgTestDepthCount", Size * Size);
-                cmd.DispatchCompute(readShader, kernel, (Size * Size + 63) / 64, 1, 1);
-                Graphics.ExecuteCommandBuffer(cmd);
+                float[] DrawCasters(bool indexed)
+                {
+                    using var cmd = new CommandBuffer { name = "VgBrickSelectionTests shadow bricks" };
+                    view.PrepareBrickBins(cmd, scene);
+                    if (indexed) Assert.That(view.RecordBrickIndexedArguments(cmd), Is.True, "the indexed arguments kernel");
+                    view.BindForShadowDraws(cmd, scene);
+                    cmd.SetRenderTarget(depth);
+                    cmd.ClearRenderTarget(true, false, Color.clear);
+                    cmd.SetViewProjectionMatrices(camera.worldToCameraMatrix,
+                        Matrix4x4.Ortho(-half, half, -half, half, 0.1f, distance + 2f * half));
+                    cmd.SetGlobalVector("_LightDirection", -camera.transform.forward);
+                    cmd.SetGlobalVector("_ShadowBias", Vector4.zero);
+                    var properties = new MaterialPropertyBlock();
+                    Assert.That(VgShadowCaster.SetBrickDraw(view, properties), Is.EqualTo(indexed), "indexed draw");
+                    if (indexed)
+                    {
+                        cmd.DrawProceduralIndirect(indices, Matrix4x4.identity, vgMaterial, pass, MeshTopology.Triangles,
+                            view.BrickIndexedArguments, 0, properties);
+                    }
+                    else
+                    {
+                        cmd.DrawProceduralIndirect(Matrix4x4.identity, vgMaterial, pass, MeshTopology.Triangles,
+                            view.DrawArguments, VgView.ListArgumentsOffset(list), properties);
+                    }
+                    int kernel = readShader.FindKernel("VgReadDepth");
+                    cmd.SetComputeTextureParam(readShader, kernel, "_VgTestDepth", depth, 0, RenderTextureSubElement.Depth);
+                    cmd.SetComputeBufferParam(readShader, kernel, "_VgTestDepthOut", depths);
+                    cmd.SetComputeIntParam(readShader, "_VgTestDepthWidth", Size);
+                    cmd.SetComputeIntParam(readShader, "_VgTestDepthCount", Size * Size);
+                    cmd.DispatchCompute(readShader, kernel, (Size * Size + 63) / 64, 1, 1);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    var result = new float[Size * Size];
+                    depths.GetData(result);
+                    return result;
+                }
 
-                var values = new float[Size * Size];
-                depths.GetData(values);
+                float[] values = DrawCasters(false);
+                // The indexed box draw writes the same caster depths.
+                float[] indexedValues = DrawCasters(true);
+                var arguments = new uint[5];
+                view.BrickIndexedArguments.GetData(arguments);
+                Assert.That(arguments[0], Is.EqualTo(36u * VgMeshData.MaximumClusterBricks), "indices of the brick slots");
+                Assert.That(arguments[1], Is.EqualTo(words[list * 4 + 1]), "voxel clusters of the brick list");
+                int different = 0;
+                for (int index = 0; index < values.Length; index++)
+                {
+                    if (Mathf.Abs(values[index] - indexedValues[index]) > 1e-6f) different++;
+                }
+                Assert.That(different, Is.Zero, "texels whose indexed caster depth differs");
                 // The clear value is the far plane (reversed Z: 0).
                 float clear = SystemInfo.usesReversedZBuffer ? 0f : 1f;
                 int written = 0;

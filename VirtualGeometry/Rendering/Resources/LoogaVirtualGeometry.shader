@@ -119,7 +119,9 @@ Shader "Hidden/Looga/Virtual Geometry"
             ZWrite On
             ZTest LEqual
             ColorMask 0
-            Cull Off
+            // The indexed box draws one side (LoogaVgShadowBricks.hlsl _VgBrickIndexed): either side marches from
+            // outside the brick grid on the light side, so the side does not change the caster depth.
+            Cull Back
 
             HLSLPROGRAM
             #pragma vertex VgShadowBricksVertex
@@ -150,7 +152,7 @@ Shader "Hidden/Looga/Virtual Geometry"
             ZWrite Off
             ZTest Always
             ColorMask 0
-            Cull Off
+            Cull Back
 
             HLSLPROGRAM
             #pragma vertex VgShadowPagesBricksVertex

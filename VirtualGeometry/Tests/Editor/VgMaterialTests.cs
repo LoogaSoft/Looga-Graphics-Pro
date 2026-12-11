@@ -111,6 +111,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         public void VirtualGeometryPassesIncludeThePageMask()
         {
             Assert.That(VgMaterials.IsVirtualGeometryPass(VgMaterials.MaskedPagesPassName), Is.True);
+            Assert.That(VgMaterials.IsVirtualGeometryPass(VgMaterials.ShadeCopyPassName), Is.True);
             Assert.That(VgMaterials.IsVirtualGeometryPass("UniversalGBuffer"), Is.False);
         }
 

@@ -41,6 +41,14 @@ namespace LoogaSoft.VirtualGeometry
         private const int ArgumentWords = 8;
 
         private static readonly int ListId = Shader.PropertyToID("_VgList");
+        private static readonly int BrickIndexedId = Shader.PropertyToID("_VgBrickIndexed");
+        // The box of a brick: 8 corners (index bits x = 1, y = 2, z = 4), 12 triangles that wind outward (VgBoxCorners of
+        // LoogaVgShadowBricks.hlsl). Each of the VgMeshData.MaximumClusterBricks brick slots has its own 8 corners.
+        private static readonly int[] BoxCorners =
+        {
+            0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3
+        };
+        private GraphicsBuffer _brickIndices;
         private static readonly int MaskedBinId = Shader.PropertyToID("_VgMaskedBin");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
         private static readonly int LightDirectionId = Shader.PropertyToID("_LightDirection");
@@ -394,6 +402,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (scene.BrickMeshCount > 0)
                 {
                     slot.PrepareBrickBins(cmd, scene);
+                    slot.RecordBrickIndexedArguments(cmd);
                 }
                 // A fill view's clusters stay in the level cache: a fill that overflowed its lists draws its pages to
                 // fill again (a GPU-owned page table), else its level.
@@ -463,10 +472,43 @@ namespace LoogaSoft.VirtualGeometry
             DrawMaskedBins(cmd, _owner.Scene, slot);
             if (DrawsBricks(slot, _bricksPass))
             {
-                SetBrickDraw(slot, _brickProperties);
-                cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _bricksPass, MeshTopology.Triangles,
-                    slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)), _brickProperties);
+                if (SetBrickDraw(slot, _brickProperties))
+                {
+                    cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, _bricksPass,
+                        MeshTopology.Triangles, slot.BrickIndexedArguments, 0, _brickProperties);
+                }
+                else
+                {
+                    cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _bricksPass, MeshTopology.Triangles,
+                        slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)), _brickProperties);
+                }
             }
+        }
+
+        // The index buffer of the indexed brick draw: each brick slot of a voxel cluster has 8 corner vertices (slot x 8 +
+        // corner) and 36 indices, so the vertex function runs about once for each corner (LoogaVgShadowBricks.hlsl).
+        private GraphicsBuffer BrickIndices()
+        {
+            return _brickIndices ??= CreateBrickIndices();
+        }
+
+        // A new index buffer of the indexed brick draw (the caller releases it). Internal for the tests.
+        internal static GraphicsBuffer CreateBrickIndices()
+        {
+            var indices = new ushort[VgMeshData.MaximumClusterBricks * BoxCorners.Length];
+            for (int brick = 0; brick < VgMeshData.MaximumClusterBricks; brick++)
+            {
+                for (int index = 0; index < BoxCorners.Length; index++)
+                {
+                    indices[brick * BoxCorners.Length + index] = (ushort)(brick * 8 + BoxCorners[index]);
+                }
+            }
+            var buffer = new GraphicsBuffer(GraphicsBuffer.Target.Index, indices.Length, 2)
+            {
+                name = "Looga VG Brick Shadow Indices"
+            };
+            buffer.SetData(indices);
+            return buffer;
         }
 
         // True when a shadow view draws its bricks: one draw for every material bin (occupied voxels are solid). Not without
@@ -476,10 +518,14 @@ namespace LoogaSoft.VirtualGeometry
             return pass >= 0 && _owner.Scene.BrickMeshCount > 0 && slot.BrickBinFlags != null;
         }
 
-        // The properties of the brick draw (LoogaVgShadowBricks.hlsl). Internal for the tests.
-        internal static void SetBrickDraw(VgView slot, MaterialPropertyBlock properties)
+        // The properties of the brick draw (LoogaVgShadowBricks.hlsl). True for the indexed draw (the view wrote its
+        // indexed arguments this frame, RecordBrickIndexedArguments). Internal for the tests.
+        internal static bool SetBrickDraw(VgView slot, MaterialPropertyBlock properties)
         {
+            bool indexed = slot.BrickIndexedArguments != null;
             properties.SetInt(ListId, slot.BrickList(0));
+            properties.SetInt(BrickIndexedId, indexed ? 1 : 0);
+            return indexed;
         }
 
         // The masked list of a shadow view (list 4) once for each masked material bin and size region, with the bin
@@ -556,9 +602,17 @@ namespace LoogaSoft.VirtualGeometry
                 if (DrawsBricks(slot, _pagesBricksPass))
                 {
                     using var bricksScope = new ProfilingScope(cmd, PageBricksSampler);
-                    SetBrickDraw(slot, _brickProperties);
-                    cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesBricksPass, MeshTopology.Triangles,
-                        slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)), _brickProperties);
+                    if (SetBrickDraw(slot, _brickProperties))
+                    {
+                        cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, _pagesBricksPass,
+                            MeshTopology.Triangles, slot.BrickIndexedArguments, 0, _brickProperties);
+                    }
+                    else
+                    {
+                        cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesBricksPass,
+                            MeshTopology.Triangles, slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)),
+                            _brickProperties);
+                    }
                 }
             }
         }
@@ -687,6 +741,8 @@ namespace LoogaSoft.VirtualGeometry
                 ReleaseSlot(slot);
             }
             ReleaseRasterBuffers();
+            _brickIndices?.Release();
+            _brickIndices = null;
         }
 
         #region Software Raster

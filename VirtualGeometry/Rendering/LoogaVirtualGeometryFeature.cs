@@ -61,6 +61,10 @@ namespace LoogaSoft.VirtualGeometry
         [Tooltip("Two-pass occlusion against the depth of the previous frame and of this frame.")]
         [SerializeField] private bool _occlusion = true;
 
+        [Tooltip("Shades the materials that have a compute form (the Looga foliage and bark shaders) in compute for each " +
+            "material bin, as Unreal 5.4 shades Nanite materials. Off: every material draws its resolve pixel pass.")]
+        [SerializeField] private bool _computeShading = true;
+
         [Tooltip("Shows clusters, levels, instances, triangles, the raster path or the occlusion pass over the " +
             "camera color.")]
         [SerializeField] private VgDebugView _debugView;
@@ -123,6 +127,7 @@ namespace LoogaSoft.VirtualGeometry
             _renderer.WindShadowDetailCap = _windShadowDetailCap;
             _renderer.ShadowSoftwarePixels = _shadowSoftwarePixels;
             _renderer.Occlusion = _occlusion;
+            _renderer.ComputeShading = _computeShading;
             _renderer.AddPasses(renderer, camera);
             // The start window of the safe mode: only frames with content can crash in virtual geometry.
             if (_renderer.Scene.InstanceCount > 0)

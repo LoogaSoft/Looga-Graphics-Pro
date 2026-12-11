@@ -114,6 +114,13 @@ namespace LoogaSoft.VirtualGeometry
         public int DeferredCapacity;
 
         /// <summary>
+        /// The larger node entry count and candidate cluster count of the two passes of the cluster hierarchy traversal
+        /// (0 with the cluster scan). The view grows its lists when a frame needs more.
+        /// </summary>
+        public int HierarchyNodes;
+        public int HierarchyCandidates;
+
+        /// <summary>
         /// True when a cluster list was full: some selected clusters did not draw. The renderer grows the lists for the
         /// next frames (up to <see cref="VgCameraRenderer.MaximumClusterCapacity"/>).
         /// </summary>
@@ -149,6 +156,11 @@ namespace LoogaSoft.VirtualGeometry
         // Bound in place of the unused visibility source, and the color target that unbinds the depth in buffer mode.
         private readonly GraphicsBuffer _placeholderBuffer;
         private readonly RenderTexture _placeholderTexture;
+        // The pixel bins of the resolve without a tile classification (VgView.PixelBins): none are known.
+        private readonly RenderTexture _placeholderPixelBins;
+        private readonly VgComputeShading _computeShading = new();
+        // The scene ambient probe of the resolve (SetAmbientProbe), in the order of ProbeIds.
+        private static readonly Vector4[] s_AmbientProbe = new Vector4[7];
         private readonly VisibilityPass _visibilityPass;
         private readonly ResolvePass _resolvePass;
         private readonly DebugPass _debugPass;
@@ -175,6 +187,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int VisibilityFromBufferId = Shader.PropertyToID("_VgVisibilityFromBuffer");
         private static readonly int ResolveModeId = Shader.PropertyToID("_VgResolveMode");
         private static readonly int ResolveBinId = Shader.PropertyToID("_VgResolveBin");
+        private const string ResolveDrawsSample = "Looga VG Resolve Draws";
         private static readonly int ScaledScreenParamsId = Shader.PropertyToID("_ScaledScreenParams");
         private static readonly int WorldSpaceCameraPosId = Shader.PropertyToID("_WorldSpaceCameraPos");
         private static readonly int[] ProbeIds =
@@ -243,6 +256,11 @@ namespace LoogaSoft.VirtualGeometry
                 name = "Looga VG Visibility Placeholder"
             };
             _placeholderTexture.Create();
+            _placeholderPixelBins = new RenderTexture(new RenderTextureDescriptor(1, 1, GraphicsFormat.R16_UInt, 0))
+            {
+                name = "Looga VG Pixel Bins Placeholder"
+            };
+            _placeholderPixelBins.Create();
             _visibilityPass = new VisibilityPass(this) { renderPassEvent = RenderPassEvent.BeforeRenderingGbuffer };
             _resolvePass = new ResolvePass(this) { renderPassEvent = RenderPassEvent.AfterRenderingGbuffer };
             _debugPass = new DebugPass(this) { renderPassEvent = RenderPassEvent.AfterRenderingOpaques };
@@ -520,6 +538,13 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public VgResolveBinning Binning { get; set; } = VgResolveBinning.Automatic;
 
+        /// <summary>
+        /// Shades the material bins whose shader has a compute shader in compute (VgComputeShading, marker
+        /// "Looga VG Shade"), as Unreal 5.4 shades Nanite materials; their VgShadeCopy pass then writes the G-buffer.
+        /// Tile mode only. Off: every bin draws its VgResolve pass.
+        /// </summary>
+        public bool ComputeShading { get; set; } = true;
+
         /// <summary>True when the GPU runs the software raster (64-bit buffer atomics).</summary>
         public bool SoftwareRasterSupported => _softwareRasterSupported;
 
@@ -684,6 +709,12 @@ namespace LoogaSoft.VirtualGeometry
                 _placeholderTexture.Release();
                 CoreUtils.Destroy(_placeholderTexture);
             }
+            if (_placeholderPixelBins)
+            {
+                _placeholderPixelBins.Release();
+                CoreUtils.Destroy(_placeholderPixelBins);
+            }
+            _computeShading.Dispose();
         }
 
         private VgView GetView(Camera camera)
@@ -798,11 +829,14 @@ namespace LoogaSoft.VirtualGeometry
             ReadListCounts(words.AsReadOnlySpan(), view.LastStatistics.LargestList, counts);
             view.Capacity.Update(counts, view.LastStatistics.DeferredClusters, view.LastStatistics.LargestBrickList,
                 view.LastStatistics.PartInstances);
+            // A grown hierarchy list: the frame dropped node or candidate entries (some clusters did not draw).
+            bool hierarchyGrew = view.GrowHierarchyLists(words.AsReadOnlySpan());
             // Some clusters of the overflowed fill are missing in the level cache. The grown lists fit in the next fill.
             // A view at the maximum capacity does not grow, so it does not redraw again and again. Only the fill's pages
             // redraw (a GPU-owned page table), else the fill's level. A redraw of all levels needs much larger lists, so it
             // overflowed again (two full redraws of about 150 ms each in Kubera World, 2026-12-09).
-            if (view.RequestRedrawOnOverflow && view.LastStatistics.Overflow && view.Capacity.Version != version)
+            if (view.RequestRedrawOnOverflow &&
+                ((view.LastStatistics.Overflow && view.Capacity.Version != version) || hierarchyGrew))
             {
                 if (view.RequestHasShadowPages && LoogaShadowRendererFeature.RefillPages(view.RequestShadowPages))
                 {
@@ -888,6 +922,10 @@ namespace LoogaSoft.VirtualGeometry
                 PartInstances = parts,
                 DroppedPartInstances = (int)Math.Min(words[11], int.MaxValue),
                 PartInstanceCapacity = partCapacity,
+                HierarchyNodes = words.Length > VgView.HierarchyNodesWord + 1 ?
+                    (int)Math.Min(words[VgView.HierarchyNodesWord], int.MaxValue) : 0,
+                HierarchyCandidates = words.Length > VgView.HierarchyNodesWord + 1 ?
+                    (int)Math.Min(words[VgView.HierarchyNodesWord + 1], int.MaxValue) : 0,
                 Overflow = listOverflow || deferred > deferredCapacity || bricks > brickCapacity || words[11] > 0u
             };
         }
@@ -1066,18 +1104,34 @@ namespace LoogaSoft.VirtualGeometry
                     owner.TileCapacity(width, height));
                 owner.RequestTiles(cmd, view);
             }
+            // The bin (and the voxel of a brick pixel) of each pixel from the tile classification, so a bin draw skips the
+            // pixels of the other bins of its tiles before their record loads (LoogaVgResolve.hlsl _VgPixelBins).
+            bool pixelBins = mode == 2 && view.PixelBins != null;
+            cmd.SetGlobalTexture(VgView.PixelBinsId, pixelBins ? view.PixelBins : owner._placeholderPixelBins);
+            cmd.SetGlobalInt(VgView.PixelBinsValidId, pixelBins ? 1 : 0);
             cmd.SetRenderTarget(targets, depth);
             view.BindForDraws(cmd, scene);
             owner.BindVisibility(cmd, view, texture);
             cmd.SetGlobalInt(ResolveModeId, mode);
             SetAmbientProbe(properties);
+            // Compute shading needs the pixel bins: the copy pass writes only the pixels of its bin.
+            bool compute = owner.ComputeShading && pixelBins && VgComputeShading.Supported;
+            if (compute)
+            {
+                owner._computeShading.Record(cmd, scene, view, width, height, ResolveBinId, ProbeIds, s_AmbientProbe);
+            }
+            cmd.BeginSample(ResolveDrawsSample);
             for (int bin = 0; bin < scene.MaterialBinSlots; bin++)
             {
                 Material material = scene.GetMaterialBin(bin);
                 if (material == null) continue;
 
                 // The shader of a material can change after the instance was added.
-                int resolvePass = material.FindPass(VgScene.ResolvePassName);
+                int resolvePass = -1;
+                if (!compute || !owner._computeShading.Shades(material, out resolvePass))
+                {
+                    resolvePass = material.FindPass(VgScene.ResolvePassName);
+                }
                 if (resolvePass < 0) continue;
 
                 // A command buffer copies the property values at each draw, so one block serves all bins.
@@ -1093,6 +1147,7 @@ namespace LoogaSoft.VirtualGeometry
                         properties);
                 }
             }
+            cmd.EndSample(ResolveDrawsSample);
         }
 
         // Binds the visibility of the view's last visibility pass for the readers (LoogaVgData.hlsl VgLoadVisibility):
@@ -1113,12 +1168,16 @@ namespace LoogaSoft.VirtualGeometry
             SphericalHarmonicsL2 sh = RenderSettings.ambientProbe;
             for (int channel = 0; channel < 3; channel++)
             {
-                properties.SetVector(ProbeIds[channel], new Vector4(sh[channel, 3], sh[channel, 1], sh[channel, 2],
-                    sh[channel, 0] - sh[channel, 6]));
-                properties.SetVector(ProbeIds[3 + channel], new Vector4(sh[channel, 4], sh[channel, 5],
-                    sh[channel, 6] * 3f, sh[channel, 7]));
+                s_AmbientProbe[channel] = new Vector4(sh[channel, 3], sh[channel, 1], sh[channel, 2],
+                    sh[channel, 0] - sh[channel, 6]);
+                s_AmbientProbe[3 + channel] = new Vector4(sh[channel, 4], sh[channel, 5], sh[channel, 6] * 3f,
+                    sh[channel, 7]);
             }
-            properties.SetVector(ProbeIds[6], new Vector4(sh[0, 8], sh[1, 8], sh[2, 8], 1f));
+            s_AmbientProbe[6] = new Vector4(sh[0, 8], sh[1, 8], sh[2, 8], 1f);
+            for (int index = 0; index < ProbeIds.Length; index++)
+            {
+                properties.SetVector(ProbeIds[index], s_AmbientProbe[index]);
+            }
         }
 
         private VgViewParameters ViewParameters(UniversalCameraData cameraData)

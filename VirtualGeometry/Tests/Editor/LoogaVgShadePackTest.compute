@@ -1,0 +1,31 @@
+// Test shader of VgComputeShadingTests: packs and unpacks G-buffer values as the compute shading does
+// (LoogaFoliageVgShadeTarget.hlsl LoogaVgShadePack, LoogaVgShadeUnpack).
+#pragma kernel PackRoundTrip
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShadeTarget.hlsl"
+
+// Four values for each case: GBuffer0, 1, 2, 3.
+StructuredBuffer<float4> _PackInput;
+RWStructuredBuffer<float4> _PackOutput;
+uint _PackCount;
+
+[numthreads(64, 1, 1)]
+void PackRoundTrip(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _PackCount) return;
+
+    LoogaGBufferOutput output = (LoogaGBufferOutput)0;
+    output.GBuffer0 = (half4)_PackInput[id.x * 4u];
+    output.GBuffer1 = (half4)_PackInput[id.x * 4u + 1u];
+    output.GBuffer2 = (half4)_PackInput[id.x * 4u + 2u];
+    output.GBuffer3 = (half4)_PackInput[id.x * 4u + 3u];
+    uint4 packed;
+    uint lighting;
+    LoogaVgShadePack(output, packed, lighting);
+    LoogaGBufferOutput result = LoogaVgShadeUnpack(packed, lighting);
+    _PackOutput[id.x * 4u] = result.GBuffer0;
+    _PackOutput[id.x * 4u + 1u] = result.GBuffer1;
+    _PackOutput[id.x * 4u + 2u] = result.GBuffer2;
+    _PackOutput[id.x * 4u + 3u] = result.GBuffer3;
+}

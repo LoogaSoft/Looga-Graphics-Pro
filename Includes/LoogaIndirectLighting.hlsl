@@ -236,10 +236,12 @@ half3 SampleLoogaRadianceProbeVolume(float3 positionWS, float3 normalWS, float3 
         volumeWeight = saturate(min(edge.x, min(edge.y, edge.z)) * 16.0);
         if (volumeWeight > 0.0h)
         {
-            half4 radiance0 = SAMPLE_TEXTURE3D(_LoogaRadianceLobe0, sampler_LinearClamp, saturate(uvw));
-            half4 direction0 = SAMPLE_TEXTURE3D(_LoogaRadianceDirection0, sampler_LinearClamp, saturate(uvw));
-            half4 radiance1 = SAMPLE_TEXTURE3D(_LoogaRadianceLobe1, sampler_LinearClamp, saturate(uvw));
-            half4 direction1 = SAMPLE_TEXTURE3D(_LoogaRadianceDirection1, sampler_LinearClamp, saturate(uvw));
+            // The volume textures have one mip level: level 0 needs no screen derivatives (virtual geometry compute
+            // shading, LoogaFoliageVgShadeKernel.hlsl).
+            half4 radiance0 = SAMPLE_TEXTURE3D_LOD(_LoogaRadianceLobe0, sampler_LinearClamp, saturate(uvw), 0.0);
+            half4 direction0 = SAMPLE_TEXTURE3D_LOD(_LoogaRadianceDirection0, sampler_LinearClamp, saturate(uvw), 0.0);
+            half4 radiance1 = SAMPLE_TEXTURE3D_LOD(_LoogaRadianceLobe1, sampler_LinearClamp, saturate(uvw), 0.0);
+            half4 direction1 = SAMPLE_TEXTURE3D_LOD(_LoogaRadianceDirection1, sampler_LinearClamp, saturate(uvw), 0.0);
             float response0 = LoogaDiffuseKernel(normalWS, viewDirWS, normalize(direction0.xyz * 2.0 - 1.0), perceptualRoughness, modelParameters);
             float response1 = LoogaDiffuseKernel(normalWS, viewDirWS, normalize(direction1.xyz * 2.0 - 1.0), perceptualRoughness, modelParameters);
             result = (radiance0.rgb * radiance0.a * response0 +

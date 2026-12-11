@@ -2,6 +2,110 @@
 
 ## Unreleased
 
+- Virtual geometry cluster selection traverses the cluster hierarchy on the GPU, as Unreal Nanite (UE 5.8
+  `NANITE_CULLING_TYPE_NODES`: one dispatch for each hierarchy level, no persistent threads). `VgScene` builds the
+  `VgClusterHierarchy` of each new mesh without an assembly (~0.8 ms per 1000 clusters, `HierarchyBuildMilliseconds`)
+  and writes it after the streams of the mesh range: 16 words for each child of a node (culling, LOD and parent
+  spheres, smallest LOD error, largest parent error, child node or first leaf entry, node marker or leaf cluster count),
+  then the leaf entries; mesh table word 29 is its first word (0: none), word 30 the node count | depth << 24 (about
+  6 % of the cluster records). New kernels at the end of `LoogaVgCull.compute`: `VgPrepareNodes` starts a pass (level
+  0 = the root of each instance of the pass), `VgSelectNodes` tests each child of each node entry of a level with
+  Unreal's conservative tests (`ShouldVisitChildInternal`: the largest parent error at the nearest point of the parent
+  sphere, for a leaf also the smallest LOD error at the farthest point of the LOD sphere) and the view (sphere grown by
+  the wind reach, page fill test), and adds child node entries or the clusters of a leaf as candidates; as Unreal
+  `NodeCull`, each level writes the count, first entry and dispatch of the next level into two alternating level
+  argument buffers, with one list atomic per group. `VgPrepareCandidates` and `VgSelectCandidates` then test each
+  candidate with `SelectCluster` and the same defer, part and list path as the scan, so both select the same clusters.
+  Instances of meshes without a hierarchy (assemblies) list the spans of their scan in level 0; the span pass runs only
+  while such a mesh is resident (`VgScene.ScanMeshCount`). The node and candidate lists of each view grow from the
+  statistics (words 24 and 25, `VgView.GrowHierarchyLists`; `VgViewStatistics.HierarchyNodes` /
+  `HierarchyCandidates`); a frame that overflowed redraws the shadow fills as for the other lists. Same clusters, same
+  image (test forest without wind at the noise floor in four views). Test forest of 50,000 trees with wind, one session:
+  VG Select Main + Post inside 0.804 -> 0.566 ms, edge 0.865 -> 0.562, overlook 0.839 -> 0.496, high 0.808 -> 0.458;
+  camera inside 14.61 -> 14.55, edge 11.10 -> 10.88, overlook 7.08 -> 6.97, high 9.57 -> 9.23. A first version with a
+  prepare dispatch before each level cost +0.1 to +0.3 ms camera in the shadow views (many small selections each frame).
+  Tests: `VgSceneTests` checks the hierarchy words.
+- `VgClusterHierarchy` (Runtime): the culling hierarchy of the clusters of a mesh, as the Unreal Nanite hierarchy (UE
+  5.8 `NaniteEncodeHierarchy.cpp`). `Build` reads only the cluster records: leaves are the clusters of one group (at
+  most 64), each level of detail gets a complete top-down tree of 4 children (split on the axis with the smallest box
+  area), and a root joins the level trees. Each child stores spheres that hold the culling, LOD and parent spheres, the
+  smallest LOD error and the largest parent error. `Select` is the CPU reference of the traversal with Unreal's
+  conservative tests. The renderer traverses it on the GPU (entry above). Test forest VG parts: the oak (59281 clusters) gives 1005 nodes and
+  3011 leaves in 72 ms; the traversal tests 4 to 14 % of the clusters of a full scan for the same cut. Tests:
+  `VgClusterHierarchyTests`.
+- Virtual geometry cluster selection: the long scans of near instances are shared by many groups (as Unreal Nanite
+  spreads the hierarchy of a near instance over the groups of each level). `VgSelectClusters` (`LoogaVgCull.compute`)
+  scans the first 16 chunks of 64 clusters of its instance; only when the scan goes on past them does thread 0 find
+  where it stops (`ScanChunks`, a binary search with the same test as the scan) and list the rest as spans of 16 chunks
+  in `_VgSpans` (`VgView.SpanCapacity` = 16384; spans past it stay with the group). The new kernels `VgPrepareSpans`
+  and `VgSelectSpans` (one group for each span) run after the selection of each pass (`VgView.RecordSelect`). Assembly
+  parts keep one scan. The select arguments now start zeroed. Same clusters, same image (test forest without wind at
+  the noise floor in four views). Before, one group scanned all 59281 clusters of a near tree of the test forest while
+  the rest of the GPU waited. Camera ms in one session: inside 16.11 -> 14.34 (VG Select Main 1.375 -> 0.358); edge,
+  overlook and high within noise (Select Main +0.012 ms at most).
+- Virtual geometry voxel bricks, as Unreal Nanite (UE 5.8): (1) the brick raster (`LoogaVgRaster.compute`
+  `RasterBrickPixels`) tests the nearest depth of the brick box against the visibility target before it casts the
+  pixel ray, and casts no ray when the target is already nearer (`OcclusionTestPixel` in `NaniteRasterizer.usf`);
+  (2) a brick box is the bounds of its occupied voxels (`VgMaskBounds` from the voxel mask, as the brick bounds of
+  `NaniteEncode.cpp` `BlockBounds`), not the whole 4^3 grid: smaller screen rectangles, a nearer depth for the test,
+  smaller brick shadow casters (`LoogaVgShadowBricks.hlsl`), and the march (`LoogaVgBrickMarch.hlsl`) enters only
+  those bounds. No data change. In a forest seen from the ground most brick pixels were behind nearer crowns: the test
+  forest inside view cast 146 M brick pixel rays for 3.7 M screen pixels (8.7 % hit); now 67 M rectangle pixels and
+  20 M rays. Same image (test forest without wind at the noise floor in four views). Test forest of 50,000 trees with
+  wind, camera ms in one session: inside 18.68 -> 16.34, edge 13.41 -> 11.55, overlook 8.27 -> 8.02, high 10.91 ->
+  10.20; brick raster inside 4.77 -> 2.70, brick shadow clipmaps inside 1.81 -> 1.46.
+  (3) `VgRasterBricks` shares the pixels of the small bricks of its voxel cluster over the group
+  (`RasterBricksShared`, as Unreal `BRICK_TRACE_WORK_REDISTRIBUTION`): for each round of 64 bricks a prefix sum of the
+  pixel counts, each thread takes one pixel at a time and finds its brick by a binary search, the pixels that pass the
+  early depth test go into a groupshared queue, and every thread casts one ray when the queue holds 64. Before, a
+  thread drew a whole brick, so a wave cost as much as its largest brick. The same ray per pixel (`MarchBrickPixel`), so
+  the same image (noise floor). Camera ms in one session: inside 16.72 -> 16.05, edge 11.86 -> 11.20, overlook 7.67 ->
+  7.20, high 10.53 -> 9.78 (brick raster inside 3.06 -> 2.39, high 2.23 -> 1.48).
+- Virtual geometry compute shading (on by default; `LoogaVirtualGeometryFeature` "Compute Shading",
+  `VgCameraRenderer.ComputeShading`): as Unreal 5.4 shades Nanite materials in compute for each shading bin, a material
+  whose shader names a compute form in the subshader tag `VgShadeCompute` shades the pixels of its bin in compute
+  (`VgComputeShading`, kernel `VgShadeTiles`, one 8 x 8 group for each tile of the bin; `LoogaVgClassify.compute`
+  writes the dispatch arguments, `VgView.BinDispatch`). The kernel runs the same material as the resolve pixel pass
+  (the foliage resolve body moved into `LoogaFoliageVgShade.hlsl`; `Resources/LoogaFoliageVgShade.compute`,
+  `Resources/LoogaBarkVgShade.compute`) and writes the G-buffer values to a shade target (20 bytes for each pixel,
+  `LoogaFoliageVgShadeTarget.hlsl`), because URP G-buffer targets have no random write access. The new
+  `VgShadeCopy` pass of Looga Foliage and Looga Bark then draws the tiles of the bin as `VgResolve` does (depth test,
+  stencil) and copies the values. The material values go to the compute shader by name; globals that a feature sets
+  only while it is on (tag `VgShadeOptionalTextures`) get a black texture when unset. Frames with a shadow mask,
+  mixed lighting, rendering layers, decals, screen-space irradiance, probe volumes or vertex / mixed SH use the
+  resolve pass (`VgComputeShading.Supported`). `VgShadeCopy` is a virtual geometry pass
+  (`VgMaterials.ShadeCopyPassName`): Looga Instancing skips it, a build without the feature strips it. The radiance
+  probe volume (`LoogaIndirectLighting.hlsl`) now samples level 0 (one mip level; compute has no screen derivatives).
+  Same image (test forest without wind at the noise floor in four views). Test forest of 50,000 trees with wind,
+  camera ms: high 13.3 -> 9.9, overlook 9.35 -> 7.66, inside 19.9 -> 17.2, edge 14.1 -> 12.2. The resolve pixel
+  shader was instruction-fetch bound. Tests: `VgComputeShadingTests`.
+- Virtual geometry resolve: the tile classification (`LoogaVgClassify.compute` `VgClassifyTiles`) writes the material
+  bin of each pixel, and the voxel of a brick pixel, into `VgView.PixelBins` (R16 uint: bin + 1, voxel + 1 << 9). A
+  bin draw of the resolve (`LoogaVgResolve.hlsl` `VgLoadResolvePixel`) reads it first: a pixel of another bin of the
+  tile stops before its record loads, and a brick pixel takes the voxel without a second march (as Nanite shades each
+  pixel once). Without a classification this frame (`_VgPixelBinsValid` 0, a 1 x 1 placeholder bound) or a code of 0,
+  the pixel takes its own bin test as before. The foliage resolve (`LoogaFoliageVgResolvePass.hlsl`) reads the corner
+  values of a brick pixel once (its three corners are one voxel). Same image (test forest without wind at the noise
+  floor). Test forest of 50,000 trees with wind: camera high 13.75 -> 13.33 ms, inside 20.36 -> 19.92 ms.
+- Virtual geometry voxel brick shadow casters (`LoogaVgShadowBricks.hlsl`, passes `VgShadowBricks` and
+  `VgShadowPagesBricks`): the vertex function now sets up each brick once, as Unreal Nanite does in
+  `ClusterTraceBricks`: the ray start in grid units of the brick (it interpolates), the ray direction, the voxel edge
+  and the occupancy mask go to the pixel function, which now runs only the march. Before, every shadow texel loaded
+  the instance, cluster and brick records again and repeated the wind placement of the brick (the bone chain). An
+  empty brick slot of a voxel cluster also skips the instance load. Same shadows: the test forest without wind from
+  three views (inside, overlook, high) differs from the old shader as little as two runs of the new one (a ray start
+  one metre off, a first draft, showed clearly above that). Test forest of 50,000 trees with wind, view inside: shadow
+  clipmaps 4.66 -> 2.96 ms, camera 24.4 -> 22.6 ms.
+- Virtual geometry brick shadow casters draw indexed boxes: each brick slot of a voxel cluster has 8 corner vertices
+  and 36 indices (`VgShadowCaster.CreateBrickIndices`), so the vertex function and the wind placement of the brick
+  (the bone chain) run about once for each corner instead of once for each of the 36 box vertices. New kernel
+  `VgBrickIndexedArgs` (appended at the end of `LoogaVgCull.compute`) writes the indexed arguments of each shadow view
+  (`VgView.RecordBrickIndexedArguments`). The two brick passes cull back faces; the brick ray now starts outside the
+  4^3 grid on the light side, so either side of the box gives the same caster depth: the result does not depend on
+  the winding of a view or of a mirrored instance. `_VgBrickIndexed` = 0 (scripts older than the
+  shader) keeps the old draw. Test `TheBrickShadowPassWritesCasterDepth` compares the indexed and the old draw texel
+  by texel. Test forest without wind at the noise floor of the old shader. Test forest with wind, view inside: shadow
+  clipmaps 2.87 -> 1.91 ms, camera 21.8 -> 20.3 ms.
 - Scene data assets: `InstanceSet` keeps its placements in a binary `SceneDataAsset` next to the scene instead of
   the scene file (`ISceneDataOwner`; `SceneDataSaving` writes "scene folder/scene name/type id.asset" when the scene
   is saved and the data changed). Unity writes the asset in binary (`PreferBinarySerialization`) also in a text

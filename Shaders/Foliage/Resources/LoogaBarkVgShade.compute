@@ -1,0 +1,19 @@
+// Looga virtual geometry: compute shading of the LoogaSoft/Bark material bins (LoogaFoliageVgShadeKernel.hlsl).
+// The defines and keywords mirror the VgResolve pass of Looga Bark.shader: keep them in step.
+#pragma kernel VgShadeTiles
+#pragma multi_compile_local _ _USE_MASK_MAP _SPECULAR_SETUP
+#pragma multi_compile_local _ _LOOGA_BARK_LAYERS
+#pragma dynamic_branch_local _ _RECEIVE_SHADOWS_OFF
+#pragma dynamic_branch_local _ _SPECULARHIGHLIGHTS_OFF
+#pragma dynamic_branch_local _ _ENVIRONMENTREFLECTIONS_OFF
+// No variants for screen irradiance, decals, probe volumes, SH modes, shadow mask or rendering layers: with one of them
+// on, VgComputeShading draws the VgResolve pass instead (VgComputeShading.Supported).
+#pragma multi_compile _ _GBUFFER_NORMALS_OCT
+#define _MAIN_LIGHT_SHADOWS_CASCADE 1
+#define LOOGA_BARK_GEOMETRY 1
+#define LOOGA_FOLIAGE_GRADE 1
+#define LOOGA_FOLIAGE_VG_RESOLVE 1
+#define LOOGA_FOLIAGE_VG_CLOSED_SURFACE 1
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaBarkInput.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShadeKernel.hlsl"

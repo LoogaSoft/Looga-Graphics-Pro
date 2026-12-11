@@ -94,7 +94,10 @@ Shader "LoogaSoft/Foliage"
 
     SubShader
     {
-        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "VgMaskedProperty" = "_AlphaClip" "VgBrickAlpha" = "_BaseMap" "VgBrickCutoff" = "_Cutoff" "VgShadowBias" = "Urp" "Queue" = "AlphaTest" }
+        // Virtual geometry compute shading (VgComputeShading): VgShadeCompute names the compute form of the material
+        // (Resources), VgShadeOptionalTextures the globals that it reads and that a feature sets only while it is on
+        // (name:2D or name:3D; a dispatch binds black for an unset one). Keep the list in step with the kernel.
+        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "VgMaskedProperty" = "_AlphaClip" "VgBrickAlpha" = "_BaseMap" "VgBrickCutoff" = "_Cutoff" "VgShadowBias" = "Urp" "VgShadeCompute" = "LoogaFoliageVgShade" "VgShadeOptionalTextures" = "_LoogaRvtAlbedoAtlas:2D _LoogaRvtNormalAtlas:2D _LoogaRvtHeightAtlas:2D _LoogaGradeRegion:2D _LoogaCoverRegion:2D _LoogaCoverColor0:2D _LoogaCoverColor1:2D _LoogaCoverNormal0:2D _LoogaCoverNormal1:2D _LoogaCoverMask0:2D _LoogaCoverMask1:2D _LoogaCoverHeight0:2D _LoogaCoverHeight1:2D _LoogaCanopyGround0:2D _LoogaCanopyGround1:2D _LoogaRadianceLobe0:3D _LoogaRadianceDirection0:3D _LoogaRadianceLobe1:3D _LoogaRadianceDirection1:3D _LoogaSkyVisibilityVolume:3D _LoogaCanopyVisibility0:3D _LoogaCanopyVisibility1:3D" "Queue" = "AlphaTest" }
         Cull [_Cull]
 
         HLSLINCLUDE
@@ -160,6 +163,28 @@ Shader "LoogaSoft/Foliage"
             #pragma multi_compile_fragment _ LOOGA_GROUND_CACHE
             #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageVgResolvePass.hlsl"
+            ENDHLSL
+        }
+
+        // VgShadeCopy writes the compute shading of a virtual geometry bin into the G-buffer
+        // (LoogaFoliageVgShadeCopyPass.hlsl, VgComputeShading): the render state of VgResolve, no material work.
+        Pass
+        {
+            Name "VgShadeCopy"
+            Tags { "LightMode" = "VgShadeCopy" }
+            ZWrite Off
+            ZTest Equal
+            Cull Off
+            Stencil
+            {
+                Ref 96
+                Comp Always
+                Pass Replace
+                WriteMask 96
+            }
+
+            HLSLPROGRAM
+            #include_with_pragmas "LoogaFoliageVgShadeCopyPass.hlsl"
             ENDHLSL
         }
 

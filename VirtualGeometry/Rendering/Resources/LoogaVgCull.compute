@@ -32,6 +32,13 @@
 #pragma kernel VgMaskedBinScatter
 #pragma kernel VgBuildHzbFromDepth
 #pragma kernel VgBuildHzbMip
+#pragma kernel VgBrickIndexedArgs
+#pragma kernel VgPrepareSpans
+#pragma kernel VgSelectSpans
+#pragma kernel VgPrepareNodes
+#pragma kernel VgSelectNodes
+#pragma kernel VgPrepareCandidates
+#pragma kernel VgSelectCandidates
 // DXC (as LoogaVgRaster.compute): the cluster selection is about 10 % faster than with FXC, with the same code.
 // DXC applies only where Unity supports it (Direct3D 12); Direct3D 11 uses FXC. The kernels use no shader model 6
 // feature, so both compilers accept them.
@@ -86,8 +93,9 @@ RWByteAddressBuffer _VgVisible;
 // drawn by the post pass, 7 clusters of the software lists of both passes, 8 largest brick list count (overflow when
 // larger than _VgMaxBricks), 9 part instances of the main pass, 10 part instances of the post pass, 11 dropped part
 // instances (more than _VgMaxPartInstances), 12 to 23 the count of each list (VgStatisticsListWord; a masked list also
-// takes the entries of its masked raster bins). The counts are not clamped, so the renderer reads the capacity that a
-// view needs (VgCameraRenderer grows each list from an asynchronous readback).
+// takes the entries of its masked raster bins), 24 the largest node entry count and 25 the largest candidate cluster
+// count of the hierarchy traversal of a pass (VgPrepareCandidates). The counts are not clamped, so the renderer reads the
+// capacity that a view needs (VgCameraRenderer grows each list from an asynchronous readback).
 RWByteAddressBuffer _VgStatistics;
 
 // The part instances of the current pass, two words each: instance slot, card record word (VgLoadCard).
@@ -485,6 +493,7 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     _VgStatistics.Store4(48, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(64, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(80, uint4(0u, 0u, 0u, 0u));
+    _VgStatistics.Store2(96, uint2(0u, 0u));
 }
 
 [numthreads(VG_GROUP, 1, 1)]
@@ -595,28 +604,70 @@ float MeshErrorLimit(VgMeshEntry mesh, float3 meshCenter, float scale)
     return limit;
 }
 
-// Selects the clusters of one mesh with one group: of an instance (toWorld = its object to world matrix, card = 0), or
-// of an assembly part (toWorld = object to world x card to object, card = the card record word + 1, no occlusion test:
-// the card reference was tested). scale: the largest scale of toWorld for errors and spheres; flags: the instance flags
-// of the raster choice. A card reference in the cut adds a part instance.
-void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, VgMeshEntry mesh, float scale,
-    uint thread, uint card, uint flags)
+// The cut test of a mesh scan: nearest = the distance to the nearest point of the mesh sphere (no parent error projects
+// larger than there), limit = the error limit of the mesh (MeshErrorLimit).
+void MeshScanCut(VgMeshEntry mesh, float4x4 toWorld, float scale, out float nearest, out float limit)
 {
-    // The mesh sphere holds every parent error sphere, so no parent error projects larger than at this distance.
     float3 meshCenter = mul(toWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-    float nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
-    float limit = MeshErrorLimit(mesh, meshCenter, scale);
+    nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
+    limit = MeshErrorLimit(mesh, meshCenter, scale);
+}
+
+// True when no cluster from index first on can be in the cut: the clusters are sorted by parent error, largest first,
+// so the scan of a mesh stops at the first chunk whose first cluster fails.
+bool ChunkPastCut(VgMeshEntry mesh, uint first, float scale, float nearest, float limit)
+{
+    float firstParent = VgClusterParentError(VgClusterRow(mesh, first)) * scale * _VgLodCamera.w;
+    return (_VgOrthographic != 0u ? firstParent : firstParent / nearest) <= limit;
+}
+
+// The number of chunks (VG_GROUP clusters each) that the scan of a mesh visits, when chunk low is still in it: a binary
+// search for the first chunk past the cut (the same test as the scan).
+uint ScanChunks(VgMeshEntry mesh, uint clusterCount, float scale, float nearest, float limit, uint low)
+{
+    uint high = (clusterCount + VG_GROUP - 1u) / VG_GROUP;
+    // At most 32 steps (a capped count: damaged data cannot run the loop long).
+    [loop]
+    for (uint step = 0u; step < 32u && low < high; step++)
+    {
+        uint middle = (low + high) / 2u;
+        if (ChunkPastCut(mesh, middle * VG_GROUP, scale, nearest, limit))
+        {
+            high = middle;
+        }
+        else
+        {
+            low = middle + 1u;
+        }
+    }
+    return low;
+}
+
+// The chunks of every mesh (VG_MAX_MESH_CLUSTERS / VG_GROUP).
+#define VG_ALL_CHUNKS (VG_MAX_MESH_CLUSTERS / VG_GROUP)
+
+// Selects the clusters of the chunks chunkStart to chunkEnd - 1 (VG_GROUP clusters each) of one mesh with one group: of an
+// instance (toWorld = its object to world matrix, card = 0), or of an assembly part (toWorld = object to world x card to
+// object, card = the card record word + 1, no occlusion test: the card reference was tested). scale: the largest scale
+// of toWorld for errors and spheres; flags: the instance flags of the raster choice. A card reference in the cut adds a
+// part instance.
+void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, VgMeshEntry mesh, float scale,
+    uint thread, uint card, uint flags, uint chunkStart, uint chunkEnd)
+{
+    float nearest;
+    float limit;
+    MeshScanCut(mesh, toWorld, scale, nearest, limit);
     bool occlusion = card == 0u;
     // Assembly parts keep the rest pose (wind meshes draw as plain meshes).
     float reach = card == 0u ? VgWindReach(instance.flags, slot) : 0.0;
     // A count from mesh data: capped, so damaged data cannot run the loop (and wrap first) for billions of steps.
     uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
-    for (uint first = 0; first < clusterCount; first += VG_GROUP)
+    uint end = min(clusterCount, min(chunkEnd, VG_ALL_CHUNKS) * VG_GROUP);
+    for (uint first = min(chunkStart, VG_ALL_CHUNKS) * VG_GROUP; first < end; first += VG_GROUP)
     {
-        // The clusters are sorted by parent error, largest first: when the first cluster of the chunk cannot be in
-        // the cut, no later cluster can (the same branch for the whole group).
-        float firstParent = VgClusterParentError(VgClusterRow(mesh, first)) * scale * _VgLodCamera.w;
-        if ((_VgOrthographic != 0u ? firstParent : firstParent / nearest) <= limit) break;
+        // When the first cluster of the chunk cannot be in the cut, no later cluster can (the same branch for the
+        // whole group).
+        if (ChunkPastCut(mesh, first, scale, nearest, limit)) break;
 
         uint index = first + thread;
 #if defined(VG_USE_WAVE_APPEND)
@@ -661,6 +712,19 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
     }
 }
 
+// The long scans of the selection, spread over many groups (as Unreal Nanite spreads the hierarchy of a near instance
+// over the groups of each level): VgSelectClusters scans the first VG_SPAN_CHUNKS chunks of its instance. Only when the
+// scan goes on past them (a near instance of a large mesh: one group scanned the whole 59281 clusters of a near tree
+// while the rest of the GPU waited) does thread 0 find where it stops (ScanChunks) and list the rest as spans of
+// VG_SPAN_CHUNKS chunks (instance slot, first chunk); VgSelectSpans runs one group for each span. Most instances stop in
+// the first span and pay one more test. The spans that do not fit the list stay with the group. The same clusters as
+// one scan. _VgSpans: word 0 the span count (may pass the capacity), then two words for each span.
+#define VG_SPAN_CHUNKS 16u
+RWByteAddressBuffer _VgSpans;
+uint _VgSpanCapacity;
+// The chunks that the group scans after its first span: start and end (the spans that did not fit the list).
+groupshared uint2 VgSharedSpanRest;
+
 [numthreads(VG_GROUP, 1, 1)]
 void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
@@ -670,8 +734,34 @@ void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint slot = _VgPhase == 0u ? _VgVisibleInstances.Load(visible * 4u) : _VgPostInstances.Load(visible * 4u);
     VgInstanceRecord instance = VgLoadInstance(slot);
     VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-    SelectMeshClusters(slot, instance, instance.objectToWorld, mesh, VgMaximumScale(instance.objectToWorld), thread, 0u,
-        instance.flags);
+    float scale = VgMaximumScale(instance.objectToWorld);
+    SelectMeshClusters(slot, instance, instance.objectToWorld, mesh, scale, thread, 0u, instance.flags, 0u,
+        VG_SPAN_CHUNKS);
+    float nearest;
+    float limit;
+    MeshScanCut(mesh, instance.objectToWorld, scale, nearest, limit);
+    uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
+    // The same values in every thread: the branch and its barrier are uniform.
+    if (clusterCount <= VG_SPAN_CHUNKS * VG_GROUP || ChunkPastCut(mesh, VG_SPAN_CHUNKS * VG_GROUP, scale, nearest, limit))
+    {
+        return;
+    }
+    if (thread == 0u)
+    {
+        uint chunks = ScanChunks(mesh, clusterCount, scale, nearest, limit, VG_SPAN_CHUNKS);
+        uint spans = (chunks - 1u) / VG_SPAN_CHUNKS;
+        uint start;
+        _VgSpans.InterlockedAdd(0, spans, start);
+        uint fit = start < _VgSpanCapacity ? min(spans, _VgSpanCapacity - start) : 0u;
+        for (uint span = 0u; span < fit; span++)
+        {
+            _VgSpans.Store2((1u + (start + span) * 2u) * 4u, uint2(slot, (span + 1u) * VG_SPAN_CHUNKS));
+        }
+        VgSharedSpanRest = uint2((fit + 1u) * VG_SPAN_CHUNKS, chunks);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint2 rest = VgSharedSpanRest;
+    SelectMeshClusters(slot, instance, instance.objectToWorld, mesh, scale, thread, 0u, instance.flags, rest.x, rest.y);
 }
 
 // The number of part instances of the current pass (at most the list capacity).
@@ -708,7 +798,7 @@ void VgSelectParts(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // Card parts are opaque leaf geometry (U-F17): their clusters take the opaque lists. Rigid parts draw with the
     // materials of the instance, as Nanite assembly parts: a masked material stays masked.
     uint flags = VgIsRigidRecord(card.channels) ? instance.flags : instance.flags & ~(VG_MASKED | VG_MASKED_SOFTWARE);
-    SelectMeshClusters(entry.x, instance, toWorld, mesh, scale, thread, entry.y + 1u, flags);
+    SelectMeshClusters(entry.x, instance, toWorld, mesh, scale, thread, entry.y + 1u, flags, 0u, VG_ALL_CHUNKS);
 }
 
 [numthreads(1, 1, 1)]
@@ -1052,4 +1142,400 @@ void VgBuildHzbMip(uint3 id : SV_DispatchThreadID)
         }
     }
     _VgHzbTarget[id.xy] = farthest;
+}
+
+// The indexed draw arguments of the brick shadow casters of a view (LoogaVgShadowBricks.hlsl): each voxel cluster of
+// the main brick list draws VG_MAX_CLUSTER_BRICKS boxes of 36 indices into 8 shared corners, so the vertex function
+// (with the wind placement of the brick) runs about once for each corner, not once for each box vertex. Run after
+// VgFinish (the list count is clamped to its capacity there).
+RWByteAddressBuffer _VgBrickIndexedArgs;
+
+[numthreads(1, 1, 1)]
+void VgBrickIndexedArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint bricks = _VgDrawArguments.Load(_VgBrickLists.x * 16u + 4u);
+    _VgBrickIndexedArgs.Store4(0, uint4(36u * VG_MAX_CLUSTER_BRICKS, bricks, 0u, 0u));
+    _VgBrickIndexedArgs.Store(16, 0u);
+}
+
+// One thread: the dispatch of the spans of this pass (VgSelectClusters listed them), at most the capacity.
+[numthreads(1, 1, 1)]
+void VgPrepareSpans(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(_VgSpans.Load(0), _VgSpanCapacity);
+    _VgSelectArguments.Store3(96, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// One group for each span of a long scan: the clusters of VG_SPAN_CHUNKS chunks of its instance.
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectSpans(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint span = group.y * VG_ROW + group.x;
+    if (span >= min(_VgSpans.Load(0), _VgSpanCapacity)) return;
+
+    uint2 item = _VgSpans.Load2((1u + span * 2u) * 4u);
+    VgInstanceRecord instance = VgLoadInstance(item.x);
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    SelectMeshClusters(item.x, instance, instance.objectToWorld, mesh, VgMaximumScale(instance.objectToWorld), thread, 0u,
+        instance.flags, item.y, item.y + VG_SPAN_CHUNKS);
+}
+
+// Cluster hierarchy traversal (as the Unreal Nanite node culling, NANITE_CULLING_TYPE_NODES: one dispatch for each
+// hierarchy level, no persistent threads). VgScene writes the hierarchy of a mesh (VgClusterHierarchy) into the mesh pool
+// after its streams: VG_HIERARCHY_FANOUT children of VG_HIERARCHY_CHILD_WORDS words for each node (culling sphere, LOD
+// sphere, parent sphere, then the smallest LOD error, the largest parent error, the child node or the first leaf entry,
+// and VG_HIERARCHY_NODE for a child node or the cluster count of a leaf; an unused child is zero), then the mesh cluster
+// index of each leaf entry. Mesh table words 29 and 30 hold the first word (0: no hierarchy) and the node count.
+// VgPrepareNodes starts a pass: it empties the lists and the level arguments and writes the dispatch of level 0, whose
+// entries are the root nodes of the instances of the pass (visible or post instances). VgSelectNodes tests each child of
+// each entry of a level: a child that can hold clusters of the cut and is in the view adds a node entry (the next level)
+// or the clusters of its leaf (candidate clusters). As Unreal (NaniteHierarchyTraversal.ush NodeCull), each level
+// writes the arguments of the next one, so no dispatch runs between the levels: the node count and dispatch of a level
+// are in its slot of the level arguments, which alternate between two buffers (the current level reads its slot, the
+// next one is written). The entries of a level follow those of the level before it in the node list. VgSelectCandidates
+// then tests each candidate cluster with SelectCluster, as the scan does, so both select the same clusters. An instance
+// of a mesh without a hierarchy (an assembly mesh) lists the spans of its scan (VgSelectSpans) in level 0. Entries past a
+// list capacity are dropped for that frame; the statistics (words 24 and 25) grow the lists (VgView.GrowHierarchyLists).
+#define VG_HIERARCHY_FANOUT 4u
+#define VG_HIERARCHY_CHILD_WORDS 16u
+#define VG_HIERARCHY_CHILD_ROWS 4u
+#define VG_HIERARCHY_NODE 0xFFFFFFFFu
+// The bytes before the first entry of the node and candidate lists.
+#define VG_HIERARCHY_HEADER_BYTES 16u
+// The level argument slot bytes: x, y, z groups, the entry count and the first entry of the level (VgView).
+#define VG_LEVEL_SLOT_BYTES 32u
+// The level slots of each level argument buffer (VgScene.MaximumHierarchyLevels + 2: the last level writes one more).
+#define VG_LEVEL_SLOTS 26u
+// The select argument bytes of the candidate dispatch (VgView).
+#define VG_CANDIDATE_DISPATCH 120u
+// Node entries (instance slot, node), two words each from VG_HIERARCHY_HEADER_BYTES. Word 0 the entries added (not
+// clamped).
+RWByteAddressBuffer _VgNodes;
+// Candidate clusters (instance slot, mesh cluster index), two words each from VG_HIERARCHY_HEADER_BYTES. Word 0 the
+// entries added (not clamped).
+RWByteAddressBuffer _VgCandidates;
+// The level arguments: the even levels in the first buffer, the odd levels in the second. VgSelectNodes reads the slot
+// of its level (_VgLevelArgsRead, also its dispatch arguments) and writes the next one (_VgLevelArgsNext).
+// VgPrepareNodes writes both buffers.
+RWByteAddressBuffer _VgLevelArgsEven;
+RWByteAddressBuffer _VgLevelArgsOdd;
+ByteAddressBuffer _VgLevelArgsRead;
+RWByteAddressBuffer _VgLevelArgsNext;
+uint _VgNodeCapacity;
+uint _VgCandidateCapacity;
+// The level of the current VgSelectNodes dispatch (0 = the root nodes of the instances).
+uint _VgHierarchyLevel;
+
+// The first pool word of the hierarchy of a mesh (0: none) and its node count (mesh table words 29 and 30).
+uint2 VgMeshHierarchy(uint meshSlot)
+{
+    uint4 row = _VgMeshTableRows[meshSlot * VG_MESH_ENTRY_ROWS + 7u];
+    return uint2(row.y, row.z & 0xFFFFFFu);
+}
+
+// The screen size of an error at the farthest point of a sphere: a lower bound of ProjectedError for every sphere
+// inside it (VgClusterHierarchy.FarthestProjectedError).
+float FarthestProjectedError(float error, float4 sphere, float4x4 objectToWorld, float scale)
+{
+    if (error <= 0.0) return 0.0;
+    if (_VgOrthographic != 0u) return error * scale * _VgLodCamera.w;
+
+    float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
+    float distance = length(center - _VgLodCamera.xyz) + sphere.w * scale;
+    return error * scale * _VgLodCamera.w / max(distance, 1e-4);
+}
+
+// The instances of the current pass (main: visible, post: post instances).
+uint PassInstanceCount()
+{
+    return _VgStatistics.Load(_VgPhase == 0u ? 0 : 16);
+}
+
+uint PassInstance(uint index)
+{
+    return _VgPhase == 0u ? _VgVisibleInstances.Load(index * 4u) : _VgPostInstances.Load(index * 4u);
+}
+
+// An instance of a mesh without a hierarchy: the spans of its scan (VgSelectSpans), as VgSelectClusters lists the rest
+// of a long scan. Spans past the capacity are dropped.
+void ListScanSpans(uint slot, VgMeshEntry mesh, float4x4 toWorld, float scale)
+{
+    float nearest;
+    float limit;
+    MeshScanCut(mesh, toWorld, scale, nearest, limit);
+    uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
+    uint chunks = ScanChunks(mesh, clusterCount, scale, nearest, limit, 0u);
+    uint spans = (chunks + VG_SPAN_CHUNKS - 1u) / VG_SPAN_CHUNKS;
+    if (spans == 0u) return;
+
+    uint start;
+    _VgSpans.InterlockedAdd(0, spans, start);
+    uint fit = start < _VgSpanCapacity ? min(spans, _VgSpanCapacity - start) : 0u;
+    for (uint span = 0u; span < fit; span++)
+    {
+        _VgSpans.Store2((1u + (start + span) * 2u) * 4u, uint2(slot, span * VG_SPAN_CHUNKS));
+    }
+}
+
+// The dispatch of entries with VG_HIERARCHY_FANOUT threads each: rows of at most VG_ROW groups (x, y).
+uint2 LevelGroups(uint entries)
+{
+    uint groups = (entries * VG_HIERARCHY_FANOUT + VG_GROUP - 1u) / VG_GROUP;
+    return uint2(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW);
+}
+
+// One thread: starts the traversal of a pass. Empties the lists and every level slot (z = 1), and writes level 0: one
+// entry for each instance of the pass.
+[numthreads(1, 1, 1)]
+void VgPrepareNodes(uint3 id : SV_DispatchThreadID)
+{
+    _VgNodes.Store(0, 0u);
+    _VgCandidates.Store(0, 0u);
+    for (uint slot = 0u; slot < VG_LEVEL_SLOTS; slot++)
+    {
+        _VgLevelArgsEven.Store4(slot * VG_LEVEL_SLOT_BYTES, uint4(0u, 0u, 1u, 0u));
+        _VgLevelArgsEven.Store(slot * VG_LEVEL_SLOT_BYTES + 16u, 0u);
+        _VgLevelArgsOdd.Store4(slot * VG_LEVEL_SLOT_BYTES, uint4(0u, 0u, 1u, 0u));
+        _VgLevelArgsOdd.Store(slot * VG_LEVEL_SLOT_BYTES + 16u, 0u);
+    }
+    uint count = PassInstanceCount();
+    _VgLevelArgsEven.Store4(0, uint4(LevelGroups(count), 1u, count));
+}
+
+// The children that one group of VgSelectNodes adds: node entries and candidate clusters, and their first list entries.
+groupshared uint VgGroupNodes;
+groupshared uint VgGroupNodeStart;
+groupshared uint VgGroupCandidates;
+groupshared uint VgGroupCandidateStart;
+
+// The tests of one child of a node entry. Returns true for a child node to visit (node: its index) or a leaf whose
+// clusters are candidates (leafWord: the pool word of its first leaf entry, leafCount: its clusters; 0 for a node).
+// The LOD tests are the conservative tests of Unreal (ShouldVisitChildInternal): a child is visited only when its largest
+// parent error projects above the limit at the nearest point of its parent sphere, and a leaf only when its smallest LOD
+// error projects to at most the limit at the farthest point of its LOD sphere. The culling sphere grows by the wind
+// reach, as the cluster spheres in SelectCluster. Cluster occlusion stays in SelectCluster (nodes are not tested
+// against the pyramid).
+bool VisitChild(uint slot, uint node, uint child, out uint childNode, out uint leafWord, out uint leafCount)
+{
+    childNode = 0u;
+    leafWord = 0u;
+    leafCount = 0u;
+    VgInstanceRecord instance = VgLoadInstance(slot);
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    float scale = VgMaximumScale(instance.objectToWorld);
+    uint2 hierarchy = VgMeshHierarchy(instance.mesh);
+    if (hierarchy.x == 0u)
+    {
+        if (_VgHierarchyLevel == 0u && child == 0u)
+        {
+            ListScanSpans(slot, mesh, instance.objectToWorld, scale);
+        }
+        return false;
+    }
+    // A node index from the lists: checked, so damaged data cannot read past the hierarchy.
+    if (node >= hierarchy.y) return false;
+
+    uint row = hierarchy.x / 4u + (node * VG_HIERARCHY_FANOUT + child) * VG_HIERARCHY_CHILD_ROWS;
+    uint4 info = _VgMeshRows[row + 3u];
+    if (info.w == 0u) return false;
+
+    float3 meshCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
+    float limit = MeshErrorLimit(mesh, meshCenter, scale);
+    if (ProjectedError(asfloat(info.y), asfloat(_VgMeshRows[row + 2u]), instance.objectToWorld, scale) <= limit)
+    {
+        return false;
+    }
+    float4 bounds = asfloat(_VgMeshRows[row]);
+    float3 center = mul(instance.objectToWorld, float4(bounds.xyz, 1.0)).xyz;
+    float radius = (bounds.w + VgWindReach(instance.flags, slot)) * scale;
+    if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return false;
+
+    if (info.w == VG_HIERARCHY_NODE)
+    {
+        childNode = info.z;
+        return true;
+    }
+    if (FarthestProjectedError(asfloat(info.x), asfloat(_VgMeshRows[row + 1u]), instance.objectToWorld, scale) > limit)
+    {
+        return false;
+    }
+    // A leaf range from mesh data: checked against the mesh, so damaged data cannot read past it.
+    uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
+    uint first = info.z;
+    if (first >= clusterCount) return false;
+
+    leafCount = min(min(info.w, VG_GROUP), clusterCount - first);
+    leafWord = hierarchy.x + hierarchy.y * VG_HIERARCHY_FANOUT * VG_HIERARCHY_CHILD_WORDS + first;
+    return true;
+}
+
+// One thread for each child of each entry of the level. Each group adds its node entries and candidate clusters with
+// one list atomic each, and the node entries also to the count and dispatch of the next level (as Unreal).
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectNodes(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint levelSlot = _VgHierarchyLevel * VG_LEVEL_SLOT_BYTES;
+    uint nextSlot = levelSlot + VG_LEVEL_SLOT_BYTES;
+    // The entry count and the first entry of this level.
+    uint2 level = _VgLevelArgsRead.Load2(levelSlot + 12u);
+    uint item = (group.y * VG_ROW + group.x) * VG_GROUP + thread;
+    uint entry = item / VG_HIERARCHY_FANOUT;
+    uint child = item % VG_HIERARCHY_FANOUT;
+    if (thread == 0u)
+    {
+        VgGroupNodes = 0u;
+        VgGroupCandidates = 0u;
+        // The entries of the next level follow those of this level (level 0 has no node entries).
+        if (group.x == 0u && group.y == 0u)
+        {
+            _VgLevelArgsNext.Store(nextSlot + 16u,
+                _VgHierarchyLevel == 0u ? 0u : min(level.y + level.x, _VgNodeCapacity));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint slot = 0u;
+    uint childNode = 0u;
+    uint leafWord = 0u;
+    uint leafCount = 0u;
+    bool visit = false;
+    if (entry < level.x)
+    {
+        uint node = 0u;
+        if (_VgHierarchyLevel == 0u)
+        {
+            slot = PassInstance(entry);
+        }
+        else if (level.y + entry < _VgNodeCapacity)
+        {
+            uint2 nodeEntry = _VgNodes.Load2(VG_HIERARCHY_HEADER_BYTES + (level.y + entry) * 8u);
+            slot = nodeEntry.x;
+            node = nodeEntry.y;
+        }
+        else
+        {
+            slot = VG_DEAD_MESH;
+        }
+        if (slot != VG_DEAD_MESH)
+        {
+            visit = VisitChild(slot, node, child, childNode, leafWord, leafCount);
+        }
+    }
+    uint nodeOffset = 0u;
+    uint candidateOffset = 0u;
+    if (visit && leafCount == 0u)
+    {
+        InterlockedAdd(VgGroupNodes, 1u, nodeOffset);
+    }
+    if (leafCount > 0u)
+    {
+        InterlockedAdd(VgGroupCandidates, leafCount, candidateOffset);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (thread == 0u)
+    {
+        uint nodes = VgGroupNodes;
+        if (nodes > 0u)
+        {
+            uint start;
+            _VgNodes.InterlockedAdd(0, nodes, start);
+            VgGroupNodeStart = start;
+            uint total;
+            _VgLevelArgsNext.InterlockedAdd(nextSlot + 12u, nodes, total);
+            uint2 groups = LevelGroups(total + nodes);
+            _VgLevelArgsNext.InterlockedMax(nextSlot, groups.x);
+            _VgLevelArgsNext.InterlockedMax(nextSlot + 4u, groups.y);
+        }
+        if (VgGroupCandidates > 0u)
+        {
+            uint start;
+            _VgCandidates.InterlockedAdd(0, VgGroupCandidates, start);
+            VgGroupCandidateStart = start;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (visit && leafCount == 0u)
+    {
+        uint index = VgGroupNodeStart + nodeOffset;
+        if (index < _VgNodeCapacity)
+        {
+            _VgNodes.Store2(VG_HIERARCHY_HEADER_BYTES + index * 8u, uint2(slot, childNode));
+        }
+    }
+    uint start = VgGroupCandidateStart + candidateOffset;
+    uint fit = start < _VgCandidateCapacity ? min(leafCount, _VgCandidateCapacity - start) : 0u;
+    for (uint offset = 0u; offset < fit; offset++)
+    {
+        _VgCandidates.Store2(VG_HIERARCHY_HEADER_BYTES + (start + offset) * 8u,
+            uint2(slot, VgMeshWord(leafWord + offset)));
+    }
+}
+
+// One thread: the largest node and candidate counts of the passes (statistics words 24 and 25) and the candidate
+// dispatch.
+[numthreads(1, 1, 1)]
+void VgPrepareCandidates(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _VgCandidates.Load(0);
+    _VgStatistics.Store2(96, max(_VgStatistics.Load2(96), uint2(_VgNodes.Load(0), count)));
+    uint groups = (min(count, _VgCandidateCapacity) + VG_GROUP - 1u) / VG_GROUP;
+    _VgSelectArguments.Store3(VG_CANDIDATE_DISPATCH, uint3(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// One thread for each candidate cluster: the cut, view and occlusion test of the scan (SelectCluster), then the same
+// deferred, part instance or list append as SelectMeshClusters.
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectCandidates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint candidate = (group.y * VG_ROW + group.x) * VG_GROUP + thread;
+    uint slot = 0u;
+    uint clusterId = 0u;
+    VgClusterRecord cluster = (VgClusterRecord)0;
+    VgInstanceRecord instance = (VgInstanceRecord)0;
+    uint result = VG_SKIP;
+    if (candidate < min(_VgCandidates.Load(0), _VgCandidateCapacity))
+    {
+        uint2 entry = _VgCandidates.Load2(VG_HIERARCHY_HEADER_BYTES + candidate * 8u);
+        slot = entry.x;
+        instance = VgLoadInstance(slot);
+        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+        float scale = VgMaximumScale(instance.objectToWorld);
+        float3 meshCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
+        float limit = MeshErrorLimit(mesh, meshCenter, scale);
+        if (entry.y < min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS))
+        {
+            result = SelectCluster(instance.objectToWorld, mesh, entry.y, scale, true,
+                VgWindReach(instance.flags, slot), limit, clusterId, cluster);
+        }
+    }
+#if defined(VG_USE_WAVE_APPEND)
+    // Every thread reaches the append (wave operations), with no early return.
+    if (result == VG_OCCLUDED)
+    {
+        DeferCluster(slot, clusterId);
+    }
+    bool reference = result == VG_DRAW && VgIsCardReference(cluster);
+    if (reference)
+    {
+        AppendPartInstance(slot, cluster);
+    }
+    AppendClusterWave(result == VG_DRAW && !reference, slot, clusterId, cluster, instance.objectToWorld, instance.flags,
+        0u);
+#else
+    if (result == VG_SKIP) return;
+
+    if (result == VG_OCCLUDED)
+    {
+        DeferCluster(slot, clusterId);
+        return;
+    }
+    if (VgIsCardReference(cluster))
+    {
+        AppendPartInstance(slot, cluster);
+        return;
+    }
+    AppendCluster(slot, clusterId, cluster, instance.objectToWorld, instance.flags, 0u);
+#endif
 }

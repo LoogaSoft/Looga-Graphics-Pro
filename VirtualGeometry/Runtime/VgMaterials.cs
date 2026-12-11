@@ -61,6 +61,12 @@ namespace LoogaSoft.VirtualGeometry
         public const string MaskedPagesPassName = "VgShadowPagesMasked";
 
         /// <summary>
+        /// The pass that writes the compute shading of a material bin into the G-buffer (VgComputeShading). A material
+        /// with the subshader tag "VgShadeCompute" has it.
+        /// </summary>
+        public const string ShadeCopyPassName = "VgShadeCopy";
+
+        /// <summary>
         /// The SubShader tag that lists shader keywords (separated by spaces) that the virtual geometry passes do not
         /// draw. A material with one of them on keeps its meshes.
         /// </summary>
@@ -175,7 +181,7 @@ namespace LoogaSoft.VirtualGeometry
         public static bool IsVirtualGeometryPass(string lightMode)
         {
             return lightMode == ResolvePassName || lightMode == MaskedVisibilityPassName ||
-                lightMode == MaskedShadowPassName || lightMode == MaskedPagesPassName;
+                lightMode == MaskedShadowPassName || lightMode == MaskedPagesPassName || lightMode == ShadeCopyPassName;
         }
 
         /// <summary>
