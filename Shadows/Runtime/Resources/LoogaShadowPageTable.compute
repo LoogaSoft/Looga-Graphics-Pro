@@ -34,6 +34,10 @@
 // The wanted pages without the pages that only an always resident level wants.
 #define MASK_READ (3 * MASK_WORDS)
 #define MASK_TOTAL (4 * MASK_WORDS)
+// After the sections: the fill pages of the last HISTORY_FRAMES frames (one section per frame, frame and 63). A page
+// refill (_LoogaGpuPageRefills) reads the fill pages of an earlier frame from them.
+#define MASK_HISTORY MASK_TOTAL
+#define HISTORY_FRAMES 64u
 
 // Slot flags. Dirty stays between frames: the page's static casters must draw again.
 #define SLOT_DIRTY 1u
@@ -57,6 +61,7 @@
 #define COUNT_LISTED 9
 #define COUNT_RESIDENT 10
 #define COUNT_WANTED 11
+#define COUNT_REFILLED 12
 #define COUNT_ACTIVE_LEVEL 16
 #define COUNT_LIMIT_LEVEL 32
 #define COUNT_FILL_LEVEL 48
@@ -92,8 +97,11 @@ float4 _LoogaGpuPageFrame;
 // x: pages per pool row, y: physical pages, z: 1 when the last frame's merge counters are valid, w: the first always
 // resident level.
 float4 _LoogaGpuPagePool;
-// x: pages around each mark.
+// x: pages around each mark. y: the fill history section of this frame + 1 (0: no fill history).
 float4 _LoogaGpuPageRules;
+// Per level: a refill of the pages that the level filled in an earlier frame (its caster lists overflowed).
+// x = the fill history section of that frame + 1 (0: no refill), yz = the first global window page of that frame.
+float4 _LoogaGpuPageRefills[LEVELS];
 
 StructuredBuffer<uint> _LoogaGpuPageMarks;
 // Words 0 to MASK_WORDS - 1: changed pages. Then: pages whose static draws the CPU recorded (planned).
@@ -170,6 +178,28 @@ uint WindowRowMask(uint level, uint row)
     return LoogaPageRowMask(first.x, pages);
 }
 
+// The first word of this frame's fill history section, or NO_PAGE without a fill history.
+uint HistoryWord()
+{
+    uint section = (uint)_LoogaGpuPageRules.y;
+    return section > 0u && section <= HISTORY_FRAMES ? MASK_HISTORY + (section - 1u) * MASK_WORDS : NO_PAGE;
+}
+
+// True when a refill of the slot's level names the slot's page: the earlier frame filled the same global page.
+bool IsRefilled(Slot slot)
+{
+    float4 refill = _LoogaGpuPageRefills[slot.level];
+    uint section = (uint)refill.x;
+    if (section == 0u || section > HISTORY_FRAMES) return false;
+
+    int2 first = (int2)refill.yz;
+    int2 cell = int2(slot.index % TABLE, (slot.index / TABLE) % TABLE);
+    int2 page = first + ((cell - first) & TABLE_MASK);
+    if (any(page != slot.page) || !all(page - first < (int)_LoogaGpuPageWindows[slot.level].z)) return false;
+
+    return (_LoogaGpuPageMasks[MASK_HISTORY + (section - 1u) * MASK_WORDS + slot.word] & slot.bit) != 0u;
+}
+
 uint RotateLeft(uint value)
 {
     return (value << 1) | (value >> 31);
@@ -240,12 +270,14 @@ void LoogaPagesWanted(uint row : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
 
+    uint history = HistoryWord();
     [loop]
     for (level = 0u; level < LEVELS; level++)
     {
         uint word = level * TABLE + row;
         _LoogaGpuPageMasks[MASK_DYNAMIC + word] = 0u;
         _LoogaGpuPageMasks[MASK_FILL + word] = 0u;
+        if (history != NO_PAGE) _LoogaGpuPageMasks[history + word] = 0u;
         _LoogaGpuPageMasks[MASK_WANTED + word] = gs_Wanted[word];
         _LoogaGpuPageMasks[MASK_READ + word] = gs_Read[word];
         _LoogaGpuPageFeedback[word] = gs_Wanted[word];
@@ -274,14 +306,17 @@ void LoogaPagesClassify(uint3 id : SV_DispatchThreadID)
     if (wanted) state.z = frame;
     resident = resident && frame - state.z <= (uint)_LoogaGpuPageFrame.y;
     uint dirty = 0u;
+    uint unused;
+    // A refilled page fills all its texels: the overflowed fill can miss casters anywhere in the page.
+    bool refilled = resident && IsRefilled(slot);
+    if (refilled) InterlockedAdd(_LoogaGpuPageCounters[COUNT_REFILLED], 1u, unused);
     if (resident)
     {
         dirty = state.w & SLOT_DIRTY;
-        if ((flags & WINDOW_REFILL) != 0u || (_LoogaGpuPageCpu[slot.word] & slot.bit) != 0u)
+        if ((flags & WINDOW_REFILL) != 0u || (_LoogaGpuPageCpu[slot.word] & slot.bit) != 0u || refilled)
             dirty = SLOT_DIRTY;
     }
 
-    uint unused;
     if (wanted) InterlockedAdd(_LoogaGpuPageCounters[COUNT_WANTED], 1u, unused);
     if (wanted && (resident || planned))
     {
@@ -295,7 +330,7 @@ void LoogaPagesClassify(uint3 id : SV_DispatchThreadID)
 
     // A resident page that was clean and changed only in this frame's rects fills only their texels in its page.
     uint rect = LOOGA_PAGE_WHOLE_RECT;
-    bool changedOnly = resident && (state.w & SLOT_DIRTY) == 0u && (flags & WINDOW_REFILL) == 0u &&
+    bool changedOnly = resident && (state.w & SLOT_DIRTY) == 0u && (flags & WINDOW_REFILL) == 0u && !refilled &&
         (_LoogaGpuPageCpu[slot.word] & slot.bit) != 0u;
     uint rectCount = min((uint)_LoogaGpuPageChangedRects[slot.level * CHANGED_RECT_STRIDE].x, CHANGED_RECTS);
     if (changedOnly && rectCount > 0u)
@@ -614,6 +649,8 @@ void LoogaPagesTables(uint3 id : SV_DispatchThreadID)
         {
             lookup = origin.x | (origin.y << 16);
             InterlockedOr(_LoogaGpuPageMasks[MASK_FILL + slot.word], slot.bit);
+            uint history = HistoryWord();
+            if (history != NO_PAGE) InterlockedOr(_LoogaGpuPageMasks[history + slot.word], slot.bit);
             // The casters draw into the page in this frame.
             state.w &= ~SLOT_DIRTY;
         }

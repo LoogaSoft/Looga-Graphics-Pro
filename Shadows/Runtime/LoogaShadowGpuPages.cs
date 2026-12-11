@@ -69,6 +69,7 @@ namespace LoogaSoft.Shadows
         private const int CountListed = 9;
         private const int CountResident = 10;
         private const int CountWanted = 11;
+        private const int CountRefilled = 12;
         private const int ArgsMerge = LevelCount * 3;
         private const int ArgsApron = ArgsMerge + LevelCount * LevelCount * 3;
         private const int ArgsWords = ArgsApron + 3;
@@ -89,6 +90,7 @@ namespace LoogaSoft.Shadows
         private static readonly int FrameId = Shader.PropertyToID("_LoogaGpuPageFrame");
         private static readonly int PoolId = Shader.PropertyToID("_LoogaGpuPagePool");
         private static readonly int RulesId = Shader.PropertyToID("_LoogaGpuPageRules");
+        private static readonly int RefillsId = Shader.PropertyToID("_LoogaGpuPageRefills");
         private static readonly int MarksId = Shader.PropertyToID("_LoogaGpuPageMarks");
         private static readonly int CpuId = Shader.PropertyToID("_LoogaGpuPageCpu");
         private static readonly int MergedId = Shader.PropertyToID("_LoogaGpuPageMerged");
@@ -139,12 +141,15 @@ namespace LoogaSoft.Shadows
             }
         }
 
-        // What the CPU did in one frame: the level windows and the changed pages of the frame.
+        // What the CPU did in one frame: the level windows, the changed pages and the planned pages of the frame.
+        // Recorded: the GPU got the frame (RecordAllocate), so the fill history of the GPU holds its fill pages.
         private sealed class FrameRecord
         {
             public int Frame = -1;
+            public bool Recorded;
             public readonly Vector2Int[] FirstPage = new Vector2Int[LevelCount];
             public readonly uint[] Changed = new uint[MaskWords];
+            public readonly uint[] Planned = new uint[MaskWords];
         }
 
         private readonly Kernels _kernels;
@@ -168,7 +173,14 @@ namespace LoogaSoft.Shadows
         private bool _hasMerged;
         private bool _moving;
         // The frame in which the plan of a level was deferred (TryDeferLevel).
-        private readonly int[] _deferredFrames = CreateDeferredFrames();
+        private readonly int[] _deferredFrames = CreateFrames();
+        // Page refills (RequestRefill): the requests that wait (x = level, y = frame), per level the frame whose fill
+        // pages the level refills next (-1: none), and per level the refill of this frame for the GPU.
+        private readonly List<Vector2Int> _refillRequests = new();
+        private readonly int[] _refillFrames = CreateFrames();
+        private readonly Vector4[] _refills = new Vector4[LevelCount];
+        private bool _refillsRecorded;
+        private bool _disposed;
         private bool _recorded;
         private bool _carries;
         private int _previousFrame;
@@ -250,6 +262,21 @@ namespace LoogaSoft.Shadows
         /// <summary>The planned pages of the frame (static draws recorded).</summary>
         public int PlannedPages { get; private set; }
 
+        /// <summary>The frame that the table plans now. A fill view of this frame fills the fill pages of this frame.</summary>
+        public int Frame => _frame;
+
+        /// <summary>The page refills that <see cref="RequestRefill"/> accepted.</summary>
+        public int RefillRequests { get; private set; }
+
+        /// <summary>The page refills whose fill pages were gone: their levels redrew all pages.</summary>
+        public int RefillFallbacks { get; private set; }
+
+        /// <summary>The pages that the newest feedback of a frame with refills marked again.</summary>
+        public int LastRefilledPages { get; private set; }
+
+        /// <summary>All pages that the refills marked again (from the feedback of each frame with refills).</summary>
+        public long RefilledPages { get; private set; }
+
         /// <summary>
         /// Pages around each mark that are wanted too (diagnostics, default 0: the marks of the same frame need no margin).
         /// </summary>
@@ -276,7 +303,8 @@ namespace LoogaSoft.Shadows
             _slots = Create("Slots", Slots, 4 * sizeof(uint));
             _used = Create("Used", (Pages + 31) / 32, sizeof(uint));
             _feedbackBuffer = Create("Feedback", FeedbackWords, sizeof(uint));
-            Masks = Create("Masks", MaskSections * MaskWords, sizeof(uint));
+            // The mask sections, then the fill history: the fill pages of each of the last History frames.
+            Masks = Create("Masks", (MaskSections + History) * MaskWords, sizeof(uint));
             Counters = Create("Counters", CounterWords, sizeof(uint));
             FreePages = Create("Free", Pages, sizeof(uint));
             Fills = Create("Fills", Pages, 4 * sizeof(uint));
@@ -302,6 +330,7 @@ namespace LoogaSoft.Shadows
 
         public void Dispose()
         {
+            _disposed = true;
             _cpuBuffer.Release();
             _changedRectBuffer.Release();
             FillRegions.Release();
@@ -345,9 +374,12 @@ namespace LoogaSoft.Shadows
             SetSector(camera, lightRotation);
             FrameRecord record = _records[frame & (History - 1)];
             record.Frame = frame;
+            record.Recorded = false;
             Array.Clear(record.Changed, 0, record.Changed.Length);
+            Array.Clear(record.Planned, 0, record.Planned.Length);
             Array.Clear(_cpuWords, 0, _cpuWords.Length);
             Array.Clear(_changedRects, 0, _changedRects.Length);
+            Array.Clear(_refills, 0, _refills.Length);
         }
 
         /// <summary>
@@ -436,8 +468,13 @@ namespace LoogaSoft.Shadows
         public RectInt PlanLevel(int level, bool refillAll, RectInt changed, ReadOnlySpan<RectInt> changedRects, bool all)
         {
             if (!_paged[level])
+            {
+                // A level without pages has nothing to refill. Its next pages are on a new grid.
+                DropRefills(level);
                 return default;
+            }
 
+            FrameRecord refill = TakeRefill(level, ref refillAll);
             FrameRecord record = _records[_frame & (History - 1)];
             int word = level * TableSize;
             if (refillAll)
@@ -504,6 +541,11 @@ namespace LoogaSoft.Shadows
                     planned = 0u;
                 }
 
+                // The refill plans the pages that the earlier frame planned. Only its fill pages fill (IsRefilled).
+                Vector2Int refillFirst = refill != null ? refill.FirstPage[level] : default;
+                if (refill != null && pageY >= refillFirst.y && pageY < refillFirst.y + _windowPages)
+                    planned |= refill.Planned[cell] & SharedColumns(first.x, refillFirst.x);
+
                 for (int column = 0; sector && column < _windowPages; column++)
                 {
                     if (!IsInSector(level, first.x + column, pageY))
@@ -541,7 +583,7 @@ namespace LoogaSoft.Shadows
         public bool TryDeferLevel(int level)
         {
             if (level >= _levelCount - AlwaysResidentLevels || _deferredFrames[level] == _previousFrame ||
-                _feedbackFrame < 0 || _frame - _feedbackFrame > MaximumFeedbackAge)
+                _feedbackFrame < 0 || _frame - _feedbackFrame > MaximumFeedbackAge || _refills[level].x > 0f)
                 return false;
 
             int word = level * TableSize;
@@ -566,7 +608,7 @@ namespace LoogaSoft.Shadows
             return count;
         }
 
-        private static int[] CreateDeferredFrames()
+        private static int[] CreateFrames()
         {
             var frames = new int[LevelCount];
             Array.Fill(frames, -1);
@@ -654,6 +696,84 @@ namespace LoogaSoft.Shadows
         }
         #endregion
 
+        #region Refill
+        /// <summary>
+        /// Requests a refill of the pages that a level filled in a frame (<see cref="Frame"/> of that frame). A caster
+        /// calls this when its fill of the level could not draw all its casters (a list overflow). The next planned frame
+        /// fills those pages again, whole. False when the table does not know the fill pages of the frame: the caller must
+        /// redraw the level.
+        /// </summary>
+        public bool RequestRefill(int level, int frame)
+        {
+            if (_disposed || level < 0 || level >= _levelCount || !HasFillHistory(frame, _frame + 1))
+                return false;
+
+            RefillRequests++;
+            var request = new Vector2Int(level, frame);
+            if (_refillFrames[level] != frame && !_refillRequests.Contains(request))
+                _refillRequests.Add(request);
+            return true;
+        }
+
+        // True when the GPU fill history still holds the fill pages of a frame in a later frame. Each frame clears the
+        // history section of the frame History frames before it.
+        private bool HasFillHistory(int frame, int laterFrame)
+        {
+            FrameRecord record = _records[frame & (History - 1)];
+            return record.Frame == frame && record.Recorded && frame < laterFrame && laterFrame - frame < History;
+        }
+
+        // The record of the frame whose fill pages the level refills in this frame, or null. One refill per level and
+        // frame: the others wait. A refill whose fill history is gone redraws the level (refillAll).
+        private FrameRecord TakeRefill(int level, ref bool refillAll)
+        {
+            if (_refillFrames[level] < 0)
+            {
+                for (int index = 0; index < _refillRequests.Count; index++)
+                {
+                    if (_refillRequests[index].x != level)
+                        continue;
+
+                    _refillFrames[level] = _refillRequests[index].y;
+                    _refillRequests.RemoveAt(index);
+                    break;
+                }
+
+                if (_refillFrames[level] < 0)
+                    return null;
+            }
+
+            // A request of the planned frame itself waits for the next frame.
+            int frame = _refillFrames[level];
+            if (frame >= _frame)
+                return null;
+
+            if (!HasFillHistory(frame, _frame))
+            {
+                _refillFrames[level] = -1;
+                RefillFallbacks++;
+                refillAll = true;
+                return null;
+            }
+
+            FrameRecord record = _records[frame & (History - 1)];
+            Vector2Int first = record.FirstPage[level];
+            _refills[level] = new Vector4((frame & (History - 1)) + 1, first.x, first.y, 0f);
+            return record;
+        }
+
+        private void DropRefills(int level)
+        {
+            _refillFrames[level] = -1;
+            _refills[level] = Vector4.zero;
+            for (int index = _refillRequests.Count - 1; index >= 0; index--)
+            {
+                if (_refillRequests[index].x == level)
+                    _refillRequests.RemoveAt(index);
+            }
+        }
+        #endregion
+
         #region Record
         /// <summary>
         /// Decides the pages of the frame from the frame's marks. Writes the page entries, the lookups, the masks and the
@@ -677,9 +797,23 @@ namespace LoogaSoft.Shadows
             cmd.SetComputeVectorParam(shader, FrameId, new Vector4(_frame, KeepFrames, CleanFrames, _levelCount));
             cmd.SetComputeVectorParam(shader, PoolId, new Vector4(RowPages, Pages, _hasMerged ? 1f : 0f,
                 Mathf.Max(_levelCount - AlwaysResidentLevels, 0)));
-            cmd.SetComputeVectorParam(shader, RulesId, new Vector4(MarkMargin, 0f, 0f, 0f));
+            // The fill history section of this frame (+ 1), and the page refills of the frame.
+            cmd.SetComputeVectorParam(shader, RulesId, new Vector4(MarkMargin, (_frame & (History - 1)) + 1, 0f, 0f));
+            cmd.SetComputeVectorArrayParam(shader, RefillsId, _refills);
             _hasMerged = true;
             _recorded = true;
+            FrameRecord record = _records[_frame & (History - 1)];
+            Array.Copy(_cpuWords, MaskWords, record.Planned, 0, MaskWords);
+            record.Recorded = true;
+            _refillsRecorded = false;
+            for (int level = 0; level < LevelCount; level++)
+            {
+                if (_refills[level].x <= 0f)
+                    continue;
+
+                _refillsRecorded = true;
+                _refillFrames[level] = -1;
+            }
 
             int kernel = _kernels.Wanted;
             cmd.SetComputeBufferParam(shader, kernel, MarksId, marks);
@@ -763,10 +897,12 @@ namespace LoogaSoft.Shadows
         /// <summary>Reads the frame's feedback back, after the merges, in some frames. merged: the merge counters of the frame.</summary>
         public void RecordFeedback(CommandBuffer cmd, GraphicsBuffer merged)
         {
+            // A frame with refills always reads back: its counters hold the refilled pages.
             int interval = _moving ? MovingFeedbackInterval : StillFeedbackInterval;
-            if (_feedbackFrame >= 0 && _frame - _requestedFrame < interval)
+            if (!_refillsRecorded && _feedbackFrame >= 0 && _frame - _requestedFrame < interval)
                 return;
 
+            _refillsRecorded = false;
             _requestedFrame = _frame;
             using var scope = new ProfilingScope(cmd, FeedbackSampler);
             ComputeShader shader = _kernels.Shader;
@@ -796,6 +932,12 @@ namespace LoogaSoft.Shadows
             FillPages = (int)_feedback[FeedbackCounters + CountFills];
             ListedPages = (int)_feedback[FeedbackCounters + CountListed];
             WantedPages = (int)_feedback[FeedbackCounters + CountWanted];
+            int refilled = (int)_feedback[FeedbackCounters + CountRefilled];
+            if (refilled > 0)
+            {
+                LastRefilledPages = refilled;
+                RefilledPages += refilled;
+            }
             ResidentPages = (int)(_feedback[FeedbackCounters + CountResident] + _feedback[FeedbackCounters + CountNew]);
             DynamicPages = 0;
             for (int level = 0; level < LevelCount; level++)

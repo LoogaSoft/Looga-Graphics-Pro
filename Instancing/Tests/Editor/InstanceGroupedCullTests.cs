@@ -78,6 +78,10 @@ namespace LoogaSoft.Instancing.Tests
 
             // Renderer-wide culling leaves values of its last population kernel on the shader.
             shader.SetInt("_ArgumentBase", 0);
+            // A shadow cull of the open scene leaves the page merge flags set. Merged pages append to other lists.
+            shader.SetInt("_PartPages", 0);
+            shader.SetInt("_MergePages", 0);
+            shader.SetInt("_PartData", 0);
             shader.SetInt("_UpdateMeshHistory", 0);
             shader.SetInt("_Count", Count);
             shader.SetInt("_Capacity", Capacity);

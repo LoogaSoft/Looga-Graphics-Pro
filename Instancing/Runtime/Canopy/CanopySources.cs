@@ -223,12 +223,14 @@ namespace LoogaSoft.Instancing
             }
             _retired.Clear();
 
-            if (_profilesChanged)
+            // A missing buffer is uploaded too: without profiles or instances nothing changes, but the kernels must
+            // still have their buffers bound ("_Profiles ... is not set" during a load).
+            if (_profilesChanged || _profileBuffer == null || _profileDataBuffer == null)
             {
                 UploadProfiles(commands);
                 _profilesChanged = false;
             }
-            if (_instancesChanged)
+            if (_instancesChanged || _instanceBuffer == null)
             {
                 UploadInstances(commands);
                 _instancesChanged = false;

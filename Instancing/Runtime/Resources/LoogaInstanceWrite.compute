@@ -38,6 +38,28 @@ int _WriteDataParts;
 int _WriteRangeCount;
 int _RelayoutCapacity;
 int _RelayoutArrays;
+// The first range of this dispatch. A write of more than 65,535 ranges uses several dispatches.
+int _WriteRangeBase;
+
+// A dispatch can use no more than 65,535 groups in one dimension. Long ranges add rows of 65,535 groups in a second
+// dimension (InstanceRenderer.DispatchRanges and DispatchSlots). Row 0 gives the index of a one-row dispatch.
+uint DispatchIndex(uint x, uint row)
+{
+    return row * (65535 * 64) + x;
+}
+
+// The range of group y. False past the range count.
+bool DispatchRange(uint y, out uint range)
+{
+    range = (uint)max(_WriteRangeBase, 0) + y;
+    return range < (uint)_WriteRangeCount;
+}
+
+// A loop count from C#, clamped to the bound buffer. A negative count would give about 4 billion iterations.
+uint LoopCount(int count, uint limit)
+{
+    return min((uint)max(count, 0), limit);
+}
 
 uint Hash(uint value)
 {
@@ -84,15 +106,17 @@ void StoreMatrix(uint array, uint slot, Affine value)
     _WriteData.Store4(address + 32, asuint(float4(r[2][2], value.translation)));
 }
 
-// Group y selects the range. Group x covers the instances of that range.
+// Group y selects the range. Groups x and z cover the instances of that range.
 [numthreads(64, 1, 1)]
 void WriteRanges(uint3 id : SV_DispatchThreadID)
 {
-    if (id.y >= (uint)_WriteRangeCount) return;
-    uint4 range = _WriteRanges[id.y];
-    if (id.x >= range.z) return;
-    uint slot = range.y + id.x;
-    SourceTransform source = _WriteSource[range.x + id.x];
+    uint rangeIndex;
+    if (!DispatchRange(id.y, rangeIndex)) return;
+    uint4 range = _WriteRanges[rangeIndex];
+    uint instance = DispatchIndex(id.x, id.z);
+    if (instance >= range.z) return;
+    uint slot = range.y + instance;
+    SourceTransform source = _WriteSource[range.x + instance];
     Affine transform;
     transform.rotation = float3x3(source.row0.xyz, source.row1.xyz, source.row2.xyz);
     transform.translation = float3(source.row0.w, source.row1.w, source.row2.w);
@@ -109,20 +133,25 @@ void WriteRanges(uint3 id : SV_DispatchThreadID)
         asuint(transform.translation.z) * 83492791u;
     _WriteSlotState[slot] = uint2(range.w << 1 | 1u, Hash(key) & 0x00ffffffu);
     Affine inverse = Invert(transform, determinant);
-    for (uint data = 0; data < (uint)_WriteDataParts; data++)
+    uint partRows, partStride;
+    _WriteParts.GetDimensions(partRows, partStride);
+    uint parts = LoopCount(_WriteDataParts, partRows / 6);
+    for (uint data = 0; data < parts; data++)
     {
         StoreMatrix(data, slot, Multiply(transform, LoadPart(data * 6)));
-        StoreMatrix(_WriteDataParts + data, slot, Multiply(LoadPart(data * 6 + 3), inverse));
+        StoreMatrix(parts + data, slot, Multiply(LoadPart(data * 6 + 3), inverse));
     }
 }
 
 [numthreads(64, 1, 1)]
 void ClearRanges(uint3 id : SV_DispatchThreadID)
 {
-    if (id.y >= (uint)_WriteRangeCount) return;
-    uint4 range = _ClearRanges[id.y];
-    if (id.x >= range.y) return;
-    uint slot = range.x + id.x;
+    uint rangeIndex;
+    if (!DispatchRange(id.y, rangeIndex)) return;
+    uint4 range = _ClearRanges[rangeIndex];
+    uint instance = DispatchIndex(id.x, id.z);
+    if (instance >= range.y) return;
+    uint slot = range.x + instance;
     if (slot >= (uint)_WriteCapacity) return;
     _WriteSlotState[slot] = 0;
 }
@@ -131,7 +160,7 @@ void ClearRanges(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void InitializeStorage(uint3 id : SV_DispatchThreadID)
 {
-    uint slot = id.x;
+    uint slot = DispatchIndex(id.x, id.y);
     if (slot >= (uint)_WriteCapacity) return;
     _WriteSpatialOrder[slot] = slot;
     _WriteSlotState[slot] = 0;
@@ -142,13 +171,20 @@ void InitializeStorage(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void MoveRanges(uint3 id : SV_DispatchThreadID)
 {
-    if (id.y >= (uint)_WriteRangeCount) return;
-    uint4 move = _MoveRanges[id.y];
-    if (id.x >= move.z) return;
-    uint source = move.x + id.x;
-    uint destination = move.y + id.x;
+    uint rangeIndex;
+    if (!DispatchRange(id.y, rangeIndex)) return;
+    uint4 move = _MoveRanges[rangeIndex];
+    uint instance = DispatchIndex(id.x, id.z);
+    if (instance >= move.z) return;
+    uint source = move.x + instance;
+    uint destination = move.y + instance;
     _WriteSlotState[destination] = _RelayoutSlotState[source];
-    for (uint array = 0; array < (uint)_RelayoutArrays; array++)
+    // The new storage holds every matrix array: 48 bytes for each slot after a 64-byte header.
+    uint writeBytes;
+    _WriteData.GetDimensions(writeBytes);
+    uint arrayBytes = 48 * (uint)max(_WriteCapacity, 1);
+    uint arrays = LoopCount(_RelayoutArrays, writeBytes > 64 ? (writeBytes - 64) / arrayBytes : 0);
+    for (uint array = 0; array < arrays; array++)
     {
         uint from = (16 + (array * (uint)_RelayoutCapacity + source) * 12) * 4;
         uint to = (16 + (array * (uint)_WriteCapacity + destination) * 12) * 4;

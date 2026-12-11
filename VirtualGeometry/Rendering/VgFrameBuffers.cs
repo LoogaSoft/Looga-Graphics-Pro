@@ -20,6 +20,21 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _maskedLists;
         private readonly int _brickLists;
         private int _listCount;
+        // The capacity and the first entry of each list (triangle lists: global entry; brick lists: from TriangleEntries).
+        private readonly int[] _capacities = new int[MaximumLists];
+        private readonly int[] _starts = new int[MaximumLists];
+
+        /// <summary>
+        /// True (default) gives each triangle list its own capacity (VgView, from VgCapacity.Lists). False gives all
+        /// triangle lists the largest capacity and the shaders the uniform layout (a diagnosis switch).
+        /// </summary>
+        public static bool PerListCapacities { get; set; } = true;
+
+        /// <summary>The most lists of a view: 8 pass lists, 2 masked lists and 2 brick lists (VgView.ArgumentLists).</summary>
+        public const int MaximumLists = 12;
+
+        /// <summary>The vectors of <see cref="GetListRanges"/> (two lists per vector, _VgListRanges).</summary>
+        public const int ListRangeVectors = MaximumLists / 2;
 
         /// <summary>
         /// The entries of all triangle lists of a view: a triangle visibility pixel keeps the visible entry plus one in
@@ -56,9 +71,9 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _maskedBinEntries;
 
         /// <summary>
-        /// The visible cluster lists of both passes: the triangle lists at list * ListCapacity + entry
-        /// (<see cref="TriangleEntryWords"/> each), then the brick lists at FirstBrickList * ListCapacity +
-        /// (list - FirstBrickList) * BrickCapacity + entry (<see cref="BrickEntryWords"/> each).
+        /// The visible cluster lists of both passes: the triangle lists one after another, each with its own capacity
+        /// (<see cref="TriangleEntryWords"/> each), then the brick lists of <see cref="BrickCapacity"/> entries each
+        /// (<see cref="BrickEntryWords"/> each). <see cref="GetListRanges"/> gives the layout to the shaders.
         /// </summary>
         public GraphicsBuffer Visible => _visible;
 
@@ -81,16 +96,38 @@ namespace LoogaSoft.VirtualGeometry
         public GraphicsBuffer RasterTarget => _rasterTarget;
 
         /// <summary>
-        /// The masked raster bin entries (LoogaVgCull.compute VgMaskedBin*): <see cref="ListCapacity"/> words for each
-        /// masked list (pass). Null until a view sorts its masked lists by bin.
+        /// The masked raster bin entries (LoogaVgCull.compute VgMaskedBin*): <see cref="MaskedBinCapacity"/> words for
+        /// each masked list (pass). Null until a view sorts its masked lists by bin.
         /// </summary>
         public GraphicsBuffer MaskedBinEntries => _maskedBinEntries;
 
         public GraphicsBuffer TileMasks => _tileMasks;
         public GraphicsBuffer BinTiles => _binTiles;
 
-        /// <summary>The capacity of each visible cluster list (the triangle lists).</summary>
+        /// <summary>The largest capacity of the visible cluster lists (the triangle lists).</summary>
         public int ListCapacity { get; private set; }
+
+        /// <summary>The entries of all triangle lists (the brick lists follow them).</summary>
+        public int TriangleEntries { get; private set; }
+
+        /// <summary>The entries of each pass in the masked raster bin entries: the largest masked list capacity.</summary>
+        public int MaskedBinCapacity { get; private set; }
+
+        /// <summary>The capacity of a list (0 for a list that the layout does not have).</summary>
+        public int GetListCapacity(int list) => list >= 0 && list < MaximumLists ? _capacities[list] : 0;
+
+        /// <summary>
+        /// The layout of the lists for the shaders (_VgListRanges): per list the first entry and the capacity, two lists
+        /// per vector. The values stay below 2^24, so floats hold them exactly.
+        /// </summary>
+        public void GetListRanges(Vector4[] ranges)
+        {
+            for (int vector = 0; vector < ListRangeVectors && vector < ranges.Length; vector++)
+            {
+                ranges[vector] = new Vector4(_starts[vector * 2], _capacities[vector * 2], _starts[vector * 2 + 1],
+                    _capacities[vector * 2 + 1]);
+            }
+        }
 
         /// <summary>The capacity of each brick list.</summary>
         public int BrickCapacity { get; private set; }
@@ -131,27 +168,70 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
-        /// Makes the cluster lists with the given capacities, with the masked lists when <paramref name="masked"/> or
-        /// <paramref name="bricks"/>, and the brick lists of <paramref name="brickCapacity"/> when
-        /// <paramref name="bricks"/>. Other capacities make new buffers. The entries of the triangle lists still fit the
-        /// pixel id.
+        /// Makes the cluster lists with one capacity for all triangle lists (tools and tests). See the per-list overload.
         /// </summary>
         public void EnsureLists(int listCapacity, int deferredCapacity, int brickCapacity, bool masked = false,
             bool bricks = false)
         {
+            Span<int> capacities = stackalloc int[MaximumLists];
+            capacities.Fill(listCapacity);
+            EnsureLists(capacities, deferredCapacity, brickCapacity, masked, bricks);
+        }
+
+        /// <summary>
+        /// Makes the cluster lists with the given capacity of each triangle list (index = list number; a list past the
+        /// span takes the last value), with the masked lists when <paramref name="masked"/> or <paramref name="bricks"/>,
+        /// and the brick lists of <paramref name="brickCapacity"/> when <paramref name="bricks"/>. Other capacities make
+        /// new buffers. The entries of the triangle lists still fit the pixel id.
+        /// </summary>
+        public void EnsureLists(ReadOnlySpan<int> listCapacities, int deferredCapacity, int brickCapacity,
+            bool masked = false, bool bricks = false)
+        {
             int triangleLists = _baseLists + (masked || bricks ? _maskedLists : 0);
             int listCount = triangleLists + (bricks ? _brickLists : 0);
-            listCapacity = Math.Clamp(listCapacity, 1, Math.Min(MaximumListCapacity, MaximumListEntries / triangleLists));
+            int listMaximum = Math.Min(MaximumListCapacity, MaximumListEntries / triangleLists);
             brickCapacity = bricks ? Math.Clamp(brickCapacity, 1, MaximumBrickCapacity) : 0;
             deferredCapacity = Math.Max(1, deferredCapacity);
-            if (_visible == null || ListCapacity != listCapacity || BrickCapacity != brickCapacity ||
-                _listCount != listCount)
+            bool changed = _visible == null || BrickCapacity != brickCapacity || _listCount != listCount;
+            for (int list = 0; list < MaximumLists; list++)
+            {
+                int capacity = 0;
+                if (list < triangleLists)
+                {
+                    int wanted = listCapacities.Length == 0 ? 1 :
+                        listCapacities[Math.Min(list, listCapacities.Length - 1)];
+                    capacity = Math.Clamp(wanted, 1, listMaximum);
+                }
+                else if (list < listCount)
+                {
+                    capacity = brickCapacity;
+                }
+                changed |= capacity != _capacities[list];
+                _capacities[list] = capacity;
+            }
+            if (changed)
             {
                 _visible?.Release();
-                ListCapacity = listCapacity;
                 BrickCapacity = brickCapacity;
                 _listCount = listCount;
-                long words = (long)triangleLists * listCapacity * TriangleEntryWords +
+                int start = 0;
+                int largest = 0;
+                MaskedBinCapacity = 0;
+                for (int list = 0; list < MaximumLists; list++)
+                {
+                    // The brick lists count from the end of the triangle lists.
+                    if (list == triangleLists) start = 0;
+                    _starts[list] = start;
+                    start += _capacities[list];
+                    if (list < triangleLists) largest = Math.Max(largest, _capacities[list]);
+                    if (list >= _baseLists && list < triangleLists)
+                    {
+                        MaskedBinCapacity = Math.Max(MaskedBinCapacity, _capacities[list]);
+                    }
+                    if (list == triangleLists - 1) TriangleEntries = start;
+                }
+                ListCapacity = largest;
+                long words = (long)TriangleEntries * TriangleEntryWords +
                     (long)(listCount - triangleLists) * brickCapacity * BrickEntryWords;
                 _visible = new GraphicsBuffer(GraphicsBuffer.Target.Raw, (int)words, 4)
                 {
@@ -174,7 +254,7 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public void EnsureMaskedBinEntries()
         {
-            int entries = Math.Max(1, _maskedLists * ListCapacity);
+            int entries = Math.Max(1, _maskedLists * Math.Max(MaskedBinCapacity, 1));
             if (_maskedBinEntries != null && _maskedBinEntries.count == entries) return;
 
             _maskedBinEntries?.Release();
@@ -283,6 +363,10 @@ namespace LoogaSoft.VirtualGeometry
             _binTiles = null;
             _maskedBinEntries = null;
             ListCapacity = 0;
+            TriangleEntries = 0;
+            MaskedBinCapacity = 0;
+            Array.Clear(_capacities, 0, _capacities.Length);
+            Array.Clear(_starts, 0, _starts.Length);
             DeferredCapacity = 0;
             TileCapacity = 0;
         }
@@ -290,7 +374,8 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The bytes of each buffer, for a memory report.</summary>
         public string Describe()
         {
-            return $"lists {Mb(_visible)} ({_listCount} x {ListCapacity:N0}), deferred {Mb(_deferredClusters)} " +
+            return $"lists {Mb(_visible)} ({_listCount} lists, {TriangleEntries:N0} triangle entries), deferred " +
+                $"{Mb(_deferredClusters)} " +
                 $"({DeferredCapacity:N0}), instances {Mb(_visibleInstances) + Mb(_postInstances):F1}, raster target " +
                 $"{Mb(_rasterTarget)}, tiles {Mb(_tileMasks) + Mb(_binTiles):F1}";
         }

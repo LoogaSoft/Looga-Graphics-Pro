@@ -157,8 +157,9 @@ namespace LoogaSoft.VirtualGeometry
         private readonly VgFrameBuffers _frame = new();
         // The list and the bin of each masked bin draw (the command buffer copies the values at each draw).
         private readonly MaterialPropertyBlock _maskedProperties = new();
+        // A camera view has 8 pass lists and 2 masked lists, each with its own capacity.
         private readonly VgCapacity _capacity = new("visible cluster lists", 1 << 18, VgFrameBuffers.MaximumListCapacity,
-            1 << 14);
+            1 << 14, VgView.ListCount + 2);
         private readonly VgCapacity _shadowCapacity = new("shadow cluster lists", 1 << 15,
             VgFrameBuffers.MaximumListCapacity, 1 << 12);
         private readonly VgShadowCaster _shadowCaster;
@@ -193,6 +194,7 @@ namespace LoogaSoft.VirtualGeometry
         private bool _castShadows;
         private float _shadowErrorTexels = 1f;
         private float _shadowErrorLimit = 0.25f;
+        private float _windShadowDetailCap = 4f;
         // The camera of the last AddPasses call and its frame: the shadow views draw only for that camera.
         private Camera _queuedCamera;
         private int _queuedFrame = -1;
@@ -420,6 +422,18 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
+        /// The error factor of the shadow cut of the moving wind casters within the wind shadow distance (default 4, at
+        /// least 1 = full detail). These casters draw into the finest shadow levels each frame. Their cut takes at most
+        /// this many times <see cref="ShadowErrorTexels"/>, also under <see cref="ShadowErrorLimit"/>. The cut of each
+        /// mesh stays above its voxel clusters, because their shadow pass costs more near the camera.
+        /// </summary>
+        public float WindShadowDetailCap
+        {
+            get => _windShadowDetailCap;
+            set => _windShadowDetailCap = Mathf.Max(1f, value);
+        }
+
+        /// <summary>
         /// The error of the shadow cut in texels of a view with the given texel size: <paramref name="errorTexels"/>,
         /// or fewer texels when the world error is above <paramref name="limitMetres"/> (0 = no limit). At least 0.05.
         /// </summary>
@@ -578,7 +592,7 @@ namespace LoogaSoft.VirtualGeometry
 
             var words = new uint[VgView.StatisticsWords];
             view.Statistics.GetData(words);
-            statistics = ToStatistics(words, view.ListCapacity, view.DeferredCapacity, view.BrickCapacity,
+            statistics = ToStatistics(words, view.ListCapacities, view.DeferredCapacity, view.BrickCapacity,
                 view.PartInstanceCapacity);
             return true;
         }
@@ -748,10 +762,14 @@ namespace LoogaSoft.VirtualGeometry
 
             view.StatisticsPending = true;
             view.RequestListCapacity = view.ListCapacity;
+            view.ListCapacities.CopyTo(view.RequestListCapacities);
             view.RequestDeferredCapacity = view.DeferredCapacity;
             view.RequestBrickCapacity = view.BrickCapacity;
             view.RequestPartInstanceCapacity = view.PartInstanceCapacity;
             view.RequestRedrawOnOverflow = view.RedrawOnOverflow;
+            view.RequestShadowLevel = view.ShadowLevel;
+            view.RequestHasShadowPages = view.HasShadowPages;
+            view.RequestShadowPages = view.ShadowPages;
             view.OnStatistics ??= request => OnStatisticsReadback(view, request);
             cmd.RequestAsyncReadback(view.Statistics, view.OnStatistics);
         }
@@ -772,22 +790,33 @@ namespace LoogaSoft.VirtualGeometry
             if (_disposed || view.IsDisposed || request.hasError) return;
 
             NativeArray<uint> words = request.GetData<uint>();
-            view.LastStatistics = ToStatistics(words.AsReadOnlySpan(), view.RequestListCapacity, view.RequestDeferredCapacity,
-                view.RequestBrickCapacity, view.RequestPartInstanceCapacity);
+            view.LastStatistics = ToStatistics(words.AsReadOnlySpan(), view.RequestListCapacities,
+                view.RequestDeferredCapacity, view.RequestBrickCapacity, view.RequestPartInstanceCapacity);
             view.HasLastStatistics = true;
-            int listCapacity = view.Capacity.List;
-            int brickCapacity = view.Capacity.Bricks;
-            int deferredCapacity = view.Capacity.Deferred;
-            int partCapacity = view.Capacity.PartInstances;
-            view.Capacity.Update(view.LastStatistics.LargestList, view.LastStatistics.DeferredClusters,
-                view.LastStatistics.LargestBrickList, view.LastStatistics.PartInstances);
+            int version = view.Capacity.Version;
+            Span<int> counts = stackalloc int[VgFrameBuffers.MaximumLists];
+            ReadListCounts(words.AsReadOnlySpan(), view.LastStatistics.LargestList, counts);
+            view.Capacity.Update(counts, view.LastStatistics.DeferredClusters, view.LastStatistics.LargestBrickList,
+                view.LastStatistics.PartInstances);
             // Some clusters of the overflowed fill are missing in the level cache. The grown lists fit in the next fill.
-            // A view at the maximum capacity does not grow, so it does not redraw again and again.
-            if (view.RequestRedrawOnOverflow && view.LastStatistics.Overflow && (view.Capacity.List > listCapacity ||
-                view.Capacity.Bricks > brickCapacity || view.Capacity.Deferred > deferredCapacity ||
-                view.Capacity.PartInstances > partCapacity))
+            // A view at the maximum capacity does not grow, so it does not redraw again and again. Only the fill's pages
+            // redraw (a GPU-owned page table), else the fill's level. A redraw of all levels needs much larger lists, so it
+            // overflowed again (two full redraws of about 150 ms each in Kubera World, 2026-12-09).
+            if (view.RequestRedrawOnOverflow && view.LastStatistics.Overflow && view.Capacity.Version != version)
             {
-                LoogaShadowRendererFeature.InvalidateCachedShadows();
+                if (view.RequestHasShadowPages && LoogaShadowRendererFeature.RefillPages(view.RequestShadowPages))
+                {
+                    return;
+                }
+
+                if (view.RequestShadowLevel >= 0)
+                {
+                    LoogaShadowRendererFeature.InvalidateCachedShadows(view.RequestShadowLevel);
+                }
+                else
+                {
+                    LoogaShadowRendererFeature.InvalidateCachedShadows();
+                }
             }
         }
 
@@ -811,13 +840,37 @@ namespace LoogaSoft.VirtualGeometry
             return Math.Max(1, Math.Max(initial, _tileListMinimum));
         }
 
-        private static VgViewStatistics ToStatistics(ReadOnlySpan<uint> words, int listCapacity, int deferredCapacity,
-            int brickCapacity, int partCapacity)
+        // The count of each list (statistics words from VgView.StatisticsListWord). Statistics of a cull shader without
+        // the per-list words (all zero while the largest count is not) give every list the largest count.
+        private static void ReadListCounts(ReadOnlySpan<uint> words, int largest, Span<int> counts)
+        {
+            bool perList = false;
+            for (int list = 0; list < counts.Length; list++)
+            {
+                int word = VgView.StatisticsListWord + list;
+                counts[list] = word < words.Length ? (int)Math.Min(words[word], int.MaxValue) : 0;
+                perList |= counts[list] > 0;
+            }
+            if (!perList) counts.Fill(largest);
+        }
+
+        // listCapacities: the capacity of each list in the frame (index = list number; 0 = no list).
+        private static VgViewStatistics ToStatistics(ReadOnlySpan<uint> words, ReadOnlySpan<int> listCapacities,
+            int deferredCapacity, int brickCapacity, int partCapacity)
         {
             int largest = (int)Math.Min(words[3], int.MaxValue);
             int deferred = (int)Math.Min(words[5], int.MaxValue);
             int bricks = (int)Math.Min(words[8], int.MaxValue);
             int parts = (int)Math.Min(Math.Max(words[9], words[10]), int.MaxValue);
+            Span<int> counts = stackalloc int[VgFrameBuffers.MaximumLists];
+            ReadListCounts(words, largest, counts);
+            int listCapacity = 0;
+            bool listOverflow = false;
+            for (int list = 0; list < counts.Length && list < listCapacities.Length; list++)
+            {
+                listCapacity = Math.Max(listCapacity, listCapacities[list]);
+                listOverflow |= listCapacities[list] > 0 && counts[list] > listCapacities[list];
+            }
             return new VgViewStatistics
             {
                 VisibleInstances = (int)words[0],
@@ -835,8 +888,7 @@ namespace LoogaSoft.VirtualGeometry
                 PartInstances = parts,
                 DroppedPartInstances = (int)Math.Min(words[11], int.MaxValue),
                 PartInstanceCapacity = partCapacity,
-                Overflow = largest > listCapacity || deferred > deferredCapacity || bricks > brickCapacity ||
-                    words[11] > 0u
+                Overflow = listOverflow || deferred > deferredCapacity || bricks > brickCapacity || words[11] > 0u
             };
         }
         #endregion
@@ -1100,6 +1152,7 @@ namespace LoogaSoft.VirtualGeometry
                 Height = height,
                 Occlusion = Occlusion,
                 VisibilityBuffer = UsesVisibilityBuffer,
+                ListCapacities = _capacity,
                 ListCapacity = _capacity.List,
                 DeferredCapacity = _capacity.Deferred,
                 BrickCapacity = _capacity.Bricks,

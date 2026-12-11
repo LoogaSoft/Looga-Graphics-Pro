@@ -96,7 +96,6 @@ namespace LoogaSoft.VirtualGeometry.Tests
                     using var baseBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, clusters, 4);
                     using var output = new GraphicsBuffer(GraphicsBuffer.Target.Structured, vertices, 16);
                     baseBuffer.SetData(bases);
-                    shader.SetBuffer(kernel, "_VgMeshData", scene.MeshData);
                     shader.SetBuffer(kernel, "_VgMeshRows", scene.MeshData);
                     shader.SetBuffer(kernel, "_VgMeshTableRows", scene.MeshTable);
                     shader.SetInt("_VgTestMeshSlot", scene.GetMeshSlot(part));

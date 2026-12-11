@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
+using Unity.Jobs;
 using Unity.Mathematics;
 
 namespace LoogaSoft.VirtualGeometry
@@ -589,7 +591,6 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 begin = end;
             }
-            var unique = new UnsafeHashSet<long>(count + 1, Allocator.Persistent);
             var links = new UnsafeList<long>(count * 2 + 1, Allocator.Persistent);
             var closest = new FixedList64Bytes<int>();
             var distances = new FixedList64Bytes<float>();
@@ -639,14 +640,21 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 for (int link = 0; link < closest.Length; link++)
                 {
-                    long forward = (long)item << 32 | (uint)closest[link];
-                    long backward = (long)closest[link] << 32 | (uint)item;
-                    if (unique.Add(forward)) links.Add(forward);
-                    if (unique.Add(backward)) links.Add(backward);
+                    links.Add((long)item << 32 | (uint)closest[link]);
+                    links.Add((long)closest[link] << 32 | (uint)item);
                 }
             }
+            // Each pair once: sorted, then the repeats removed. A hash set of the pairs was slow: the hash of a long is
+            // its high half XOR its low half, so the pairs of nearby items fall into the same few buckets.
             links.Sort();
-            unique.Dispose();
+            int kept = 0;
+            for (int index = 0; index < links.Length; index++)
+            {
+                if (kept > 0 && links[kept - 1] == links[index]) continue;
+
+                links[kept++] = links[index];
+            }
+            links.Resize(kept);
             runs.Dispose();
             root.Dispose();
             return links;
@@ -870,6 +878,268 @@ namespace LoogaSoft.VirtualGeometry
         {
             get => s_MetisSeed.Data;
             set => s_MetisSeed.Data = value;
+        }
+        #endregion
+
+        #region Parallel strict clusters
+        // The outputs of the root setup of a parallel strict partition (see StrictClustersParallel).
+        private struct PartitionRoot
+        {
+            public MetisGraph Graph;
+            // The item numbers in partition order (Morton order, then swapped by the bisections).
+            public UnsafeList<int> Indexes;
+            public UnsafeList<int> Parts;
+            public UnsafeList<int> SwappedWith;
+        }
+
+        /// <summary>
+        /// <see cref="StrictClusters"/> with the bisections of each recursion depth in parallel (as Unreal Nanite
+        /// FGraphPartitioner::PartitionStrict with threading). The partition is the same: each METIS call starts from its
+        /// default seed and sees the same subgraph (each range is bisected on its own), and the finished ranges sort into
+        /// the order of the sequential recursion (the first half of a range always comes first, so by range offset).
+        /// Call from managed code: it schedules jobs (not from a job).
+        /// </summary>
+        /// <param name="onDepth">Reports each depth and its range count, or null.</param>
+        internal static void StrictClustersParallel(NativeArray<int> indices, NativeArray<int> materials,
+            in ClusterWeldView weld, int maxTriangles, ref UnsafeList<int> clusterTriangles,
+            ref UnsafeList<int> clusterStart, Action<int, int> onDepth)
+        {
+            // Nanite: minimum size maxTriangles - 4, target size the middle of the range (as StrictClusters).
+            int minSize = math.max(1, maxTriangles - 4);
+            var root = new NativeReference<PartitionRoot>(Allocator.Persistent);
+            var level = new NativeList<MetisGraph>(64, Allocator.Persistent);
+            var leaves = new NativeList<int2>(indices.Length / 3 / math.max(1, minSize) + 4, Allocator.Persistent);
+            try
+            {
+                new RootJob { Indices = indices, Materials = materials, Weld = weld, Root = root }.Run();
+                onDepth?.Invoke(-1, 1);
+                level.Add(root.Value.Graph);
+                for (int depth = 0; level.Length > 0; depth++)
+                {
+                    ClusterDagBuilder.Cancellation.ThrowIfCancellationRequested();
+                    onDepth?.Invoke(depth, level.Length);
+                    var children = new NativeArray<MetisGraph>(level.Length * 2, Allocator.Persistent);
+                    var finished = new NativeArray<int2>(level.Length * 2, Allocator.Persistent);
+                    try
+                    {
+                        new BisectJob
+                        {
+                            Nodes = level.AsArray(),
+                            Children = children,
+                            Finished = finished,
+                            Indexes = root.Value.Indexes,
+                            Parts = root.Value.Parts,
+                            SwappedWith = root.Value.SwappedWith,
+                            MinSize = minSize,
+                            MaxSize = maxTriangles
+                        }.Schedule(level.Length, 1).Complete();
+                        // The job disposed the graphs of this depth.
+                        level.Clear();
+                        for (int slot = 0; slot < children.Length; slot++)
+                        {
+                            if (children[slot].Start.IsCreated) level.Add(children[slot]);
+                            if (finished[slot].y > 0) leaves.Add(finished[slot]);
+                        }
+                    }
+                    finally
+                    {
+                        children.Dispose();
+                        finished.Dispose();
+                    }
+                }
+                leaves.Sort(new RangeOrder());
+                UnsafeList<int> indexes = root.Value.Indexes;
+                clusterTriangles.Clear();
+                clusterStart.Clear();
+                for (int range = 0; range < leaves.Length; range++)
+                {
+                    clusterStart.Add(clusterTriangles.Length);
+                    for (int entry = leaves[range].x; entry < leaves[range].x + leaves[range].y; entry++)
+                    {
+                        clusterTriangles.Add(indexes[entry]);
+                    }
+                }
+                clusterStart.Add(clusterTriangles.Length);
+            }
+            finally
+            {
+                // A cancelled partition leaves the graphs of the current depth.
+                for (int node = 0; node < level.Length; node++)
+                {
+                    level[node].Dispose();
+                }
+                if (root.IsCreated && root.Value.Indexes.IsCreated)
+                {
+                    PartitionRoot value = root.Value;
+                    value.Indexes.Dispose();
+                    value.Parts.Dispose();
+                    value.SwappedWith.Dispose();
+                }
+                leaves.Dispose();
+                level.Dispose();
+                root.Dispose();
+            }
+        }
+
+        private struct RangeOrder : IComparer<int2>
+        {
+            public int Compare(int2 a, int2 b)
+            {
+                return a.x.CompareTo(b.x);
+            }
+        }
+
+        // The triangle graph and the root METIS graph in Morton order (the setup of PartitionMetis).
+        [BurstCompile(CompileSynchronously = true)]
+        private struct RootJob : IJob
+        {
+            [ReadOnly] public NativeArray<int> Indices;
+            [ReadOnly] public NativeArray<int> Materials;
+            public ClusterWeldView Weld;
+            public NativeReference<PartitionRoot> Root;
+
+            public void Execute()
+            {
+                var indices = new UnsafeList<int>(Indices.Length + 1, Allocator.Persistent);
+                for (int index = 0; index < Indices.Length; index++) indices.Add(Indices[index]);
+                var materials = new UnsafeList<int>(Materials.Length + 1, Allocator.Persistent);
+                for (int index = 0; index < Materials.Length; index++) materials.Add(Materials[index]);
+                var graph = PartitionGraph.Triangles(indices, materials, Weld, indices.Length / 3);
+                materials.Dispose();
+                indices.Dispose();
+
+                int count = graph.Centroids.Length;
+                var result = new PartitionRoot
+                {
+                    Indexes = new UnsafeList<int>(count + 1, Allocator.Persistent),
+                    Parts = new UnsafeList<int>(count + 1, Allocator.Persistent),
+                    SwappedWith = new UnsafeList<int>(count + 1, Allocator.Persistent)
+                };
+                var sortedTo = new UnsafeList<int>(count + 1, Allocator.Persistent);
+                sortedTo.Resize(count, NativeArrayOptions.ClearMemory);
+                for (int position = 0; position < count; position++)
+                {
+                    result.Indexes.Add(graph.Order[position]);
+                    sortedTo[graph.Order[position]] = position;
+                }
+                result.Graph = new MetisGraph(0, count, graph.Links.Length);
+                for (int position = 0; position < count; position++)
+                {
+                    result.Graph.Start.Add(result.Graph.Adjacency.Length);
+                    int item = result.Indexes[position];
+                    for (int link = graph.Start[item]; link < graph.Start[item + 1]; link++)
+                    {
+                        result.Graph.Adjacency.Add(sortedTo[graph.Links[link].x]);
+                        result.Graph.Weights.Add(graph.Links[link].y);
+                    }
+                }
+                result.Graph.Start.Add(result.Graph.Adjacency.Length);
+                result.Parts.Resize(count, NativeArrayOptions.ClearMemory);
+                result.SwappedWith.Resize(count, NativeArrayOptions.ClearMemory);
+                sortedTo.Dispose();
+                graph.Dispose();
+                Root.Value = result;
+            }
+        }
+
+        // One bisection of each range of a depth (the loop body of PartitionMetis). Each range writes only its own
+        // positions of Indexes, Parts and SwappedWith; slot 2 x node and 2 x node + 1 receive the child graphs or the
+        // finished ranges (offset, count).
+        [BurstCompile(CompileSynchronously = true)]
+        private unsafe struct BisectJob : IJobParallelFor
+        {
+            [NativeDisableParallelForRestriction] public NativeArray<MetisGraph> Nodes;
+            [NativeDisableParallelForRestriction] public NativeArray<MetisGraph> Children;
+            [NativeDisableParallelForRestriction] public NativeArray<int2> Finished;
+            public UnsafeList<int> Indexes;
+            public UnsafeList<int> Parts;
+            public UnsafeList<int> SwappedWith;
+            public int MinSize;
+            public int MaxSize;
+
+            public void Execute(int node)
+            {
+                MetisGraph current = Nodes[node];
+                int slot = node * 2;
+                if (current.Count <= MaxSize)
+                {
+                    if (current.Count > 0) Finished[slot] = new int2(current.Offset, current.Count);
+                    current.Dispose();
+                    return;
+                }
+                int target = math.max(1, (MinSize + MaxSize) / 2);
+                int targetParts = math.max(2, (current.Count + target / 2) / target);
+                float* partWeights = stackalloc float[2];
+                partWeights[0] = (float)(targetParts / 2) / targetParts;
+                partWeights[1] = 1f - partWeights[0];
+                int* options = stackalloc int[ClusterMetis.OptionCount];
+                ClusterMetis.METIS_SetDefaultOptions(options);
+                bool loose = targetParts >= LooseParts || MaxSize / math.max(1, MinSize) > 1;
+                options[ClusterMetis.UfactorOption] = loose ? 200 : 1;
+                if (s_MetisSeed.Data != 0) options[ClusterMetis.SeedOption] = s_MetisSeed.Data;
+                int vertexCount = current.Count, constraintCount = 1, partCount = 2, edgeCut = 0;
+                int result = ClusterMetis.METIS_PartGraphRecursive(&vertexCount, &constraintCount, current.Start.Ptr,
+                    current.Adjacency.Ptr, null, null, current.Weights.Ptr, &partCount, partWeights, null, options,
+                    &edgeCut, Parts.Ptr + current.Offset);
+                int sideOne = 0;
+                for (int position = current.Offset; position < current.Offset + current.Count; position++)
+                {
+                    sideOne += Parts[position] == 1 ? 1 : 0;
+                }
+                // A failed call or an empty side: halves in Morton order.
+                if (result != ClusterMetis.Ok || sideOne == 0 || sideOne == current.Count)
+                {
+                    for (int position = 0; position < current.Count; position++)
+                    {
+                        Parts[current.Offset + position] = position < current.Count / 2 ? 0 : 1;
+                    }
+                }
+                int front = current.Offset;
+                int back = current.Offset + current.Count - 1;
+                while (front <= back)
+                {
+                    while (front <= back && Parts[front] == 0)
+                    {
+                        SwappedWith[front] = front;
+                        front++;
+                    }
+                    while (front <= back && Parts[back] == 1)
+                    {
+                        SwappedWith[back] = back;
+                        back--;
+                    }
+                    if (front < back)
+                    {
+                        (Indexes[front], Indexes[back]) = (Indexes[back], Indexes[front]);
+                        SwappedWith[front] = back;
+                        SwappedWith[back] = front;
+                        front++;
+                        back--;
+                    }
+                }
+                int split = front;
+                int firstCount = split - current.Offset;
+                int secondCount = current.Offset + current.Count - split;
+                if (firstCount <= MaxSize && secondCount <= MaxSize)
+                {
+                    Finished[slot] = new int2(current.Offset, firstCount);
+                    Finished[slot + 1] = new int2(split, secondCount);
+                    current.Dispose();
+                    return;
+                }
+                var first = new MetisGraph(current.Offset, firstCount, current.Adjacency.Length / 2);
+                var second = new MetisGraph(split, secondCount, current.Adjacency.Length / 2);
+                for (int position = 0; position < current.Count; position++)
+                {
+                    if (position < firstCount) first.AddRow(current, SwappedWith, position);
+                    else second.AddRow(current, SwappedWith, position);
+                }
+                first.Start.Add(first.Adjacency.Length);
+                second.Start.Add(second.Adjacency.Length);
+                current.Dispose();
+                Children[slot] = first;
+                Children[slot + 1] = second;
+            }
         }
         #endregion
 

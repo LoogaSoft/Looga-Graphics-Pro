@@ -704,6 +704,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(table[stream] % 4u, Is.Zero, $"stream {stream} starts at a 16-byte row");
             }
             Assert.That(BitConverter.Int32BitsToSingle((int)table[11]), Is.EqualTo(mesh.PositionStep), "step");
+            float brickError = VgScene.NoBrickError;
+            foreach (VgCluster cluster in mesh.Clusters)
+            {
+                if (cluster.IsBrick) brickError = Math.Min(brickError, cluster.LodError);
+            }
+            Assert.That(BitConverter.Int32BitsToSingle((int)table[28]), Is.EqualTo(brickError), "smallest brick error");
         }
 
         private double FlushTime(VgMeshData rock, int instances)

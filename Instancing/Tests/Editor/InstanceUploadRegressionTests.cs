@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using LoogaSoft.Instancing;
 using NUnit.Framework;
@@ -112,6 +113,173 @@ namespace LoogaSoft.Instancing.Tests
                     Object.DestroyImmediate(material);
                 }
             }
+        }
+
+        [Test]
+        public void RingPatchStagesUpToTheLimitAndRejectsLargerUploads()
+        {
+            if (!SystemInfo.supportsComputeShaders)
+            {
+                Assert.Ignore("The upload ring requires compute shader support.");
+            }
+
+            // Each segment uses one dispatch, so the limit must stay below 65,535 groups of 64 words.
+            Assert.Less(InstanceUploadRing.MaximumStagingWords, 65535 * 64);
+            // The two segments fill the staging limit exactly. Odd offsets check the source and destination offsets.
+            const int smallSource = 7;
+            const int smallDestination = 11;
+            const int smallCount = 300;
+            const int largeSource = 400;
+            const int largeDestination = 500;
+            const float untouched = -1f;
+            int largeCount = InstanceUploadRing.MaximumStagingWords - smallCount;
+            var source = new float[largeSource + largeCount];
+            for (int index = 0; index < source.Length; index++)
+            {
+                source[index] = index;
+            }
+            var initial = new float[largeDestination + largeCount + 64];
+            for (int index = 0; index < initial.Length; index++)
+            {
+                initial[index] = untouched;
+            }
+            var expected = (float[])initial.Clone();
+            for (int index = 0; index < smallCount; index++)
+            {
+                expected[smallDestination + index] = smallSource + index;
+            }
+            for (int index = 0; index < largeCount; index++)
+            {
+                expected[largeDestination + index] = largeSource + index;
+            }
+            var segments = new List<InstanceUploadSegment>
+            {
+                new InstanceUploadSegment(smallSource, smallDestination, smallCount),
+                new InstanceUploadSegment(largeSource, largeDestination, largeCount)
+            };
+
+            ComputeShader shader = Object.Instantiate(Resources.Load<ComputeShader>("LoogaInstanceCulling"));
+            GraphicsBuffer destination = null;
+            InstanceUploadRing ring = null;
+            try
+            {
+                destination = new GraphicsBuffer(GraphicsBuffer.Target.Raw, initial.Length, sizeof(float));
+                destination.SetData(initial);
+                ring = new InstanceUploadRing(shader, shader.FindKernel("PatchRawBuffer"));
+
+                Assert.IsTrue(ring.TryPatch(destination, source, segments, out long bytes));
+                Assert.AreEqual((smallCount + largeCount) * 4L, bytes);
+                Assert.AreEqual(InstanceUploadRing.MaximumStagingWords * 4L, ring.StagingBytes);
+
+                // One more word goes to the caller's buffered path. The ring allocates nothing for it.
+                segments[0] = new InstanceUploadSegment(smallSource, smallDestination, smallCount + 1);
+                Assert.IsFalse(ring.TryPatch(destination, source, segments, out bytes));
+                Assert.AreEqual(0L, bytes);
+                Assert.AreEqual(InstanceUploadRing.MaximumStagingWords * 4L, ring.StagingBytes);
+
+                float[] result = ReadBuffer(destination);
+                int mismatches = 0;
+                int first = -1;
+                for (int index = 0; index < result.Length; index++)
+                {
+                    if (result[index] == expected[index]) continue;
+                    mismatches++;
+                    if (first < 0)
+                    {
+                        first = index;
+                    }
+                }
+                Assert.AreEqual(0, mismatches, first < 0 ? string.Empty :
+                    $"First mismatch at word {first}: expected {expected[first]}, read {result[first]}.");
+            }
+            finally
+            {
+                ring?.Dispose();
+                destination?.Dispose();
+                Object.DestroyImmediate(shader);
+            }
+        }
+
+        // A stamp edit of millions of placements gave one flush more than 65,535 groups of 64 words. The patch dispatch
+        // failed, and the GPU kept the old matrices. 180,000 slots give about 4.3 million matrix words.
+        [Test]
+        public void FlushUploadsPopulationAboveDispatchGroupLimit()
+        {
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D12 ||
+                !SystemInfo.supportsComputeShaders)
+            {
+                Assert.Ignore("InstanceRenderer uploads require Direct3D 12 compute support.");
+            }
+
+            const int count = 180000;
+            Scene scene = EditorSceneManager.NewPreviewScene();
+            GameObject source = null;
+            Material material = null;
+            InstanceRenderer renderer = null;
+            try
+            {
+                source = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                SceneManager.MoveGameObjectToScene(source, scene);
+                Object.DestroyImmediate(source.GetComponent<Collider>());
+                material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+                source.GetComponent<Renderer>().sharedMaterial = material;
+                renderer = new InstanceRenderer();
+                int prototypeIndex = renderer.Register(InstancePrototype.FromPrefab(source));
+                for (int index = 0; index < count; index++)
+                {
+                    renderer.Add(prototypeIndex, Transform(index));
+                }
+
+                renderer.Flush();
+
+                GraphicsBuffer buffer = GetPopulationBuffer(renderer, prototypeIndex, out int capacity);
+                Assert.Greater(16 + (capacity + count - 1) * 12L, 65535 * 64L,
+                    "The last inverse matrix must be past one dispatch of 65,535 groups.");
+                float[] data = ReadBuffer(buffer);
+                foreach (int slot in new[] { 0, count / 2, count - 1 })
+                {
+                    AssertPackedMatrix(data, capacity, slot, 0, Transform(slot));
+                    AssertPackedMatrix(data, capacity, slot, 1, Transform(slot).inverse);
+                }
+            }
+            finally
+            {
+                renderer?.Dispose();
+                if (scene.IsValid())
+                {
+                    EditorSceneManager.ClosePreviewScene(scene);
+                }
+                if (material)
+                {
+                    Object.DestroyImmediate(material);
+                }
+            }
+        }
+
+        // The fallback of a rejected ring patch tries a direct mapping first. Population buffers cannot map, so the
+        // writer must decline them without a lock attempt, and the caller uses SetData.
+        [Test]
+        public void TryWriteMapsOnlyBuffersWithTheLockFlag()
+        {
+            var source = new[] { 1f, 2f, 3f, 4f };
+            using var plain = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, sizeof(float));
+            Assert.IsFalse(InstanceUploadWriter.TryWrite(plain, source, 0, 0, 4));
+
+            using var lockable = new GraphicsBuffer(GraphicsBuffer.Target.Raw,
+                GraphicsBuffer.UsageFlags.LockBufferForWrite, 4, sizeof(float));
+            if (!InstanceUploadWriter.TryWrite(lockable, source, 1, 2, 2))
+            {
+                Assert.Ignore("This graphics device cannot map a raw buffer for writing.");
+            }
+            float[] result = ReadBuffer(lockable);
+            Assert.AreEqual(2f, result[2]);
+            Assert.AreEqual(3f, result[3]);
+        }
+
+        private static Matrix4x4 Transform(int index)
+        {
+            return Matrix4x4.TRS(new Vector3(index % 600, index / 600 * 0.5f, 3f),
+                Quaternion.Euler(0f, index % 360, 10f), Vector3.one * (1f + index % 7 * 0.25f));
         }
 
         private static GraphicsBuffer GetPopulationBuffer(

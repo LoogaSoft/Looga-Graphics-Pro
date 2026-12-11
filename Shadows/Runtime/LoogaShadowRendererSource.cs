@@ -1145,7 +1145,7 @@ namespace LoogaSoft.Shadows
 
             LOD[] lods = group.GetLODs();
             Vector3 scale = group.transform.lossyScale;
-            float size = group.size * Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z)) *
+            float size = group.size * Mathf.Max(Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y)), Mathf.Abs(scale.z)) *
                 QualitySettings.lodBias;
             for (int lod = 0; lod < lods.Length; lod++)
             {

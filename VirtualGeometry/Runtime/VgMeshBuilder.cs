@@ -67,8 +67,9 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// Voxel brick parents (as Unreal Nanite voxels): each group takes the simplified triangles or one voxel brick of
         /// its triangles, whichever has the smaller error, and bricks merge up to a root (<see cref="ClusterBrickInput"/>).
-        /// The bricks hold geometry only (coverage, material slot, mean vertex values). Off by default: the renderer
-        /// does not draw bricks yet. Keep this field last: while it is off, the hash covers only the fields before it.
+        /// The bricks hold geometry only (coverage, material slot, mean vertex values). Off by default; the project rule
+        /// turns it on for meshes with masked materials (<see cref="VgMeshRule.GetBuildSettings(bool)"/>). Keep this
+        /// field last: while it is off, the hash covers only the fields before it.
         /// </summary>
         public bool VoxelBricks;
 
@@ -1428,9 +1429,9 @@ namespace LoogaSoft.VirtualGeometry
                 RangeStride = VgMeshData.RangeStrideOf(componentCount)
             };
             SplitLargeClusters(dag, source.Positions, settings.Clusters.Simplifier == ClusterSimplifierKind.Quadric);
-            ClusterDagBuilder.PhaseHook?.Invoke("encode");
+            ClusterDagBuilder.Phase("encode");
             Encode(source, dag, data, voxelVertexStart, voxelShapes);
-            ClusterDagBuilder.PhaseHook?.Invoke("done");
+            ClusterDagBuilder.Phase("done");
             return data;
         }
 

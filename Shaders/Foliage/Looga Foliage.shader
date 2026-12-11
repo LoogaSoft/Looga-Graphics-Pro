@@ -156,6 +156,8 @@ Shader "LoogaSoft/Foliage"
 
             HLSLPROGRAM
             #define LOOGA_FOLIAGE_VG_RESOLVE 1
+            // Terrain surface cache as the ground material, as in the G-buffer pass (LoogaFoliageGround).
+            #pragma multi_compile_fragment _ LOOGA_GROUND_CACHE
             #include "LoogaFoliageCore.hlsl"
             #include_with_pragmas "LoogaFoliageVgResolvePass.hlsl"
             ENDHLSL

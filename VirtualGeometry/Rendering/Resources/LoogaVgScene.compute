@@ -1,6 +1,7 @@
 // Looga virtual geometry GPU scene: the copy of a buffer that grows, and the upload of changed instance records.
 #pragma kernel VgCopyWords
 #pragma kernel VgScatterInstances
+#pragma kernel VgCopyRows
 
 // The words of one instance record (VgScene.InstanceWords).
 #define INSTANCE_WORDS 32
@@ -37,4 +38,16 @@ void VgScatterInstances(uint3 id : SV_DispatchThreadID)
     {
         _VgInstances.Store(target + word * 4, _VgUploads.Load(source + 4 + word * 4));
     }
+}
+
+// The copy of a buffer with only a structured view (the mesh pool, VgScene.CreatePool): 16-byte rows.
+StructuredBuffer<uint4> _VgCopySourceRows;
+RWStructuredBuffer<uint4> _VgCopyTargetRows;
+
+[numthreads(64, 1, 1)]
+void VgCopyRows(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgCopyCount) return;
+
+    _VgCopyTargetRows[_VgCopyStart + id.x] = _VgCopySourceRows[_VgCopyStart + id.x];
 }

@@ -58,6 +58,10 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public NativeList<int> RayItems;
 
+        /// <summary>True when a query of this task was not in the ray cache (<see cref="RayCache"/>): the task runs again.
+        /// </summary>
+        public bool CacheMissed;
+
         /// <summary>Scratch: the voxels and their values of one written brick.</summary>
         public NativeList<BrickVoxel> WrittenVoxels;
         public NativeList<float4> WrittenValues;
@@ -80,6 +84,7 @@ namespace LoogaSoft.VirtualGeometry
             _materialArea = new NativeArray<float>(Voxels * _materials, allocator);
             _values = new NativeArray<float4>(Voxels * math.max(1, _channels), allocator);
             RayItems = new NativeList<int>(256, allocator);
+            CacheMissed = false;
             WrittenVoxels = new NativeList<BrickVoxel>(Voxels, allocator);
             WrittenValues = new NativeList<float4>(Voxels * math.max(1, _channels), allocator);
             PointValues = new NativeArray<float4>(math.max(1, _channels), allocator);

@@ -21,7 +21,7 @@ struct VgVisibilityVaryings
 
 VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-    uint entry = _VgList * _VgMaxVisible + instanceId;
+    uint entry = VgListStart(_VgList) + instanceId;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
@@ -106,7 +106,7 @@ VgMaskedCorner VgLoadMaskedCornerWS(uint vertexId, uint instanceId, float4 viewe
         uint first = _VgMaskedBinData.Load(_VgMaskedBinRecord * 16u + 4u);
         local = _VgMaskedBinEntries.Load((first + instanceId) * 4u);
     }
-    uint entry = _VgList * _VgMaxVisible + local;
+    uint entry = VgListStart(_VgList) + local;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgMaskedCorner c;
     c.instanceSlot = visible.x;

@@ -334,12 +334,12 @@ Shader "Hidden/Looga/Virtual Geometry"
                 uint key;
                 if (_VgDebugView == 5)
                 {
-                    bool software = (entry / _VgMaxVisible) % 4u == 3u;
+                    bool software = VgEntryList(entry) % 4u == 3u;
                     return software ? half4(0.15h, 0.35h, 0.95h, 1.0h) : half4(0.95h, 0.55h, 0.1h, 1.0h);
                 }
                 if (_VgDebugView == 6)
                 {
-                    bool post = entry / _VgMaxVisible >= 4u;
+                    bool post = VgEntryList(entry) >= 4u;
                     return post ? half4(0.9h, 0.1h, 0.1h, 1.0h) : half4(0.1h, 0.8h, 0.15h, 1.0h);
                 }
                 if (_VgDebugView == 7)

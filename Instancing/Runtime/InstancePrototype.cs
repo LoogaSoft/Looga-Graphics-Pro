@@ -329,7 +329,7 @@ namespace LoogaSoft.Instancing
             }
             var prototype = new InstancePrototype(parts.ToArray(), thresholds, bounds,
                 group == null ? bounds.center : group.localReferencePoint,
-                group == null ? Mathf.Max(bounds.size.x, bounds.size.y, bounds.size.z) : group.size,
+                group == null ? Mathf.Max(Mathf.Max(bounds.size.x, bounds.size.y), bounds.size.z) : group.size,
                 fadeWidths, group != null && group.fadeMode != LODFadeMode.None,
                 group != null && group.fadeMode == LODFadeMode.SpeedTree ? thresholds.Length - 1 : 0, profile, prefab);
             prototype.ApplySourceVirtualGeometry(prefab);

@@ -45,6 +45,11 @@ namespace LoogaSoft.VirtualGeometry
         [Min(0f)]
         [SerializeField] private float _shadowErrorLimit = 0.25f;
 
+        [Tooltip("The shadow error factor of moving wind trees near the camera. They draw into the shadows each " +
+            "frame. 1 = full detail, larger = fewer triangles. Voxel clusters stay out of this cut.")]
+        [Min(1f)]
+        [SerializeField] private float _windShadowDetailCap = 4f;
+
         [Tooltip("Shadow clusters with a texel box of at most this many shadow texels (up to 64) take the compute " +
             "raster in the shadow levels. 0 = hardware raster only.")]
         [Range(0f, 64f)]
@@ -115,6 +120,7 @@ namespace LoogaSoft.VirtualGeometry
             _renderer.CastShadows = _castShadows;
             _renderer.ShadowErrorTexels = _shadowErrorTexels;
             _renderer.ShadowErrorLimit = _shadowErrorLimit;
+            _renderer.WindShadowDetailCap = _windShadowDetailCap;
             _renderer.ShadowSoftwarePixels = _shadowSoftwarePixels;
             _renderer.Occlusion = _occlusion;
             _renderer.AddPasses(renderer, camera);

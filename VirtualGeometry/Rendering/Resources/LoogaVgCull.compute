@@ -67,6 +67,8 @@
 #define VG_MASKED_LIST_VERTICES 384u
 // The largest group count on one dispatch axis.
 #define VG_ROW 65535u
+// MeshErrorLimit: the share of the smallest projected voxel error that a coarser cut may reach (rounding margin).
+#define VG_BRICK_LIMIT_MARGIN 0.99
 
 // Four words for each list (8 lists): the DrawProceduralIndirect arguments (vertices of one cluster, cluster count, 0,
 // 0). Then four words for each pass: the merge draw (3 vertices, 1 instance when the software list has clusters).
@@ -80,11 +82,12 @@ RWByteAddressBuffer _VgPostInstances;
 RWByteAddressBuffer _VgDeferredClusters;
 RWByteAddressBuffer _VgVisible;
 // Words: 0 visible instances, 1 selected clusters, 2 selected triangles, 3 largest triangle list count (overflow when
-// larger than _VgMaxVisible), 4 post instances, 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters
+// larger than its list capacity), 4 post instances, 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters
 // drawn by the post pass, 7 clusters of the software lists of both passes, 8 largest brick list count (overflow when
 // larger than _VgMaxBricks), 9 part instances of the main pass, 10 part instances of the post pass, 11 dropped part
-// instances (more than _VgMaxPartInstances). The counts are not clamped, so the renderer reads
-// the capacity that a view needs (VgCameraRenderer grows the lists from an asynchronous readback).
+// instances (more than _VgMaxPartInstances), 12 to 23 the count of each list (VgStatisticsListWord; a masked list also
+// takes the entries of its masked raster bins). The counts are not clamped, so the renderer reads the capacity that a
+// view needs (VgCameraRenderer grows each list from an asynchronous readback).
 RWByteAddressBuffer _VgStatistics;
 
 // The part instances of the current pass, two words each: instance slot, card record word (VgLoadCard).
@@ -92,6 +95,10 @@ RWByteAddressBuffer _VgPartInstances;
 uint _VgMaxPartInstances;
 
 uint _VgInstanceCount;
+// The words of one mesh table entry that the C# wrote (VgScene.MeshEntryWords). The selection draws nothing while it
+// differs from VG_MESH_ENTRY_WORDS: after a layout change, the editor imports the shaders before the scripts reload, and
+// an entry read with the wrong stride gives wrong cluster ranges (GPU hangs).
+uint _VgMeshEntryWords;
 uint _VgPhase;
 // The masked list of the main pass (x) and of the post pass (y).
 uint2 _VgMaskedLists;
@@ -110,6 +117,9 @@ uint _VgWindCasters;
 float4 _VgLodCamera;
 uint _VgOrthographic;
 float _VgErrorPixels;
+// The dynamic wind views (_VgWindCasters = 2): the largest error of their coarser cut (MeshErrorLimit). At most
+// _VgErrorPixels = no coarser cut.
+float _VgWindErrorPixels;
 // Software raster: a cluster whose screen box is at most this many pixels on its longer side goes to the software list.
 // 0 = hardware raster only.
 float _VgSoftwarePixels;
@@ -299,6 +309,19 @@ uint MaskedList()
     return _VgPhase == 0u ? _VgMaskedLists.x : _VgMaskedLists.y;
 }
 
+// The byte address of the count of a list in the statistics (words 12 to 23).
+uint VgStatisticsListWord(uint list)
+{
+    return 48u + min(list, VG_LISTS - 1u) * 4u;
+}
+
+// Keeps the largest count of a list in the statistics.
+void StoreListCount(uint list, uint count)
+{
+    uint address = VgStatisticsListWord(list);
+    _VgStatistics.Store(address, max(_VgStatistics.Load(address), count));
+}
+
 // Marks the bins of a software cluster of a shadow view: the texel rectangle of its box plus the margin.
 void MarkShadowBins(float2 minimum, float2 maximum)
 {
@@ -459,6 +482,9 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     _VgStatistics.Store4(0, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(16, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(32, uint4(0u, 0u, 0u, 0u));
+    _VgStatistics.Store4(48, uint4(0u, 0u, 0u, 0u));
+    _VgStatistics.Store4(64, uint4(0u, 0u, 0u, 0u));
+    _VgStatistics.Store4(80, uint4(0u, 0u, 0u, 0u));
 }
 
 [numthreads(VG_GROUP, 1, 1)]
@@ -466,6 +492,8 @@ void VgCullInstances(uint3 id : SV_DispatchThreadID)
 {
     uint slot = id.x;
     if (slot >= _VgInstanceCount) return;
+
+    if (_VgMeshEntryWords != VG_MESH_ENTRY_WORDS) return;
 
     uint meshSlot = VgInstanceMesh(slot);
     if (meshSlot == VG_DEAD_MESH) return;
@@ -514,16 +542,16 @@ void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
 // growth (VgWindReach, object space). The LOD errors keep the rest spheres. The returned cluster carries the grown box,
 // so the raster choice and the shadow bins use it too.
 uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, bool occlusion, float reach,
-    out uint clusterId, out VgClusterRecord cluster)
+    float limit, out uint clusterId, out VgClusterRecord cluster)
 {
     clusterId = 0u;
     cluster = (VgClusterRecord)0;
     uint row = VgClusterRow(mesh, index);
     float lodError = ProjectedError(VgClusterLodError(row), VgClusterLodSphere(row), objectToWorld, scale);
-    if (lodError > _VgErrorPixels) return VG_SKIP;
+    if (lodError > limit) return VG_SKIP;
 
     float parentError = ProjectedError(VgClusterParentError(row), VgClusterParentSphere(row), objectToWorld, scale);
-    if (parentError <= _VgErrorPixels) return VG_SKIP;
+    if (parentError <= limit) return VG_SKIP;
 
     float4 sphere = VgClusterSphere(row);
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
@@ -549,6 +577,24 @@ void DeferCluster(uint slot, uint clusterId)
     }
 }
 
+// The error limit of the cut of one mesh (one value for all its clusters, so the cut stays closed). The dynamic wind
+// views (moving casters, drawn each frame) cut coarser, at most _VgWindErrorPixels: Unreal clamps the Nanite LOD of close
+// moving foliage in its virtual shadow maps. The coarser cut stays above the voxel clusters of the mesh, whose shadow
+// pass marches each texel, so a voxel cut near the camera costs more than the triangles it replaces: the limit stays
+// under the smallest voxel error, projected from the farthest point of the mesh sphere (a lower bound for every voxel
+// cluster). Never finer than _VgErrorPixels.
+float MeshErrorLimit(VgMeshEntry mesh, float3 meshCenter, float scale)
+{
+    float limit = _VgErrorPixels;
+    if (_VgWindCasters == 2u && _VgWindErrorPixels > _VgErrorPixels)
+    {
+        float farthest = _VgOrthographic != 0u ? 1.0 : length(meshCenter - _VgLodCamera.xyz) + mesh.sphere.w * scale;
+        float brick = mesh.brickError * scale * _VgLodCamera.w / max(farthest, 1e-4) * VG_BRICK_LIMIT_MARGIN;
+        limit = max(_VgErrorPixels, min(_VgWindErrorPixels, brick));
+    }
+    return limit;
+}
+
 // Selects the clusters of one mesh with one group: of an instance (toWorld = its object to world matrix, card = 0), or
 // of an assembly part (toWorld = object to world x card to object, card = the card record word + 1, no occlusion test:
 // the card reference was tested). scale: the largest scale of toWorld for errors and spheres; flags: the instance flags
@@ -559,6 +605,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
     // The mesh sphere holds every parent error sphere, so no parent error projects larger than at this distance.
     float3 meshCenter = mul(toWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
+    float limit = MeshErrorLimit(mesh, meshCenter, scale);
     bool occlusion = card == 0u;
     // Assembly parts keep the rest pose (wind meshes draw as plain meshes).
     float reach = card == 0u ? VgWindReach(instance.flags, slot) : 0.0;
@@ -569,7 +616,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
         // The clusters are sorted by parent error, largest first: when the first cluster of the chunk cannot be in
         // the cut, no later cluster can (the same branch for the whole group).
         float firstParent = VgClusterParentError(VgClusterRow(mesh, first)) * scale * _VgLodCamera.w;
-        if ((_VgOrthographic != 0u ? firstParent : firstParent / nearest) <= _VgErrorPixels) break;
+        if ((_VgOrthographic != 0u ? firstParent : firstParent / nearest) <= limit) break;
 
         uint index = first + thread;
 #if defined(VG_USE_WAVE_APPEND)
@@ -579,7 +626,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
         uint result = VG_SKIP;
         if (index < clusterCount)
         {
-            result = SelectCluster(toWorld, mesh, index, scale, occlusion, reach, clusterId, cluster);
+            result = SelectCluster(toWorld, mesh, index, scale, occlusion, reach, limit, clusterId, cluster);
         }
         if (result == VG_OCCLUDED)
         {
@@ -596,7 +643,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
 
         uint clusterId;
         VgClusterRecord cluster;
-        uint result = SelectCluster(toWorld, mesh, index, scale, occlusion, reach, clusterId, cluster);
+        uint result = SelectCluster(toWorld, mesh, index, scale, occlusion, reach, limit, clusterId, cluster);
         if (result == VG_SKIP) continue;
 
         if (result == VG_OCCLUDED)
@@ -728,11 +775,13 @@ void VgFinish(uint3 id : SV_DispatchThreadID)
         uint list = firstList + passList;
         uint count = _VgDrawArguments.Load(list * 16u + 4u);
         largest = max(largest, count);
-        _VgDrawArguments.Store(list * 16u + 4u, min(count, _VgMaxVisible));
+        StoreListCount(list, count);
+        _VgDrawArguments.Store(list * 16u + 4u, min(count, VgListCapacity(list)));
     }
     uint maskedList = MaskedList();
     uint masked = _VgDrawArguments.Load(maskedList * 16u + 4u);
     largest = max(largest, masked);
+    StoreListCount(maskedList, masked);
     _VgDrawArguments.Store(maskedList * 16u + 4u, min(masked, VgListCapacity(maskedList)));
     uint brickList = _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
     uint bricks = _VgDrawArguments.Load(brickList * 16u + 4u);
@@ -742,7 +791,8 @@ void VgFinish(uint3 id : SV_DispatchThreadID)
     // The brick raster runs one group for each voxel cluster (one thread for each brick; VgRasterBricks).
     _VgSelectArguments.Store3(_VgPhase == 0u ? 60 : 72, VgDispatchGrid(bricks));
     _VgStatistics.Store(12, largest);
-    uint software = min(_VgDrawArguments.Load((firstList + VG_SOFTWARE_LIST) * 16u + 4u), _VgMaxVisible);
+    uint software = min(_VgDrawArguments.Load((firstList + VG_SOFTWARE_LIST) * 16u + 4u),
+        VgListCapacity(firstList + VG_SOFTWARE_LIST));
     _VgStatistics.Store(28, (_VgPhase == 0u ? 0u : _VgStatistics.Load(28)) + software);
     _VgSelectArguments.Store3(_VgPhase == 0u ? 12 : 48, VgDispatchGrid(software));
     // The merge copies the software raster target: also when only bricks wrote it.
@@ -904,8 +954,9 @@ void VgMaskedBinPrefix(uint3 id : SV_DispatchThreadID)
             first += kept;
         }
     }
-    // The bin entries of a pass need as many entries as one list: the largest list count grows the list capacity.
+    // The bin entries of a pass need as many entries as its masked list: the count grows the masked list.
     _VgStatistics.Store(12, max(_VgStatistics.Load(12), total));
+    StoreListCount(MaskedList(), total);
 }
 
 // Stores a masked list entry in a record (from its first entry, up to its kept count).

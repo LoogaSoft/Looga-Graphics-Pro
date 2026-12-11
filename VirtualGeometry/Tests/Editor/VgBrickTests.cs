@@ -120,7 +120,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             BitConverter.GetBytes(VgMeshData.FormatVersion).CopyTo(firstFormat, 4);
             Assert.Throws<InvalidDataException>(() => VgMeshSerializer.Read(firstFormat), "bricks in format 1");
             byte[] newer = (byte[])bytes.Clone();
-            BitConverter.GetBytes(VgMeshData.BrickFormatVersion + 1).CopyTo(newer, 4);
+            BitConverter.GetBytes(VgMeshData.OpaqueLeafFormatVersion + 1).CopyTo(newer, 4);
             Assert.Throws<InvalidDataException>(() => VgMeshSerializer.Read(newer), "newer format");
             // Formats 2 to 4 held older brick layouts.
             for (int version = 2; version <= 4; version++)
@@ -130,6 +130,24 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.Throws<InvalidDataException>(() => VgMeshSerializer.Read(older), "bricks of format " + version);
             }
         }
+        [Test]
+        public void OpaqueLeafSlotsRoundTripInTheirOwnFormat()
+        {
+            VgMeshData data = WithBrick(out int _);
+            Assert.That(data.OpaqueLeafSlots, Is.EqualTo(0u));
+            byte[] plain = VgMeshSerializer.Write(data);
+            Assert.That(BitConverter.ToInt32(plain, 4), Is.EqualTo(VgMeshData.BrickFormatVersion), "no slots: brick format");
+
+            data.OpaqueLeafSlots = 0b101u;
+            byte[] bytes = VgMeshSerializer.Write(data);
+            Assert.That(BitConverter.ToInt32(bytes, 4), Is.EqualTo(VgMeshData.OpaqueLeafFormatVersion), "version");
+            VgMeshData read = VgMeshSerializer.Read(bytes);
+            Assert.That(read.OpaqueLeafSlots, Is.EqualTo(0b101u));
+            Assert.That(read.Clusters.Length, Is.EqualTo(data.Clusters.Length));
+            Assert.That(read.PositionStep, Is.EqualTo(data.PositionStep));
+            Assert.That(VgMeshSerializer.Read(plain).OpaqueLeafSlots, Is.EqualTo(0u));
+        }
+
         [Test]
         public void TheBuildWritesBricksThatDecode()
         {

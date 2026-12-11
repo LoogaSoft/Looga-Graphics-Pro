@@ -50,6 +50,84 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        // A range above 65,535 groups of 64 instances adds rows in z. More than 65,535 ranges use several dispatches.
+        // Both must clear every slot of every range and keep the slots outside the ranges.
+        [Test]
+        public void ClearRangesCoversLongRangesAndManyRanges()
+        {
+            const int rowInstances = 65535 * 64;
+            const int longStart = 7;
+            const int longCount = rowInstances + 1000;
+            const int manyStart = longStart + longCount + 50;
+            const int manyCount = 65535 + 100;
+            const uint untouched = 0xFFFFFFFF;
+            // The short ranges clear every second slot, so a skipped range leaves a gap.
+            int slots = manyStart + manyCount * 2 + 50;
+            var expected = new uint[slots * 2];
+            Array.Fill(expected, untouched);
+            var initial = (uint[])expected.Clone();
+            for (int slot = longStart; slot < longStart + longCount; slot++)
+            {
+                expected[slot * 2] = 0;
+                expected[slot * 2 + 1] = 0;
+            }
+            var manyRanges = new uint[manyCount * 4];
+            for (int range = 0; range < manyCount; range++)
+            {
+                int slot = manyStart + range * 2;
+                manyRanges[range * 4] = (uint)slot;
+                manyRanges[range * 4 + 1] = 1;
+                expected[slot * 2] = 0;
+                expected[slot * 2 + 1] = 0;
+            }
+
+            var shader = Object.Instantiate(Resources.Load<ComputeShader>("LoogaInstanceWrite"));
+            var slotState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slots, 8);
+            var longRange = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
+            var shortRanges = new GraphicsBuffer(GraphicsBuffer.Target.Structured, manyCount, 16);
+            var cmd = new CommandBuffer();
+            try
+            {
+                slotState.SetData(initial);
+                longRange.SetData(new uint[] { longStart, longCount, 0, 0 });
+                shortRanges.SetData(manyRanges);
+                int kernel = shader.FindKernel("ClearRanges");
+                cmd.SetComputeIntParam(shader, "_WriteCapacity", slots);
+                cmd.SetComputeBufferParam(shader, kernel, "_WriteSlotState", slotState);
+                cmd.SetComputeIntParam(shader, "_WriteRangeCount", 1);
+                cmd.SetComputeBufferParam(shader, kernel, "_ClearRanges", longRange);
+                InstanceRenderer.DispatchRanges(cmd, shader, kernel, 1, longCount);
+                cmd.SetComputeIntParam(shader, "_WriteRangeCount", manyCount);
+                cmd.SetComputeBufferParam(shader, kernel, "_ClearRanges", shortRanges);
+                InstanceRenderer.DispatchRanges(cmd, shader, kernel, manyCount, 1);
+                Graphics.ExecuteCommandBuffer(cmd);
+
+                var result = new uint[expected.Length];
+                slotState.GetData(result);
+                int mismatches = 0;
+                int first = -1;
+                for (int index = 0; index < result.Length; index++)
+                {
+                    if (result[index] == expected[index]) continue;
+                    mismatches++;
+                    if (first < 0)
+                    {
+                        first = index;
+                    }
+                }
+                Assert.AreEqual(0, mismatches, first < 0 ? string.Empty :
+                    $"First mismatch at slot {first / 2}: expected {expected[first]:X8}, read {result[first]:X8}.");
+            }
+            finally
+            {
+                cmd.Release();
+                slotState.Dispose();
+                longRange.Dispose();
+                shortRanges.Dispose();
+                Object.DestroyImmediate(shader);
+            }
+        }
+
         [Test]
         public void WrittenRangeMatchesCpuUpload()
         {

@@ -140,25 +140,48 @@ half3 LoogaFoliageGlow(float2 uv, float3 positionWS)
 
 #include "LoogaFoliageCommon.hlsl"
 
-void LoogaFoliageGround(float3 world, inout half3 albedo, inout half3 normal, inout half smoothness, inout half metallic)
+#if defined(LOOGA_FOLIAGE_VG_RESOLVE)
+// The pivot height of the virtual geometry instance: the resolve sets it for each pixel (LoogaFoliageVgResolvePass.hlsl),
+// because virtual geometry has no object matrix.
+static float LoogaFoliageGroundPivotY;
+#define LOOGA_FOLIAGE_GROUND_PIVOT_Y LoogaFoliageGroundPivotY
+#else
+#define LOOGA_FOLIAGE_GROUND_PIVOT_Y UNITY_MATRIX_M._m13
+#endif
+
+void LoogaFoliageGround(float3 world, inout half3 albedo, inout half3 normal, inout half smoothness, inout half metallic,
+    inout half occlusion)
 {
     if (_RvtGroundParams.x <= 0 && _RvtGroundParams.y <= 0) return;
     LoogaRuntimeVirtualTextureSample ground = LoogaRvtSample(world);
-#if defined(LOOGA_GROUND_CACHE) && !defined(LOOGA_FOLIAGE_VG_RESOLVE)
+#if defined(LOOGA_GROUND_CACHE)
     // Without a runtime virtual texture, the terrain surface cache (Looga Terrain virtual texture pages) gives the
-    // ground color. The height above the instance pivot replaces the ground height, so the plant takes the ground
-    // color at its root and keeps its own color from the fade height up.
+    // ground material. The height above the instance pivot replaces the ground height, so the plant takes the ground
+    // material at its root and keeps its own from the fade height up.
     UNITY_BRANCH
     if (ground.coverage <= 0.001 && _RvtGroundParams.x > 0)
     {
         float4 cachedColor;
         float4 cachedNormal;
         float4 cachedEmission;
-        if (VegetationGroundCache(world.xz, cachedColor, cachedNormal, cachedEmission))
+        bool cachedWorldNormal;
+        if (VegetationGroundCache(world.xz, cachedColor, cachedNormal, cachedEmission, cachedWorldNormal))
         {
-            float pivotY = UNITY_MATRIX_M._m13;
+            float pivotY = LOOGA_FOLIAGE_GROUND_PIVOT_Y;
             float rootProximity = saturate(1 - abs(world.y - pivotY - _RvtGroundParams.w) / max(_RvtGroundParams.z, 0.001));
-            albedo = lerp(albedo, (half3)cachedColor.rgb, (half)(rootProximity * saturate(_RvtGroundParams.x)));
+            half blend = (half)(rootProximity * saturate(_RvtGroundParams.x));
+            // The root takes the whole ground material with the color weight: the cache alphas hold the smoothness
+            // (color), the occlusion (normal) and the metallic (emission), as VegetationGroundBlend reads them.
+            albedo = lerp(albedo, (half3)cachedColor.rgb, blend);
+            smoothness = lerp(smoothness, (half)cachedColor.a, blend);
+            occlusion = lerp(occlusion, (half)cachedNormal.a, blend);
+            metallic = lerp(metallic, (half)cachedEmission.a, blend);
+            // The normal too: in shade the sky light depends only on the normal, so blades that face the bright
+            // horizon were lighter than the ground under them, while the sun light matched. A tangent space cache
+            // normal is read on a level ground frame (tangent x, bitangent z).
+            half3 groundNormal = cachedWorldNormal ? (half3)cachedNormal.xyz : (half3)cachedNormal.xzy;
+            if (dot(groundNormal, groundNormal) > 0.000001h)
+                normal = normalize(lerp(normal, normalize(groundNormal), blend));
         }
         return;
     }
@@ -170,6 +193,13 @@ void LoogaFoliageGround(float3 world, inout half3 albedo, inout half3 normal, in
     smoothness = lerp(smoothness, ground.smoothness, blend);
     metallic = lerp(metallic, ground.metallic, blend);
     normal = normalize(lerp(normal, ground.normalWS, coverage * saturate(_RvtGroundParams.y)));
+}
+
+// The ground blend for passes without a lit surface (the auxiliary normal pass): the occlusion is not used.
+void LoogaFoliageGround(float3 world, inout half3 albedo, inout half3 normal, inout half smoothness, inout half metallic)
+{
+    half occlusion = 1.0h;
+    LoogaFoliageGround(world, albedo, normal, smoothness, metallic, occlusion);
 }
 
 // --- SHARED COLOR MATH ---

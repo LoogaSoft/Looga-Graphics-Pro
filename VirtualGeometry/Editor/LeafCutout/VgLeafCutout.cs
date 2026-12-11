@@ -27,20 +27,52 @@ namespace LoogaSoft.VirtualGeometry.Editor
         public static VgAssemblySource Build(Mesh mesh, IReadOnlyList<Material> materials,
             float tolerance = DefaultTolerance, float minimumArea = DefaultMinimumArea)
         {
-            VgMeshSource source = VgMeshSource.FromMesh(mesh);
+            return Build(Prepare(mesh, materials), tolerance, minimumArea);
+        }
+
+        /// <summary>The inputs of a cutout, read from the mesh, the materials and the alpha textures.</summary>
+        internal sealed class Input
+        {
+            public VgMeshSource Source;
+            // The leaf data of each material slot, or null for a slot without leaf cards.
+            public LeafMaterial[] Leaves;
+        }
+
+        /// <summary>
+        /// Reads the inputs of a cutout (mesh data, materials, the alpha masks of the leaf slots). Unity object API: call
+        /// on the main thread. <see cref="Build(Input, float, float)"/> then runs on any thread.
+        /// </summary>
+        internal static Input Prepare(Mesh mesh, IReadOnlyList<Material> materials)
+        {
+            var input = new Input { Source = VgMeshSource.FromMesh(mesh) };
+            int slots = materials?.Count ?? 0;
+            input.Leaves = new LeafMaterial[slots];
+            var masks = new Dictionary<Texture, VgLeafMask>();
+            for (int slot = 0; slot < slots; slot++)
+            {
+                input.Leaves[slot] = LeafOf(materials[slot], masks);
+            }
+            return input;
+        }
+
+        /// <summary>The cutout of prepared inputs. No Unity object API: runs on any thread.</summary>
+        internal static VgAssemblySource Build(Input input, float tolerance = DefaultTolerance,
+            float minimumArea = DefaultMinimumArea)
+        {
+            VgMeshSource source = input.Source;
             var assembly = new VgAssemblySource { Source = source };
             Vector4[] uv0 = source.Uvs[0];
-            if (uv0 == null || materials == null) return assembly;
+            if (uv0 == null || input.Leaves.Length == 0) return assembly;
 
-            var leaves = new Dictionary<int, LeafMaterial>();
-            var masks = new Dictionary<Texture, VgLeafMask>();
             var partOfFootprint = new Dictionary<(int, int, int, int, int, int, int), int>();
             int triangleCount = source.Indices.Length / 3;
             for (int triangle = 0; triangle < triangleCount; triangle++)
             {
                 int slot = source.TriangleMaterials != null ? source.TriangleMaterials[triangle] : 0;
-                LeafMaterial leaf = LeafOf(slot, materials, leaves, masks);
+                LeafMaterial leaf = slot < input.Leaves.Length ? input.Leaves[slot] : null;
                 if (leaf == null) continue;
+                // A background build (VgMeshCache) stops here when a script reload cancels it.
+                if ((triangle & 255) == 0) ClusterDagBuilder.Cancellation.ThrowIfCancellationRequested();
 
                 Vector2 raw0 = uv0[source.Indices[triangle * 3]];
                 Vector2 raw1 = uv0[source.Indices[triangle * 3 + 1]];
@@ -58,20 +90,17 @@ namespace LoogaSoft.VirtualGeometry.Editor
             return assembly;
         }
 
-        private sealed class LeafMaterial
+        internal sealed class LeafMaterial
         {
             public VgLeafMask Mask;
             public float Cutoff;
             public Vector4 Scale;
         }
 
-        // The leaf data of a material slot, or null when the slot draws no alpha-masked leaf cards.
-        private static LeafMaterial LeafOf(int slot, IReadOnlyList<Material> materials, Dictionary<int, LeafMaterial> leaves,
-            Dictionary<Texture, VgLeafMask> masks)
+        // The leaf data of the material of a slot, or null when the slot draws no alpha-masked leaf cards.
+        private static LeafMaterial LeafOf(Material material, Dictionary<Texture, VgLeafMask> masks)
         {
-            if (leaves.TryGetValue(slot, out LeafMaterial leaf)) return leaf;
-
-            Material material = slot < materials.Count ? materials[slot] : null;
+            LeafMaterial leaf = null;
             if (material != null && VgMaterials.IsMasked(material) &&
                 VgView.TryGetBrickAlpha(material, out Texture texture, out Vector4 scale, out float cutoff))
             {
@@ -82,7 +111,6 @@ namespace LoogaSoft.VirtualGeometry.Editor
                 }
                 leaf = new LeafMaterial { Mask = mask, Cutoff = cutoff >= 0f ? cutoff : 0.5f, Scale = scale };
             }
-            leaves[slot] = leaf;
             return leaf;
         }
 

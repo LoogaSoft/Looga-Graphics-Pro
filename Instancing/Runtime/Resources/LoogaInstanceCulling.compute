@@ -44,6 +44,13 @@ void PatchRawBuffer(uint3 id : SV_DispatchThreadID)
     _PatchDestination.Store((uint)(_PatchDestinationOffset + id.x) * 4, value);
 }
 
+// A dispatch can use no more than 65,535 groups in one dimension. Large populations add rows of 65,535 groups in a
+// second dimension (InstanceRenderer.DispatchSlots). Row 0 gives the index of a one-row dispatch.
+uint DispatchIndex(uint x, uint row)
+{
+    return row * (65535 * 64) + x;
+}
+
 struct InstanceBounds
 {
     float4 sphere;
@@ -686,7 +693,7 @@ void UpdateSlotLod(uint index, CullContext c)
 [numthreads(64, 1, 1)]
 void UpdateLod(uint3 id : SV_DispatchThreadID)
 {
-    uint index = id.x;
+    uint index = DispatchIndex(id.x, id.y);
     if (index >= (uint)_Count) return;
     UpdateSlotLod(index, GlobalContext());
 }
@@ -694,7 +701,7 @@ void UpdateLod(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void UpdateMeshLod(uint3 id : SV_DispatchThreadID)
 {
-    uint index = id.x;
+    uint index = DispatchIndex(id.x, id.y);
     if (index >= (uint)_Count) return;
     float2 slot = LoadSlotGeneration(GlobalContext(), index);
     if (slot.x == 0) return;
@@ -950,8 +957,10 @@ groupshared uint _ClusterVisible;
 void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeList)
 {
     CullContext c = GlobalContext();
-    uint dispatchIndex = id.x;
+    uint dispatchIndex = DispatchIndex(id.x, id.y);
     bool valid = dispatchIndex < (uint)_Count;
+    // The last row of a large dispatch can hold groups past the high water mark. These groups write no cluster.
+    bool groupValid = dispatchIndex - lane < (uint)_Count;
     uint index = valid && _UseSpatialOrder != 0 ? _SpatialOrder[dispatchIndex] : dispatchIndex;
     InstanceBounds item = (InstanceBounds)0;
     // Cached clusters reject most groups before a lane needs its bounds.
@@ -962,7 +971,8 @@ void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeLi
         {
             if (lane == 0)
             {
-                float4 cluster = _Clusters[dispatchIndex / 64];
+                float4 cluster = float4(0, 0, 0, -1);
+                if (groupValid) cluster = _Clusters[dispatchIndex / 64];
                 // Cache splits also select inside the range only (SelectInstance).
                 _ClusterVisible = cluster.w >= 0 && InView(cluster, c.splitCount) &&
                     distance(cluster.xyz, _Camera.xyz) - cluster.w <= c.lod.z;
@@ -988,13 +998,13 @@ void SelectVisibilityCommon(uint3 id, uint lane, bool useOcclusion, bool writeLi
                 float3 center = (_ClusterMin[0] + _ClusterMax[0]) * 0.5;
                 float radius = length((_ClusterMax[0] - _ClusterMin[0]) * 0.5);
                 bool activeCluster = all(_ClusterMin[0] <= _ClusterMax[0]);
-                _Clusters[dispatchIndex / 64] = float4(center, activeCluster ? radius : -1);
+                if (groupValid) _Clusters[dispatchIndex / 64] = float4(center, activeCluster ? radius : -1);
                 _ClusterVisible = activeCluster && InView(float4(center, radius), c.splitCount) &&
                     distance(center, _Camera.xyz) - radius <= c.lod.z;
             }
         }
         GroupMemoryBarrierWithGroupSync();
-        // Lane 0 of each dispatched group is below the high water mark.
+        // A group past the high water mark has no visible cluster, so it lists nothing.
         if (writeList && lane == 0 && _ClusterVisible != 0)
         {
             uint listed;
@@ -1247,13 +1257,15 @@ void CullSlot(uint index)
 [numthreads(64, 1, 1)]
 void Cull(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x < (uint)_Count) CullSlot(id.x);
+    uint index = DispatchIndex(id.x, id.y);
+    if (index < (uint)_Count) CullSlot(index);
 }
 
+// The y dimension holds the part, so the dispatch rows use z.
 [numthreads(64, 1, 1)]
 void CullParts(uint3 id : SV_DispatchThreadID)
 {
-    uint index = id.x;
+    uint index = DispatchIndex(id.x, id.z);
     uint part = id.y;
     if (index >= (uint)_Count || part >= (uint)_PartCount) return;
     CullContext c = GlobalContext();
@@ -1339,21 +1351,24 @@ void CullGroupedSlot(uint index, bool valid, uint lane)
 [numthreads(64, 1, 1)]
 void CullGrouped(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    CullGroupedSlot(id.x, id.x < (uint)_Count, lane);
+    uint index = DispatchIndex(id.x, id.y);
+    CullGroupedSlot(index, index < (uint)_Count, lane);
 }
 
+// The y dimension holds the part, so the dispatch rows use z.
 [numthreads(64, 1, 1)]
 void CullPartsGrouped(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     CullContext c = GlobalContext();
+    uint index = DispatchIndex(id.x, id.z);
     uint part = id.y;
     PartCullData data = (PartCullData)0;
     CullInput input = (CullInput)0;
     bool selected = false;
-    if (id.x < (uint)_Count && part < (uint)_PartCount)
+    if (index < (uint)_Count && part < (uint)_PartCount)
     {
         data = _PartParameters[part];
-        selected = LoadCullInput(c, id.x, (uint)data.center.w, (int)data.header.w, data.selection, false, input);
+        selected = LoadCullInput(c, index, (uint)data.center.w, (int)data.header.w, data.selection, false, input);
     }
     for (uint split = 0; split < OutputSplitCount(c); split++)
     {
@@ -1361,7 +1376,7 @@ void CullPartsGrouped(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         bool visible = false;
         if (selected)
         {
-            visible = CullSplitPart(c, input, id.x, part, (int)data.header.x, (int)data.header.y,
+            visible = CullSplitPart(c, input, index, part, (int)data.header.x, (int)data.header.y,
                 (int)data.header.z, (int)data.header.w, data.selection, data.center.xyz, data.extents.xyz, false, false,
                 CullSplit(c, split), bucket, packed);
         }
@@ -1398,7 +1413,8 @@ void ClampVisible(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void ClearHistory(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x < (uint)_ClearCount) _LodHistory[id.x] = uint2(0, 0);
+    uint index = DispatchIndex(id.x, id.y);
+    if (index < (uint)_ClearCount) _LodHistory[index] = uint2(0, 0);
 }
 
 // Renderer-wide passes. One dispatch of each pass culls all populations of a renderer that keep their bounds in the
@@ -1651,7 +1667,7 @@ RWStructuredBuffer<float4> _DerivedItems;
 [numthreads(64, 1, 1)]
 void DeriveItems(uint3 id : SV_DispatchThreadID)
 {
-    uint index = id.x;
+    uint index = DispatchIndex(id.x, id.y);
     if (index >= (uint)_Count) return;
     InstanceBounds item = DeriveItem(index);
     float3 probe = float3(0.3, 0.5, 0.7);

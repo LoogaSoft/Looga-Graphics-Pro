@@ -88,6 +88,7 @@ namespace LoogaSoft.Instancing.Editor
             albedo.name = stem + " AlbedoOpacity";
             normals.name = stem + " ObjectNormals";
             mask.name = stem + " MaterialMask";
+            CompressAtlases(albedo, normals, mask);
             Mesh mesh = settings.Mode == InstanceImpostorMode.CrossCard ? CreateCrossCardMesh(bounds, 3, 4) : CreateBillboardMesh(bounds);
             mesh.name = stem + " Mesh";
             Shader shader = Shader.Find(ImpostorShader);
@@ -165,6 +166,7 @@ namespace LoogaSoft.Instancing.Editor
             Texture2D[] atlases = CaptureAtlases(compiledPrefab, bounds, mode, grid, tileSize, out float cutoff);
             Mesh captured = mode == InstanceImpostorMode.CrossCard ? CreateCrossCardMesh(bounds, 3, 4) : CreateBillboardMesh(bounds);
             int emptyTiles = CountEmptyTiles(atlases[0], grid, tileSize);
+            CompressAtlases(atlases[0], atlases[1], atlases[2]);
             try
             {
                 CopyInPlace(atlases[0], albedo);
@@ -595,6 +597,66 @@ namespace LoogaSoft.Instancing.Editor
                 }
             }
             return empty;
+        }
+
+        /// <summary>
+        /// Compresses the albedo, normal, and material atlases of a saved impostor to BC7. The asset GUIDs do not change.
+        /// </summary>
+        /// <param name="compiledPrefab">A prefab from <see cref="Bake"/>: its last LOD draws the impostor.</param>
+        /// <returns>The number of atlases that this call compressed.</returns>
+        public static int CompressSavedAtlases(GameObject compiledPrefab)
+        {
+            if (!compiledPrefab) throw new ArgumentNullException(nameof(compiledPrefab));
+            var group = compiledPrefab.GetComponent<LODGroup>();
+            LOD[] lods = group ? group.GetLODs() : Array.Empty<LOD>();
+            Renderer impostor = lods.Length < 2 ? null : Array.Find(lods[^1].renderers, item => item &&
+                item.sharedMaterial && item.sharedMaterial.shader.name == ImpostorShader);
+            if (!impostor) throw new ArgumentException("The last LOD has no Looga impostor renderer.", nameof(compiledPrefab));
+
+            Material material = impostor.sharedMaterial;
+            var albedo = material.GetTexture("_BaseMap") as Texture2D;
+            var normals = material.GetTexture("_NormalAtlas") as Texture2D;
+            var mask = material.GetTexture("_MaterialAtlas") as Texture2D;
+            int compressed = CompressAtlases(albedo, normals, mask);
+            foreach (Texture2D atlas in new[] { albedo, normals, mask })
+            {
+                if (atlas && EditorUtility.IsPersistent(atlas))
+                {
+                    EditorUtility.SetDirty(atlas);
+                    AssetDatabase.SaveAssetIfDirty(atlas);
+                }
+            }
+            return compressed;
+        }
+
+        // BC7 keeps the albedo (cutout alpha) and material atlases within 47 dB PSNR at a quarter of the memory, as
+        // Unreal compresses impostor atlases. The shader reads only the xyz of the normal atlas, so its alpha becomes
+        // opaque before the compression: BC7 then spends all of its bits on the normal.
+        private static int CompressAtlases(Texture2D albedo, Texture2D normals, Texture2D mask)
+        {
+            int compressed = 0;
+            if (normals && normals.format == TextureFormat.RGBA32)
+            {
+                for (int mip = 0; mip < normals.mipmapCount; mip++)
+                {
+                    Color32[] pixels = normals.GetPixels32(mip);
+                    for (int i = 0; i < pixels.Length; i++)
+                    {
+                        pixels[i].a = 255;
+                    }
+                    normals.SetPixels32(pixels, mip);
+                }
+                normals.Apply(false, false);
+                EditorUtility.CompressTexture(normals, TextureFormat.BC7, TextureCompressionQuality.Best);
+                compressed++;
+            }
+            foreach (Texture2D atlas in new[] { albedo, mask })
+            {
+                if (!atlas || atlas.format != TextureFormat.RGBA32) continue;
+                EditorUtility.CompressTexture(atlas, TextureFormat.BC7, TextureCompressionQuality.Normal);
+                compressed++;
+            }
+            return compressed;
         }
 
         // Write new data into a saved asset. The asset keeps its name and GUID.

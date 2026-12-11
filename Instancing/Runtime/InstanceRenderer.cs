@@ -370,6 +370,25 @@ namespace LoogaSoft.Instancing
         // publish (and redraw) the space between them.
         private const int MaximumStaticCasterChangeParts = 8;
         private readonly List<Bounds> _staticCasterChangeParts = new(MaximumStaticCasterChangeParts);
+        // For each change part: the splits where its casters draw (StaticCasterLimits).
+        private readonly List<StaticCasterLimits> _staticCasterChangeLimits = new(MaximumStaticCasterChangeParts);
+
+        // The splits where changed static casters draw (InstanceShadowSplits.NotifyStaticCastersChanged): splits with a
+        // texel size of at most TexelSize, cached splits with receivers nearer than ShadowDistance.
+        private struct StaticCasterLimits
+        {
+            public float TexelSize;
+            public float ShadowDistance;
+
+            public static StaticCasterLimits Max(StaticCasterLimits a, StaticCasterLimits b)
+            {
+                return new StaticCasterLimits
+                {
+                    TexelSize = Mathf.Max(a.TexelSize, b.TexelSize),
+                    ShadowDistance = Mathf.Max(a.ShadowDistance, b.ShadowDistance)
+                };
+            }
+        }
 
         /// <summary>
         /// Mark all instances as static shadow casters, like <see cref="Renderer.staticShadowCaster"/>. Shadow
@@ -387,6 +406,7 @@ namespace LoogaSoft.Instancing
                 _staticShadowCaster = value;
                 _hasStaticCasterChanges = false;
                 _staticCasterChangeParts.Clear();
+                _staticCasterChangeLimits.Clear();
                 InstanceShadowSplits.NotifyStaticCastersChanged();
             }
         }
@@ -409,6 +429,7 @@ namespace LoogaSoft.Instancing
                 _automaticStaticShadowCasters = value;
                 _hasStaticCasterChanges = false;
                 _staticCasterChangeParts.Clear();
+                _staticCasterChangeLimits.Clear();
                 InstanceShadowSplits.NotifyStaticCastersChanged();
             }
         }
@@ -1137,10 +1158,28 @@ namespace LoogaSoft.Instancing
         private void IncludeStaticCasterChange(Population population, Matrix4x4 transform)
         {
             if (!population.StaticCaster) return;
-            IncludeStaticCasterBounds(InstancePrototype.TransformBounds(population.Prototype.Bounds, transform));
+            Bounds bounds = InstancePrototype.TransformBounds(population.Prototype.Bounds, transform);
+            IncludeStaticCasterBounds(bounds, GetStaticCasterLimits(population, bounds.extents.magnitude));
         }
 
-        private void IncludeStaticCasterBounds(Bounds bounds)
+        // The splits where a static caster of the population can draw, so a change of these casters does not redraw the
+        // other cached levels (Unreal invalidates only the virtual shadow pages where a changed primitive renders).
+        // The texel rule (SetSplitRules) skips a caster whose bound diameter is below MinimumShadowTexels texels of the
+        // split. The bound diameter is at most twice the population's reach (or the given reach). A cached split skips
+        // the population when its receivers are beyond the shadow distance (BeyondShadowRangeSplits).
+        private StaticCasterLimits GetStaticCasterLimits(Population population, float reach = 0f)
+        {
+            float minimumTexels = population.Quality.MinimumShadowTexels > 0 ? population.Quality.MinimumShadowTexels :
+                MinimumShadowTexels;
+            reach = Mathf.Max(reach, population.HierarchyReach);
+            return new StaticCasterLimits
+            {
+                TexelSize = minimumTexels > 0 && reach > 0 ? 2f * reach / minimumTexels : float.PositiveInfinity,
+                ShadowDistance = GetShadowDistance(population)
+            };
+        }
+
+        private void IncludeStaticCasterBounds(Bounds bounds, StaticCasterLimits limits)
         {
             if (_hasStaticCasterChanges)
             {
@@ -1151,12 +1190,12 @@ namespace LoogaSoft.Instancing
                 _staticCasterChanges = bounds;
                 _hasStaticCasterChanges = true;
             }
-            IncludeStaticCasterPart(bounds);
+            IncludeStaticCasterPart(bounds, limits);
         }
 
         // Adds the bounds to a part that they touch, as a new part, or (all parts used) to the part whose volume grows
-        // least.
-        private void IncludeStaticCasterPart(Bounds bounds)
+        // least. A merged part keeps the larger limits.
+        private void IncludeStaticCasterPart(Bounds bounds, StaticCasterLimits limits)
         {
             int best = -1;
             bool touches = false;
@@ -1178,9 +1217,11 @@ namespace LoogaSoft.Instancing
                 Bounds part = _staticCasterChangeParts[best];
                 part.Encapsulate(bounds);
                 _staticCasterChangeParts[best] = part;
+                _staticCasterChangeLimits[best] = StaticCasterLimits.Max(_staticCasterChangeLimits[best], limits);
                 return;
             }
             _staticCasterChangeParts.Add(bounds);
+            _staticCasterChangeLimits.Add(limits);
         }
 
         private static float Volume(Bounds bounds)
@@ -1279,12 +1320,9 @@ namespace LoogaSoft.Instancing
                     }
                 }
             }
-            using InstanceWorldCellUpdate update = InstanceWorldCells.BeginUpdate(_worldSourceId, _worldContentKind);
-            foreach (var pair in _worldCellCounts)
-            {
-                update.Add(InstanceWorldCells.GetBounds(pair.Key.Cell).center, pair.Key.Prototype, pair.Value);
-            }
-            update.Commit(InstanceCellResidencyState.Resident);
+            // The counts are keyed by cells of this renderer's content kind, as an InstanceWorldCellUpdate would key them.
+            InstanceWorldCells.CommitCounts(_worldSourceId, _worldContentKind, _worldCellCounts,
+                InstanceCellResidencyState.Resident);
             _worldHierarchy = InstanceWorldHierarchy.Build(_worldSourceId, _hierarchySettings);
             _worldCellsDirty = false;
         }
@@ -1467,9 +1505,11 @@ namespace LoogaSoft.Instancing
 
         private void BeginCamera(ScriptableRenderContext context, Camera camera)
         {
+            using var begin = BeginCameraMarker.Auto();
             RecordCameraEvaluation(camera);
             if (RenderingEnabled)
             {
+                using var group = BeginCameraGroupMarker.Auto();
                 EnsureGroupWhenNeeded();
             }
             foreach (Population population in _populations)
@@ -1477,12 +1517,15 @@ namespace LoogaSoft.Instancing
                 population.AdvanceFrame(Time.frameCount);
                 if (RenderingEnabled && _gpuResident)
                 {
+                    using var commit = BeginCameraCommitMarker.Auto();
                     CommitGpu(population);
                 }
                 else if (RenderingEnabled)
                 {
+                    using var upload = BeginCameraUploadMarker.Auto();
                     UploadedBytes += population.Upload(long.MaxValue);
                 }
+                using var wind = BeginCameraWindMarker.Auto();
                 UploadedBytes += population.UpdateWind();
             }
             _cameraContexts.Push(context);
@@ -1640,6 +1683,12 @@ namespace LoogaSoft.Instancing
         // One CPU marker for each content kind. Profiles then show which renderers own the culling callbacks.
         private static readonly Unity.Profiling.ProfilerMarker[] CullMarkers = CreateCullMarkers();
         // CPU sections of a cull callback: the draw command output and the end of the cull (batch passes, submit).
+        // CPU sections of the camera start: batch group, GPU commit or CPU upload of each population, wind data.
+        private static readonly Unity.Profiling.ProfilerMarker BeginCameraMarker = new("Looga.Begin Camera");
+        private static readonly Unity.Profiling.ProfilerMarker BeginCameraGroupMarker = new("Looga.Begin Camera Group");
+        private static readonly Unity.Profiling.ProfilerMarker BeginCameraCommitMarker = new("Looga.Begin Camera Commit");
+        private static readonly Unity.Profiling.ProfilerMarker BeginCameraUploadMarker = new("Looga.Begin Camera Upload");
+        private static readonly Unity.Profiling.ProfilerMarker BeginCameraWindMarker = new("Looga.Begin Camera Wind");
         private static readonly Unity.Profiling.ProfilerMarker CullCommandsMarker = new("Looga.Cull Commands");
         private static readonly Unity.Profiling.ProfilerMarker CullEndMarker = new("Looga.Cull End");
         private static readonly Unity.Profiling.ProfilerMarker CullBatchPlanMarker = new("Looga.Cull Batch Plan");
@@ -2021,7 +2070,8 @@ namespace LoogaSoft.Instancing
                     int cacheable = !population.StaticCaster ? 0 :
                         GetCacheableSplits(population, windCachedSplits, windSafeDistances, splitCount);
                     int cachedSplits = outputSplits > 0 && texelRules ?
-                        (dynamicOnlySplits & cacheable) | (persistentSplits & ~cacheable) | viewCullSplits : 0;
+                        (dynamicOnlySplits & cacheable) | (persistentSplits & ~cacheable) | viewCullSplits |
+                        BeyondShadowRangeSplits(population, cameraFreeSplits, windSafeDistances, splitCount) : 0;
                     // A view cull admits the views of the first ShadowSplits levels (cascades).
                     if (viewCull != null && quality.ShadowSplits > 0)
                     {
@@ -2167,8 +2217,11 @@ namespace LoogaSoft.Instancing
                         view.SelectionMode = selectionMode;
                         // The renderer-wide path culls the parts of a cluster population only in the clusters that
                         // the select lists.
+                        // The indirect list cull has one group for each listed cluster in x only. A larger population
+                        // culls all of its slots.
                         clusterList = batch != null && batch.HasClusterLists && selectionMode >= 2 &&
-                            !fusedParts && batch.ClusterBase[populationIndex] >= 0;
+                            !fusedParts && batch.ClusterBase[populationIndex] >= 0 &&
+                            population.HighWater <= MaximumDispatchGroups * 64;
                         if (clusterList)
                         {
                             cullKernel = groupedCull ? _cullGroupedList : _cullList;
@@ -2227,7 +2280,7 @@ namespace LoogaSoft.Instancing
                                 }
                                 SetOcclusionInputs(cmd, selectKernel, visibility);
                             }
-                            cmd.DispatchCompute(_shader, selectKernel, (population.HighWater + 63) / 64, 1, 1);
+                            DispatchSlots(cmd, _shader, selectKernel, population.HighWater);
                             work.Dispatches += populationOcclusion && visibility.Measure ? 2 : 1;
                             work.SlotsWalked += population.HighWater;
                             if (measure) cmd.EndSample(SectionSample(CullSection.Select, shadow));
@@ -2258,7 +2311,7 @@ namespace LoogaSoft.Instancing
                             cmd.SetComputeBufferParam(_shader, _updateLod, CullIds.InstanceData, population.Buffer);
                             cmd.BeginSample(lodSample);
                             if (measure) cmd.BeginSample(SectionSample(CullSection.Lod, shadow));
-                            cmd.DispatchCompute(_shader, _updateLod, (population.HighWater + 63) / 64, 1, 1);
+                            DispatchSlots(cmd, _shader, _updateLod, population.HighWater);
                             if (measure) cmd.EndSample(SectionSample(CullSection.Lod, shadow));
                             cmd.EndSample(lodSample);
                             work.Dispatches++;
@@ -2299,8 +2352,8 @@ namespace LoogaSoft.Instancing
                                 cmd.DispatchCompute(_shader, _resetAll, (resetEntries + 63) / 64, 1, 1);
                                 work.Dispatches++;
                             }
-                            cmd.DispatchCompute(_shader, cullPartsKernel, (population.HighWater + 63) / 64,
-                                population.Prototype.PartCount, 1);
+                            DispatchSlots(cmd, _shader, cullPartsKernel, population.HighWater,
+                                population.Prototype.PartCount);
                             if (measure) cmd.EndSample(SectionSample(CullSection.Append, shadow));
                             cmd.EndSample(appendSample);
                             work.Dispatches++;
@@ -2348,7 +2401,7 @@ namespace LoogaSoft.Instancing
                                 cmd.SetComputeBufferParam(_shader, _updateMeshLod, CullIds.InstanceData, population.Buffer);
                                 cmd.BeginSample(lodSample);
                                 if (measure) cmd.BeginSample(SectionSample(CullSection.Lod, shadow));
-                                cmd.DispatchCompute(_shader, _updateMeshLod, (population.HighWater + 63) / 64, 1, 1);
+                                DispatchSlots(cmd, _shader, _updateMeshLod, population.HighWater);
                                 if (measure) cmd.EndSample(SectionSample(CullSection.Lod, shadow));
                                 cmd.EndSample(lodSample);
                                 work.Dispatches++;
@@ -2372,7 +2425,7 @@ namespace LoogaSoft.Instancing
                                 }
                                 else
                                 {
-                                    cmd.DispatchCompute(_shader, cullKernel, (population.HighWater + 63) / 64, 1, 1);
+                                    DispatchSlots(cmd, _shader, cullKernel, population.HighWater);
                                     work.SlotsWalked += population.HighWater;
                                 }
                                 if (measure) cmd.EndSample(SectionSample(CullSection.Append, shadow));
@@ -2673,14 +2726,17 @@ namespace LoogaSoft.Instancing
             long layout = _populations.Count * 2L + (RenderingEnabled ? 1 : 0);
             if (_hasStaticCasterChanges && !_unboundedStaticCasterChanges && layout == _staticCasterLayout)
             {
-                foreach (Bounds part in _staticCasterChangeParts)
+                for (int part = 0; part < _staticCasterChangeParts.Count; part++)
                 {
-                    InstanceShadowSplits.NotifyStaticCastersChanged(part);
+                    StaticCasterLimits limits = _staticCasterChangeLimits[part];
+                    InstanceShadowSplits.NotifyStaticCastersChanged(_staticCasterChangeParts[part], limits.TexelSize,
+                        limits.ShadowDistance);
                 }
             }
             else if (TryGetStaticCasterReach(out Bounds reach))
             {
-                // Layout, quality and rendering changes stay inside the bounds of all drawn instances.
+                // Layout, quality and rendering changes stay inside the bounds of all drawn instances. A quality change
+                // can change the texel rule, so every level redraws.
                 InstanceShadowSplits.NotifyStaticCastersChanged(reach);
             }
             // Without bounds the renderer drew nothing, so no cached shadow changes.
@@ -2689,6 +2745,7 @@ namespace LoogaSoft.Instancing
             _hasStaticCasterChanges = false;
             _unboundedStaticCasterChanges = false;
             _staticCasterChangeParts.Clear();
+            _staticCasterChangeLimits.Clear();
         }
 
         // Each source revision that a cull sees is one change round. A population that changes or stops being a
@@ -2711,7 +2768,10 @@ namespace LoogaSoft.Instancing
                 bool isStatic = _staticShadowCaster || _automaticStaticShadowCasters && !moving;
                 if (isStatic == population.StaticCaster) continue;
                 population.StaticCaster = isStatic;
-                if (population.HasWorldBounds) IncludeStaticCasterBounds(population.WorldBounds);
+                if (population.HasWorldBounds)
+                {
+                    IncludeStaticCasterBounds(population.WorldBounds, GetStaticCasterLimits(population));
+                }
             }
         }
 
@@ -3009,6 +3069,26 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        // The camera-free splits whose receivers all lie beyond the shadow range of the population. A cached level
+        // serves only the receivers beyond its wind safe distance, where the finer level ends. Such a split needs no
+        // culling work for the population. The cull shader also limits each camera-free split to the shadow range per
+        // instance (SelectInstance), because the safe distance is in light space: with a high camera a fine split holds
+        // ground far from the camera. Unreal also drops the shadows of instances beyond their cull distance.
+        private int BeyondShadowRangeSplits(Population population, int cameraFreeSplits, float[] windSafeDistances,
+            int splitCount)
+        {
+            if (cameraFreeSplits == 0 || windSafeDistances == null) return 0;
+            float range = GetShadowDistance(population);
+            int splits = 0;
+            int count = Mathf.Min(splitCount, windSafeDistances.Length);
+            for (int split = 0; split < count; split++)
+            {
+                float safe = windSafeDistances[split];
+                if ((cameraFreeSplits >> split & 1) != 0 && safe > 0 && safe >= range) splits |= 1 << split;
+            }
+            return splits;
+        }
+
         private float GetShadowDistance(Population population)
         {
             float limit = Mathf.Min(population.Prototype.NativeLodDistance ? float.MaxValue : MaxDistance, ShadowDistance);
@@ -3092,6 +3172,21 @@ namespace LoogaSoft.Instancing
                     return true;
                 }
             }
+        }
+
+        // Dispatches one thread for each slot. Groups past 65,535 use more rows in y, or in z when the kernel uses y
+        // for the part (CullParts). The kernels get the slot from DispatchIndex.
+        internal static void DispatchSlots(CommandBuffer cmd, ComputeShader shader, int kernel, int slots, int parts = 0)
+        {
+            int groups = (slots + 63) / 64;
+            int x = Math.Min(groups, MaximumDispatchGroups);
+            int rows = Math.Max(1, (groups + MaximumDispatchGroups - 1) / MaximumDispatchGroups);
+            if (parts > 0)
+            {
+                cmd.DispatchCompute(shader, kernel, x, parts, rows);
+                return;
+            }
+            cmd.DispatchCompute(shader, kernel, x, rows, 1);
         }
 
         private sealed partial class Population : IDisposable
@@ -3874,7 +3969,7 @@ namespace LoogaSoft.Instancing
                 {
                     cmd.SetComputeIntParam(shader, CullIds.ClearCount, count);
                     cmd.SetComputeBufferParam(shader, clearKernel, CullIds.LodHistory, buffer);
-                    cmd.DispatchCompute(shader, clearKernel, (count + 63) / 64, 1, 1);
+                    DispatchSlots(cmd, shader, clearKernel, count);
                     return;
                 }
                 if (_historyZeros.Length < count * 2)

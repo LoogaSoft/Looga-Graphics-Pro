@@ -19,6 +19,24 @@ namespace LoogaSoft.Instancing
         private bool _trackSourceChanges = true;
         private readonly List<InstancePrototype> _prototypes = new List<InstancePrototype>();
         private readonly List<Entry> _entries = new List<Entry>();
+        // The deep source check (Changed) reads the LOD group (LODGroup.GetLODs allocates) and every part of an entry.
+        // It checks one entry per frame in turn, and every entry after an editor change (s_EditorChanges).
+        private int _nextDeepCheck;
+        private long _seenEditorChanges = -1;
+#if UNITY_EDITOR
+        private static long s_EditorChanges;
+        private static bool s_EditorChangesWatched;
+
+        // On the main thread (a MonoBehaviour static constructor can run on the loading thread).
+        private static void WatchEditorChanges()
+        {
+            if (s_EditorChangesWatched) return;
+            s_EditorChangesWatched = true;
+            UnityEditor.ObjectChangeEvents.changesPublished += (ref UnityEditor.ObjectChangeEventStream _) =>
+                s_EditorChanges++;
+            UnityEditor.Undo.undoRedoPerformed += () => s_EditorChanges++;
+        }
+#endif
         private readonly Dictionary<int, InstanceRenderer> _renderers = new Dictionary<int, InstanceRenderer>();
         private readonly List<MeshRenderer> _scan = new List<MeshRenderer>();
         private readonly HashSet<Transform> _sourceSet = new HashSet<Transform>();
@@ -166,9 +184,20 @@ namespace LoogaSoft.Instancing
                 Rebuild();
                 return;
             }
-            foreach (var entry in _entries)
+            bool checkAll = false;
+#if UNITY_EDITOR
+            WatchEditorChanges();
+            checkAll = _seenEditorChanges != s_EditorChanges;
+            _seenEditorChanges = s_EditorChanges;
+#endif
+            int deep = _entries.Count > 0 ? _nextDeepCheck % _entries.Count : 0;
+            _nextDeepCheck = deep + 1;
+            for (int index = 0; index < _entries.Count; index++)
             {
-                if (Changed(entry))
+                Entry entry = _entries[index];
+                bool changed = checkAll || index == deep ? Changed(entry) :
+                    !entry.Root || !entry.Root.activeInHierarchy;
+                if (changed)
                 {
                     Rebuild();
                     return;

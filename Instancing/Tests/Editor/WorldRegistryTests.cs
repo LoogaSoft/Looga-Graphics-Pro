@@ -178,5 +178,53 @@ namespace LoogaSoft.Instancing.Tests
             Assert.AreEqual(1, InstanceWorldCells.CopyDirty(results, 1));
             Assert.AreEqual(1, results.Count);
         }
+
+        // A renderer commits its whole source each time its instances change. An existing source changes in place:
+        // only the cells whose counts change are marked, and the source revision moves only with a change.
+        [Test]
+        public void RecommitMarksOnlyChangedCells()
+        {
+            var prototype = new InstancePrototypeId(Hash128.Compute("detail"));
+            var first = new InstanceWorldCellId(InstanceWorldContentKind.Detail, 0, 0);
+            var second = new InstanceWorldCellId(InstanceWorldContentKind.Detail, 1, 0);
+            var counts = new Dictionary<InstanceWorldCells.CellPrototypeKey, int>
+            {
+                [new InstanceWorldCells.CellPrototypeKey(first, prototype)] = 3,
+                [new InstanceWorldCells.CellPrototypeKey(second, prototype)] = 4
+            };
+            InstanceWorldCells.CommitCounts("source", InstanceWorldContentKind.Detail, counts,
+                InstanceCellResidencyState.Resident);
+            AcknowledgeAll();
+            long revision = InstanceWorldCells.GetSourceRevision("source");
+            Assert.AreNotEqual(0, revision);
+
+            InstanceWorldCells.CommitCounts("source", InstanceWorldContentKind.Detail, counts,
+                InstanceCellResidencyState.Resident);
+            var results = new List<InstanceWorldCellRecord>();
+            Assert.AreEqual(0, InstanceWorldCells.CopyDirty(results), "an unchanged commit marks no cell");
+            Assert.AreEqual(revision, InstanceWorldCells.GetSourceRevision("source"));
+
+            counts.Remove(new InstanceWorldCells.CellPrototypeKey(second, prototype));
+            counts[new InstanceWorldCells.CellPrototypeKey(first, prototype)] = 5;
+            InstanceWorldCells.CommitCounts("source", InstanceWorldContentKind.Detail, counts,
+                InstanceCellResidencyState.Resident);
+            Assert.AreEqual(2, InstanceWorldCells.CopyDirty(results), "the changed and the removed cell");
+            Assert.AreNotEqual(revision, InstanceWorldCells.GetSourceRevision("source"));
+            Assert.IsTrue(InstanceWorldCells.TryGetCell(first, out InstanceWorldCellRecord kept));
+            Assert.AreEqual(5, kept.InstanceCount);
+            Assert.IsTrue(InstanceWorldCells.TryGetCell(second, out InstanceWorldCellRecord removed));
+            Assert.AreEqual(0, removed.InstanceCount);
+            Assert.AreEqual(InstanceCellResidencyState.Unloaded, removed.Residency);
+        }
+
+        private static void AcknowledgeAll()
+        {
+            var results = new List<InstanceWorldCellRecord>();
+            InstanceWorldCells.CopyDirty(results);
+            foreach (InstanceWorldCellRecord record in results)
+            {
+                InstanceWorldCells.AcknowledgeDirty(record.Id, record.Revision);
+            }
+        }
     }
 }

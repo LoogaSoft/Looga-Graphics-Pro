@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -10,6 +11,39 @@ namespace LoogaSoft.VirtualGeometry
     /// </summary>
     public static class VgMaterials
     {
+        // The tags that GetShaderTag read, by shader instance and tag name (the value, or null when the shader lacks the
+        // tag). The editor clears it when assets change, so an edited shader reads its tags again.
+        private static readonly Dictionary<(int shader, string tag), string> ShaderTags = new();
+        // The default of a tag read: no shader tag has this value.
+        private const string MissingTag = "<VgMissingTag>";
+
+#if UNITY_EDITOR
+        static VgMaterials()
+        {
+            UnityEditor.EditorApplication.projectChanged += ShaderTags.Clear;
+        }
+#endif
+
+        /// <summary>
+        /// A SubShader tag of the material's shader, or <paramref name="defaultValue"/> without it. Material.GetTag
+        /// returns a new string on each call, and the virtual geometry selection reads its tags every frame. These tags
+        /// come from the shader (no material sets them as override tags), so the values are cached for each shader.
+        /// </summary>
+        public static string GetShaderTag(Material material, string tag, string defaultValue = "")
+        {
+            Shader shader = material.shader;
+            if (shader == null) return material.GetTag(tag, false, defaultValue);
+
+            var key = (shader.GetInstanceID(), tag);
+            if (!ShaderTags.TryGetValue(key, out string value))
+            {
+                value = material.GetTag(tag, false, MissingTag);
+                if (value == MissingTag) value = null;
+                ShaderTags.Add(key, value);
+            }
+            return value ?? defaultValue;
+        }
+
         /// <summary>
         /// The pass that writes virtual geometry pixels into the G-buffer (the resolve contract of
         /// <c>LoogaVgResolve.hlsl</c>). Every material of an instance needs it.
@@ -61,7 +95,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>True when the shadow caster pass of the material uses the bias of URP ApplyShadowBias.</summary>
         public static bool UsesUrpShadowBias(Material material)
         {
-            return material != null && material.GetTag(ShadowBiasTag, false, string.Empty) == "Urp";
+            return material != null && GetShaderTag(material, ShadowBiasTag) == "Urp";
         }
 
         /// <summary>
@@ -85,7 +119,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (material == null || material.FindPass(MaskedVisibilityPassName) < 0) return false;
 
-            string property = material.GetTag(MaskedPropertyTag, false, MaskedPropertyName);
+            string property = GetShaderTag(material, MaskedPropertyTag, MaskedPropertyName);
             return (!material.HasFloat(property) || material.GetFloat(property) > 0.5f) &&
                 material.GetShaderPassEnabled(MaskedVisibilityPassName);
         }
@@ -171,7 +205,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 return $"Material '{material.name}' culls its front faces.";
             }
-            string keywords = material.GetTag(UnsupportedKeywordsTag, false, string.Empty);
+            string keywords = GetShaderTag(material, UnsupportedKeywordsTag);
             foreach (string keyword in keywords.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 if (material.IsKeywordEnabled(keyword))

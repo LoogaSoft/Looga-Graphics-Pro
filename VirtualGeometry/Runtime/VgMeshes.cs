@@ -69,6 +69,59 @@ namespace LoogaSoft.VirtualGeometry
 #endif
         }
 
+        /// <summary>
+        /// Returns the virtual geometry of a mesh for the materials of its renderer (one for each submesh): the build
+        /// settings follow the materials (masked, wind skeleton), and in the editor the leaf cards of masked materials
+        /// with a virtual geometry alpha texture build as opaque leaf geometry (<see cref="VgMeshData.OpaqueLeafSlots"/>).
+        /// That build runs in an editor queue: until its data is in the Library folder, the method returns false.
+        /// </summary>
+        public static bool TryGet(Mesh mesh, Material[] materials, out VgMeshData data, out string reason)
+        {
+            data = null;
+            if (mesh == null)
+            {
+                reason = "There is no mesh.";
+                return false;
+            }
+            if (Registered.TryGetValue(mesh, out Registration registration))
+            {
+                return TryRead(mesh, registration, out data, out reason);
+            }
+#if UNITY_EDITOR
+            return VgMeshCache.TryGet(mesh, materials, false, out data, out reason);
+#else
+            reason = $"This build has no virtual geometry for '{mesh.name}'. A scene of the build must use the mesh " +
+                "with virtual geometry materials.";
+            return false;
+#endif
+        }
+
+#if UNITY_EDITOR
+        /// <summary>
+        /// Occurs in the editor on the main thread when the background queue has stored the virtual geometry of a mesh
+        /// (opaque leaf geometry): users that drew its meshes can ask <see cref="TryGet(Mesh, Material[], out VgMeshData,
+        /// out string)"/> again.
+        /// </summary>
+        public static event System.Action<Mesh> DataBuilt;
+
+        /// <summary>
+        /// Holds the background queue of the editor: no new build starts (a running one finishes), and the requests
+        /// wait. For this editor session (it survives script reloads); the meshes draw meanwhile.
+        /// </summary>
+        public static bool BackgroundBuildsPaused
+        {
+            get => UnityEditor.SessionState.GetBool(PausedKey, false);
+            set => UnityEditor.SessionState.SetBool(PausedKey, value);
+        }
+
+        private const string PausedKey = "LoogaSoft.VirtualGeometry.BackgroundBuildsPaused";
+
+        internal static void NotifyDataBuilt(Mesh mesh)
+        {
+            DataBuilt?.Invoke(mesh);
+        }
+#endif
+
         #region Tables
         // A mesh can be in the tables of several loaded scenes. The data stays until the last table unloads.
         internal static void Register(VgMeshTable.Entry[] entries)

@@ -430,6 +430,26 @@ namespace LoogaSoft.Shadows
             LoogaShadowCasterCache.Invalidate();
         }
 
+        /// <summary>
+        /// Redraws the cached static shadow casters of one level of every camera. A GPU-driven caster calls this when it
+        /// could not draw all its casters into the level's fill (a list overflow). The other levels keep their casters.
+        /// </summary>
+        public static void InvalidateCachedShadows(int level)
+        {
+            LoogaShadowCasterCache.InvalidateLevel(level);
+        }
+
+        /// <summary>
+        /// Fills the pages to fill of a fill view again, in the next frame and whole. A GPU-driven caster calls this when
+        /// it could not draw all its casters into those pages (a list overflow). The other pages keep their casters.
+        /// Returns false when the page table does not know the pages any more: then call
+        /// <see cref="InvalidateCachedShadows(int)"/> for the level.
+        /// </summary>
+        public static bool RefillPages(in LoogaShadowPageMask pages)
+        {
+            return pages.Table != null && pages.Table.RequestRefill(pages.Level, pages.Frame);
+        }
+
         /// <summary>Depth that deferred rendering draws before the G-buffer pass.</summary>
         public LoogaShadowDepthPrepass DeferredDepthPrepass
         {
@@ -695,6 +715,18 @@ namespace LoogaSoft.Shadows
 
         /// <summary>The wanted pages of the newest feedback (GpuPageTable).</summary>
         public int LastWantedPages(Camera camera) => _pageTable?.GetGpuPages(camera)?.WantedPages ?? 0;
+
+        /// <summary>
+        /// The page refills of a camera (<see cref="RefillPages"/>, GpuPageTable): accepted requests, requests whose
+        /// pages were gone (their levels redrew), and all pages that the refills filled again.
+        /// </summary>
+        public void GetPageRefills(Camera camera, out int requests, out int fallbacks, out long pages)
+        {
+            LoogaShadowGpuPages gpuPages = _pageTable?.GetGpuPages(camera);
+            requests = gpuPages?.RefillRequests ?? 0;
+            fallbacks = gpuPages?.RefillFallbacks ?? 0;
+            pages = gpuPages?.RefilledPages ?? 0L;
+        }
 
         /// <summary>Pages around each mark that the GPU-owned page table wants too (diagnostics, default 0).</summary>
         public static int GpuPageMarkMargin
@@ -2071,7 +2103,8 @@ namespace LoogaSoft.Shadows
                         if (instancing)
                         {
                             AddInstancingView(_sceneExposedViews[slot], _exposedSplits[slot], level, true, pageWrites);
-                            _instancingRepair.AddFill(_sceneExposedViews[slot], _exposedBounds[slot]);
+                            _instancingRepair.AddFill(_sceneExposedViews[slot], _exposedBounds[slot], level,
+                                UsesPageMasks ? _pageTable.GetGpuPages(camera) : null);
                         }
                     }
 
@@ -2099,14 +2132,22 @@ namespace LoogaSoft.Shadows
 
         // Stage C2 step 6b1 (U-C19): Looga Instancing sets bit v in the flags of a cull when a visible list of the cull's
         // view v was too small and dropped instances (the lists grow one readback later). A static caster dropped in a
-        // fill view would stay out of the pages, so the fill rect's bounds are published as changed static casters when
-        // the flags of that frame arrive: the pages under the rect refill. Each cull of the scene has its own flags
-        // (stage C2 6b2). The readbacks complete in the order of their requests.
+        // fill view would stay out of the pages, so the pages refill when the flags of that frame arrive. With the
+        // GPU-owned page table, only the pages that the view filled refill (LoogaShadowGpuPages.RequestRefill). Else the
+        // fill rect's bounds are published as changed static casters. Those bounds refill the rect in every level: after
+        // a reload, the cold lists overflowed when the camera started to move, and each repair refilled whole windows of
+        // all levels (100-160 ms GPU frames in Kubera World, 2026-12-09). Each cull of the scene has its own flags (stage
+        // C2 6b2). The readbacks complete in the order of their requests.
         internal sealed class InstancingViewRepair : System.IDisposable
         {
             private sealed class FrameViews
             {
                 public readonly Bounds[] Bounds = new Bounds[LoogaShadowCasterScene.MaximumViews];
+                // The level, the GPU-owned page table (or null) and its frame of each fill view.
+                public readonly int[] Levels = new int[LoogaShadowCasterScene.MaximumViews];
+                public readonly LoogaShadowGpuPages[] Tables =
+                    new LoogaShadowGpuPages[LoogaShadowCasterScene.MaximumViews];
+                public readonly int[] TableFrames = new int[LoogaShadowCasterScene.MaximumViews];
                 public ulong Fills;
                 public int Culls;
                 public int ViewLimit;
@@ -2138,12 +2179,16 @@ namespace LoogaSoft.Shadows
                 _current.ViewLimit = LoogaShadowCasterScene.ViewsPerCull;
             }
 
-            public void AddFill(int view, Bounds bounds)
+            // pages: the GPU-owned page table whose fill pages the view draws (its pages to fill), or null.
+            public void AddFill(int view, Bounds bounds, int level, LoogaShadowGpuPages pages)
             {
                 if (_current == null || view < 0 || view >= LoogaShadowCasterScene.MaximumViews)
                     return;
 
                 _current.Bounds[view] = bounds;
+                _current.Levels[view] = level;
+                _current.Tables[view] = pages;
+                _current.TableFrames[view] = pages != null ? pages.Frame : -1;
                 _current.Fills |= 1ul << view;
             }
 
@@ -2211,7 +2256,13 @@ namespace LoogaSoft.Shadows
                         if ((dropped >> view & 1ul) == 0)
                             continue;
 
-                        LoogaSoft.Instancing.InstanceShadowSplits.NotifyStaticCastersChanged(frame.Bounds[view]);
+                        LoogaShadowGpuPages pages = frame.Tables[view];
+                        if (pages == null || !pages.RequestRefill(frame.Levels[view], frame.TableFrames[view]))
+                        {
+                            LoogaSoft.Instancing.InstanceShadowSplits.NotifyStaticCastersChanged(frame.Bounds[view]);
+                        }
+
+                        frame.Tables[view] = null;
                         RepairedViews++;
                     }
                 }
@@ -2553,7 +2604,7 @@ namespace LoogaSoft.Shadows
             GetSceneLevelRows(level, settings, out Vector4 rowX, out Vector4 rowY, out _);
             _casterViews.SetPageMask(view, gpuPages.Masks, gpuPages.PageRects, new LoogaShadowPageMask(level,
                 LoogaShadowGpuPages.FillMaskWord + level * LoogaShadowCasterScene.MaskRows, gpuPages.GetFirstPage(level),
-                windowPages, rowX, rowY));
+                windowPages, rowX, rowY, gpuPages));
         }
 
         // The culling volume of a level: its shadow box, extended toward the light by the caster reach.
@@ -2605,7 +2656,8 @@ namespace LoogaSoft.Shadows
                 origin,
                 resolution,
                 worldTexelSize,
-                Mathf.Abs(casterBias.y) + worldTexelSize);
+                Mathf.Abs(casterBias.y) + worldTexelSize,
+                _windSafeDistances[level]);
             if (_levelModes[level] == LoogaCachedLevelMode.Uncached)
                 return;
 
@@ -2649,6 +2701,7 @@ namespace LoogaSoft.Shadows
                 settings.TileResolution,
                 worldTexelSize,
                 Mathf.Abs(casterBias.y) + worldTexelSize,
+                _windSafeDistances[level],
                 settings.DoublingLevels,
                 out _pagedRefillAll[level],
                 out _pagedChanged[level]);

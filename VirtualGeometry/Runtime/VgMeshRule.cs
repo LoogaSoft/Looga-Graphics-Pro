@@ -60,11 +60,16 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The build settings for a mesh whose materials include a masked one (<see cref="VgMaterials.IsMasked"/>):
-        /// <see cref="VgMeshSettings.Masked"/>. Otherwise <see cref="BuildSettings"/>.
+        /// <see cref="VgMeshSettings.Masked"/> with voxel bricks (foliage: as the Unreal Nanite voxel shape preservation,
+        /// the far levels of leaves and twigs are voxels). Otherwise <see cref="BuildSettings"/>.
         /// </summary>
         public static VgMeshSettings GetBuildSettings(bool masked)
         {
-            return masked ? VgMeshSettings.Masked : BuildSettings;
+            if (!masked) return BuildSettings;
+
+            VgMeshSettings settings = VgMeshSettings.Masked;
+            settings.VoxelBricks = true;
+            return settings;
         }
 
         /// <summary>

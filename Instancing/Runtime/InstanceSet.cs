@@ -1,6 +1,9 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
+using UnityEngine.Serialization;
 using Object = UnityEngine.Object;
 
 namespace LoogaSoft.Instancing
@@ -17,9 +20,11 @@ namespace LoogaSoft.Instancing
     /// Moving the set rebuilds the renderer. Use InstanceContainer for per-placement edits, proxies or visibility claims.
     /// An entry with colliders gets collider-only copies of all its placements. The set creates the copies when it is
     /// enabled and does not save them. The copies do not depend on the renderer.
+    /// In a saved scene the placements are in a binary scene data asset (ISceneDataOwner), not in the scene file.
     /// </remarks>
     [ExecuteAlways, DisallowMultipleComponent]
-    public sealed class InstanceSet : MonoBehaviour, IInstanceSourceAdapter, IAdaptiveQualityTarget
+    public sealed class InstanceSet : MonoBehaviour, IInstanceSourceAdapter, IAdaptiveQualityTarget, ISceneDataOwner,
+        ISerializationCallbackReceiver
     {
         /// <summary>One local transform of an entry.</summary>
         [Serializable]
@@ -38,7 +43,10 @@ namespace LoogaSoft.Instancing
         {
             public Object Owner;
             public GameObject Prototype;
-            public Placement[] Placements = Array.Empty<Placement>();
+            // The placements in memory. StoredPlacements is the serialized copy: it is empty while the scene data asset
+            // holds the placements.
+            [NonSerialized] public Placement[] Placements = Array.Empty<Placement>();
+            [FormerlySerializedAs("Placements")] public Placement[] StoredPlacements = Array.Empty<Placement>();
             public bool Colliders;
             public int Group;
             // Effector values: one property name for each column, and one operation and value for each column and
@@ -50,6 +58,10 @@ namespace LoogaSoft.Instancing
 
         /// <summary>The largest entry group. Placement data stores the group in the whole part of a float.</summary>
         public const int MaxGroup = 255;
+        // Scene data layout: magic, version, entry count, the placement count of each entry, then the placements of
+        // all entries in entry order (raw Placement structs, little endian).
+        private const int SceneDataMagic = 0x44534C49;
+        private const int SceneDataVersion = 1;
 
         [SerializeField] private List<Entry> _entries = new();
         [SerializeField] private string _sourceId = Guid.NewGuid().ToString("N");
@@ -63,6 +75,11 @@ namespace LoogaSoft.Instancing
         [SerializeField, Tooltip("Shared quality for each prototype, for example Looga Terrain vegetation settings. " +
             "Empty uses the quality of this set for all prototypes.")]
         private ScriptableObject _qualitySource;
+        [SerializeField, HideInInspector] private SceneDataAsset _sceneData;
+        // True when the placements differ from the scene data asset.
+        private bool _sceneDataChanged;
+        // True after a load that left the placements in the scene data asset: LoadSceneData reads them.
+        private bool _sceneDataPending;
         private InstanceRenderer _renderer;
         // Renderer prototype index to the entry prefab that registered it. The quality source resolves the prefab.
         private readonly Dictionary<int, GameObject> _registered = new();
@@ -96,6 +113,7 @@ namespace LoogaSoft.Instancing
         {
             get
             {
+                LoadSceneData();
                 int count = 0;
                 foreach (Entry entry in _entries)
                 {
@@ -123,10 +141,13 @@ namespace LoogaSoft.Instancing
                 return new InstanceSourceAdapterStatus(_entries.Count, owned, 0, false, Diagnostic);
             }
         }
+        public SceneDataAsset SceneData => _sceneData;
+        public bool SceneDataChanged => _sceneDataChanged || (!_sceneData && _entries.Count > 0);
 
         #region Built-in
         private void OnEnable()
         {
+            LoadSceneData();
             InstancePrototypeCompiler.SourceAssetsChanged += OnSourceAssetsChanged;
             SubscribeQualitySource();
             _rebuildRequested = true;
@@ -207,6 +228,7 @@ namespace LoogaSoft.Instancing
                 RemoveHandles(_entries[index]);
                 _colliders.Remove(_entries[index]);
                 _entries.RemoveAt(index);
+                _sceneDataChanged = true;
                 _renderer?.Flush();
                 return;
             }
@@ -226,6 +248,7 @@ namespace LoogaSoft.Instancing
             entry.Placements = copy;
             entry.Colliders = colliders;
             entry.Group = group;
+            _sceneDataChanged = true;
             UpdateColliders(entry);
             if (_renderer != null && !_rebuildRequested)
             {
@@ -243,6 +266,7 @@ namespace LoogaSoft.Instancing
         /// <returns>Number of removed entries.</returns>
         public int RemoveOtherPrototypes(Object owner, ICollection<GameObject> keep)
         {
+            LoadSceneData();
             int removed = 0;
             for (int i = _entries.Count - 1; i >= 0; i--)
             {
@@ -255,6 +279,7 @@ namespace LoogaSoft.Instancing
             }
             if (removed > 0)
             {
+                _sceneDataChanged = true;
                 _renderer?.Flush();
             }
             return removed;
@@ -265,6 +290,7 @@ namespace LoogaSoft.Instancing
         /// <returns>Number of removed entries.</returns>
         public int RemoveOtherOwners(ICollection<Object> keep)
         {
+            LoadSceneData();
             int removed = 0;
             for (int i = _entries.Count - 1; i >= 0; i--)
             {
@@ -277,6 +303,7 @@ namespace LoogaSoft.Instancing
             }
             if (removed > 0)
             {
+                _sceneDataChanged = true;
                 _renderer?.Flush();
             }
             return removed;
@@ -357,6 +384,7 @@ namespace LoogaSoft.Instancing
         /// <summary>Number of placements of one prototype in the entries of all owners.</summary>
         public int CountPlacements(GameObject prototype)
         {
+            LoadSceneData();
             int count = 0;
             foreach (Entry entry in _entries)
             {
@@ -389,11 +417,117 @@ namespace LoogaSoft.Instancing
 
         private int FindEntry(Object owner, GameObject prototype)
         {
+            LoadSceneData();
             for (int i = 0; i < _entries.Count; i++)
             {
                 if (_entries[i].Owner == owner && _entries[i].Prototype == prototype) return i;
             }
             return -1;
+        }
+        #endregion
+
+        #region Scene Data
+        public byte[] WriteSceneData()
+        {
+            LoadSceneData();
+            int placementSize = Marshal.SizeOf<Placement>();
+            long total = 12L + 4L * _entries.Count;
+            foreach (Entry entry in _entries)
+            {
+                total += (long)entry.Placements.Length * placementSize;
+            }
+            if (total > int.MaxValue)
+            {
+                throw new InvalidOperationException("The placements of the set do not fit in one scene data asset.");
+            }
+            var data = new byte[total];
+            var span = new Span<byte>(data);
+            BinaryPrimitives.WriteInt32LittleEndian(span, SceneDataMagic);
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(4), SceneDataVersion);
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(8), _entries.Count);
+            int offset = 12 + 4 * _entries.Count;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                Placement[] placements = _entries[i].Placements;
+                BinaryPrimitives.WriteInt32LittleEndian(span.Slice(12 + 4 * i), placements.Length);
+                ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(placements.AsSpan());
+                bytes.CopyTo(span.Slice(offset));
+                offset += bytes.Length;
+            }
+            return data;
+        }
+
+        public void OnSceneDataSaved(SceneDataAsset asset)
+        {
+            _sceneData = asset;
+            _sceneDataChanged = false;
+        }
+
+        void ISerializationCallbackReceiver.OnBeforeSerialize()
+        {
+            // Unity may call this off the main thread, so only managed references are compared here.
+            bool inAsset = _sceneDataPending || (!ReferenceEquals(_sceneData, null) && !_sceneDataChanged);
+            foreach (Entry entry in _entries)
+            {
+                entry.StoredPlacements = inAsset ? Array.Empty<Placement>() : entry.Placements;
+            }
+        }
+
+        void ISerializationCallbackReceiver.OnAfterDeserialize()
+        {
+            bool stored = false;
+            foreach (Entry entry in _entries)
+            {
+                entry.Placements = entry.StoredPlacements ?? Array.Empty<Placement>();
+                stored |= entry.Placements.Length > 0;
+            }
+            // Stored placements are newer than the asset, and the next save writes them to it. Without stored
+            // placements the asset holds them. Assets cannot be read during deserialization: LoadSceneData reads them.
+            _sceneDataChanged = stored;
+            _sceneDataPending = !stored && _entries.Count > 0 && !ReferenceEquals(_sceneData, null);
+        }
+
+        private void LoadSceneData()
+        {
+            if (!_sceneDataPending) return;
+            _sceneDataPending = false;
+            if (!_sceneData)
+            {
+                Debug.LogError($"Instance set '{name}': the scene data asset with its placements is missing. " +
+                    "The entries have no placements until they are set again.", this);
+                return;
+            }
+            if (!ReadSceneData(_sceneData.Data))
+            {
+                foreach (Entry entry in _entries)
+                {
+                    entry.Placements = Array.Empty<Placement>();
+                }
+                Debug.LogError($"Instance set '{name}': the scene data asset '{_sceneData.name}' does not match the " +
+                    "entries. The entries have no placements until they are set again.", this);
+            }
+        }
+
+        private bool ReadSceneData(byte[] data)
+        {
+            var span = new ReadOnlySpan<byte>(data ?? Array.Empty<byte>());
+            if (span.Length < 12 || BinaryPrimitives.ReadInt32LittleEndian(span) != SceneDataMagic ||
+                BinaryPrimitives.ReadInt32LittleEndian(span.Slice(4)) != SceneDataVersion ||
+                BinaryPrimitives.ReadInt32LittleEndian(span.Slice(8)) != _entries.Count) return false;
+
+            int placementSize = Marshal.SizeOf<Placement>();
+            long offset = 12L + 4L * _entries.Count;
+            if (offset > span.Length) return false;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                int count = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(12 + 4 * i));
+                long bytes = (long)count * placementSize;
+                if (count < 0 || offset + bytes > span.Length) return false;
+                _entries[i].Placements = MemoryMarshal.Cast<byte, Placement>(span.Slice((int)offset, (int)bytes))
+                    .ToArray();
+                offset += bytes;
+            }
+            return offset == span.Length;
         }
         #endregion
 
@@ -436,6 +570,7 @@ namespace LoogaSoft.Instancing
         public void Synchronize()
         {
             if (!isActiveAndEnabled) return;
+            LoadSceneData();
             SynchronizeColliders();
             if (!_rebuildRequested && transform.localToWorldMatrix == _worldMatrix && gameObject.layer == _layer) return;
             try

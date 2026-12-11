@@ -87,9 +87,10 @@ namespace LoogaSoft.VirtualGeometry.Editor
         public static VgMeshTableContent Collect(IEnumerable<GameObject> roots)
         {
             var content = new VgMeshTableContent();
-            // Each mesh once; masked when any renderer uses it with a masked material, with the wind skeleton grid when
-            // any renderer uses it with a wind skeleton material (VgMeshes.TryGet).
-            var meshes = new Dictionary<Mesh, (bool Masked, Vector2 Grid)>();
+            // Each mesh once, with the materials of its first renderer; a later renderer with a masked or a wind skeleton
+            // material replaces materials without one (the variant that VgMeshes.TryGet builds: masked settings, opaque
+            // leaf geometry, the skeleton channel). The player holds one variant for each mesh.
+            var meshes = new Dictionary<Mesh, Material[]>();
             var order = new List<Mesh>();
             int builds = VgMeshCache.BuildCount;
             double buildSeconds = VgMeshCache.BuildSeconds;
@@ -107,20 +108,19 @@ namespace LoogaSoft.VirtualGeometry.Editor
                     if (!filter.TryGetComponent(out MeshRenderer renderer) || coarse.Contains(renderer)) continue;
                     if (!HasVirtualGeometryMaterials(renderer, mesh)) continue;
 
-                    bool masked = VgMaterials.AnyMasked(renderer.sharedMaterials);
-                    VgMaterials.TryGetWindSkeletonGrid(renderer.sharedMaterials, out Vector2 grid);
-                    if (meshes.TryGetValue(mesh, out (bool Masked, Vector2 Grid) known))
+                    Material[] materials = renderer.sharedMaterials;
+                    if (meshes.TryGetValue(mesh, out Material[] known))
                     {
-                        meshes[mesh] = (known.Masked || masked, known.Grid != Vector2.zero ? known.Grid : grid);
+                        if (VariantRank(materials) > VariantRank(known)) meshes[mesh] = materials;
                         continue;
                     }
-                    meshes.Add(mesh, (masked, grid));
+                    meshes.Add(mesh, materials);
                     order.Add(mesh);
                 }
             }
             foreach (Mesh mesh in order)
             {
-                if (!VgMeshCache.TryGet(mesh, meshes[mesh].Masked, meshes[mesh].Grid, out VgMeshData data, out string reason))
+                if (!VgMeshCache.TryGet(mesh, meshes[mesh], true, out VgMeshData data, out string reason))
                 {
                     content.Skipped.Add(reason);
                     continue;
@@ -134,6 +134,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
             content.BuildSeconds = VgMeshCache.BuildSeconds - buildSeconds;
             content.Seconds = EditorApplication.timeSinceStartup - start;
             return content;
+        }
+
+        // The build variant of a material set: masked (and leaf cards) counts 2, a wind skeleton 1.
+        private static int VariantRank(Material[] materials)
+        {
+            return (VgMaterials.AnyMasked(materials) ? 2 : 0) +
+                (VgMaterials.TryGetWindSkeletonGrid(materials, out Vector2 _) ? 1 : 0);
         }
 
         // The renderers of LOD1 and coarser levels. Virtual geometry draws only LOD0 and selects its own detail.

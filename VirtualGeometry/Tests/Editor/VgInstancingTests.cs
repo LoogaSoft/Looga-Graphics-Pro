@@ -358,6 +358,20 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 GameObject wind = MakeAutomaticPrefab(large);
                 wind.GetComponentInChildren<MeshRenderer>().sharedMaterial = Track(new Material(foliage));
                 Assert.That(InstancePrototype.FromPrefab(wind).VirtualGeometryIssue, Does.Contain("moves the vertices"));
+
+                // A plant with its own vertex wind on a skeleton tree does not keep the meshes: the prototype draws as
+                // one skinned tree (the reason, if any, is another one).
+                Material skeleton = Track(new Material(foliage));
+                skeleton.EnableKeyword(VgMaterials.WindSkeletonKeyword);
+                skeleton.SetTexture("_WindSkeleton", Track(new Texture2D(8, 3, TextureFormat.RGBAFloat, false, true)));
+                skeleton.SetVector("_WindSkeletonGrid", new Vector4(8f, 1f, 7f, 2f));
+                GameObject tree = MakeAutomaticPrefab(large);
+                tree.GetComponentInChildren<MeshRenderer>().sharedMaterial = skeleton;
+                var plant = new GameObject("Plant");
+                plant.transform.SetParent(tree.transform, false);
+                plant.AddComponent<MeshFilter>().sharedMesh = large;
+                plant.AddComponent<MeshRenderer>().sharedMaterial = Track(new Material(foliage));
+                Assert.That(InstancePrototype.FromPrefab(tree).VirtualGeometryIssue ?? "", Does.Not.Contain("moves the vertices"));
             }
 
             GameObject off = MakePrefab(large, _material, null);

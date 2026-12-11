@@ -94,7 +94,7 @@ namespace LoogaSoft.Instancing
             Bounds world = pivots;
             world.Expand(2 * reach);
             population.IncludeWorldBounds(world);
-            if (population.StaticCaster) IncludeStaticCasterBounds(world);
+            if (population.StaticCaster) IncludeStaticCasterBounds(world, GetStaticCasterLimits(population));
             if (InstanceCount == 0)
             {
                 _worldBounds = world;
@@ -118,7 +118,10 @@ namespace LoogaSoft.Instancing
             CheckDisposed();
             CheckGpuStorage();
             if (!TryResolve(range, out Population population, out Population.RangeRecord record)) return false;
-            if (population.StaticCaster) IncludeStaticCasterBounds(RangeBounds(population, record));
+            if (population.StaticCaster)
+            {
+                IncludeStaticCasterBounds(RangeBounds(population, record), GetStaticCasterLimits(population));
+            }
             population.RemoveRange(record);
             ChangeRangeCells(range.Prototype, record.Pivots, range.Count, -1);
             population.ResidentCount -= range.Count;
@@ -171,7 +174,10 @@ namespace LoogaSoft.Instancing
                     if (write.Range.Prototype != prototype) continue;
                     TryResolve(write.Range, out _, out Population.RangeRecord record);
                     record.Written = true;
-                    if (population.StaticCaster) IncludeStaticCasterBounds(RangeBounds(population, record));
+                    if (population.StaticCaster)
+                    {
+                        IncludeStaticCasterBounds(RangeBounds(population, record), GetStaticCasterLimits(population));
+                    }
                     EnsureDescriptorCapacity((ranges + 1) * 4);
                     _rangeDescriptorData[ranges * 4] = (uint)write.SourceOffset;
                     _rangeDescriptorData[ranges * 4 + 1] = (uint)record.Start;
@@ -192,7 +198,7 @@ namespace LoogaSoft.Instancing
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteRanges", _rangeDescriptors);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteData", population.Buffer);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteSlotState", population.SlotState);
-                    cmd.DispatchCompute(_writeShader, _writeRangesKernel, (largest + 63) / 64, ranges, 1);
+                    DispatchRanges(cmd, _writeShader, _writeRangesKernel, ranges, largest);
                     cmd.EndSample(StorageGpuSample);
                     Graphics.ExecuteCommandBuffer(cmd);
                 }
@@ -289,8 +295,8 @@ namespace LoogaSoft.Instancing
                     clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_ClearRanges", _rangeDescriptors);
                     clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_WriteSlotState",
                         population.SlotState);
-                    clearCommands.DispatchCompute(_writeShader, _clearRangesKernel,
-                        (population.LargestPendingClear + 63) / 64, clears, 1);
+                    DispatchRanges(clearCommands, _writeShader, _clearRangesKernel, clears,
+                        population.LargestPendingClear);
                     clearCommands.EndSample(StorageGpuSample);
                     Graphics.ExecuteCommandBuffer(clearCommands);
                 }
@@ -314,7 +320,7 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
                 cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteSlotState", population.SlotState);
                 cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteSpatialOrder", population.SpatialOrder);
-                cmd.DispatchCompute(_writeShader, _initializeKernel, (population.Capacity + 63) / 64, 1, 1);
+                DispatchSlots(cmd, _writeShader, _initializeKernel, population.Capacity);
                 if (moves > 0 && oldData != null)
                 {
                     UploadDescriptors(cmd, moves * 4);
@@ -326,7 +332,7 @@ namespace LoogaSoft.Instancing
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutSlotState", oldSlotState);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteData", population.Buffer);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteSlotState", population.SlotState);
-                    cmd.DispatchCompute(_writeShader, _moveRangesKernel, (largest + 63) / 64, moves, 1);
+                    DispatchRanges(cmd, _writeShader, _moveRangesKernel, moves, largest);
                 }
                 cmd.EndSample(StorageGpuSample);
                 Graphics.ExecuteCommandBuffer(cmd);
@@ -358,6 +364,20 @@ namespace LoogaSoft.Instancing
                     Mathf.NextPowerOfTwo(Mathf.Max(64, elements)), 16);
             }
             cmd.SetBufferData(_rangeDescriptors, _rangeDescriptorData, 0, 0, elements * 4);
+        }
+
+        // Dispatches one thread for each instance of each range. Group y selects the range. Ranges longer than 65,535
+        // groups add rows in z, and more than 65,535 ranges use several dispatches (_WriteRangeBase).
+        internal static void DispatchRanges(CommandBuffer cmd, ComputeShader shader, int kernel, int ranges, int largest)
+        {
+            int groups = (largest + 63) / 64;
+            int x = Math.Min(groups, MaximumDispatchGroups);
+            int rows = Math.Max(1, (groups + MaximumDispatchGroups - 1) / MaximumDispatchGroups);
+            for (int first = 0; first < ranges; first += MaximumDispatchGroups)
+            {
+                cmd.SetComputeIntParam(shader, "_WriteRangeBase", first);
+                cmd.DispatchCompute(shader, kernel, x, Math.Min(ranges - first, MaximumDispatchGroups), rows);
+            }
         }
 
         private void ChangeRangeCells(int prototype, Bounds pivots, int count, int sign)
@@ -438,7 +458,7 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeBufferParam(_shader, kernel, CullIds.SlotState, population.SlotState);
                 cmd.SetComputeBufferParam(_shader, kernel, CullIds.Bounds, stored);
                 cmd.SetComputeBufferParam(_shader, kernel, "_DerivedItems", items);
-                cmd.DispatchCompute(_shader, kernel, (population.HighWater + 63) / 64, 1, 1);
+                DispatchSlots(cmd, _shader, kernel, population.HighWater);
                 Graphics.ExecuteCommandBuffer(cmd);
             }
             finally

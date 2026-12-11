@@ -140,6 +140,8 @@ namespace LoogaSoft.Instancing
             internal InstanceWorldContentKind Kind;
             internal InstanceCellResidencyState Residency;
             internal Dictionary<CellPrototypeKey, int> Counts;
+            // Changes with each commit that changes the source's cells (GetSourceRevision).
+            internal long Revision;
         }
 
         private sealed class CellEntry
@@ -156,6 +158,9 @@ namespace LoogaSoft.Instancing
         }
 
         private static readonly Dictionary<string, SourceEntry> Sources = new(StringComparer.Ordinal);
+        private static long _sourceRevision;
+        // Scratch of CommitCounts (main thread).
+        private static readonly List<CellPrototypeKey> RemovedKeys = new();
         private static readonly Dictionary<InstanceWorldCellId, CellEntry> Cells = new();
         private static readonly float[] Sizes = { 128, 256, 64, 32, 16, 128, 64, 128, 256, 512 };
         private static ulong _revision;
@@ -275,6 +280,15 @@ namespace LoogaSoft.Instancing
             return true;
         }
 
+        /// <summary>
+        /// A number that changes when the cells of one source change, or 0 without the source. Cheaper than the global
+        /// revision, which also moves when any cell is marked dirty.
+        /// </summary>
+        internal static long GetSourceRevision(string sourceId)
+        {
+            return !string.IsNullOrEmpty(sourceId) && Sources.TryGetValue(sourceId, out SourceEntry entry) ? entry.Revision : 0;
+        }
+
         public static InstanceWorldCellDiagnostics GetDiagnostics()
         {
             int dirty = 0, resident = 0, loading = 0, failed = 0;
@@ -293,46 +307,69 @@ namespace LoogaSoft.Instancing
 
         internal static void Commit(InstanceWorldCellUpdate update, InstanceCellResidencyState residency)
         {
+            CommitCounts(update.SourceId, update.Kind, update.Counts, residency);
+        }
+
+        /// <summary>
+        /// Replaces the cells of one source with the given counts (positive, keyed by cell and prototype). The source is
+        /// updated in place: only the cells whose counts change are marked dirty, and a commit of an existing source
+        /// allocates nothing. InstanceRenderer.RefreshWorldCells commits each time its instances change: a full
+        /// replacement allocated about 400 KB per frame while GPU detail cells streamed (2026-12-09).
+        /// </summary>
+        internal static void CommitCounts(string sourceId, InstanceWorldContentKind kind,
+            Dictionary<CellPrototypeKey, int> counts, InstanceCellResidencyState residency)
+        {
             if (residency == InstanceCellResidencyState.Unloaded)
             {
-                RemoveSource(update.SourceId);
+                RemoveSource(sourceId);
                 return;
             }
-            Sources.TryGetValue(update.SourceId, out SourceEntry old);
-            var touched = new HashSet<InstanceWorldCellId>();
-            if (old != null)
+            if (!Sources.TryGetValue(sourceId, out SourceEntry entry) || entry.Kind != kind || entry.Residency != residency)
             {
-                foreach (CellPrototypeKey key in old.Counts.Keys) touched.Add(key.Cell);
-                foreach (InstanceWorldCellId id in touched)
-                    if (Cells.TryGetValue(id, out CellEntry cell)) cell.Sources.Remove(update.SourceId);
+                if (entry != null) RemoveSource(sourceId);
+                entry = new SourceEntry { Kind = kind, Residency = residency,
+                    Counts = new Dictionary<CellPrototypeKey, int>(counts.Count) };
+                Sources[sourceId] = entry;
+                entry.Revision = ++_sourceRevision;
             }
-            var next = new SourceEntry { Kind = update.Kind, Residency = residency,
-                Counts = new Dictionary<CellPrototypeKey, int>(update.Counts) };
-            Sources[update.SourceId] = next;
-            foreach (var pair in update.Counts)
+            bool changed = false;
+            RemovedKeys.Clear();
+            foreach (var pair in entry.Counts)
             {
-                touched.Add(pair.Key.Cell);
+                if (!counts.ContainsKey(pair.Key)) RemovedKeys.Add(pair.Key);
+            }
+            foreach (CellPrototypeKey key in RemovedKeys)
+            {
+                entry.Counts.Remove(key);
+                changed = true;
+                if (!Cells.TryGetValue(key.Cell, out CellEntry cell)) continue;
+                if (cell.Sources.TryGetValue(sourceId, out SourceCell source))
+                {
+                    source.Counts.Remove(key.Prototype);
+                    if (source.Counts.Count == 0) cell.Sources.Remove(sourceId);
+                }
+                Mark(cell);
+            }
+            RemovedKeys.Clear();
+            foreach (var pair in counts)
+            {
+                if (entry.Counts.TryGetValue(pair.Key, out int old) && old == pair.Value) continue;
+                entry.Counts[pair.Key] = pair.Value;
+                changed = true;
                 if (!Cells.TryGetValue(pair.Key.Cell, out CellEntry cell))
                 {
                     cell = new CellEntry();
                     Cells.Add(pair.Key.Cell, cell);
                 }
-                if (!cell.Sources.TryGetValue(update.SourceId, out SourceCell source))
+                if (!cell.Sources.TryGetValue(sourceId, out SourceCell source))
                 {
                     source = new SourceCell { Residency = residency };
-                    cell.Sources.Add(update.SourceId, source);
+                    cell.Sources.Add(sourceId, source);
                 }
                 source.Counts[pair.Key.Prototype] = pair.Value;
-            }
-            foreach (InstanceWorldCellId id in touched)
-            {
-                if (!Cells.TryGetValue(id, out CellEntry cell))
-                {
-                    cell = new CellEntry();
-                    Cells.Add(id, cell);
-                }
                 Mark(cell);
             }
+            if (changed) entry.Revision = ++_sourceRevision;
         }
 
         private static void Mark(CellEntry cell)

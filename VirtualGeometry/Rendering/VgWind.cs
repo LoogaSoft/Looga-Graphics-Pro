@@ -63,7 +63,6 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int PixelsId = Shader.PropertyToID("_VgWindPixels");
         private static readonly int CapacityId = Shader.PropertyToID("_VgWindCapacity");
         private static readonly int TimeId = Shader.PropertyToID("_VgWindTime");
-        private static readonly int MeshDataId = Shader.PropertyToID("_VgMeshData");
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
         private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
         private static readonly int InstanceRowsId = Shader.PropertyToID("_VgInstanceRows");
@@ -709,7 +708,6 @@ namespace LoogaSoft.VirtualGeometry
 
         private void BindSceneBuffers(CommandBuffer cmd, int kernel, VgScene scene)
         {
-            cmd.SetComputeBufferParam(_shader, kernel, MeshDataId, scene.MeshData);
             cmd.SetComputeBufferParam(_shader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_shader, kernel, MeshTableRowsId, scene.MeshTable);
             cmd.SetComputeBufferParam(_shader, kernel, InstanceRowsId, scene.Instances);

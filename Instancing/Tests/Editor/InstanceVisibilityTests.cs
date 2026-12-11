@@ -18,6 +18,58 @@ namespace LoogaSoft.Instancing.Tests
             internal Vector4 State;
         }
 
+        // A history above 65,535 groups of 64 slots uses a second dispatch row. Each row must clear its own slots, and
+        // the slots past the count must keep their values.
+        [Test]
+        public void ClearHistoryClearsSlotsPastOneDispatchRow()
+        {
+            if (!SystemInfo.supportsComputeShaders)
+            {
+                Assert.Ignore("The history clear requires compute shader support.");
+            }
+
+            const int rowSlots = 65535 * 64;
+            const uint untouched = 0xFFFFFFFF;
+            int count = rowSlots + 1000;
+            var initial = new uint[(count + 100) * 2];
+            Array.Fill(initial, untouched);
+            var shader = Object.Instantiate(Resources.Load<ComputeShader>("LoogaInstanceCulling"));
+            var history = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count + 100, 8);
+            var cmd = new CommandBuffer();
+            try
+            {
+                history.SetData(initial);
+                int kernel = shader.FindKernel("ClearHistory");
+                cmd.SetComputeIntParam(shader, "_ClearCount", count);
+                cmd.SetComputeBufferParam(shader, kernel, "_LodHistory", history);
+                InstanceRenderer.DispatchSlots(cmd, shader, kernel, count);
+                Graphics.ExecuteCommandBuffer(cmd);
+
+                var result = new uint[initial.Length];
+                history.GetData(result);
+                int mismatches = 0;
+                int first = -1;
+                for (int index = 0; index < result.Length; index++)
+                {
+                    uint expected = index < count * 2 ? 0u : untouched;
+                    if (result[index] == expected) continue;
+                    mismatches++;
+                    if (first < 0)
+                    {
+                        first = index;
+                    }
+                }
+                Assert.AreEqual(0, mismatches, first < 0 ? string.Empty :
+                    $"First mismatch at word {first} of {result.Length}: read {result[first]:X8}.");
+            }
+            finally
+            {
+                cmd.Release();
+                history.Dispose();
+                Object.DestroyImmediate(shader);
+            }
+        }
+
         // A streamed range that reuses a slot gets a new generation. The new occupant starts at its own level. With a
         // 6-bit generation, a generation 63 higher matched the old one, and the occupant faded in from the culled level.
         [Test]

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using LoogaSoft.VirtualGeometry;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -89,14 +90,34 @@ namespace LoogaSoft.Instancing
         private void InitializeVirtualGeometry()
         {
             InstanceVirtualGeometryHost.Changed += SynchronizeVirtualGeometry;
+#if UNITY_EDITOR
+            VgMeshes.DataBuilt += RetryVirtualGeometry;
+#endif
             SynchronizeVirtualGeometry();
         }
 
         private void DisposeVirtualGeometry()
         {
             InstanceVirtualGeometryHost.Changed -= SynchronizeVirtualGeometry;
+#if UNITY_EDITOR
+            VgMeshes.DataBuilt -= RetryVirtualGeometry;
+#endif
             ReleaseVirtualGeometry();
         }
+
+#if UNITY_EDITOR
+        // A background build stored the virtual geometry of a mesh: the populations that drew their meshes for it switch
+        // to the sink at once (no script reload).
+        private void RetryVirtualGeometry(Mesh mesh)
+        {
+            if (_disposed) return;
+
+            foreach (Population population in _populations)
+            {
+                if (population.Prototype.RetryVirtualGeometry(mesh)) AddAllVirtualGeometry(population);
+            }
+        }
+#endif
 
         // Moves the instances to the sink that must hold them now. GPU-resident renderers keep no transforms on the CPU,
         // so they always draw their meshes.

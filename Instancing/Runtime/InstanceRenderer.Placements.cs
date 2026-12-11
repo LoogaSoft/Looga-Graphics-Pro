@@ -39,6 +39,21 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        internal bool IsDisposed => _disposed;
+
+        /// <summary>World bounds of all placements of one prototype. False when the population has none.</summary>
+        internal bool TryGetPopulationBounds(int prototype, out Bounds bounds)
+        {
+            bounds = default;
+            if (_disposed || (uint)prototype >= (uint)_populations.Count) return false;
+
+            Population population = _populations[prototype];
+            if (!population.HasWorldBounds) return false;
+
+            bounds = population.WorldBounds;
+            return true;
+        }
+
         internal InstancePrototype GetPrototype(int prototype)
         {
             CheckDisposed();

@@ -1,5 +1,6 @@
 using System;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -445,6 +446,51 @@ namespace LoogaSoft.Instancing.Tests
             {
                 Changed?.Invoke();
             }
+        }
+
+        [Test]
+        public void SavedSceneDataKeepsPlacementsOutOfTheSerializedSet()
+        {
+            _set.SetEntry(_ownerA, _cube, Row(3, 0));
+            _set.SetEntry(_ownerB, _sphere, Row(2, 20));
+            Assert.That(_set.SceneDataChanged, Is.True);
+
+            SceneDataAsset asset = SaveSceneData(_set);
+            Assert.That(_set.SceneDataChanged, Is.False);
+            string json = EditorJsonUtility.ToJson(_set);
+            Assert.That(json, Does.Not.Contain("\"Position\""), "The saved set must not serialize its placements.");
+
+            var copy = Make("Copy").AddComponent<InstanceSet>();
+            EditorUtility.CopySerialized(_set, copy);
+            Assert.That(copy.SceneData, Is.SameAs(asset));
+            Assert.That(copy.CopyPlacements(_ownerA, _cube), Is.EqualTo(Row(3, 0)));
+            Assert.That(copy.CopyPlacements(_ownerB, _sphere), Is.EqualTo(Row(2, 20)));
+            Assert.That(copy.SceneDataChanged, Is.False);
+            Object.DestroyImmediate(asset);
+        }
+
+        [Test]
+        public void ChangedPlacementsStaySerializedUntilTheNextSave()
+        {
+            _set.SetEntry(_ownerA, _cube, Row(3, 0));
+            SceneDataAsset asset = SaveSceneData(_set);
+            _set.SetEntry(_ownerA, _cube, Row(5, 0));
+            Assert.That(_set.SceneDataChanged, Is.True);
+
+            // A domain reload serializes and deserializes the set: the unsaved placements must survive it.
+            var copy = Make("Copy").AddComponent<InstanceSet>();
+            EditorUtility.CopySerialized(_set, copy);
+            Assert.That(copy.CopyPlacements(_ownerA, _cube), Is.EqualTo(Row(5, 0)));
+            Assert.That(copy.SceneDataChanged, Is.True);
+            Object.DestroyImmediate(asset);
+        }
+
+        private static SceneDataAsset SaveSceneData(ISceneDataOwner owner)
+        {
+            var asset = ScriptableObject.CreateInstance<SceneDataAsset>();
+            asset.SetData(owner.WriteSceneData());
+            owner.OnSceneDataSaved(asset);
+            return asset;
         }
 
         private static InstanceSet.Placement[] Row(int count, float z)

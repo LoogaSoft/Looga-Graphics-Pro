@@ -144,6 +144,8 @@ namespace LoogaSoft.Shadows
         }
 
         private static long s_Revision;
+        // The revision of each level (InvalidateLevel): one level redraws without the others.
+        private static readonly long[] s_LevelRevisions = new long[LoogaShadowPageStatistics.LevelCount];
         private readonly Dictionary<Camera, CameraState> _cameras = new();
         private readonly List<Camera> _destroyedCameras = new();
         private readonly int _levelCount;
@@ -170,8 +172,21 @@ namespace LoogaSoft.Shadows
             s_Revision++;
         }
 
+        /// <summary>
+        /// Redraw one cached level of every camera, for example after a GPU-driven caster could not draw all its
+        /// casters into the level's fill. The other levels keep their casters.
+        /// </summary>
+        internal static void InvalidateLevel(int level)
+        {
+            if (level >= 0 && level < s_LevelRevisions.Length)
+                s_LevelRevisions[level]++;
+        }
+
         private static long CurrentRevision =>
             unchecked(s_Revision * 1000003L + LoogaSoft.Instancing.InstanceShadowSplits.StaticCasterRevision);
+
+        private static long LevelRevision(int level) =>
+            unchecked(CurrentRevision * 31L + (level < s_LevelRevisions.Length ? s_LevelRevisions[level] : 0L));
 
 #if UNITY_EDITOR
         // The last bounds of each static caster that an edit changed, so a moved caster also redraws where it was.
@@ -310,15 +325,16 @@ namespace LoogaSoft.Shadows
 
         // Chooses how a cached level is drawn this frame. Origin is the light-space texel index of the level's
         // first texel. Padding is the largest offset of a drawn caster from its renderer bounds, in metres.
+        // receiverDistance: the camera distance within which no receiver reads the level (0 = none).
         internal LoogaCachedLevelMode Plan(Camera camera, int level, Key key, Quaternion rotation, float lightDepth,
-            Vector2Int origin, int resolution, float texelSize, float padding)
+            Vector2Int origin, int resolution, float texelSize, float padding, float receiverDistance)
         {
             CameraState state = GetState(camera);
             Level entry = state.Levels[level];
             entry.ExposedCount = 0;
             entry.PlannedDebtCount = 0;
             entry.PlannedOrigin = origin;
-            entry.PlannedRevision = CurrentRevision;
+            entry.PlannedRevision = LevelRevision(level);
             entry.PlannedRegionRevision = LoogaSoft.Instancing.InstanceShadowSplits.StaticCasterRegionRevision;
             entry.WrapOffset = new Vector2Int(Modulo(origin.x, resolution), Modulo(origin.y, resolution));
 
@@ -340,7 +356,8 @@ namespace LoogaSoft.Shadows
             RectInt changed = default;
             if (!entry.Valid || entry.Revision != entry.PlannedRevision ||
                 Mathf.Abs(shift.x) >= resolution || Mathf.Abs(shift.y) >= resolution ||
-                !TryGetChangedRect(entry, rotation, origin, resolution, texelSize, padding, out changed))
+                !TryGetChangedRect(entry, rotation, origin, resolution, texelSize, padding, receiverDistance,
+                    out changed))
             {
                 return Refill(entry, resolution);
             }
@@ -389,8 +406,8 @@ namespace LoogaSoft.Shadows
         // revision, or lost change regions); else changed is the rect of the static caster regions published since
         // the last frame (empty when none).
         internal LoogaCachedLevelMode PlanPaged(Camera camera, int level, Key key, Quaternion rotation,
-            float lightDepth, Vector2Int origin, int resolution, float texelSize, float padding, bool refillOnKeyChange,
-            out bool refillAll, out RectInt changed)
+            float lightDepth, Vector2Int origin, int resolution, float texelSize, float padding, float receiverDistance,
+            bool refillOnKeyChange, out bool refillAll, out RectInt changed)
         {
             CameraState state = GetState(camera);
             Level entry = state.Levels[level];
@@ -398,7 +415,7 @@ namespace LoogaSoft.Shadows
             entry.ChangedCount = 0;
             entry.PlannedDebtCount = 0;
             entry.PlannedOrigin = origin;
-            entry.PlannedRevision = CurrentRevision;
+            entry.PlannedRevision = LevelRevision(level);
             entry.PlannedRegionRevision = LoogaSoft.Instancing.InstanceShadowSplits.StaticCasterRegionRevision;
             entry.WrapOffset = Vector2Int.zero;
             // A level that was cached without pages frees its texture.
@@ -427,7 +444,8 @@ namespace LoogaSoft.Shadows
             }
 
             refillAll = !entry.Valid || entry.Revision != entry.PlannedRevision ||
-                !TryGetChangedRect(entry, rotation, origin, resolution, texelSize, padding, out changed);
+                !TryGetChangedRect(entry, rotation, origin, resolution, texelSize, padding, receiverDistance,
+                    out changed);
             if (refillAll)
             {
                 changed = default;
@@ -524,21 +542,28 @@ namespace LoogaSoft.Shadows
 
         // The level texels that the static caster regions published since the cache was drawn can shadow, as one
         // rect, and each region's rect in entry.Changed (entry.ChangedCount = -1 when there are more than
-        // MaximumChangedRects). The rect is empty when the regions miss the level. False when some regions are no longer
-        // kept.
+        // MaximumChangedRects). The rect is empty when the regions miss the level. A region misses the level also when its
+        // casters do not draw in it, as the Instancing culls decide: not at the level's texel size (texel rule), or not
+        // for receivers beyond receiverDistance (shadow distance). False when some regions are no longer kept.
         private static bool TryGetChangedRect(Level entry, Quaternion rotation, Vector2Int origin, int resolution,
-            float texelSize, float padding, out RectInt changed)
+            float texelSize, float padding, float receiverDistance, out RectInt changed)
         {
             changed = default;
             entry.ChangedCount = 0;
             Quaternion worldToLight = Quaternion.Inverse(rotation);
             for (long region = entry.RegionRevision; region < entry.PlannedRegionRevision; region++)
             {
-                if (!LoogaSoft.Instancing.InstanceShadowSplits.TryGetStaticCasterRegion(region, out Bounds bounds))
+                if (!LoogaSoft.Instancing.InstanceShadowSplits.TryGetStaticCasterRegion(region, out Bounds bounds,
+                        out float largestTexelSize, out float shadowDistance))
                 {
                     entry.ChangedCount = 0;
                     return false;
                 }
+
+                // A margin of 1 % for the rounding of the texel sizes. The distance test is the one of
+                // InstanceRenderer.BeyondShadowRangeSplits.
+                if (texelSize > largestTexelSize * 1.01f || receiverDistance > 0f && receiverDistance >= shadowDistance)
+                    continue;
 
                 // Along the light, a caster shadows only the texels under it.
                 Vector2 min = new(float.MaxValue, float.MaxValue);

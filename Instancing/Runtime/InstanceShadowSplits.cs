@@ -244,6 +244,8 @@ namespace LoogaSoft.Instancing
         // that missed them redraws all its cached casters.
         private const int MaximumStaticCasterRegions = 256;
         private static readonly Bounds[] StaticCasterRegions = new Bounds[MaximumStaticCasterRegions];
+        private static readonly float[] StaticCasterRegionTexels = new float[MaximumStaticCasterRegions];
+        private static readonly float[] StaticCasterRegionDistances = new float[MaximumStaticCasterRegions];
 
         /// <summary>
         /// Changes whenever the static shadow casters of any instance renderer change: instances, visibility,
@@ -274,7 +276,23 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static void NotifyStaticCastersChanged(Bounds worldBounds)
         {
-            StaticCasterRegions[StaticCasterRegionRevision % MaximumStaticCasterRegions] = worldBounds;
+            NotifyStaticCastersChanged(worldBounds, float.PositiveInfinity, float.PositiveInfinity);
+        }
+
+        /// <summary>
+        /// Publishes the world bounds of changed static shadow casters, as the overload above, with the splits where the
+        /// changed casters draw. They draw only in splits whose texel size is at most
+        /// <paramref name="largestTexelSize"/> (the texel rule, <see cref="InstanceRenderer.MinimumShadowTexels"/>). They
+        /// do not draw in a cached split whose receivers are all at least <paramref name="shadowDistance"/> from the
+        /// camera (their shadow distance). Shadow renderers do not redraw the other cached levels for this region.
+        /// Unreal also invalidates only the virtual shadow pages where a changed primitive renders.
+        /// </summary>
+        public static void NotifyStaticCastersChanged(Bounds worldBounds, float largestTexelSize, float shadowDistance)
+        {
+            long index = StaticCasterRegionRevision % MaximumStaticCasterRegions;
+            StaticCasterRegions[index] = worldBounds;
+            StaticCasterRegionTexels[index] = largestTexelSize > 0 ? largestTexelSize : float.PositiveInfinity;
+            StaticCasterRegionDistances[index] = shadowDistance > 0 ? shadowDistance : float.PositiveInfinity;
             StaticCasterRegionRevision++;
         }
 
@@ -284,10 +302,25 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static bool TryGetStaticCasterRegion(long region, out Bounds worldBounds)
         {
+            return TryGetStaticCasterRegion(region, out worldBounds, out _, out _);
+        }
+
+        /// <summary>
+        /// Gets the published region with the given number, as the overload above, with the largest split texel size in
+        /// which its casters draw and their shadow distance (positive infinity: no limit).
+        /// </summary>
+        public static bool TryGetStaticCasterRegion(long region, out Bounds worldBounds, out float largestTexelSize,
+            out float shadowDistance)
+        {
             worldBounds = default;
+            largestTexelSize = float.PositiveInfinity;
+            shadowDistance = float.PositiveInfinity;
             if (region < 0 || region >= StaticCasterRegionRevision ||
                 StaticCasterRegionRevision - region > MaximumStaticCasterRegions) return false;
-            worldBounds = StaticCasterRegions[region % MaximumStaticCasterRegions];
+            long index = region % MaximumStaticCasterRegions;
+            worldBounds = StaticCasterRegions[index];
+            largestTexelSize = StaticCasterRegionTexels[index];
+            shadowDistance = StaticCasterRegionDistances[index];
             return true;
         }
 

@@ -56,7 +56,7 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
 // vertices for each cluster triangle.
 float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
 {
-    uint3 visible = _VgVisible.Load3(VgEntryAddress(_VgList * _VgMaxVisible + instanceId));
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(VgListStart(_VgList) + instanceId));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     VgApplyCard(instance, visible.z);

@@ -19,7 +19,7 @@ LoogaGBufferOutput LoogaFoliageGBuffer(FoliageVaryings input, bool isFrontFace)
 #endif
     normalWS = LoogaFoliageCrownNormal(normalWS, input);
 #if defined(LOOGA_FOLIAGE_RVT_GROUND)
-    LoogaFoliageGround(input.positionWS, surface.albedo, normalWS, surface.smoothness, surface.metallic);
+    LoogaFoliageGround(input.positionWS, surface.albedo, normalWS, surface.smoothness, surface.metallic, surface.occlusion);
 #endif
     ApplyLoogaDBuffer(input.positionCS, surface.albedo, normalWS, surface.metallic, surface.specularF0, surface.occlusion, surface.smoothness);
 #if defined(LOOGA_FOLIAGE_VG_RESOLVE)

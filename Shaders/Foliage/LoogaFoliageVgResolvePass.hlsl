@@ -11,6 +11,7 @@
 //   keeps materials that need it on meshes).
 // - The per-instance data (_LoogaInstanceData of the region grade) is the instance custom data (VgInstance.CustomData).
 // - No wind: Looga Instancing keeps deforming prototypes on meshes.
+// - The ground blend (LoogaFoliageGround) measures the root height from the pivot of the virtual geometry instance.
 // - A thin leaf writes the GBuffer1 G mark instead of the SSSSProfile marker (LoogaFoliageGBuffer.hlsl).
 // - A voxel brick pixel (VgResolveIsBrick) is one voxel: its corner values are the voxel values, its normal the leaf
 //   axis toward the viewer, and its direct light takes the normal spread of the voxel (the step 2 voxel rule: the
@@ -156,6 +157,9 @@ LoogaGBufferOutput LoogaFoliageVgResolveFragment(float4 pixel : SV_POSITION, out
         LoogaFoliageNormalVariance = max(LoogaFoliageNormalVariance, 1.0 - voxel.agreement);
     }
 
+#if defined(LOOGA_FOLIAGE_RVT_GROUND)
+    LoogaFoliageGroundPivotY = pivotWS.y;
+#endif
     LoogaGBufferOutput output = LoogaFoliageGBuffer(input, VgResolveFrontFace(p));
     if (VgResolveIsBrick(p))
     {

@@ -46,10 +46,10 @@ namespace LoogaSoft.VirtualGeometry
                 CornerNormals = new NativeArray<float3>(math.max(3, indices.Length), allocator),
                 Triangles = new NativeArray<int>(math.max(1, triangleCount), allocator)
             };
-            var nodeCount = new NativeArray<int>(1, Allocator.TempJob);
+            var nodeCount = new NativeArray<int>(1, Allocator.Persistent);
             bool hasNormals = normals.IsCreated && normals.Length >= positions.Length;
             // A job needs a created array: one unused entry without normals.
-            NativeArray<float3> jobNormals = hasNormals ? normals : new NativeArray<float3>(1, Allocator.TempJob);
+            NativeArray<float3> jobNormals = hasNormals ? normals : new NativeArray<float3>(1, Allocator.Persistent);
             try
             {
                 new BuildJob
@@ -418,6 +418,123 @@ namespace LoogaSoft.VirtualGeometry
     /// the rays that hit, the SGGX of the hit normals and the last hit (ordered scene triangle, -1 for none, and its
     /// barycentric coordinates).
     /// </summary>
+    /// <summary>
+    /// A ray query of a voxel: the inputs of <see cref="ClusterCoverageRays.Coverage(in ClusterRayScene, float3, float,
+    /// int3, ref NativeList{int})"/> (Kind 0), <see cref="ClusterCoverageRays.Sample(in ClusterRayScene, float3, float,
+    /// int3, ref NativeList{int})"/> (Kind 1) and the crosshair ray along x, y or z through a voxel centre (Kind 2 to 4,
+    /// Low = the centre), compared bit for bit.
+    /// </summary>
+    internal struct RayKey : IEquatable<RayKey>
+    {
+        public float3 Low;
+        public float Edge;
+        public int3 Cell;
+        public int Kind;
+
+        public bool Equals(RayKey other)
+        {
+            return math.all(math.asuint(Low) == math.asuint(other.Low)) && math.asuint(Edge) == math.asuint(other.Edge) &&
+                math.all(Cell == other.Cell) && Kind == other.Kind;
+        }
+
+        // Every field mixed (math.hash): the hash of a long (high half XOR low half) put neighbouring keys into a few
+        // buckets.
+        public override int GetHashCode()
+        {
+            return (int)(math.hash(new uint4(math.asuint(Low), math.asuint(Edge))) ^
+                math.hash(new int4(Cell, Kind)) * 0x9E3779B1u);
+        }
+    }
+
+    /// <summary>
+    /// The ray samples of one level of a brick build, traced in parallel ahead of the brick tasks (as Unreal Nanite traces
+    /// the voxel rays in parallel): a task reads its samples here; a missing sample is queued, the task is marked
+    /// (<see cref="ClusterVoxelizer.CacheMissed"/>) and runs again once the queued samples are traced. A sample has the
+    /// value of the direct query, so the builds are the same. Disabled: the queries run directly.
+    /// </summary>
+    internal struct RayCache
+    {
+        public bool Enabled;
+        [ReadOnly] public NativeParallelHashMap<RayKey, ClusterVoxelSample> Samples;
+        public NativeQueue<RayKey>.ParallelWriter Misses;
+
+        public float Coverage(in ClusterRayScene scene, in ClusterCoverageRays rays, float3 low, float edge, int3 cell,
+            ref NativeList<int> items, ref bool missed)
+        {
+            if (!Enabled) return rays.Coverage(scene, low, edge, cell, ref items);
+
+            var key = new RayKey { Low = low, Edge = edge, Cell = cell, Kind = 0 };
+            if (Samples.TryGetValue(key, out ClusterVoxelSample sample)) return sample.Coverage;
+
+            Misses.Enqueue(key);
+            missed = true;
+            return 0f;
+        }
+
+        public ClusterVoxelSample Sample(in ClusterRayScene scene, in ClusterCoverageRays rays, float3 low, float edge,
+            int3 cell, ref NativeList<int> items, ref bool missed)
+        {
+            if (!Enabled) return rays.Sample(scene, low, edge, cell, ref items);
+
+            var key = new RayKey { Low = low, Edge = edge, Cell = cell, Kind = 1 };
+            if (Samples.TryGetValue(key, out ClusterVoxelSample sample)) return sample;
+
+            Misses.Enqueue(key);
+            missed = true;
+            return new ClusterVoxelSample { HitItem = -1 };
+        }
+
+        /// <summary>
+        /// The nearest source triangle (not ordered) on the crosshair ray along an axis through a voxel centre, across the
+        /// voxel, and its barycentric coordinates (as Nanite TestCrosshair). A missing query queues the three axes.
+        /// </summary>
+        public bool Crosshair(in ClusterRayScene scene, float3 centre, float edge, int axis, out int triangle,
+            out float2 barycentric, ref bool missed)
+        {
+            if (!Enabled) return CrosshairHit(scene, centre, edge, axis, out triangle, out barycentric);
+
+            var key = new RayKey { Low = centre, Edge = edge, Kind = 2 + axis };
+            if (Samples.TryGetValue(key, out ClusterVoxelSample sample))
+            {
+                triangle = sample.HitItem;
+                barycentric = sample.Barycentric;
+                return triangle >= 0;
+            }
+            for (int other = 0; other < 3; other++)
+            {
+                key.Kind = 2 + other;
+                Misses.Enqueue(key);
+            }
+            missed = true;
+            triangle = -1;
+            barycentric = float2.zero;
+            return false;
+        }
+
+        private static bool CrosshairHit(in ClusterRayScene scene, float3 centre, float edge, int axis, out int triangle,
+            out float2 barycentric)
+        {
+            float3 direction = float3.zero;
+            direction[axis] = 1f;
+            return scene.ClosestHit(centre - direction * (0.5f * edge), direction, 0f, edge, out triangle, out _,
+                out barycentric);
+        }
+
+        /// <summary>The value of a queued query (the direct query).</summary>
+        public static ClusterVoxelSample Trace(in ClusterRayScene scene, in ClusterCoverageRays rays, in RayKey key,
+            ref NativeList<int> items)
+        {
+            if (key.Kind >= 2)
+            {
+                bool hit = CrosshairHit(scene, key.Low, key.Edge, key.Kind - 2, out int triangle, out float2 barycentric);
+                return new ClusterVoxelSample { HitItem = hit ? triangle : -1, Barycentric = barycentric };
+            }
+            return key.Kind == 0 ?
+                new ClusterVoxelSample { HitItem = -1, Coverage = rays.Coverage(scene, key.Low, key.Edge, key.Cell, ref items) } :
+                rays.Sample(scene, key.Low, key.Edge, key.Cell, ref items);
+        }
+    }
+
     internal struct ClusterVoxelSample
     {
         public float Coverage;

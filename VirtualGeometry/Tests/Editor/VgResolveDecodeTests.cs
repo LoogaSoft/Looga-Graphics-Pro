@@ -46,6 +46,64 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // A mesh that joins the scene after the first flush (a new prefab or a script reload in a running editor) lies
+        // after the meshes of the first flush, and a later pool growth copies it. The pool has only its row view (no
+        // raw target: Unity truncates the structured view of a raw and structured buffer from 1 GiB), and the late mesh
+        // decodes as the CPU decoder after its upload and after the copy.
+        [Test]
+        public void LateMeshDecodesAfterPoolGrowth()
+        {
+            var shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(TestShaderPath);
+            Assert.That(shader, Is.Not.Null, "test compute shader");
+            VgMeshSettings settings = VgMeshSettings.Default;
+            settings.Uv3Encoding = VgAttributeEncoding.Float;
+            VgMeshData data = VgMeshBuilder.Build(MakeSource(), settings);
+
+            var materials = new[] { new Material(Shader.Find(VgSceneTests.TestShaderName)),
+                new Material(Shader.Find(VgSceneTests.TestShaderName)) };
+            try
+            {
+                using var scene = new VgScene { ChangeSink = null };
+                scene.Add(new VgInstance
+                {
+                    Mesh = VgSceneTests.MakeMesh(3, 1f),
+                    LocalToWorld = Matrix4x4.identity,
+                    Materials = new[] { materials[0] }
+                });
+                scene.Flush();
+                Assert.That(scene.MeshData.target & GraphicsBuffer.Target.Raw, Is.EqualTo((GraphicsBuffer.Target)0),
+                    "the pool has no raw view");
+
+                scene.Add(new VgInstance { Mesh = data, LocalToWorld = Matrix4x4.identity, Materials = materials });
+                scene.Flush();
+                int meshSlot = scene.GetMeshSlot(data);
+                Assert.That(scene.GetMeshOffset(data), Is.GreaterThan(0), "the late mesh lies after the first mesh");
+                CheckAttributes(shader, scene, data, meshSlot);
+                CheckTriangles(shader, scene, data, meshSlot);
+
+                int pool = scene.MeshPoolWords;
+                for (int index = 0; scene.MeshPoolWords == pool; index++)
+                {
+                    Assert.That(index, Is.LessThan(200), "the pool did not grow");
+                    scene.Add(new VgInstance
+                    {
+                        Mesh = VgSceneTests.MakeMesh(4, 1f + index * 0.01f),
+                        LocalToWorld = Matrix4x4.identity,
+                        Materials = new[] { materials[0] }
+                    });
+                    scene.Flush();
+                }
+                Assert.That(scene.MeshData.target & GraphicsBuffer.Target.Raw, Is.EqualTo((GraphicsBuffer.Target)0),
+                    "the grown pool has no raw view");
+                CheckAttributes(shader, scene, data, meshSlot);
+                CheckTriangles(shader, scene, data, meshSlot);
+            }
+            finally
+            {
+                Array.ForEach(materials, Object.DestroyImmediate);
+            }
+        }
+
         // A crown of cards with every vertex channel and two materials, built with voxel bricks: the voxel attributes
         // decode as cluster vertices, and every voxel index of every brick (occupancy, rank, values) matches the CPU.
         [Test]
@@ -370,7 +428,6 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         private static void Bind(ComputeShader shader, int kernel, VgScene scene, int meshSlot)
         {
-            shader.SetBuffer(kernel, "_VgMeshData", scene.MeshData);
             shader.SetBuffer(kernel, "_VgMeshRows", scene.MeshData);
             shader.SetBuffer(kernel, "_VgMeshTableRows", scene.MeshTable);
             shader.SetInt("_VgTestMeshSlot", meshSlot);

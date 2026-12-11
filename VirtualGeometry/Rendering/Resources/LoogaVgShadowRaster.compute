@@ -84,11 +84,11 @@ uint ClearArguments()
 bool LoadSoftwareCluster(uint2 group, out uint3 visible)
 {
     visible = 0u;
-    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), _VgMaxVisible);
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
     uint entry = VgDispatchEntry(group, _VgSelectArguments.Load(_VgRasterDispatchOffset));
     if (entry >= count) return false;
 
-    visible = _VgVisible.Load3(VgEntryAddress(_VgRasterList * _VgMaxVisible + entry));
+    visible = _VgVisible.Load3(VgEntryAddress(VgListStart(_VgRasterList) + entry));
     return true;
 }
 

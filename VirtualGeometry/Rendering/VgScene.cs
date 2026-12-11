@@ -24,14 +24,17 @@ namespace LoogaSoft.VirtualGeometry
     /// <see cref="MeshData"/>, and its last word (<see cref="VgCluster.Group"/> on the CPU) holds the grid step of the
     /// mesh.</item>
     /// <item><see cref="MeshTable"/>: <see cref="MeshEntryWords"/> words per mesh slot: the stream starts in
-    /// <see cref="MeshData"/>, the format values, the object box and sphere, the vertex fields.</item>
+    /// <see cref="MeshData"/>, the format values, the object box and sphere, the vertex fields, the smallest error of
+    /// its voxel clusters (<see cref="NoBrickError"/> without voxel clusters).</item>
     /// <item><see cref="Instances"/>: <see cref="InstanceWords"/> words per instance slot: object-to-world and
     /// world-to-object rows (3 x 4 each), the mesh slot (<see cref="DeadMesh"/> for a free slot), the material set,
     /// the flags, the rendering layer mask and the custom data (4 floats).</item>
     /// </list>
-    /// All three buffers are raw and structured (16-byte rows) at the same time: shaders read the records as
-    /// <c>StructuredBuffer&lt;uint4&gt;</c> rows (128-bit loads; a raw load has no known alignment and can split into
-    /// 32-bit loads) and the bit streams as <c>ByteAddressBuffer</c> words.
+    /// Shaders read all three buffers as <c>StructuredBuffer&lt;uint4&gt;</c> rows (128-bit loads; a raw load has no
+    /// known alignment and can split into 32-bit loads). <see cref="MeshTable"/> and <see cref="Instances"/> are also
+    /// raw for the upload kernels. <see cref="MeshData"/> is structured only (<see cref="CreatePool"/>): Unity gives a
+    /// buffer with raw and structured targets a structured view of only (4 x size) mod 4 GiB bytes from a size of 1 GiB,
+    /// so the records of the meshes after that point would read as 0.
     /// A change of a shadow-casting instance reports its old and new world bounds to <see cref="ChangeSink"/>. The
     /// default sink invalidates the Looga Shadows pages and level caches under those bounds.
     /// </remarks>
@@ -65,7 +68,13 @@ namespace LoogaSoft.VirtualGeometry
         internal const uint NoBin = 0xFFFFFFFFu;
 
         /// <summary>The words of one mesh table entry.</summary>
-        internal const int MeshEntryWords = 28;
+        internal const int MeshEntryWords = 32;
+
+        /// <summary>
+        /// The voxel cluster error in the mesh table entry of a mesh without voxel clusters. The coarser cut of the
+        /// moving shadow casters then has no voxel limit (LoogaVgCull.compute, MeshErrorLimit).
+        /// </summary>
+        internal const float NoBrickError = 1e30f;
 
         /// <summary>The words of one instance record.</summary>
         internal const int InstanceWords = 32;
@@ -141,7 +150,7 @@ namespace LoogaSoft.VirtualGeometry
         private const int MinimumInstances = 256;
         private const int MinimumMeshWords = 1 << 16;
         private const int MinimumMeshSlots = 64;
-        // A raw buffer holds at most 2 GB.
+        // A structured buffer view holds at most 2^27 rows (2 GB).
         private const int MaximumMeshWords = 1 << 29;
         // More reports than this in one flush report their union, so the shadow trackers get few large changes.
         private const int MaximumReportsPerFlush = 64;
@@ -152,6 +161,8 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int CopyTargetId = Shader.PropertyToID("_VgCopyTarget");
         private static readonly int CopyStartId = Shader.PropertyToID("_VgCopyStart");
         private static readonly int CopyCountId = Shader.PropertyToID("_VgCopyCount");
+        private static readonly int CopySourceRowsId = Shader.PropertyToID("_VgCopySourceRows");
+        private static readonly int CopyTargetRowsId = Shader.PropertyToID("_VgCopyTargetRows");
         private static readonly int UploadsId = Shader.PropertyToID("_VgUploads");
         private static readonly int UploadCountId = Shader.PropertyToID("_VgUploadCount");
         private static readonly int InstancesId = Shader.PropertyToID("_VgInstances");
@@ -172,6 +183,8 @@ namespace LoogaSoft.VirtualGeometry
             public int References;
             // The data has voxel bricks. Kept apart from Data, which the upload releases.
             public bool HasBricks;
+            // VgMeshData.OpaqueLeafSlots, kept apart from Data for the same reason.
+            public uint OpaqueLeafSlots;
             // The part meshes of an assembly mesh (VgMeshData.Assembly), each acquired once by it, else null. A null
             // element is an empty part.
             public MeshEntry[] Parts;
@@ -180,6 +193,8 @@ namespace LoogaSoft.VirtualGeometry
         private sealed class MaterialSet
         {
             public Material[] Materials;
+            // The slots that draw opaque leaf geometry (VgMeshData.OpaqueLeafSlots).
+            public uint OpaqueLeafSlots;
             // The material bin of each slot.
             public int[] Bins;
             public int References;
@@ -190,6 +205,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly ComputeShader _shader;
         private readonly int _copyKernel;
         private readonly int _scatterKernel;
+        private readonly int _copyRowsKernel;
         private readonly CommandBuffer _commands = new() { name = "Looga Virtual Geometry Scene" };
         private readonly VgWind _wind = new();
 
@@ -202,9 +218,12 @@ namespace LoogaSoft.VirtualGeometry
         private readonly Dictionary<string, int> _materialSetIndices = new();
         private readonly List<MaterialSet> _materialSets = new();
         private readonly Stack<int> _freeMaterialSets = new();
-        // Material bins: one for each distinct material of the live material sets. The resolve draws each bin once.
-        private readonly Dictionary<Material, int> _binIndices = new();
+        // Material bins: one for each distinct material of the live material sets, and one more for a masked material in
+        // an opaque leaf slot (VgMeshData.OpaqueLeafSlots: drawn opaque). The resolve draws each bin once.
+        private readonly Dictionary<(Material, bool), int> _binIndices = new();
         private readonly List<Material> _bins = new();
+        // The bin draws opaque leaf geometry (the second key part).
+        private readonly List<bool> _binOpaqueLeaves = new();
         private readonly List<int> _binReferences = new();
         private readonly List<bool> _binMasked = new();
         // For an opaque bin: the live masked material sets that hold it. Such a bin also draws the masked lists.
@@ -220,6 +239,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly List<int> _dirtySets = new();
         private readonly uint[] _setWords = new uint[MaterialSetWords];
         private readonly List<Material> _newMaterials = new();
+        private readonly List<Material> _newOpaqueLeaves = new();
 
         // CPU state of each instance slot.
         private uint[] _records = Array.Empty<uint>();
@@ -254,6 +274,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 _copyKernel = _shader.FindKernel("VgCopyWords");
                 _scatterKernel = _shader.FindKernel("VgScatterInstances");
+                _copyRowsKernel = _shader.FindKernel("VgCopyRows");
             }
             ChangeSink = ReportToShadows;
         }
@@ -495,7 +516,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 throw new ArgumentException("The instance needs one material for each material slot of its mesh.");
             }
-            CheckMaterials(instance.Materials, instance.Mesh.MaterialCount);
+            CheckMaterials(instance.Materials, instance.Mesh.MaterialCount, instance.Mesh.OpaqueLeafSlots);
             CheckMeshData(instance.Mesh);
             CheckMeshBudget(instance.Mesh);
 
@@ -506,7 +527,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             MeshEntry mesh = AcquireMesh(instance.Mesh);
             _instanceMeshes[handle] = mesh;
-            _instanceMaterialSets[handle] = AcquireMaterialSet(instance.Materials);
+            _instanceMaterialSets[handle] = AcquireMaterialSet(instance.Materials, instance.Mesh.OpaqueLeafSlots);
             uint flags = (instance.CastShadows ? CastShadowsFlag : 0u) |
                 (instance.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) |
                 MaterialSetFlags(_instanceMaterialSets[handle]) |
@@ -542,10 +563,11 @@ namespace LoogaSoft.VirtualGeometry
             {
                 throw new ArgumentException("The instance needs one material for each material slot of its mesh.");
             }
-            CheckMaterials(materials, slots);
+            uint opaqueLeafSlots = _instanceMeshes[handle].OpaqueLeafSlots;
+            CheckMaterials(materials, slots, opaqueLeafSlots);
 
             int previous = _instanceMaterialSets[handle];
-            _instanceMaterialSets[handle] = AcquireMaterialSet(materials);
+            _instanceMaterialSets[handle] = AcquireMaterialSet(materials, opaqueLeafSlots);
             ReleaseMaterialSet(previous);
             int record = handle * InstanceWords;
             _records[record + 25] = (uint)_instanceMaterialSets[handle];
@@ -785,6 +807,7 @@ namespace LoogaSoft.VirtualGeometry
                     MaterialCount = data.MaterialCount,
                     Words = MeshWordsOf(data),
                     HasBricks = data.HasBricks,
+                    OpaqueLeafSlots = data.OpaqueLeafSlots,
                     Parts = parts
                 };
                 if (parts != null) AssemblyMeshCount++;
@@ -928,8 +951,21 @@ namespace LoogaSoft.VirtualGeometry
                 table[20 + field] = (uint)item.Channel | (uint)item.Encoding << 8 | (uint)item.Components << 16 |
                     (uint)(byte)item.Precision << 24;
             }
+            table[28] = FloatBits(SmallestBrickError(data));
             _meshTable.SetData(table, 0, entry.Slot * MeshEntryWords, MeshEntryWords);
             entry.Data = null;
+        }
+
+        // The smallest level-of-detail error of the voxel clusters of a mesh, or NoBrickError. A cut under it selects no
+        // voxel cluster.
+        private static float SmallestBrickError(VgMeshData data)
+        {
+            float smallest = NoBrickError;
+            foreach (VgCluster cluster in data.Clusters)
+            {
+                if (cluster.IsBrick) smallest = Math.Min(smallest, cluster.LodError);
+            }
+            return smallest;
         }
 
         // The GPU copy of the cluster records: the stream starts become absolute words in the pool, and the group word
@@ -1107,9 +1143,9 @@ namespace LoogaSoft.VirtualGeometry
         #endregion
 
         #region Materials
-        private int AcquireMaterialSet(Material[] materials)
+        private int AcquireMaterialSet(Material[] materials, uint opaqueLeafSlots)
         {
-            string key = MaterialKey(materials);
+            string key = MaterialKey(materials, opaqueLeafSlots);
             if (_materialSetIndices.TryGetValue(key, out int index))
             {
                 _materialSets[index].References++;
@@ -1119,12 +1155,14 @@ namespace LoogaSoft.VirtualGeometry
             var set = new MaterialSet
             {
                 Materials = (Material[])materials.Clone(),
+                OpaqueLeafSlots = opaqueLeafSlots,
                 Bins = new int[materials.Length],
                 References = 1
             };
             for (int slot = 0; slot < materials.Length; slot++)
             {
-                set.Bins[slot] = materials[slot] != null ? AcquireBin(materials[slot]) : -1;
+                bool opaqueLeaves = IsOpaqueLeafSlot(opaqueLeafSlots, slot);
+                set.Bins[slot] = materials[slot] != null ? AcquireBin(materials[slot], opaqueLeaves) : -1;
                 set.Masked |= set.Bins[slot] >= 0 && _binMasked[set.Bins[slot]];
             }
             if (set.Masked)
@@ -1155,7 +1193,7 @@ namespace LoogaSoft.VirtualGeometry
             set.References--;
             if (set.References > 0) return;
 
-            _materialSetIndices.Remove(MaterialKey(set.Materials));
+            _materialSetIndices.Remove(MaterialKey(set.Materials, set.OpaqueLeafSlots));
             foreach (int bin in set.Bins)
             {
                 if (bin < 0) continue;
@@ -1167,21 +1205,24 @@ namespace LoogaSoft.VirtualGeometry
             _freeMaterialSets.Push(index);
         }
 
-        private int AcquireBin(Material material)
+        private int AcquireBin(Material material, bool opaqueLeaves)
         {
-            if (_binIndices.TryGetValue(material, out int bin))
+            // A material that is not masked needs no second bin for opaque leaf geometry.
+            opaqueLeaves &= IsMasked(material);
+            if (_binIndices.TryGetValue((material, opaqueLeaves), out int bin))
             {
                 _binReferences[bin]++;
                 return bin;
             }
             bin = _freeBins.Count > 0 ? _freeBins.Pop() : _bins.Count;
-            bool masked = IsMasked(material);
+            bool masked = !opaqueLeaves && IsMasked(material);
             bool twoSided = IsTwoSided(material);
             bool urpShadowBias = VgMaterials.UsesUrpShadowBias(material);
             bool softwareAlpha = masked && VgView.TryGetBrickAlpha(material, out _, out _, out _);
             if (bin == _bins.Count)
             {
                 _bins.Add(material);
+                _binOpaqueLeaves.Add(opaqueLeaves);
                 _binReferences.Add(1);
                 _binMasked.Add(masked);
                 _binMaskedSets.Add(0);
@@ -1192,6 +1233,7 @@ namespace LoogaSoft.VirtualGeometry
             else
             {
                 _bins[bin] = material;
+                _binOpaqueLeaves[bin] = opaqueLeaves;
                 _binReferences[bin] = 1;
                 _binMasked[bin] = masked;
                 _binMaskedSets[bin] = 0;
@@ -1203,7 +1245,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 MaskedBinCount++;
             }
-            _binIndices.Add(material, bin);
+            _binIndices.Add((material, opaqueLeaves), bin);
             return bin;
         }
 
@@ -1220,7 +1262,7 @@ namespace LoogaSoft.VirtualGeometry
             _binTwoSided[bin] = false;
             _binUrpShadowBias[bin] = false;
             _binSoftwareAlpha[bin] = false;
-            _binIndices.Remove(_bins[bin]);
+            _binIndices.Remove((_bins[bin], _binOpaqueLeaves[bin]));
             _bins[bin] = null;
             _freeBins.Push(bin);
         }
@@ -1228,16 +1270,24 @@ namespace LoogaSoft.VirtualGeometry
         // The resolve draws each material with its VgResolve pass, so a material without one cannot show the instance.
         // Every material of the array becomes a bin, so materials past the mesh slots must have the pass too. The bin
         // limit is checked before any state changes.
-        private void CheckMaterials(Material[] materials, int slotCount)
+        private void CheckMaterials(Material[] materials, int slotCount, uint opaqueLeafSlots)
         {
             _newMaterials.Clear();
-            foreach (Material material in materials)
+            _newOpaqueLeaves.Clear();
+            for (int slot = 0; slot < materials.Length; slot++)
             {
-                if (material == null || _binIndices.ContainsKey(material) || _newMaterials.Contains(material)) continue;
+                Material material = materials[slot];
+                if (material == null) continue;
 
-                _newMaterials.Add(material);
+                bool opaqueLeaves = IsOpaqueLeafSlot(opaqueLeafSlots, slot) && IsMasked(material);
+                if (_binIndices.ContainsKey((material, opaqueLeaves))) continue;
+
+                List<Material> list = opaqueLeaves ? _newOpaqueLeaves : _newMaterials;
+                if (!list.Contains(material)) list.Add(material);
             }
-            if (_binIndices.Count + _newMaterials.Count > MaximumMaterialBins)
+            int added = _newMaterials.Count + _newOpaqueLeaves.Count;
+            _newOpaqueLeaves.Clear();
+            if (_binIndices.Count + added > MaximumMaterialBins)
             {
                 _newMaterials.Clear();
                 throw new ArgumentException($"Virtual geometry supports at most {MaximumMaterialBins} distinct " +
@@ -1261,9 +1311,10 @@ namespace LoogaSoft.VirtualGeometry
             // masked passes too, which clip only when the masked switch of the material is on (LoogaVgVisibility.hlsl),
             // so each of them needs both masked passes.
             bool masked = false;
-            foreach (Material material in materials)
+            for (int slot = 0; slot < materials.Length; slot++)
             {
-                if (material == null || !MaterialMasked(material)) continue;
+                Material material = materials[slot];
+                if (material == null || !MaterialMasked(material, IsOpaqueLeafSlot(opaqueLeafSlots, slot))) continue;
 
                 masked = true;
                 if (material.FindPass(MaskedShadowPassName) < 0)
@@ -1274,9 +1325,10 @@ namespace LoogaSoft.VirtualGeometry
             }
             if (!masked) return;
 
-            foreach (Material material in materials)
+            for (int slot = 0; slot < materials.Length; slot++)
             {
-                if (material == null || MaterialMasked(material)) continue;
+                Material material = materials[slot];
+                if (material == null || MaterialMasked(material, IsOpaqueLeafSlot(opaqueLeafSlots, slot))) continue;
 
                 if (material.FindPass(MaskedVisibilityPassName) < 0 || material.FindPass(MaskedShadowPassName) < 0)
                 {
@@ -1287,10 +1339,18 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        // The masked state of a material: the state of its bin, or of the material when it has no bin yet.
-        private bool MaterialMasked(Material material)
+        // The masked state of a material in a slot: the state of its bin, or of the material when it has no bin yet. A
+        // masked material in an opaque leaf slot draws opaque.
+        private bool MaterialMasked(Material material, bool opaqueLeafSlot)
         {
-            return _binIndices.TryGetValue(material, out int bin) ? _binMasked[bin] : IsMasked(material);
+            bool opaqueLeaves = opaqueLeafSlot && IsMasked(material);
+            if (_binIndices.TryGetValue((material, opaqueLeaves), out int bin)) return _binMasked[bin];
+            return !opaqueLeaves && IsMasked(material);
+        }
+
+        private static bool IsOpaqueLeafSlot(uint opaqueLeafSlots, int slot)
+        {
+            return slot < 32 && (opaqueLeafSlots & (1u << slot)) != 0u;
         }
 
         // The material flags of an instance (masked, two-sided, URP shadow bias, masked software) from its material set.
@@ -1309,9 +1369,10 @@ namespace LoogaSoft.VirtualGeometry
             return (flags & MaskedFlag) != 0u && software ? flags | MaskedSoftwareFlag : flags;
         }
 
-        private static string MaterialKey(Material[] materials)
+        private static string MaterialKey(Material[] materials, uint opaqueLeafSlots)
         {
-            var key = new System.Text.StringBuilder(materials.Length * 12);
+            var key = new System.Text.StringBuilder(materials.Length * 12 + 12);
+            key.Append(opaqueLeafSlots).Append(':');
             foreach (Material material in materials)
             {
                 key.Append(material != null ? material.GetInstanceID() : 0).Append(',');
@@ -1519,7 +1580,7 @@ namespace LoogaSoft.VirtualGeometry
             if (_meshData == null)
             {
                 _meshAllocator.Grow(MinimumMeshWords);
-                _meshData = CreateRows(MinimumMeshWords, "Looga VG Mesh Data");
+                _meshData = CreatePool(MinimumMeshWords);
             }
             if (_meshTable == null)
             {
@@ -1569,8 +1630,8 @@ namespace LoogaSoft.VirtualGeometry
         private void GrowMeshData(int capacity)
         {
             GraphicsBuffer source = _meshData;
-            _meshData = CreateRows(capacity, "Looga VG Mesh Data");
-            CopyWords(source, _meshData, _meshAllocator.Capacity);
+            _meshData = CreatePool(capacity);
+            CopyRows(source, _meshData, _meshAllocator.Capacity);
             source.Release();
             _meshAllocator.Grow(capacity);
         }
@@ -1591,10 +1652,10 @@ namespace LoogaSoft.VirtualGeometry
             if (target >= capacity) return;
 
             GraphicsBuffer source = _meshData;
-            _meshData = CreateRows((int)target, "Looga VG Mesh Data");
+            _meshData = CreatePool((int)target);
             if (end > 0)
             {
-                CopyWords(source, _meshData, end);
+                CopyRows(source, _meshData, end);
             }
             source.Release();
             _meshAllocator.Shrink((int)target);
@@ -1645,6 +1706,31 @@ namespace LoogaSoft.VirtualGeometry
                 _commands.DispatchCompute(_shader, _copyKernel, (count + GroupSize - 1) / GroupSize, 1, 1);
             }
             Graphics.ExecuteCommandBuffer(_commands);
+        }
+
+        // Copies the rows of the words of a pool (CreatePool) on the GPU now. A later SetData of the target runs after the
+        // copy.
+        private void CopyRows(GraphicsBuffer source, GraphicsBuffer target, int words)
+        {
+            int rows = RowAligned(words) / RowWords;
+            _commands.Clear();
+            _commands.SetComputeBufferParam(_shader, _copyRowsKernel, CopySourceRowsId, source);
+            _commands.SetComputeBufferParam(_shader, _copyRowsKernel, CopyTargetRowsId, target);
+            for (int start = 0; start < rows; start += MaximumGroups * GroupSize)
+            {
+                int count = Math.Min(rows - start, MaximumGroups * GroupSize);
+                _commands.SetComputeIntParam(_shader, CopyStartId, start);
+                _commands.SetComputeIntParam(_shader, CopyCountId, count);
+                _commands.DispatchCompute(_shader, _copyRowsKernel, (count + GroupSize - 1) / GroupSize, 1, 1);
+            }
+            Graphics.ExecuteCommandBuffer(_commands);
+        }
+
+        // The mesh pool: 16-byte rows only (see the class remarks), so its structured view covers the whole buffer.
+        private static GraphicsBuffer CreatePool(int words)
+        {
+            return new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, RowAligned(words) / RowWords),
+                RowWords * 4) { name = "Looga VG Mesh Data" };
         }
 
         // A buffer of 32-bit words with a second view of 16-byte rows (see the class remarks). The word count is a

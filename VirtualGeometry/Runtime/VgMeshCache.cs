@@ -2,15 +2,56 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using UnityEditor;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
 {
+    /// <summary>
+    /// The leaf cutout of the editor assembly (VgLeafCutoutBuilds, which this assembly cannot reference): it turns the
+    /// alpha-masked leaf cards of a mesh into opaque leaf geometry before the build (<see cref="VgMeshData.OpaqueLeafSlots"/>,
+    /// as Unreal Nanite foliage).
+    /// </summary>
+    internal interface IVgLeafCutout
+    {
+        /// <summary>The material slots (one bit each) that hold leaf cards: masked, with a virtual geometry alpha texture.
+        /// </summary>
+        uint LeafSlots(Material[] materials);
+
+        /// <summary>Appends every input of the cutout of the slots (alpha textures, cutoffs, tolerance, version).</summary>
+        void AppendKey(ref Hash128 hash, Material[] materials, uint slots);
+
+        /// <summary>
+        /// Requests the inputs of the slots (streamed alpha textures at mip 0). True when the cutout can read them now.
+        /// Each call needs a <see cref="ReleaseInputs"/> call.
+        /// </summary>
+        bool RequestInputs(Material[] materials, uint slots);
+
+        /// <summary>Releases the requests of <see cref="RequestInputs"/>.</summary>
+        void ReleaseInputs(Material[] materials, uint slots);
+
+        /// <summary>
+        /// Reads the inputs of the cutout of the slots (mesh data, alpha masks). Call on the main thread, only after
+        /// <see cref="RequestInputs"/> returned true.
+        /// </summary>
+        object Prepare(Mesh mesh, Material[] materials, uint slots);
+
+        /// <summary>
+        /// The card assembly of prepared inputs: the cards of the slots and their leaf parts, and the unchanged mesh as
+        /// its source. <see cref="VgMeshBuilder.FlattenAssembly(VgAssemblySource, VgMeshSettings)"/> places them. Runs
+        /// on any thread.
+        /// </summary>
+        VgAssemblySource Cutout(object prepared);
+    }
+
     // The editor storage of VgMeshes: the virtual geometry of each mesh is built the first time a caller asks for it and
     // is kept by a content key in the Library folder, so the next editor session reads it. The key of a saved asset is
     // its asset dependency hash (source file, import settings, importer version) and the mesh id. The key of another
-    // mesh is the hash of its data. Both keys also hold the build settings and the builder version.
+    // mesh is the hash of its data. Both keys also hold the build settings and the builder version. A mesh with leaf
+    // cards builds with opaque leaf geometry (IVgLeafCutout); that build reads the leaf textures and takes minutes, so it
+    // runs in a background queue (a thread), the caller draws its meshes meanwhile, and VgMeshes.DataBuilt reports the
+    // stored data.
     internal static class VgMeshCache
     {
         internal const string Folder = "Library/LoogaVirtualGeometry/Meshes";
@@ -22,8 +63,52 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshData Data;
         }
 
-        // One entry for each mesh and settings variant (masked or not): a changed source replaces the entry.
-        private static readonly Dictionary<(Mesh, bool, Vector2), Entry> Loaded = new();
+        // One entry for each mesh and settings variant (masked or not, wind grid, leaf slots): a changed source replaces
+        // the entry.
+        private static readonly Dictionary<(Mesh, bool, Vector2, uint), Entry> Loaded = new();
+
+        private sealed class PendingBuild
+        {
+            public Hash128 Key;
+            public Mesh Mesh;
+            public string Name;
+            public long SourceTriangles;
+            public Material[] Materials;
+            public uint Slots;
+            public VgMeshSettings Settings;
+            public Vector2 Grid;
+            public bool Requested;
+            // The running build: the main thread writes these before the thread starts and reads them after it ends.
+            public double Started;
+            public double CutoutSeconds;
+            public object Prepared;
+            public long Triangles;
+            public uint PlacedSlots;
+            public Thread Worker;
+            public int ProgressId;
+            public volatile string Phase;
+            public VgMeshData Result;
+            public Exception Error;
+        }
+
+        // The build on the thread, or null.
+        private static PendingBuild _running;
+        private static CancellationTokenSource _cancel;
+
+        // The builds with opaque leaf geometry that wait for the editor update, in the order of the requests.
+        private static readonly List<PendingBuild> Pending = new();
+
+        /// <summary>The leaf cutout of the editor assembly, or null (then leaf cards build as masked cards).</summary>
+        internal static IVgLeafCutout LeafCutout { get; set; }
+
+        /// <summary>
+        /// The most triangles of a mesh with opaque leaf geometry. A build needs about 2.4 KB of transient memory for each
+        /// triangle (the flat Oak: 3.7 M triangles, 8.7 GB), so a larger flat mesh keeps its masked cards.
+        /// </summary>
+        internal const int MaximumOpaqueLeafTriangles = 6_000_000;
+
+        /// <summary>The number of builds with opaque leaf geometry that wait in the queue or run.</summary>
+        internal static int PendingCount => Pending.Count + (_running != null ? 1 : 0);
 
         /// <summary>The number of builds in this script domain (for tests and reports).</summary>
         internal static int BuildCount { get; private set; }
@@ -61,7 +146,7 @@ namespace LoogaSoft.VirtualGeometry
                 VgMeshRule.GetBuildSettings(masked, windSkeletonGrid);
             VgMeshSource source = null;
             Hash128 key = Key(mesh, settings, ref source);
-            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid), out Entry entry) && entry.Key == key)
+            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid, 0u), out Entry entry) && entry.Key == key)
             {
                 data = entry.Data;
                 return true;
@@ -90,9 +175,331 @@ namespace LoogaSoft.VirtualGeometry
                 BuildSeconds += EditorApplication.timeSinceStartup - start;
                 WriteFile(key, data);
             }
-            Loaded[(mesh, masked, windSkeletonGrid)] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, masked, windSkeletonGrid, 0u)] = new Entry { Key = key, Data = data };
             return true;
         }
+
+        /// <summary>
+        /// Returns the virtual geometry of a mesh for the materials of its renderer: masked materials give the masked
+        /// settings with voxel bricks, wind skeleton materials the exact skeleton channel, and leaf cards (masked slots
+        /// with a virtual geometry alpha texture) opaque leaf geometry. Data with opaque leaf geometry that is not in the
+        /// Library folder yet goes to the build queue: false, and the reason says so (see <see cref="PendingCount"/>).
+        /// </summary>
+        /// <param name="wait">Build data with opaque leaf geometry now (for a player build) instead of in the queue.</param>
+        internal static bool TryGet(Mesh mesh, Material[] materials, bool wait, out VgMeshData data, out string reason)
+        {
+            data = null;
+            if (materials == null) return TryGet(mesh, false, Vector2.zero, out data, out reason);
+
+            bool masked = VgMaterials.AnyMasked(materials);
+            VgMaterials.TryGetWindSkeletonGrid(materials, out Vector2 grid);
+            uint slots = masked && LeafCutout != null ? LeafCutout.LeafSlots(materials) : 0u;
+            if (slots == 0u) return TryGet(mesh, masked, grid, out data, out reason);
+
+            reason = VgMeshRule.Check(mesh);
+            if (reason != null) return false;
+
+            VgMeshSettings settings = grid == Vector2.zero ? VgMeshRule.GetBuildSettings(true) :
+                VgMeshRule.GetBuildSettings(true, grid);
+            VgMeshSource source = null;
+            Hash128 key = Key(mesh, settings, ref source);
+            key.Append("opaque leaves");
+            LeafCutout.AppendKey(ref key, materials, slots);
+            if (Loaded.TryGetValue((mesh, true, grid, slots), out Entry entry) && entry.Key == key)
+            {
+                data = entry.Data;
+                return true;
+            }
+
+            data = ReadFile(key);
+            if (data == null)
+            {
+                if (!ClusterDagBuilder.IsSupported)
+                {
+                    reason = ClusterDagBuilder.UnsupportedMessage;
+                    return false;
+                }
+                var build = new PendingBuild
+                {
+                    Key = key,
+                    Mesh = mesh,
+                    Materials = (Material[])materials.Clone(),
+                    Slots = slots,
+                    Settings = settings,
+                    Grid = grid
+                };
+                if (!wait)
+                {
+                    Enqueue(build);
+                    reason = $"The opaque leaf geometry of '{mesh.name}' builds in the background. The meshes draw " +
+                        "until it is stored.";
+                    return false;
+                }
+                bool ready = LeafCutout.RequestInputs(build.Materials, slots);
+                try
+                {
+                    if (!ready)
+                    {
+                        reason = $"The leaf textures of '{mesh.name}' stream in. Build its virtual geometry in the editor " +
+                            "first (the build queue), then build again.";
+                        return false;
+                    }
+                    data = BuildNow(build, out reason);
+                    if (data == null) return false;
+                }
+                finally
+                {
+                    LeafCutout.ReleaseInputs(build.Materials, slots);
+                }
+            }
+            Loaded[(mesh, true, grid, slots)] = new Entry { Key = key, Data = data };
+            return true;
+        }
+
+        #region Queue
+        private static void Enqueue(PendingBuild build)
+        {
+            if (Pending.Exists(item => item.Key == build.Key) || _running?.Key == build.Key) return;
+
+            if (Pending.Count == 0 && _running == null) EditorApplication.update += UpdatePending;
+            // The smallest meshes first: most trees are ready early, and the largest builds come last.
+            build.Name = build.Mesh.name;
+            build.SourceTriangles = VgMeshRule.TriangleCount(build.Mesh);
+            int index = Pending.FindIndex(item => item.SourceTriangles > build.SourceTriangles);
+            Pending.Insert(index < 0 ? Pending.Count : index, build);
+        }
+
+        // Each editor update: finish the running build when its thread has ended, else start the first build whose leaf
+        // textures are resident at mip 0 (streamed textures load only while the editor updates, so the requests stay).
+        // Only the inputs (mesh data, alpha masks through the GPU) are read on the main thread; the cutout, the placement
+        // and the build run on a thread, so the editor stays responsive, as Unreal builds Nanite data in the background.
+        private static void UpdatePending()
+        {
+            if (_running != null)
+            {
+                if (_running.Worker.IsAlive)
+                {
+                    Progress.Report(_running.ProgressId, -1f, $"{_running.Name}: {_running.Phase} " +
+                        $"({Pending.Count} more in the queue)");
+                    return;
+                }
+                Finish(_running);
+                _running = null;
+            }
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating || VgMeshes.BackgroundBuildsPaused) return;
+
+            for (int index = 0; index < Pending.Count; index++)
+            {
+                PendingBuild build = Pending[index];
+                if (build.Mesh == null || LeafCutout == null || Array.Exists(build.Materials, material => material == null))
+                {
+                    Release(build);
+                    Pending.RemoveAt(index--);
+                    continue;
+                }
+                // A repeated request adds nothing; Release ends it once.
+                build.Requested = true;
+                if (!LeafCutout.RequestInputs(build.Materials, build.Slots)) continue;
+
+                Pending.RemoveAt(index);
+                Start(build);
+                return;
+            }
+            if (Pending.Count == 0) EditorApplication.update -= UpdatePending;
+        }
+
+        // The main thread part: the inputs of the cutout (mesh data, alpha masks read through the GPU).
+        private static void Start(PendingBuild build)
+        {
+            build.Started = EditorApplication.timeSinceStartup;
+            try
+            {
+                build.Prepared = LeafCutout.Prepare(build.Mesh, build.Materials, build.Slots);
+                build.CutoutSeconds = EditorApplication.timeSinceStartup - build.Started;
+            }
+            catch (Exception exception) when (exception is ArgumentException || exception is InvalidOperationException)
+            {
+                build.Error = exception;
+                build.Worker = new Thread(() => { });
+                build.Worker.Start();
+                _running = build;
+                Release(build);
+                return;
+            }
+            Release(build);
+            build.ProgressId = Progress.Start("Looga Virtual Geometry",
+                $"{build.Name}: cutout ({Pending.Count} more in the queue)", Progress.Options.Indefinite);
+            _cancel = new CancellationTokenSource();
+            CancellationToken token = _cancel.Token;
+            build.Phase = "cutout";
+            build.Worker = new Thread(() => BuildOnThread(build, token))
+            {
+                Name = "Looga Virtual Geometry build",
+                IsBackground = true
+            };
+            _running = build;
+            build.Worker.Start();
+        }
+
+        // The thread part: the cutout, the placement of the leaf parts, the build and the Library file. No Unity object
+        // API here.
+        private static void BuildOnThread(PendingBuild build, CancellationToken token)
+        {
+            ClusterDagBuilder.Cancellation = token;
+            try
+            {
+                VgAssemblySource cutout = LeafCutout.Cutout(build.Prepared);
+                build.Prepared = null;
+                token.ThrowIfCancellationRequested();
+                build.Phase = "placement";
+                VgMeshSource source = FlatSource(cutout, build.Settings, out build.Triangles, out build.PlacedSlots);
+                string triangles = $"{source.Indices.Length / 3:N0} triangles";
+                // The same flat mesh from other inputs (a colour variant of the leaf texture with the same alpha) reuses
+                // the stored data: the build reads only the geometry, never the material.
+                build.Phase = $"{triangles}, content key";
+                Hash128 content = VgMeshBuilder.ComputeSourceHash(source, build.Settings);
+                content.Append("opaque leaf content");
+                content.Append((int)build.PlacedSlots);
+                VgMeshData data = ReadFile(content);
+                if (data == null)
+                {
+                    ClusterDagBuilder.ThreadPhase = phase =>
+                    {
+                        int end = phase.IndexOf(';');
+                        build.Phase = $"{triangles}, " + (end < 0 ? phase : phase.Substring(0, end) + ")");
+                    };
+                    data = VgMeshBuilder.Build(source, build.Settings);
+                    data.OpaqueLeafSlots = build.PlacedSlots;
+                    build.Phase = "write";
+                    WriteFile(content, data);
+                }
+                WriteFile(build.Key, data);
+                build.Result = data;
+            }
+            catch (Exception exception)
+            {
+                build.Error = exception;
+            }
+            finally
+            {
+                ClusterDagBuilder.Cancellation = default;
+                ClusterDagBuilder.ThreadPhase = null;
+            }
+        }
+
+        // The main thread end of a build: the loaded entry, the report, and the event that lets the instances switch.
+        private static void Finish(PendingBuild build)
+        {
+            if (build.ProgressId != 0) Progress.Remove(build.ProgressId);
+            _cancel?.Dispose();
+            _cancel = null;
+            if (build.Result != null && build.PlacedSlots == 0u && build.Mesh != null)
+            {
+                Debug.LogWarning($"Looga Virtual Geometry: the opaque leaf geometry of '{build.Name}' would have " +
+                    $"{build.Triangles:N0} triangles (at most {MaximumOpaqueLeafTriangles:N0}). Its leaf cards stay " +
+                    "masked.", build.Mesh);
+            }
+            if (build.Result == null)
+            {
+                if (!(build.Error is OperationCanceledException))
+                {
+                    Debug.LogWarning($"Looga Virtual Geometry: the build of '{build.Name}' with opaque leaf " +
+                        $"geometry failed: {build.Error?.Message}", build.Mesh);
+                }
+                return;
+            }
+            BuildCount++;
+            BuildSeconds += EditorApplication.timeSinceStartup - build.Started;
+            if (build.Mesh != null)
+            {
+                Loaded[(build.Mesh, true, build.Grid, build.Slots)] = new Entry { Key = build.Key, Data = build.Result };
+                string kind = build.PlacedSlots != 0u ? "opaque leaf geometry" : "masked leaf cards";
+                Debug.Log($"Looga Virtual Geometry: built '{build.Name}' with {kind} " +
+                    $"({build.Result.SourceTriangles:N0} triangles, {build.Result.ByteSize / 1024:N0} KB, " +
+                    $"{EditorApplication.timeSinceStartup - build.Started:F0} s, inputs read on the main thread " +
+                    $"{build.CutoutSeconds:F1} s).");
+                VgMeshes.NotifyDataBuilt(build.Mesh);
+            }
+        }
+
+        // The flat mesh of a cutout, or the unchanged mesh (masked cards) when the flat mesh would have more than
+        // MaximumOpaqueLeafTriangles: counted before the placement, which takes minutes and gigabytes for a mesh with
+        // very many cards.
+        private static VgMeshSource FlatSource(VgAssemblySource cutout, VgMeshSettings settings, out long triangles,
+            out uint placedSlots)
+        {
+            triangles = FlatTriangles(cutout, out placedSlots);
+            if (triangles <= MaximumOpaqueLeafTriangles) return VgMeshBuilder.FlattenAssembly(cutout, settings);
+
+            placedSlots = 0u;
+            return cutout.Source;
+        }
+
+        // The triangles of the flat mesh: the source triangles that are no card, then one part for each card.
+        private static long FlatTriangles(VgAssemblySource cutout, out uint placedSlots)
+        {
+            placedSlots = 0u;
+            long triangles = cutout.Source.Indices.Length / 3 - cutout.Cards.Count;
+            foreach (VgAssemblyCard card in cutout.Cards)
+            {
+                VgAssemblyPart part = cutout.Parts[card.Part];
+                placedSlots |= 1u << part.MaterialSlot;
+                triangles += part.Indices.Length / 3;
+            }
+            return triangles;
+        }
+
+        private static void Release(PendingBuild build)
+        {
+            if (build.Requested && LeafCutout != null) LeafCutout.ReleaseInputs(build.Materials, build.Slots);
+            build.Requested = false;
+        }
+
+        // A script reload or the editor quit stops a running build at its next level and waits for the thread.
+        [InitializeOnLoadMethod]
+        private static void HookStop()
+        {
+            AssemblyReloadEvents.beforeAssemblyReload += StopRunning;
+            EditorApplication.quitting += StopRunning;
+        }
+
+        private static void StopRunning()
+        {
+            if (_running == null) return;
+
+            _cancel?.Cancel();
+            _running.Worker.Join();
+            if (_running.ProgressId != 0) Progress.Remove(_running.ProgressId);
+            _running = null;
+        }
+
+        // Builds data with opaque leaf geometry on the main thread (a player build) and writes its Library file. Null
+        // and the reason when the build failed.
+        private static VgMeshData BuildNow(PendingBuild build, out string reason)
+        {
+            reason = null;
+            double start = EditorApplication.timeSinceStartup;
+            VgMeshData data;
+            try
+            {
+                VgAssemblySource cutout = LeafCutout.Cutout(LeafCutout.Prepare(build.Mesh, build.Materials,
+                    build.Slots));
+                VgMeshSource source = FlatSource(cutout, build.Settings, out long _, out uint placedSlots);
+                data = VgMeshBuilder.Build(source, build.Settings);
+                data.OpaqueLeafSlots = placedSlots;
+            }
+            catch (Exception exception) when (exception is ArgumentException || exception is InvalidOperationException)
+            {
+                reason = $"The virtual geometry build of '{build.Mesh.name}' with opaque leaf geometry failed: " +
+                    exception.Message;
+                return null;
+            }
+            BuildCount++;
+            BuildSeconds += EditorApplication.timeSinceStartup - start;
+            WriteFile(build.Key, data);
+            return data;
+        }
+        #endregion
 
         /// <summary>The content key of a mesh. Reads the mesh data only for a mesh that is not a saved asset.</summary>
         internal static Hash128 Key(Mesh mesh, ref VgMeshSource source)
@@ -131,16 +538,20 @@ namespace LoogaSoft.VirtualGeometry
             return $"{Folder}/{name.Substring(0, 2)}/{name}{Extension}";
         }
 
-        /// <summary>Forgets the loaded data, as a script reload does. The Library files stay.</summary>
+        /// <summary>
+        /// Forgets the loaded data, as a script reload does. The Library files and the build queue stay: the users that
+        /// wait for a queued build ask again only after a script reload.
+        /// </summary>
         internal static void ClearMemory()
         {
             Loaded.Clear();
         }
 
-        /// <summary>Deletes the loaded data and all Library files.</summary>
+        /// <summary>Deletes the loaded data, the build queue and all Library files.</summary>
         internal static void Clear()
         {
             Loaded.Clear();
+            ClearPending();
             if (Directory.Exists(Folder)) Directory.Delete(Folder, true);
         }
 
@@ -157,6 +568,17 @@ namespace LoogaSoft.VirtualGeometry
                 bytes += new FileInfo(path).Length;
             }
             return (files, bytes);
+        }
+
+        private static void ClearPending()
+        {
+            StopRunning();
+            foreach (PendingBuild build in Pending)
+            {
+                Release(build);
+            }
+            EditorApplication.update -= UpdatePending;
+            Pending.Clear();
         }
 
         #region Files

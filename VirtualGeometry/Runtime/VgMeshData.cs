@@ -63,6 +63,12 @@ namespace LoogaSoft.VirtualGeometry
         // corners in voxels (a brick starts at any voxel, as Unreal Nanite).
         public const int BrickFormatVersion = 6;
 
+        /// <summary>
+        /// The version of the data format of data with opaque leaf slots (<see cref="OpaqueLeafSlots"/> not 0): the brick
+        /// format with the slot mask after the material count. Data without opaque leaf slots keeps its older version.
+        /// </summary>
+        public const int OpaqueLeafFormatVersion = 7;
+
         /// <summary>The voxels on each side of a brick (as Unreal Nanite: one 64-bit occupancy mask).</summary>
         public const int BrickSize = 4;
 
@@ -146,6 +152,13 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The number of material slots.</summary>
         public int MaterialCount;
+
+        /// <summary>
+        /// The material slots (one bit each) whose alpha-masked leaf cards were built as opaque leaf geometry (the leaf
+        /// cutout, as Unreal Nanite foliage). The renderer draws these slots opaque, also with a masked material: the
+        /// geometry already has the leaf shape. The mesh LODs keep the masked cards.
+        /// </summary>
+        public uint OpaqueLeafSlots;
 
         /// <summary>The grid step of all positions in object space. A power of two.</summary>
         public float PositionStep;

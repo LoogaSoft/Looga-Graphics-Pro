@@ -2,6 +2,72 @@
 
 ## Unreleased
 
+- Scene data assets: `InstanceSet` keeps its placements in a binary `SceneDataAsset` next to the scene instead of
+  the scene file (`ISceneDataOwner`; `SceneDataSaving` writes "scene folder/scene name/type id.asset" when the scene
+  is saved and the data changed). Unity writes the asset in binary (`PreferBinarySerialization`) also in a text
+  project, so the placements no longer fill the scene with text: in Kubera World they were 83 MB of the 218 MB scene.
+  The set keeps the placements in its serialized entries while they differ from the asset, so an unsaved change
+  survives a domain reload, and old scenes, prefabs and copies keep loading their inline placements (the entry field
+  is now `StoredPlacements`, formerly `Placements`). The first save of a scene moves the data to the asset. When a
+  scene opens, the data assets in its folder that no component uses (deleted components) go to the trash. This runs
+  at open, where no undo can restore a deleted component, and not when a script fails to compile, a script is missing
+  or a prefab asset is missing (their components would look deleted).
+- Foliage ground blend from the terrain surface cache (`LoogaFoliageGround`, `LoogaFoliageCore.hlsl`): the root
+  of a plant now takes the whole ground material with the color weight, and not only the ground color: the
+  normal, and the smoothness, occlusion and metallic from the cache alphas (as `VegetationGroundBlend` reads them).
+  Before, in shade, where the sky light depends on the normal, grass blades that face the bright horizon were
+  lighter and grayer than the ground under them, while the sun light matched. The lit passes pass the surface
+  occlusion; an overload without it keeps the auxiliary normal pass call unchanged. The runtime virtual texture
+  branch is unchanged. The virtual geometry resolve (`VgResolve` pass of `Looga Foliage.shader`) now runs the same
+  cache blend: it compiles `LOOGA_GROUND_CACHE` and gives the pivot height of the virtual geometry instance
+  (`LoogaFoliageGroundPivotY`). Before, plants drawn as virtual geometry took no ground color at all.
+- Instancing upload ring: a large upload now patches the GPU data. `InstanceUploadRing.TryPatch` gave each upload
+  segment one `PatchRawBuffer` dispatch of `count / 64` groups. A segment above 4,194,240 words (65,535 groups)
+  failed with "Thread group count is above the maximum allowed limit", and the GPU kept the old data. In Kubera
+  World a stamp wrote about 7 million placements into one `InstanceSet` entry and hit this limit. Each staging
+  table of the ring also grew to the largest upload, rounded up to a power of two, and kept that size: about 1 GiB
+  for that stamp, in each of three tables, for each population. The ring now stages no more than
+  `MaximumStagingWords` (2^18 words, 1 MiB) for each table. A larger upload uses the `SetData` path, which keeps no
+  persistent memory. The limit is below the dispatch limit, so each segment uses one dispatch. The ring also uses
+  the first free table, so steady uploads keep one table. Kubera World had 95.8 MB in 152 tables of 1,369 rings
+  before this change. `InstanceUploadWriter.TryWrite` now declines a buffer without
+  `GraphicsBuffer.UsageFlags.LockBufferForWrite` before the lock. Population buffers have no such flag, so each
+  segment of the `SetData` path threw and caught an exception first. Tests:
+  `RingPatchStagesUpToTheLimitAndRejectsLargerUploads`, `FlushUploadsPopulationAboveDispatchGroupLimit` (180,000
+  slots, readback), `TryWriteMapsOnlyBuffersWithTheLockFlag`.
+- Instancing population culls: a population above 4,194,240 slots (65,535 groups of 64) culls again. The select,
+  LOD, mesh LOD, cull and history clear passes dispatched `HighWater / 64` groups in x, so Unity rejected the dispatch.
+  `InstanceRenderer.DispatchSlots` now adds rows of 65,535 groups in y, or in z for `CullParts` and
+  `CullPartsGrouped`, which use y for the part. The kernels read the slot with `DispatchIndex`. A one-row dispatch
+  gives the same slots as before. Select groups past the high water mark write no cluster. Such a population does not
+  use the indirect cluster list cull, which has one group for each listed cluster in x only. Test:
+  `ClearHistoryClearsSlotsPastOneDispatchRow`. `InstanceGroupedCullTests` now sets `_PartPages`, `_MergePages` and
+  `_PartData` on the shared culling shader. With a scene open, the shadow cull left the page flags set, and the
+  `Cull` case found no visible slots.
+- Instancing GPU storage: range writes, clears and moves of more than 4,194,240 instances in one range, and the
+  storage initialization of a capacity above that, run again. They used x groups only. `InstanceRenderer.DispatchRanges`
+  keeps the range in y and adds rows of 65,535 groups in z. A write of more than 65,535 ranges uses several dispatches
+  (`_WriteRangeBase`). `InitializeStorage` and the `DeriveItems` test pass use `DispatchSlots`. `WriteRanges` and
+  `MoveRanges` clamp their loop counts to the bound buffers. Test: `ClearRangesCoversLongRangesAndManyRanges`.
+- Virtual geometry mesh pool: the meshes after the first 1 GiB of the pool draw again. The pool had raw and
+  structured targets, and Unity (6000.3, D3D12) gives such a buffer from a size of 1 GiB a structured view of only
+  (4 x size) mod 4 GiB bytes (measured: a 1,200 MB buffer reads wrong values from 704 MB, the 1,311 MB Kubera World
+  pool reads 0 from 948 MB; a structured-only buffer of 1,200 MB reads to its end). The shaders read the cluster
+  records through that view, so the meshes uploaded after that point drew nothing or only some sticks. In Kubera
+  World these were the Stamp Placements groves after a script reload, and every new prefab that a stamp added in a
+  running session (it uploads at the end of the pool). The pool (`VgScene.MeshData`) is now a structured buffer
+  only (`VgScene.CreatePool`); the bit streams are read as 16-byte rows too (`VgMeshWord`, `VgMeshWords2`,
+  `VgMeshWords4` in `LoogaVgData.hlsl`; `_VgMeshData` is removed), and a pool growth or shrink copies rows
+  (`VgCopyRows`, `LoogaVgScene.compute`). The mesh table and the instance buffers stay raw and structured (they are
+  small). Test: `LateMeshDecodesAfterPoolGrowth`.
+- Looga Instancing texture streaming measures the UV density of a mesh without Read/Write in the editor through a
+  temporary copy of its GPU buffers (`VgMeshSource.AcquireReadable`). Before, `MeshUvDensity.TryMeasure` read such a
+  mesh with `Mesh.AcquireReadOnlyMeshData`, which throws when the editor has dropped the CPU copy of the mesh (it
+  does so when it loads the mesh again). The exception came once per camera update and nothing was cached (Kubera
+  World: `Jungle_tree_var3 Jungle_tree_var3_LOD0`, a wind skeleton mesh asset). The first request for a mesh now
+  resolves all its submeshes from one read and caches each result, also the fallback (stored table value, then
+  Unity's UV distribution metric). A mesh that cannot be read logs one warning. Players still measure only readable
+  meshes. Test: `MeshWithoutReadWriteIsMeasuredInTheEditor`.
 - Looga Atmosphere light shafts: the bloom downsample (`Looga Light Shafts.shader`, `FragDownsampleBloom`) treats a
   scene color that is not a number or infinite as black. Before, one such pixel (a rare virtual geometry voxel brick
   pixel at a tree) went into the half-size bloom image, the three radial blurs spread it along the line away
@@ -21,8 +87,9 @@
 - Looga Foliage: the ground blend (`_RvtGroundParams`) falls back to the terrain surface cache (`LOOGA_GROUND_CACHE`,
   Looga Terrain virtual texture pages through `TerrainGroundCacheBindings`) when no runtime virtual texture covers the
   pixel. The plant takes the ground color at its root and keeps its own color from the fade height (`z`) up; the
-  height is measured from the instance pivot. Color only (no normal blend) on this path. The keyword is compiled only
-  into the G-buffer and forward passes of `Looga Foliage.shader`; virtual geometry resolve passes do not use it.
+  height is measured from the instance pivot. The root now takes the whole ground material (see the entry above).
+  The keyword is compiled into the G-buffer, forward and (see the entry above) `VgResolve` passes of
+  `Looga Foliage.shader`.
 - Looga Instancing populations keep no GPU bounds. The population culls derive the bounds of each slot at cull time
   from its transform (instance data block 0 times the inverse part-0 local transform) and the prototype bounds, as
   Unreal's GPUScene does. An 8-byte slot state replaces the 48-byte bounds: the active bit, the slot generation and
@@ -68,6 +135,97 @@
   keyed by the material color. Lighting blocks keep the old key, because legacy probes sample at the mesh center.
   Unreal also keeps one instance record for all LODs and sections of a mesh. Kubera World: Jungle Tree Detailed 2
   had 29 matrix blocks for one local transform (13.7 MB).
+- Cached shadow redraws follow the Instancing culling rules. A static caster change region
+  (`InstanceShadowSplits.NotifyStaticCastersChanged(Bounds, float, float)`) now carries the largest split texel size
+  in which its casters draw (texel rule) and their shadow distance. `LoogaShadowCasterCache` skips the region in a
+  cached level whose texel size is larger, or whose receivers all lie at or beyond that distance (the
+  `BeyondShadowRangeSplits` rule). `InstanceRenderer` publishes these limits for each change part, from the changed
+  populations. Before this change, each streamed terrain detail cell (shadow distance 40 m, about 200 m from the
+  camera) redrew the virtual geometry trees of its pages in every level. Kubera World, Scene view strafe at 63 m/s:
+  Looga Shadows Page Casters 3.2 ms average and 37 ms maximum, 42 frames over 33 ms. After: 0.15 ms and 3.1 ms, no
+  frame over 33 ms. Unreal also invalidates only the virtual shadow pages where a changed primitive renders.
+- A virtual geometry shadow fill whose cluster lists overflowed redraws only its own level
+  (`LoogaShadowRendererFeature.InvalidateCachedShadows(int level)`, `VgView.ShadowLevel`). Before, it redrew every
+  cached level of every camera. That redraw needed much larger lists, overflowed again and redrew everything a second
+  time (two frames of about 150 ms each).
+- With the GPU-owned page table, an overflowed virtual geometry shadow fill fills only its own pages again, in the
+  next frame and whole (`LoogaShadowRendererFeature.RefillPages`, `LoogaShadowPageMask.Frame`, `VgView.ShadowPages`).
+  The page table keeps the fill pages of the last 64 frames on the GPU (after the sections of its masks buffer). A
+  refill marks the resident pages that the frame filled as dirty and plans the pages that the frame planned. Without
+  that history (an atlas cache, or a frame older than 64 frames), the level redraws as before.
+  `GetPageRefills` returns the refill requests, the fallbacks and the refilled pages of a camera.
+- Virtual geometry shadow fill views share one list budget (`VgCapacityBudget`, as the fixed Nanite cluster
+  budget). Their lists no longer shrink after 600 frames of low use, and their slots keep their buffers when no fill
+  needs them. Before, the lists shrank, the next large fill overflowed and grew them again (about every lap of a
+  camera circle in Kubera World). A fill slot grows only while the sum of all fill slots stays within the budget: twice
+  the maximum cluster capacity of visible list entries, and twice the brick maximum of brick entries. At the budget,
+  the fill slots that are idle (peak need at most a quarter of their lists) shrink first. A fill that still does not
+  fit logs one warning and misses clusters. `VgShadowCaster.Describe` reports the budget use. Level view slots keep
+  the old rules.
+- Virtual geometry: each visible cluster list has its own capacity. Before, all triangle lists of a view (the three
+  hardware size bins, the software list and the masked list) took the capacity of the fullest one. In a Kubera World
+  shadow fill, the 65 to 128 triangle bin holds almost all clusters (878,000 at the coarsest level in a full refill),
+  the 33 to 64 bin at most 2,600, the masked list 52,000 and the other lists none. `VgCapacity` grows and shrinks each
+  list from its own count (`Lists`, `ListEntries`, `Version`), the statistics give the count of each list (words 12 to
+  23), and `VgFrameBuffers` places the lists one after another (`GetListRanges`, `TriangleEntries`,
+  `MaskedBinCapacity`). The shaders read the layout from `_VgListRanges` (`VgListStart`, `VgListCapacity`); without
+  `_VgListLayout` they keep the old layout of one capacity. The fill budget counts the entries of all lists.
+  `VgFrameBuffers.PerListCapacities` (default on) turns the per-list layout off for a diagnosis.
+  Kubera World shadow fill lists: 190 MB -> 50 to 61 MB.
+- Looga Instancing fill views that dropped instances (a visible list overflow) refill only the pages that they filled
+  (`InstancingViewRepair`, through the page refill of the GPU-owned page table). Before, the repair published the fill
+  rect's bounds as changed static casters, which refilled that rect in every level. After a reload, the cold lists
+  overflowed when the camera started to move, and each repair refilled whole windows of all levels three times
+  (100-160 ms GPU frames, Kubera World). Without a GPU-owned page table the bounds are published as before.
+- Virtual geometry lists grow to their need plus a quarter, rounded up to an eighth of the next power of two
+  (`VgCapacity.Grow`); before, to the next power of two. A coarse shadow level that needed 878,000 entries took
+  2,097,151 (the maximum) and filled the fill budget with one other level, so other fills could not grow.
+- GPU samplers for the virtual geometry page writes: `Looga VG Page Hardware`, `Looga VG Page Masked` and
+  `Looga VG Page Bricks` (inside `Looga Shadows Page Casters`).
+- World cells: `InstanceRenderer.RefreshWorldCells` commits its counts with `InstanceWorldCells.CommitCounts`, which
+  updates an existing source in place. Only the cells whose counts change are marked dirty, and the commit allocates
+  nothing. `InstanceWorldHierarchy.Build` keeps its scratch collections between builds. Before, each refresh replaced
+  the whole source (new dictionaries and sets, every cell marked) and copied it again for the hierarchy. With the
+  terrain GPU detail stream this made about 400 KB of garbage per frame while the camera moved (Kubera World: a full
+  GC of about 32 ms every few seconds). After: 17 KB per frame from the vegetation preview, one full GC in 32 s. Texture
+  streaming keys its world cell cache by `InstanceWorldCells.GetSourceRevision` (was the source entry object).
+- Fewer per-frame managed allocations (Kubera World Scene view flight, 98 m/s: the remaining garbage of these
+  packages comes from detail patches that stream in). Virtual geometry reads its SubShader tags through
+  `VgMaterials.GetShaderTag` (cached for each shader; `Material.GetTag` returns a new string), and `VgView` sets its
+  integer vectors from kept arrays (`SetComputeIntParams` with separate values allocates). `SceneInstanceProvider`
+  checks the LOD group and parts of one entry per frame in turn (`LODGroup.GetLODs` allocates), and of all entries in
+  the frame after an editor change. `BatchView` keeps its region upload array. Texture streaming keeps its world cell
+  lists between rebuilds. `Mathf.Max` and `Mathf.Min` with three or more values (the `params` overload allocates) are
+  nested two-value calls.
+- Texture streaming: the world cell distances cleared their record list before each copy. `CopySource` appends,
+  so each rebuild (each commit of a moving source) added all earlier records again; the distance boxes and the update
+  time grew for the whole editor session (Kubera World: the update reached 50-110 ms and stuttered the Scene view after
+  long sessions, until a script reload). CPU markers for the texture streaming update (`Looga.Texture Streaming
+  Compute`, `Placements`, `Parts`, `Apply`, `Placement Rebuild`) and for the instance camera start (`Looga.Begin
+  Camera`, `Group`, `Commit`, `Upload`, `Wind`).
+- Instancing shadows: a population skips a camera-free (cached) shadow split when its shadow range
+  (`GetShadowDistance`) ends at or before the split's wind safe distance, the camera distance that the finer level
+  serves. Those splits select casters without the camera, so before this change they drew casters that the camera
+  culls or thins with distance: far terrain detail plants (shadow distance 40 m) cast dark spots on far meadows without
+  the plants. Unreal also drops the shadows of instances beyond their cull distance.
+- Virtual geometry shadows of moving wind trees: the dynamic wind views (the moving casters within the wind shadow
+  distance, drawn into the finest shadow levels each frame) cut coarser, at most `WindShadowDetailCap` (default 4,
+  renderer feature `Wind Shadow Detail Cap`) times the shadow error, as Unreal clamps the Nanite LOD of close moving
+  foliage in virtual shadow maps. The coarser cut of each mesh stays under the smallest error of its voxel clusters
+  (a voxel cut near the camera costs more in the shadow pass than the triangles it replaces); it is never finer than
+  the normal cut. The mesh table entry grows from 28 to 32 words (word 28: the smallest voxel cluster error,
+  `VgScene.NoBrickError` without voxel clusters). The cull compares the entry size that the C# writes
+  (`_VgMeshEntryWords`) with the size it reads and selects nothing while they differ (the editor imports shaders
+  before the scripts reload).
+- Virtual geometry route of instance prototypes: a prototype with a wind skeleton material in LOD0 now draws through
+  virtual geometry even when other LOD0 materials move their vertices with their own wind (plants that grow on the
+  tree: Kubera World jungle epiphytes). As one Nanite skeletal foliage asset, those parts follow the skeleton where
+  their mesh carries its element channel and draw still where it does not; their own vertex wind is not drawn.
+  Prototypes without a skeleton that move their vertices keep the meshes as before.
+- Virtual geometry leaf cutouts: `VgLeafMask.FromTexture` waits for mip 0 of a streamed texture
+  (`TextureStreaming.RequireForRead`) and throws until it is resident; before, it read the resident mip, so with
+  texture streaming on the cutout tracer saw a blurred alpha (Kubera World: a 4096 leaf mask at mip 6, 64 x 64) and
+  the flattened Oak built 0.63 M instead of 3.74 M triangles. Callers try again after the editor has updated.
 - Wind on virtual geometry, step 3 (bounds and shadows): the culling grows the instance and cluster spheres and boxes
   of a moving wind instance by the largest move of its vertices this frame (`VgWindReach`: the sum of the moving
   levels' moves, the same bound as the 1 pixel rule, plus the interaction offset; as Nanite's skinned cluster bounds,
@@ -88,6 +246,41 @@
 - Virtual geometry resolve: a wind pixel walks the bone chain of each corner once (position and normal together, kept
   in `VgResolvePixel`), not three times (position, normal and the foliage corner values each walked it). Same image
   (Kubera World mesh vs virtual geometry check unchanged); C3 inside view resolve with wind 8.49 -> 6.76 ms.
+- Impostor baker: the albedo (cutout alpha), normal, and material atlases are now BC7 after a bake or a re-capture,
+  as Unreal compresses impostor atlases. Before, they were RGBA32: a 1024 atlas with mips is 5.3 MB in RGBA32 and
+  1.3 MB in BC7. BC7 keeps albedo and material within 47 dB PSNR and changes under 0.01 % of the alpha-test texels.
+  The normal atlas alpha becomes opaque first (the shader reads only xyz); at Best quality, the leaf normals change
+  by 6.6 degrees on average per texel. `InstanceImpostorBaker.CompressSavedAtlases` compresses saved impostors.
+- Texture streaming (Instancing `TextureStreaming/`, step 1 of the mip streaming stage): `MeshUvDensity` measures the
+  UV density of a submesh in mesh-space meters per UV unit (sqrt of triangle area / UV area; triangles without UV
+  area do not count), as Unreal stores UV densities with its meshes. Unity's per-mesh UV distribution metric mixes
+  all submeshes (Kubera trees: per-submesh / per-mesh 0.07-1.5 at p10-p90) and is 1.0 for meshes that Unity never
+  measured, so streaming uses the per-submesh value. `UvDensityTable` stores the values that the editor measured
+  under a mesh fingerprint for players that cannot read meshes without Read/Write.
+- Texture streaming request system (step 2): `TextureStreaming` requests Unity mipmap streaming levels for the
+  textures of Looga instance draws (BRG and virtual geometry are not Unity Renderers), as Unreal's texture streamer:
+  per prototype part, the nearest placement distance in all directions (CPU placements in 16 m cells; GPU resident
+  renderers: their world cells; else the population bounds; resident instances at an unknown place keep mip 0),
+  the per-submesh UV density, the part and instance scale, the material tiling and the camera give the mip that one
+  pixel needs, two finer by default (`TextureStreamingSettings.MipBias` -2: one finer changed grazing ground and
+  far crowns in Kubera World captures; two finer matched all mips within capture noise). LOD levels count from the distance where
+  they can start (smallest instance scale). The finer of this request and Unity's own Renderer level wins. The
+  budget is the desired texture memory plus a cache (`CacheMegabytes`): in a player Unity releases unwanted mips only
+  over the budget. Edit mode releases unwanted mips at once. it runs as a project setting: a
+  `TextureStreamingSettings` asset named "Looga Texture Streaming" in a Resources folder starts it in players (before
+  the first scene) and in the editor (after each domain load); the editor records measured UV densities into its `UvDensityTable`
+  and saves it. `ComputeWantedMips` gives the wanted mips without requests (diagnostics). Content reads:
+  `ResidentSize` (the GPU texture holds only resident mips; the virtual geometry software raster brick alpha now
+  uses it) and `RequireForRead` / `Release` (canopy alpha maps wait for the mip they read). Kubera World, 5 review
+  views at 2560 x 1440: 247 textures, 2,763 MB with all mips, 812 MB wanted for all views together (6-680 MB per
+  view); update 1.5 ms for one view, 3.8 ms for five (every 0.25 s or on a camera cut). Texture streaming fixes from the Kubera World editor gate: world cells are cached per source (a source's
+  entry object changes only when it commits; the global cell revision also moved on every dirty mark, so flying
+  rebuilt all cells: 99th percentile editor frame 158-232 ms -> 21-22 ms, the same as without streaming); a texture
+  keeps its finest recent mip for `KeepSeconds` (5) and a moving camera also requests the view `LookaheadSeconds`
+  (1) ahead (mip pop-in while flying); `MeshUvDensity` reads LOD0 indices only (mesh LODs left uninitialized
+  indices); Unity's `calculatedMipmapLevel` -1 (no Renderer) is ignored; the editor keeps a fixed budget and
+  re-applies discard (Unity resets it). A camera cut (move over `CutDistance`) updates at most every 0.05 s: a very
+  fast camera cut every frame and updated every frame.
 - Sky visibility in the deferred lighting pass (as Unreal applies sky occlusion in its deferred sky pass): Looga
   G-buffer passes write their baked diffuse light without the sky visibility (`LOOGA_SAMPLE_UNOCCLUDED_BAKED_LIGHTING`,
   `PackLoogaGBufferLighting`) and the Looga lighting pass multiplies GBuffer3 by it once per pixel, at the G-buffer

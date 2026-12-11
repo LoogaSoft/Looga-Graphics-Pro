@@ -49,7 +49,7 @@ half4 LoogaFoliageForwardFragment(FoliageVaryings input, bool isFrontFace : SV_I
     half3 normalWS = LoogaFoliageNormalWS(input, surface.normalTS, isFrontFace);
     normalWS = LoogaFoliageCrownNormal(normalWS, input);
 #if defined(LOOGA_FOLIAGE_RVT_GROUND)
-    LoogaFoliageGround(input.positionWS, surface.albedo, normalWS, surface.smoothness, surface.metallic);
+    LoogaFoliageGround(input.positionWS, surface.albedo, normalWS, surface.smoothness, surface.metallic, surface.occlusion);
 #endif
     ApplyLoogaDBuffer(input.positionCS, surface.albedo, normalWS, surface.metallic, surface.specularF0, surface.occlusion, surface.smoothness);
     half perceptualRoughness = LoogaSpecularAntiAliasRoughness(1.0 - surface.smoothness, input.normalWS);

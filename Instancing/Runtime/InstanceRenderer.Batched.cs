@@ -701,6 +701,8 @@ namespace LoogaSoft.Instancing
             private int[] _layoutVersions = Array.Empty<int>();
             private int[] _capacities = Array.Empty<int>();
             private int[] _listStarts = Array.Empty<int>();
+            // The region upload of LayoutLists, kept between layouts (it runs each time a streamed population grows).
+            private uint[] _regionData = Array.Empty<uint>();
             private int[] _listSizes = Array.Empty<int>();
             private int _argumentCount = -1;
 
@@ -814,7 +816,8 @@ namespace LoogaSoft.Instancing
                     _listStarts = new int[_argumentCount];
                     _listSizes = new int[_argumentCount];
                 }
-                var regions = new uint[_argumentCount * 2];
+                if (_regionData.Length < _argumentCount * 2) _regionData = new uint[_argumentCount * 2];
+                uint[] regions = _regionData;
                 long total = 0;
                 for (int index = 0; index < populations.Count; index++)
                 {
@@ -849,7 +852,7 @@ namespace LoogaSoft.Instancing
                     Regions?.Dispose();
                     Regions = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _argumentCount, 8);
                 }
-                Regions.SetData(regions);
+                Regions.SetData(regions, 0, 0, _argumentCount * 2);
             }
 
             // Writes one reset and clamp segment for each planned population. Returns the bucket count of the passes.

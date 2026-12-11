@@ -28,6 +28,9 @@ namespace LoogaSoft.VirtualGeometry
         public float PixelsPerUnit;
         public bool Orthographic;
         public float ErrorPixels;
+        // Dynamic wind views (VgWindCasters.Only): the largest error of their coarser cut, which stays above the voxel
+        // clusters of each mesh (LoogaVgCull.compute, MeshErrorLimit). At most ErrorPixels = no coarser cut.
+        public float WindErrorPixels;
         public Matrix4x4 CullingMatrix;
         // Software raster: the largest cluster screen box and triangle area in pixels (0 = hardware raster only).
         public float SoftwarePixels;
@@ -43,6 +46,8 @@ namespace LoogaSoft.VirtualGeometry
         // render texture.
         public bool VisibilityBuffer;
         // The capacities of each visible cluster list, of the deferred cluster list and of each brick list in this frame.
+        // ListCapacities (when set) gives each triangle list its own capacity; else each list has ListCapacity.
+        public VgCapacity ListCapacities;
         public int ListCapacity;
         public int DeferredCapacity;
         public int BrickCapacity;
@@ -126,9 +131,13 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// Words of the statistics buffer (word 8: the largest brick list count; 9 and 10: the part instances of the main
-        /// and the post pass; 11: the dropped part instances).
+        /// and the post pass; 11: the dropped part instances; from <see cref="StatisticsListWord"/>: the count of each
+        /// list).
         /// </summary>
-        public const int StatisticsWords = 12;
+        public const int StatisticsWords = StatisticsListWord + VgFrameBuffers.MaximumLists;
+
+        /// <summary>The statistics word of the count of list 0 (LoogaVgCull.compute VgStatisticsListWord).</summary>
+        public const int StatisticsListWord = 12;
 
         /// <summary>The most culling planes of a view (ShadowSplitData.maximumCullingPlaneCount).</summary>
         public const int MaximumPlanes = 10;
@@ -154,8 +163,7 @@ namespace LoogaSoft.VirtualGeometry
         // The byte offset of the part selection dispatch in the select arguments.
         private const int PartDispatchOffset = 84;
 
-        private static readonly int MeshDataId = Shader.PropertyToID("_VgMeshData");
-        // The record views of the scene buffers (16-byte rows); MeshDataId is the raw view of the bit streams.
+        // The record views of the scene buffers (16-byte rows). The mesh pool has only this view (VgScene.CreatePool).
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
         private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
         private static readonly int InstanceRowsId = Shader.PropertyToID("_VgInstanceRows");
@@ -175,6 +183,9 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int MaxVisibleId = Shader.PropertyToID("_VgMaxVisible");
         private static readonly int MaxBricksId = Shader.PropertyToID("_VgMaxBricks");
         private static readonly int FirstBrickListId = Shader.PropertyToID("_VgFirstBrickList");
+        private static readonly int ListRangesId = Shader.PropertyToID("_VgListRanges");
+        private static readonly int ListLayoutId = Shader.PropertyToID("_VgListLayout");
+        private static readonly int TriangleEntriesId = Shader.PropertyToID("_VgTriangleEntries");
         private static readonly int BrickInverseViewProjId = Shader.PropertyToID("_VgBrickInverseViewProj");
         private static readonly int BrickRasterSizeId = Shader.PropertyToID("_VgBrickRasterSize");
         private static readonly int MaxDeferredId = Shader.PropertyToID("_VgMaxDeferred");
@@ -194,6 +205,8 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int LodCameraId = Shader.PropertyToID("_VgLodCamera");
         private static readonly int OrthographicId = Shader.PropertyToID("_VgOrthographic");
         private static readonly int ErrorPixelsId = Shader.PropertyToID("_VgErrorPixels");
+        private static readonly int WindErrorPixelsId = Shader.PropertyToID("_VgWindErrorPixels");
+        private static readonly int MeshEntryWordsId = Shader.PropertyToID("_VgMeshEntryWords");
         private static readonly int SoftwarePixelsId = Shader.PropertyToID("_VgSoftwarePixels");
         private static readonly int SoftwareTriangleAreaId = Shader.PropertyToID("_VgSoftwareTriangleArea");
         private static readonly int CameraViewProjId = Shader.PropertyToID("_VgCameraViewProj");
@@ -447,13 +460,22 @@ namespace LoogaSoft.VirtualGeometry
             {
                 name = "Looga VG Statistics"
             };
+            // A new Direct3D 12 buffer is not zero: a readback before the first reset must read no counts.
+            Statistics.SetData(new uint[StatisticsWords]);
         }
 
         /// <summary>The capacities that the readbacks of the view update.</summary>
         public VgCapacity Capacity { get; }
 
-        /// <summary>The capacity of each visible cluster list in the last main pass of the view.</summary>
+        /// <summary>The largest capacity of the visible cluster lists in the last main pass of the view.</summary>
         public int ListCapacity { get; private set; }
+
+        /// <summary>The capacity of each list in the last main pass of the view (index = list number).</summary>
+        public ReadOnlySpan<int> ListCapacities => _listCapacities;
+
+        // The capacities and the shader layout of the lists in the last main pass (the frame buffers are shared).
+        private readonly int[] _listCapacities = new int[VgFrameBuffers.MaximumLists];
+        private readonly Vector4[] _listRanges = new Vector4[VgFrameBuffers.ListRangeVectors];
 
         /// <summary>The capacity of the deferred cluster list in the last main pass of the view.</summary>
         public int DeferredCapacity { get; private set; }
@@ -510,16 +532,32 @@ namespace LoogaSoft.VirtualGeometry
         public bool StatisticsPending;
         public bool TilesPending;
         public int RequestListCapacity;
+        public readonly int[] RequestListCapacities = new int[VgFrameBuffers.MaximumLists];
         public int RequestDeferredCapacity;
         public int RequestBrickCapacity;
         public int RequestPartInstanceCapacity;
         public bool RequestRedrawOnOverflow;
+        public int RequestShadowLevel;
+        public bool RequestHasShadowPages;
+        public LoogaSoft.Shadows.LoogaShadowPageMask RequestShadowPages;
 
         /// <summary>
         /// True when the view's draws stay after its frame (a fill view of a cached shadow level). When such a frame
         /// overflows its lists and the lists grow, the cached shadows draw again.
         /// </summary>
         public bool RedrawOnOverflow;
+
+        /// <summary>The cached shadow level that the view fills (with <see cref="RedrawOnOverflow"/>), or -1 for all.</summary>
+        public int ShadowLevel = -1;
+
+        /// <summary>
+        /// True when the view fills the pages of <see cref="ShadowPages"/> (a GPU-owned page table). An overflow then
+        /// fills only those pages again, not the whole level.
+        /// </summary>
+        public bool HasShadowPages;
+
+        /// <summary>The pages to fill of the view's frame (with <see cref="HasShadowPages"/>).</summary>
+        public LoogaSoft.Shadows.LoogaShadowPageMask ShadowPages;
         public Action<AsyncGPUReadbackRequest> OnStatistics;
         public Action<AsyncGPUReadbackRequest> OnTiles;
 
@@ -556,9 +594,23 @@ namespace LoogaSoft.VirtualGeometry
             // Set again by the selection finish: a selection without it draws its masked list whole.
             MaskedBinPass = false;
             _frame.EnsureInstances(scene.InstanceHighWater);
-            _frame.EnsureLists(view.ListCapacity, view.DeferredCapacity, view.BrickCapacity, scene.MaskedBinCount > 0,
-                scene.BrickMeshCount > 0);
+            if (view.ListCapacities != null && VgFrameBuffers.PerListCapacities)
+            {
+                _frame.EnsureLists(view.ListCapacities.Lists, view.DeferredCapacity, view.BrickCapacity,
+                    scene.MaskedBinCount > 0, scene.BrickMeshCount > 0);
+            }
+            else
+            {
+                _frame.EnsureLists(view.ListCapacities?.List ?? view.ListCapacity, view.DeferredCapacity,
+                    view.BrickCapacity, scene.MaskedBinCount > 0,
+                    scene.BrickMeshCount > 0);
+            }
             ListCapacity = _frame.ListCapacity;
+            for (int list = 0; list < _listCapacities.Length; list++)
+            {
+                _listCapacities[list] = _frame.GetListCapacity(list);
+            }
+            _frame.GetListRanges(_listRanges);
             BrickCapacity = _frame.BrickCapacity;
             // At least one triangle list capacity: the readback grows the part list from the counts of a frame.
             _frame.EnsurePartInstances(scene.AssemblyMeshCount > 0 ?
@@ -566,12 +618,14 @@ namespace LoogaSoft.VirtualGeometry
             PartInstanceCapacity = _frame.PartInstanceCapacity;
             _rasterInverseViewProjection = view.RasterViewProjection.inverse;
             _rasterSize = new Vector4(view.Width, view.Height, 0f, 0f);
-            cmd.SetComputeIntParams(_shader, MaskedListsId, _frame.MaskedList(0), _frame.MaskedList(1));
-            cmd.SetComputeIntParams(_shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
+            SetInts(cmd, _shader, MaskedListsId, _frame.MaskedList(0), _frame.MaskedList(1));
+            SetInts(cmd, _shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
             DeferredCapacity = _frame.DeferredCapacity;
             EnsureHzb(view);
             int planeCount = SetPlanes(view);
             cmd.SetComputeIntParam(_shader, InstanceCountId, scene.InstanceHighWater);
+            // The cull compares it with the stride that it reads (a shader import before the script reload).
+            cmd.SetComputeIntParam(_shader, MeshEntryWordsId, VgScene.MeshEntryWords);
             SetListLayout(cmd, _shader);
             cmd.SetComputeIntParam(_shader, MaxDeferredId, DeferredCapacity);
             cmd.SetComputeVectorArrayParam(_shader, PlanesId, _planeData);
@@ -579,15 +633,15 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_shader, ShadowViewId, view.ShadowView ? 1 : 0);
             cmd.SetComputeIntParam(_shader, WindCastersId, view.ShadowView ? (int)view.WindCasters : 0);
             _shadowMask = view.ShadowMask;
-            cmd.SetComputeIntParams(_shader, ShadowMarkParametersId, view.ShadowMaskWord, view.ShadowBins,
+            SetInts(cmd, _shader, ShadowMarkParametersId, view.ShadowMaskWord, view.ShadowBins,
                 view.ShadowMask != null ? 1 : 0, 0);
             cmd.SetComputeVectorParam(_shader, ShadowMarkTileId, view.ShadowMarkTile);
             bool pages = view.PageMasks != null && view.PageRects != null;
             _pageMasks = pages ? view.PageMasks : null;
             _pageRects = pages ? view.PageRects : null;
-            cmd.SetComputeIntParams(_shader, PageMaskParametersId, pages ? 1 : 0, view.PageMaskWord,
+            SetInts(cmd, _shader, PageMaskParametersId, pages ? 1 : 0, view.PageMaskWord,
                 view.PageMaskFirst.x, view.PageMaskFirst.y);
-            cmd.SetComputeIntParams(_shader, PageMaskWindowId, Mathf.Clamp(view.PageMaskWindow, 1, 32),
+            SetInts(cmd, _shader, PageMaskWindowId, Mathf.Clamp(view.PageMaskWindow, 1, 32),
                 Mathf.Max(view.PageMaskLevel, 0));
             cmd.SetComputeVectorParam(_shader, PageMaskRowXId, view.PageMaskRowX);
             cmd.SetComputeVectorParam(_shader, PageMaskRowYId, view.PageMaskRowY);
@@ -595,6 +649,7 @@ namespace LoogaSoft.VirtualGeometry
                 view.LodPosition.z, view.PixelsPerUnit));
             cmd.SetComputeIntParam(_shader, OrthographicId, view.Orthographic ? 1 : 0);
             cmd.SetComputeFloatParam(_shader, ErrorPixelsId, view.ErrorPixels);
+            cmd.SetComputeFloatParam(_shader, WindErrorPixelsId, view.WindErrorPixels);
             cmd.SetComputeFloatParam(_shader, SoftwarePixelsId, view.SoftwarePixels);
             _waveAppendEnabled = view.SoftwarePixels <= 0f;
             cmd.SetKeyword(_shader, _waveAppend, _waveAppendEnabled);
@@ -739,7 +794,7 @@ namespace LoogaSoft.VirtualGeometry
 
             _frame.EnsureMaskedBinEntries();
             cmd.SetComputeIntParam(_shader, MaskedBinCountId, _materialBinned ? _maskedBinCount : 0);
-            cmd.SetComputeIntParam(_shader, MaskedBinCapacityId, ListCapacity);
+            cmd.SetComputeIntParam(_shader, MaskedBinCapacityId, _frame.MaskedBinCapacity);
             BindMaskedBinKernel(cmd, _maskedBinStartKernel, scene);
             cmd.DispatchCompute(_shader, _maskedBinStartKernel, 1, 1, 1);
             BindMaskedBinKernel(cmd, _maskedBinCountKernel, scene);
@@ -896,7 +951,6 @@ namespace LoogaSoft.VirtualGeometry
             if (!HasSoftwareRaster(view, pass)) return;
 
             _frame.EnsureRasterTarget(view.Width * view.Height);
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshDataId, scene.MeshData);
             scene.Wind.Bind(cmd, _rasterShader, _rasterKernel);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshTableRowsId, scene.MeshTable);
@@ -1005,7 +1059,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_rasterShader, RasterBinnedId, _rasterBinned ? 1 : 0);
             if (!_rasterBinned) return;
 
-            int softwareCapacity = 2 * ListCapacity;
+            int softwareCapacity = 2 * Math.Max(_listCapacities[HardwareLists],
+                _listCapacities[PassLists + HardwareLists]);
             int brickCapacity = 2 * BrickCapacity;
             int entries = Math.Max(1, softwareCapacity + brickCapacity);
             if (_rasterBinEntries.count != entries)
@@ -1016,7 +1071,7 @@ namespace LoogaSoft.VirtualGeometry
                     name = "Looga VG Raster Bin Entries"
                 };
             }
-            cmd.SetComputeIntParams(_rasterShader, RasterBinRegionsId, 0, softwareCapacity, softwareCapacity, brickCapacity);
+            SetInts(cmd, _rasterShader, RasterBinRegionsId, 0, softwareCapacity, softwareCapacity, brickCapacity);
             cmd.SetComputeIntParam(_rasterShader, RasterBinCountId, 1 + _brickAlphaPasses.Count);
         }
 
@@ -1042,7 +1097,6 @@ namespace LoogaSoft.VirtualGeometry
         // The buffers of the count and the scatter kernel of the raster bins.
         private void BindBinKernel(CommandBuffer cmd, VgScene scene, int kernel)
         {
-            cmd.SetComputeBufferParam(_rasterShader, kernel, MeshDataId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, kernel, InstanceRowsId, scene.Instances);
             cmd.SetComputeBufferParam(_rasterShader, kernel, VisibleId, _frame.Visible);
@@ -1104,7 +1158,6 @@ namespace LoogaSoft.VirtualGeometry
         // The buffers of a brick raster kernel.
         private void BindBrickKernel(CommandBuffer cmd, VgScene scene, int kernel)
         {
-            cmd.SetComputeBufferParam(_rasterShader, kernel, MeshDataId, scene.MeshData);
             scene.Wind.Bind(cmd, _rasterShader, kernel);
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshTableRowsId, scene.MeshTable);
@@ -1178,7 +1231,7 @@ namespace LoogaSoft.VirtualGeometry
             texture = null;
             scale = Vector4.zero;
             cutoff = -1f;
-            string property = material.GetTag(BrickAlphaTag, false);
+            string property = VgMaterials.GetShaderTag(material, BrickAlphaTag);
             if (string.IsNullOrEmpty(property) || !material.HasTexture(property)) return false;
 
             texture = material.GetTexture(property);
@@ -1187,7 +1240,7 @@ namespace LoogaSoft.VirtualGeometry
             Vector2 tiling = material.GetTextureScale(property);
             Vector2 offset = material.GetTextureOffset(property);
             scale = new Vector4(tiling.x, tiling.y, offset.x, offset.y);
-            string cutoffProperty = material.GetTag(BrickCutoffTag, false);
+            string cutoffProperty = VgMaterials.GetShaderTag(material, BrickCutoffTag);
             if (!string.IsNullOrEmpty(cutoffProperty) && material.HasFloat(cutoffProperty))
             {
                 cutoff = material.GetFloat(cutoffProperty);
@@ -1199,8 +1252,9 @@ namespace LoogaSoft.VirtualGeometry
         {
             cmd.SetComputeTextureParam(_rasterShader, kernel, BrickAlphaTextureId, texture);
             cmd.SetComputeVectorParam(_rasterShader, BrickAlphaStId, scale);
-            cmd.SetComputeVectorParam(_rasterShader, BrickAlphaSizeId, new Vector4(texture.width, texture.height,
-                texture.mipmapCount, cutoff));
+            // Streaming keeps only the resident mips on the GPU. The explicit mip math must use their size.
+            Vector3Int size = LoogaSoft.Instancing.TextureStreaming.ResidentSize(texture);
+            cmd.SetComputeVectorParam(_rasterShader, BrickAlphaSizeId, new Vector4(size.x, size.y, size.z, cutoff));
         }
 
         /// <summary>The number of 8 x 8 pixel tiles of a target.</summary>
@@ -1226,15 +1280,14 @@ namespace LoogaSoft.VirtualGeometry
             int maskWords = Math.Max(1, (binSlots + 31) / 32);
             tileCapacity = Math.Max(1, tileCapacity);
             _frame.EnsureTileBuffers(tiles * maskWords, tileCapacity);
-            cmd.SetComputeIntParams(_classifyShader, ClassifyParametersId, binSlots, maskWords, tilesAcross,
+            SetInts(cmd, _classifyShader, ClassifyParametersId, binSlots, maskWords, tilesAcross,
                 tileCapacity);
-            cmd.SetComputeIntParams(_classifyShader, ClassifySizeId, width, height, tiles, 0);
+            SetInts(cmd, _classifyShader, ClassifySizeId, width, height, tiles, 0);
 
             cmd.SetComputeBufferParam(_classifyShader, _classifyClearKernel, BinDataId, BinData);
             cmd.DispatchCompute(_classifyShader, _classifyClearKernel, VgScene.MaximumMaterialBins / 64, 1, 1);
 
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, MeshRowsId, scene.MeshData);
-            cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, MeshDataId, scene.MeshData);
             // Brick pixels of wind instances find their voxel with the brick placed by its bone (VgBrickPixelMaterialSlot).
             scene.Wind.Bind(cmd, _classifyShader, _classifyTilesKernel);
             cmd.SetComputeBufferParam(_classifyShader, _classifyTilesKernel, InstanceRowsId, scene.Instances);
@@ -1272,7 +1325,6 @@ namespace LoogaSoft.VirtualGeometry
         public void BindForShadowDraws(CommandBuffer cmd, VgScene scene)
         {
             cmd.SetGlobalBuffer(MaterialBinsId, scene.MaterialBins ?? _noMaterialBins);
-            cmd.SetGlobalBuffer(MeshDataId, scene.MeshData);
             cmd.SetGlobalBuffer(MeshRowsId, scene.MeshData);
             cmd.SetGlobalBuffer(MeshTableRowsId, scene.MeshTable);
             cmd.SetGlobalBuffer(InstanceRowsId, scene.Instances);
@@ -1280,13 +1332,15 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalInt(MaxVisibleId, ListCapacity);
             cmd.SetGlobalInt(MaxBricksId, BrickCapacity);
             cmd.SetGlobalInt(FirstBrickListId, _frame.FirstBrickList);
+            cmd.SetGlobalVectorArray(ListRangesId, _listRanges);
+            cmd.SetGlobalInt(ListLayoutId, VgFrameBuffers.PerListCapacities ? 1 : 0);
+            cmd.SetGlobalInt(TriangleEntriesId, _frame.TriangleEntries);
         }
 
         /// <summary>Binds the scene buffers and the visible lists for the shadow caster draws of the view.</summary>
         public void BindForShadowDraws(RasterCommandBuffer cmd, VgScene scene)
         {
             cmd.SetGlobalBuffer(MaterialBinsId, scene.MaterialBins ?? _noMaterialBins);
-            cmd.SetGlobalBuffer(MeshDataId, scene.MeshData);
             cmd.SetGlobalBuffer(MeshRowsId, scene.MeshData);
             cmd.SetGlobalBuffer(MeshTableRowsId, scene.MeshTable);
             cmd.SetGlobalBuffer(InstanceRowsId, scene.Instances);
@@ -1294,12 +1348,14 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalInt(MaxVisibleId, ListCapacity);
             cmd.SetGlobalInt(MaxBricksId, BrickCapacity);
             cmd.SetGlobalInt(FirstBrickListId, _frame.FirstBrickList);
+            cmd.SetGlobalVectorArray(ListRangesId, _listRanges);
+            cmd.SetGlobalInt(ListLayoutId, VgFrameBuffers.PerListCapacities ? 1 : 0);
+            cmd.SetGlobalInt(TriangleEntriesId, _frame.TriangleEntries);
         }
 
         /// <summary>Binds the scene and view buffers for the shaders of the view's draws.</summary>
         public void BindForDraws(CommandBuffer cmd, VgScene scene)
         {
-            cmd.SetGlobalBuffer(MeshDataId, scene.MeshData);
             cmd.SetGlobalBuffer(MeshRowsId, scene.MeshData);
             cmd.SetGlobalBuffer(MeshTableRowsId, scene.MeshTable);
             cmd.SetGlobalBuffer(InstanceRowsId, scene.Instances);
@@ -1307,6 +1363,9 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalInt(MaxVisibleId, ListCapacity);
             cmd.SetGlobalInt(MaxBricksId, BrickCapacity);
             cmd.SetGlobalInt(FirstBrickListId, _frame.FirstBrickList);
+            cmd.SetGlobalVectorArray(ListRangesId, _listRanges);
+            cmd.SetGlobalInt(ListLayoutId, VgFrameBuffers.PerListCapacities ? 1 : 0);
+            cmd.SetGlobalInt(TriangleEntriesId, _frame.TriangleEntries);
             cmd.SetGlobalMatrix(BrickInverseViewProjId, _rasterInverseViewProjection);
             cmd.SetGlobalVector(BrickRasterSizeId, _rasterSize);
             cmd.SetGlobalBuffer(MaterialBinsId, scene.MaterialBins ?? _noMaterialBins);
@@ -1352,21 +1411,25 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         #region Helpers
-        // The list layout of the visible lists (LoogaVgData.hlsl VgListStart): the capacity of the triangle lists and of
-        // the brick lists, and the first brick list.
-        private void SetListLayout(CommandBuffer cmd, ComputeShader shader)
+        // The list layout of the visible lists (LoogaVgData.hlsl VgListStart): the first entry and the capacity of each
+        // list, the entries of the triangle lists and the first brick list. _VgMaxVisible and _VgMaxBricks stay for the
+        // shaders that do not read the per-list layout.
+        internal void SetListLayout(CommandBuffer cmd, ComputeShader shader)
         {
             cmd.SetComputeIntParam(shader, MaxVisibleId, ListCapacity);
             cmd.SetComputeIntParam(shader, MaxBricksId, BrickCapacity);
             cmd.SetComputeIntParam(shader, FirstBrickListId, _frame.FirstBrickList);
+            cmd.SetComputeVectorArrayParam(shader, ListRangesId, _listRanges);
+            cmd.SetComputeIntParam(shader, ListLayoutId, VgFrameBuffers.PerListCapacities ? 1 : 0);
+            cmd.SetComputeIntParam(shader, TriangleEntriesId, _frame.TriangleEntries);
         }
 
         private void SetPhase(CommandBuffer cmd, int phase, bool occlusion)
         {
             cmd.SetComputeIntParam(_shader, PhaseId, phase);
             // The shader is shared with views of another list layout (camera and shadow views).
-            cmd.SetComputeIntParams(_shader, MaskedListsId, _frame.MaskedList(0), _frame.MaskedList(1));
-            cmd.SetComputeIntParams(_shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
+            SetInts(cmd, _shader, MaskedListsId, _frame.MaskedList(0), _frame.MaskedList(1));
+            SetInts(cmd, _shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
             cmd.SetComputeIntParam(_shader, MaxPartInstancesId, _frame.PartInstanceCapacity);
             // The main pass tests against the previous frame's pyramid, the post pass against this frame's (RecordHzb
             // stores the view projection of the pyramid).
@@ -1377,7 +1440,7 @@ namespace LoogaSoft.VirtualGeometry
 
         private void SetHzbSizes(CommandBuffer cmd, int sourceWidth, int sourceHeight, int targetWidth, int targetHeight)
         {
-            cmd.SetComputeIntParams(_shader, HzbSizesId, sourceWidth, sourceHeight, targetWidth, targetHeight);
+            SetInts(cmd, _shader, HzbSizesId, sourceWidth, sourceHeight, targetWidth, targetHeight);
         }
 
         // The culling planes of the view into _planeData. Returns the plane count.
@@ -1428,6 +1491,28 @@ namespace LoogaSoft.VirtualGeometry
             _hzbValid = false;
         }
 
+        // CommandBuffer.SetComputeIntParams with separate values allocates an array for each call (per view and frame).
+        // The command buffer copies the values, so one array of each size serves every call. The value count must
+        // match the shader variable (uint2 or uint4).
+        private static readonly int[] Ints2 = new int[2];
+        private static readonly int[] Ints4 = new int[4];
+
+        private static void SetInts(CommandBuffer cmd, ComputeShader shader, int id, int x, int y)
+        {
+            Ints2[0] = x;
+            Ints2[1] = y;
+            cmd.SetComputeIntParams(shader, id, Ints2);
+        }
+
+        private static void SetInts(CommandBuffer cmd, ComputeShader shader, int id, int x, int y, int z, int w)
+        {
+            Ints4[0] = x;
+            Ints4[1] = y;
+            Ints4[2] = z;
+            Ints4[3] = w;
+            cmd.SetComputeIntParams(shader, id, Ints4);
+        }
+
         private void Dispatch(CommandBuffer cmd, int kernel, VgScene scene, int groups)
         {
             BindKernel(cmd, kernel, scene);
@@ -1436,7 +1521,6 @@ namespace LoogaSoft.VirtualGeometry
 
         private void BindKernel(CommandBuffer cmd, int kernel, VgScene scene)
         {
-            cmd.SetComputeBufferParam(_shader, kernel, MeshDataId, scene.MeshData);
             cmd.SetComputeBufferParam(_shader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_shader, kernel, MeshTableRowsId, scene.MeshTable);
             cmd.SetComputeBufferParam(_shader, kernel, InstanceRowsId, scene.Instances);

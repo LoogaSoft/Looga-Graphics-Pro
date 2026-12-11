@@ -44,7 +44,6 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int MaskedBinId = Shader.PropertyToID("_VgMaskedBin");
         private static readonly int ShadowBiasId = Shader.PropertyToID("_ShadowBias");
         private static readonly int LightDirectionId = Shader.PropertyToID("_LightDirection");
-        private static readonly int MeshDataId = Shader.PropertyToID("_VgMeshData");
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
         private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
         private static readonly int InstanceRowsId = Shader.PropertyToID("_VgInstanceRows");
@@ -75,6 +74,11 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int MergeTileId = Shader.PropertyToID("_VgShadowMergeTile");
         private static readonly int PageWriteLevelId = Shader.PropertyToID("_LoogaPageWriteLevel");
         private static readonly int PageWriteLevelBitsId = Shader.PropertyToID("_LoogaPageWriteLevelBits");
+
+        // GPU time of the page writes by kind (inside Looga Shadows Page Casters).
+        private static readonly ProfilingSampler PageHardwareSampler = new("Looga VG Page Hardware");
+        private static readonly ProfilingSampler PageMaskedSampler = new("Looga VG Page Masked");
+        private static readonly ProfilingSampler PageBricksSampler = new("Looga VG Page Bricks");
 
         // The masked page pass of a masked material bin (as VgScene.MaskedShadowPassName for the views).
         private const string MaskedPagesPassName = VgMaterials.MaskedPagesPassName;
@@ -114,6 +118,11 @@ namespace LoogaSoft.VirtualGeometry
         // slot of its level and kind when it is free (SelectSlot). A capacity stays when its slot is released: the next
         // fill of the slot starts at the size that it needed before.
         private readonly VgCapacity[] _slotCapacities = new VgCapacity[MaximumViews];
+        // The shared budget of the slots that fill views use (2026-12-09 memory stage M1b, as the fixed Nanite cluster
+        // budget). Their lists keep their size and buffers, so a fill never waits for a grow after a shrink. The budget is
+        // twice the maximum list capacity: after a full refill of all cached levels, the fill slots of Kubera World hold
+        // about 3.1 M list entries.
+        private readonly VgCapacityBudget _fillBudget = new("shadow fill cluster lists");
         private readonly int[] _slotFrames = new int[MaximumViews];
         // The slot of each view of this frame, -1 = the view draws nothing.
         private readonly int[] _viewSlots = new int[MaximumViews];
@@ -198,8 +207,10 @@ namespace LoogaSoft.VirtualGeometry
                 lists += _slotBuffers[slot].GpuBytes;
             }
             long raster = Bytes(_mask) + Bytes(_binBlocks) + Bytes(_binList) + Bytes(_arguments) + Bytes(_counter);
-            return $"{slots} view slots: views {views / 1048576.0:F1} MB, lists {lists / 1048576.0:F1} MB; software " +
-                $"raster pool {Bytes(_pool) / 1048576.0:F1} MB, bins {raster / 1048576.0:F1} MB";
+            return $"{slots} view slots: views {views / 1048576.0:F1} MB, lists {lists / 1048576.0:F1} MB; fill budget " +
+                $"{_fillBudget.UsedListEntries}/{_fillBudget.ListEntries} cluster, {_fillBudget.UsedBrickEntries}/" +
+                $"{_fillBudget.BrickEntries} brick entries; software raster pool {Bytes(_pool) / 1048576.0:F1} MB, bins " +
+                $"{raster / 1048576.0:F1} MB";
         }
 
         /// <summary>The bytes of the GPU buffers of all view slots and of the software raster.</summary>
@@ -312,7 +323,7 @@ namespace LoogaSoft.VirtualGeometry
                 // The cache rects stay on the hardware raster.
                 bool viewSoftware = software && !shadowView.Persistent;
                 int slotIndex = SelectSlot(shadowView);
-                VgView slot = GetSlot(slotIndex);
+                VgView slot = GetSlot(slotIndex, shadowView.Persistent);
                 var parameters = new VgViewParameters
                 {
                     Camera = views.Camera,
@@ -322,6 +333,11 @@ namespace LoogaSoft.VirtualGeometry
                     Orthographic = true,
                     ErrorPixels = VgCameraRenderer.GetShadowErrorTexels(_owner.ShadowErrorTexels,
                         _owner.ShadowErrorLimit, shadowView.TexelSize),
+                    // The moving casters draw each frame: their cut is coarser (Unreal clamps the Nanite LOD of close
+                    // moving foliage in virtual shadow maps). Cached fills keep the full detail.
+                    WindErrorPixels = windCasters == VgWindCasters.Only ? VgCameraRenderer.GetShadowErrorTexels(
+                        _owner.ShadowErrorTexels * _owner.WindShadowDetailCap, _owner.ShadowErrorLimit,
+                        shadowView.TexelSize) : 0f,
                     CullingMatrix = Matrix4x4.identity,
                     // The software list takes clusters of at most this many texels: the selection measures the
                     // cluster box with WorldToShadow (atlas texture coordinates) and half the screen size, so the
@@ -333,6 +349,7 @@ namespace LoogaSoft.VirtualGeometry
                     Width = viewSoftware ? 2 * atlas : 1,
                     Height = viewSoftware ? 2 * atlas : 1,
                     Occlusion = false,
+                    ListCapacities = slot.Capacity,
                     ListCapacity = slot.Capacity.List,
                     DeferredCapacity = 1,
                     BrickCapacity = slot.Capacity.Bricks,
@@ -344,7 +361,9 @@ namespace LoogaSoft.VirtualGeometry
                     WindCasters = windCasters
                 };
                 // A fill view of a GPU-owned page table selects only the casters above its pages to fill.
-                if (shadowView.Persistent && views.TryGetPageMask(view, out LoogaShadowPageMask pageMask))
+                LoogaShadowPageMask pageMask = default;
+                bool hasPageMask = shadowView.Persistent && views.TryGetPageMask(view, out pageMask);
+                if (hasPageMask)
                 {
                     parameters.PageMasks = views.PageMasks;
                     parameters.PageRects = views.PageRects;
@@ -376,8 +395,12 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     slot.PrepareBrickBins(cmd, scene);
                 }
-                // A fill view's clusters stay in the level cache: a fill that overflowed its lists draws again.
+                // A fill view's clusters stay in the level cache: a fill that overflowed its lists draws its pages to
+                // fill again (a GPU-owned page table), else its level.
                 slot.RedrawOnOverflow = shadowView.Persistent;
+                slot.ShadowLevel = shadowView.Persistent ? shadowView.Level : -1;
+                slot.HasShadowPages = hasPageMask;
+                slot.ShadowPages = pageMask;
                 _owner.RequestStatistics(cmd, slot);
                 _replay[_replayCount++] = new ReplayView
                 {
@@ -512,15 +535,19 @@ namespace LoogaSoft.VirtualGeometry
                 slot.BindForShadowDraws(cmd, scene);
                 _pageProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
                 _pageProperties.SetInt(PageWriteLevelBitsId, 0);
-                for (int list = 0; list < VgView.HardwareLists; list++)
+                using (new ProfilingScope(cmd, PageHardwareSampler))
                 {
-                    _pageProperties.SetInt(ListId, list);
-                    cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesPass, MeshTopology.Triangles,
-                        slot.DrawArguments, VgView.ListArgumentsOffset(list), _pageProperties);
+                    for (int list = 0; list < VgView.HardwareLists; list++)
+                    {
+                        _pageProperties.SetInt(ListId, list);
+                        cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesPass, MeshTopology.Triangles,
+                            slot.DrawArguments, VgView.ListArgumentsOffset(list), _pageProperties);
+                    }
                 }
                 if (scene.MaskedBinCount > 0)
                 {
                     WarnMaskedPages(scene);
+                    using var maskedScope = new ProfilingScope(cmd, PageMaskedSampler);
                     VgCameraRenderer.DrawMaskedBins(cmd, scene, _pageProperties, MaskedPagesPassName, slot,
                         VgView.PassLists, 0);
                 }
@@ -528,6 +555,7 @@ namespace LoogaSoft.VirtualGeometry
                 _brickProperties.SetInt(PageWriteLevelBitsId, 0);
                 if (DrawsBricks(slot, _pagesBricksPass))
                 {
+                    using var bricksScope = new ProfilingScope(cmd, PageBricksSampler);
                     SetBrickDraw(slot, _brickProperties);
                     cmd.DrawProceduralIndirect(Matrix4x4.identity, _material, _pagesBricksPass, MeshTopology.Triangles,
                         slot.DrawArguments, VgView.ListArgumentsOffset(slot.BrickList(0)), _brickProperties);
@@ -714,7 +742,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeVectorParam(shader, DepthBiasId, depthBias);
             // Rows as stored: a front face has a negative texel area.
             cmd.SetComputeFloatParam(shader, CullSignId, -1f);
-            cmd.SetComputeIntParam(shader, MaxVisibleId, slot.ListCapacity);
+            // The list layout of the slot (each list has its own capacity).
+            slot.SetListLayout(cmd, shader);
             cmd.SetComputeIntParam(shader, RasterListId, VgView.PassLists - 1);
             // VgFinish writes the software raster dispatch of the main pass at byte 12 of the select arguments.
             cmd.SetComputeIntParam(shader, RasterDispatchOffsetId, 12);
@@ -727,7 +756,6 @@ namespace LoogaSoft.VirtualGeometry
         private void BindCluster(CommandBuffer cmd, int kernel, VgView slot, VgScene scene)
         {
             ComputeShader shader = _rasterShader;
-            cmd.SetComputeBufferParam(shader, kernel, MeshDataId, scene.MeshData);
             scene.Wind.Bind(cmd, shader, kernel);
             cmd.SetComputeBufferParam(shader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(shader, kernel, MeshTableRowsId, scene.MeshTable);
@@ -834,15 +862,23 @@ namespace LoogaSoft.VirtualGeometry
             return slot;
         }
 
-        private VgView GetSlot(int slot)
+        // fill: a fill view uses the slot, so the slot joins the fill budget (and stays in it).
+        private VgView GetSlot(int slot, bool fill)
         {
             // The capacity settings of the renderer apply to every slot. The setters do nothing without a change.
             VgCapacity settings = _owner.ShadowCapacity;
-            VgCapacity capacity = _slotCapacities[slot] ??=
-                new VgCapacity("shadow cluster lists", settings.Initial, settings.Maximum, settings.Minimum);
+            // A shadow view has 4 pass lists and 1 masked list, each with its own capacity.
+            VgCapacity capacity = _slotCapacities[slot] ??= new VgCapacity("shadow cluster lists", settings.Initial,
+                settings.Maximum, settings.Minimum, VgView.PassLists + 1);
             capacity.Maximum = settings.Maximum;
             capacity.Initial = settings.Initial;
             capacity.Minimum = settings.Minimum;
+            _fillBudget.SetLimits(2 * settings.Maximum,
+                2 * Math.Max(settings.Maximum, VgFrameBuffers.MaximumBrickCapacity));
+            if (fill && capacity.ShrinksOverTime)
+            {
+                _fillBudget.Add(capacity);
+            }
             if (_slots[slot] != null) return _slots[slot];
 
             _slotBuffers[slot] = new VgFrameBuffers(VgView.PassLists);
@@ -850,17 +886,39 @@ namespace LoogaSoft.VirtualGeometry
             return _slots[slot];
         }
 
-        // A slot with a readback that did not complete waits for it.
+        // A slot with a readback that did not complete waits for it. A slot of the fill budget keeps its buffers. It
+        // releases them only when the budget made its lists smaller and no view uses it: the next use makes them smaller.
         private void ReleaseUnusedSlots(int frame)
         {
             for (int slot = 0; slot < MaximumViews; slot++)
             {
-                if (_slots[slot] == null || frame - _slotFrames[slot] < UnusedSlotFrames || _slots[slot].StatisticsPending)
+                if (_slots[slot] == null || _slots[slot].StatisticsPending) continue;
+
+                VgCapacity capacity = _slotCapacities[slot];
+                bool release = capacity.ShrinksOverTime
+                    ? frame - _slotFrames[slot] >= UnusedSlotFrames
+                    : _slotFrames[slot] != frame && HoldsMoreThan(_slotBuffers[slot], capacity);
+                if (release)
                 {
-                    continue;
+                    ReleaseSlot(slot);
                 }
-                ReleaseSlot(slot);
             }
+        }
+
+        // True when the buffers of a slot are larger than its capacities (the budget made them smaller).
+        private static bool HoldsMoreThan(VgFrameBuffers buffers, VgCapacity capacity)
+        {
+            if (!VgFrameBuffers.PerListCapacities)
+            {
+                return buffers.ListCapacity > capacity.List || buffers.BrickCapacity > capacity.Bricks;
+            }
+
+            ReadOnlySpan<int> lists = capacity.Lists;
+            for (int list = 0; list < lists.Length; list++)
+            {
+                if (buffers.GetListCapacity(list) > lists[list]) return true;
+            }
+            return buffers.BrickCapacity > capacity.Bricks;
         }
 
         private void ReleaseSlot(int slot)

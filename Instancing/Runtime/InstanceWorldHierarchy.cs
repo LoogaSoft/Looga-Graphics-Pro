@@ -110,47 +110,61 @@ namespace LoogaSoft.Instancing
         public static InstanceWorldHierarchy Build(string sourceId, InstanceHierarchySettings settings)
         {
             settings.Validate();
-            var source = new List<InstanceWorldSourceCellRecord>();
-            InstanceWorldCells.CopySource(sourceId, source);
-            var cells = new Dictionary<InstanceWorldCellId, int>();
-            foreach (var item in source)
+            // The scratch collections stay between builds: a renderer builds again each time its instances change, and
+            // new collections in each build made garbage while terrain details streamed (main thread only).
+            ScratchSource.Clear();
+            ScratchCells.Clear();
+            ScratchGroups.Clear();
+            InstanceWorldCells.CopySource(sourceId, ScratchSource);
+            foreach (var item in ScratchSource)
             {
                 if (item.Residency != InstanceCellResidencyState.Resident) continue;
-                cells.TryGetValue(item.Cell, out int count);
-                cells[item.Cell] = checked(count + item.InstanceCount);
+                ScratchCells.TryGetValue(item.Cell, out int count);
+                ScratchCells[item.Cell] = checked(count + item.InstanceCount);
             }
-            var grouped = new Dictionary<(InstanceWorldContentKind kind, int x, int z), List<(InstanceWorldCellId id, int count)>>();
-            foreach (var pair in cells)
+            foreach (var pair in ScratchCells)
             {
                 var key = (pair.Key.Kind, FloorDiv(pair.Key.X, settings.RegionCells),
                     FloorDiv(pair.Key.Z, settings.RegionCells));
-                if (!grouped.TryGetValue(key, out var list))
+                if (!ScratchGroups.TryGetValue(key, out var list))
                 {
-                    list = new List<(InstanceWorldCellId, int)>();
-                    grouped.Add(key, list);
+                    list = ScratchLists.Count > 0 ? ScratchLists.Pop() : new List<(InstanceWorldCellId, int)>();
+                    ScratchGroups.Add(key, list);
                 }
                 list.Add((pair.Key, pair.Value));
             }
-            var outputCells = new List<Cell>(cells.Count);
-            var outputRegions = new List<Region>(grouped.Count);
-            foreach (var group in grouped)
+            var outputCells = new Cell[ScratchCells.Count];
+            var outputRegions = new Region[ScratchGroups.Count];
+            int cellCount = 0;
+            int regionCount = 0;
+            foreach (var group in ScratchGroups)
             {
-                int begin = outputCells.Count;
+                int begin = cellCount;
                 int instances = 0;
                 Bounds bounds = default;
                 bool hasBounds = false;
                 foreach (var item in group.Value)
                 {
                     Bounds cellBounds = InstanceWorldCells.GetBounds(item.id);
-                    outputCells.Add(new Cell(cellBounds, item.count));
+                    outputCells[cellCount++] = new Cell(cellBounds, item.count);
                     instances = checked(instances + item.count);
                     if (!hasBounds) { bounds = cellBounds; hasBounds = true; }
                     else bounds.Encapsulate(cellBounds);
                 }
-                outputRegions.Add(new Region(bounds, begin, outputCells.Count - begin, instances));
+                outputRegions[regionCount++] = new Region(bounds, begin, cellCount - begin, instances);
+                group.Value.Clear();
+                ScratchLists.Push(group.Value);
             }
-            return new InstanceWorldHierarchy(outputRegions.ToArray(), outputCells.ToArray(), settings);
+            ScratchGroups.Clear();
+            ScratchSource.Clear();
+            return new InstanceWorldHierarchy(outputRegions, outputCells, settings);
         }
+
+        private static readonly List<InstanceWorldSourceCellRecord> ScratchSource = new();
+        private static readonly Dictionary<InstanceWorldCellId, int> ScratchCells = new();
+        private static readonly Dictionary<(InstanceWorldContentKind kind, int x, int z),
+            List<(InstanceWorldCellId id, int count)>> ScratchGroups = new();
+        private static readonly Stack<List<(InstanceWorldCellId id, int count)>> ScratchLists = new();
 
         /// <summary>Reject coarse bounds first and select the cheapest safe fine path.</summary>
         public InstanceHierarchyDecision Evaluate(Vector4[] planes, int planeCount, Vector3 camera,

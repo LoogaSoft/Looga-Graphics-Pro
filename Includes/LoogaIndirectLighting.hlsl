@@ -201,7 +201,9 @@ half3 SampleLoogaDirectionalLightmap(float2 staticLightmapUV, half3 normalWS, ha
 
 half3 SampleLoogaAuxiliaryLightmaps(float2 staticLightmapUV, float3 normalWS, float3 viewDirWS, float perceptualRoughness, half4 modelParameters)
 {
-    #if defined(LIGHTMAP_ON)
+    // URP declares unity_LightmapIndex only with DOTS instancing. Other variants have no lightmap index and sample no
+    // auxiliary lightmap: without this condition they did not compile (Vegetation Lit, LIGHTMAP_ON).
+    #if defined(LIGHTMAP_ON) && defined(UNITY_DOTS_INSTANCING_ENABLED)
         if (_LoogaAuxiliaryLightmapsEnabled < 0.5)
             return 0.0h;
 

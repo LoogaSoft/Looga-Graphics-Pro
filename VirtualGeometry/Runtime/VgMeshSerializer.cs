@@ -31,12 +31,16 @@ namespace LoogaSoft.VirtualGeometry
         public static void Write(BinaryWriter writer, VgMeshData data)
         {
             writer.Write(Magic);
-            // Data without bricks keeps the first version, so readers of that version still read it.
-            writer.Write(data.HasBricks ? VgMeshData.BrickFormatVersion : VgMeshData.FormatVersion);
+            // Data without bricks keeps the first version and data without opaque leaf slots the brick version, so
+            // readers of those versions still read it.
+            int version = data.OpaqueLeafSlots != 0 ? VgMeshData.OpaqueLeafFormatVersion :
+                data.HasBricks ? VgMeshData.BrickFormatVersion : VgMeshData.FormatVersion;
+            writer.Write(version);
             writer.Write(data.SourceHash.ToString());
             writer.Write(data.SourceTriangles);
             writer.Write(data.LevelCount);
             writer.Write(data.MaterialCount);
+            if (version == VgMeshData.OpaqueLeafFormatVersion) writer.Write(data.OpaqueLeafSlots);
             writer.Write(data.PositionStep);
             WriteVector(writer, data.Bounds.center);
             WriteVector(writer, data.Bounds.extents);
@@ -82,19 +86,22 @@ namespace LoogaSoft.VirtualGeometry
 
                 int version = reader.ReadInt32();
                 // Formats 2 to 4 (power-of-two voxel edges, older brick layouts) are not read: their bricks build again.
-                if (version != VgMeshData.FormatVersion && version != VgMeshData.BrickFormatVersion)
+                if (version != VgMeshData.FormatVersion && version != VgMeshData.BrickFormatVersion &&
+                    version != VgMeshData.OpaqueLeafFormatVersion)
                 {
                     throw new InvalidDataException($"Virtual geometry format {version} is not supported (expected " +
-                        $"{VgMeshData.FormatVersion} or {VgMeshData.BrickFormatVersion}).");
+                        $"{VgMeshData.FormatVersion}, {VgMeshData.BrickFormatVersion} or " +
+                        $"{VgMeshData.OpaqueLeafFormatVersion}).");
                 }
                 var data = new VgMeshData
                 {
                     SourceHash = Hash128.Parse(reader.ReadString()),
                     SourceTriangles = reader.ReadInt32(),
                     LevelCount = reader.ReadInt32(),
-                    MaterialCount = reader.ReadInt32(),
-                    PositionStep = reader.ReadSingle()
+                    MaterialCount = reader.ReadInt32()
                 };
+                if (version == VgMeshData.OpaqueLeafFormatVersion) data.OpaqueLeafSlots = reader.ReadUInt32();
+                data.PositionStep = reader.ReadSingle();
                 Vector3 center = ReadVector(reader);
                 Vector3 extents = ReadVector(reader);
                 data.Bounds = new Bounds(center, extents * 2f);
@@ -118,7 +125,7 @@ namespace LoogaSoft.VirtualGeometry
                 data.AttributeRanges = ReadArray<uint>(reader);
                 data.Triangles = ReadArray<uint>(reader);
                 string damage = data.FindDamage();
-                if (damage == null && version != VgMeshData.BrickFormatVersion && data.HasBricks)
+                if (damage == null && version == VgMeshData.FormatVersion && data.HasBricks)
                 {
                     damage = "voxel bricks in data of format " + version;
                 }

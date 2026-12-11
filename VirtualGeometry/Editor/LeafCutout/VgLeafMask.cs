@@ -1,4 +1,5 @@
 using System;
+using LoogaSoft.Instancing;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry.Editor
@@ -39,10 +40,34 @@ namespace LoogaSoft.VirtualGeometry.Editor
         /// Reads the alpha of a texture through the GPU, so a texture without CPU data or with a compressed format also
         /// works. The mask has the size of mip 0.
         /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// The texture streams its mips and mip 0 is not resident yet. The texture stays requested at mip 0: call again
+        /// after the editor has updated a few times.
+        /// </exception>
         public static VgLeafMask FromTexture(Texture texture)
         {
             if (texture == null) throw new ArgumentNullException(nameof(texture));
 
+            // A streamed texture holds only its resident mips on the GPU: a read of a coarse mip gives a blurred mask
+            // (a 64 x 64 alpha for a 4096 leaf texture), so the read waits for mip 0 (TextureStreaming.RequireForRead).
+            var streamed = texture as Texture2D;
+            if (streamed != null && !TextureStreaming.RequireForRead(streamed, streamed.width))
+            {
+                throw new InvalidOperationException("The texture '" + texture.name + "' streams in: mip 0 is not " +
+                    "resident yet (mip " + streamed.loadedMipmapLevel + "). Call again after the editor has updated.");
+            }
+            try
+            {
+                return Read(texture);
+            }
+            finally
+            {
+                if (streamed != null) TextureStreaming.Release(streamed);
+            }
+        }
+
+        private static VgLeafMask Read(Texture texture)
+        {
             int width = texture.width;
             int height = texture.height;
             var descriptor = new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0)

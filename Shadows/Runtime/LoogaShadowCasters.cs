@@ -277,8 +277,17 @@ namespace LoogaSoft.Shadows
         /// <summary>World position to tile texel y (dot with xyz, plus w).</summary>
         public readonly Vector4 RowY;
 
+        /// <summary>
+        /// The page table frame of the pages to fill. <see cref="LoogaShadowRendererFeature.RefillPages"/> uses it to fill
+        /// the same pages again.
+        /// </summary>
+        public readonly int Frame;
+
+        // The GPU-owned page table of the pages.
+        internal readonly LoogaShadowGpuPages Table;
+
         internal LoogaShadowPageMask(int level, int word, Vector2Int firstPage, int windowPages, Vector4 rowX,
-            Vector4 rowY)
+            Vector4 rowY, LoogaShadowGpuPages table)
         {
             Level = level;
             Word = word;
@@ -286,6 +295,8 @@ namespace LoogaSoft.Shadows
             WindowPages = windowPages;
             RowX = rowX;
             RowY = rowY;
+            Table = table;
+            Frame = table != null ? table.Frame : -1;
         }
     }
 

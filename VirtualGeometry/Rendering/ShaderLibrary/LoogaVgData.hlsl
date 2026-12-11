@@ -2,13 +2,14 @@
 #define LOOGA_VG_DATA_INCLUDED
 
 // Looga virtual geometry: the GPU scene buffers of VgScene and the decoding of the compact cluster format of
-// VgMeshData. VgMeshDecoder (C#) is the CPU reference of these functions. Each scene buffer has two views of the same
-// 32-bit words: 16-byte rows (StructuredBuffer<uint4>) for the records, so that a record row is one 128-bit load, and raw
-// words (ByteAddressBuffer) for the bit streams. A raw load has no known alignment, so the driver can split a Load4 into
-// four 32-bit loads (GPU profile 2026-11-19: memory-instruction throttle in the selection).
+// VgMeshData. VgMeshDecoder (C#) is the CPU reference of these functions. The scene buffers are read as 16-byte rows
+// (StructuredBuffer<uint4>), so that a record row is one 128-bit load (a raw Load4 has no known alignment, so the driver
+// can split it into four 32-bit loads: GPU profile 2026-11-19, memory-instruction throttle in the selection). The bit
+// streams of the mesh pool are read as rows too (VgMeshWord, VgMeshWords2, VgMeshWords4): the pool has no raw view,
+// because Unity gives a buffer with raw and structured targets a structured view of only (4 x size) mod 4 GiB bytes
+// from a size of 1 GiB (Unity 6000.3, D3D12, measured 2026-12-10).
 
 // Clusters (32 words each) and the bit-packed streams of all resident meshes.
-ByteAddressBuffer _VgMeshData;
 StructuredBuffer<uint4> _VgMeshRows;
 // VG_MESH_ENTRY_WORDS words for each mesh slot.
 StructuredBuffer<uint4> _VgMeshTableRows;
@@ -16,11 +17,11 @@ StructuredBuffer<uint4> _VgMeshTableRows;
 StructuredBuffer<uint4> _VgInstanceRows;
 
 #define VG_INSTANCE_WORDS 32u
-#define VG_MESH_ENTRY_WORDS 28u
+#define VG_MESH_ENTRY_WORDS 32u
 #define VG_CLUSTER_WORDS 32u
 // Rows (16 bytes) of one record.
 #define VG_INSTANCE_ROWS 8u
-#define VG_MESH_ENTRY_ROWS 7u
+#define VG_MESH_ENTRY_ROWS 8u
 #define VG_CLUSTER_ROWS 8u
 #define VG_DEAD_MESH 0xFFFFFFFFu
 #define VG_CAST_SHADOWS 1u
@@ -72,10 +73,13 @@ struct VgMeshEntry
     float3 boxExtent;
     uint fieldCount;
     float4 sphere;
+    // The smallest LOD error of the voxel clusters (VgCluster.IsBrick), in object units: a cut below it has no voxel
+    // cluster. VgScene.NoBrickError when the mesh has no voxel clusters; 0 in a zeroed row (no cut limit).
+    float brickError;
 };
 
 // The GPU copy of a VgCluster record (VgScene): self-contained, so the rasters need no mesh table entry. The position,
-// attribute and triangle starts are absolute words in _VgMeshData, and the last word (the group on the CPU) holds the
+// attribute and triangle starts are absolute words in _VgMeshRows, and the last word (the group on the CPU) holds the
 // grid step of the mesh.
 struct VgClusterRecord
 {
@@ -148,6 +152,8 @@ VgMeshEntry VgLoadMesh(uint slot)
     mesh.boxExtent = asfloat(row3.xyz);
     mesh.fieldCount = row3.w;
     mesh.sphere = asfloat(_VgMeshTableRows[row + 4u]);
+    // Rows 5 and 6 hold the vertex fields (VgFindAttribute).
+    mesh.brickError = asfloat(_VgMeshTableRows[row + 7u].x);
     return mesh;
 }
 
@@ -221,7 +227,48 @@ float VgClusterParentError(uint row)
     return asfloat(_VgMeshRows[row + 4u].w);
 }
 
-// Reads count bits (0 to 32) at a bit offset from a word of _VgMeshData.
+// One word of the mesh pool.
+uint VgMeshWord(uint word)
+{
+    return _VgMeshRows[word >> 2][word & 3u];
+}
+
+// Two consecutive words of the mesh pool from any word: a second row only when they cross a row end.
+uint2 VgMeshWords2(uint word)
+{
+    uint row = word >> 2;
+    uint lane = word & 3u;
+    uint4 low = _VgMeshRows[row];
+    if (lane == 3u)
+    {
+        return uint2(low.w, _VgMeshRows[row + 1u].x);
+    }
+    return uint2(low[lane], low[lane + 1u]);
+}
+
+// Four consecutive words of the mesh pool from any word: a second row when the first word is not at a row start.
+uint4 VgMeshWords4(uint word)
+{
+    uint row = word >> 2;
+    uint lane = word & 3u;
+    uint4 low = _VgMeshRows[row];
+    if (lane == 0u)
+    {
+        return low;
+    }
+    uint4 high = _VgMeshRows[row + 1u];
+    if (lane == 1u)
+    {
+        return uint4(low.yzw, high.x);
+    }
+    if (lane == 2u)
+    {
+        return uint4(low.zw, high.xy);
+    }
+    return uint4(low.w, high.xyz);
+}
+
+// Reads count bits (0 to 32) at a bit offset from a word of the mesh pool.
 uint VgReadBits(uint baseWord, uint bit, uint count)
 {
     uint value = 0u;
@@ -229,10 +276,10 @@ uint VgReadBits(uint baseWord, uint bit, uint count)
     {
         uint word = baseWord + (bit >> 5);
         uint shift = bit & 31u;
-        value = _VgMeshData.Load(word * 4u) >> shift;
+        value = VgMeshWord(word) >> shift;
         if (shift + count > 32u)
         {
-            value |= _VgMeshData.Load((word + 1u) * 4u) << (32u - shift);
+            value |= VgMeshWord(word + 1u) << (32u - shift);
         }
         value = count >= 32u ? value : value & ((1u << count) - 1u);
     }
@@ -263,7 +310,7 @@ float3 VgClusterPosition(VgClusterRecord cluster, uint local)
 {
     uint3 bits = uint3(cluster.packing & 31u, (cluster.packing >> 5) & 31u, (cluster.packing >> 10) & 31u);
     uint bit = local * (bits.x + bits.y + bits.z);
-    uint4 window = _VgMeshData.Load4((cluster.positionStart + (bit >> 5)) * 4u);
+    uint4 window = VgMeshWords4(cluster.positionStart + (bit >> 5));
     uint shift = bit & 31u;
     uint x = VgWindowBits(window, shift, bits.x);
     uint y = VgWindowBits(window, shift + bits.x, bits.y);
@@ -278,7 +325,7 @@ uint3 VgClusterTriangle(VgClusterRecord cluster, uint clusterTriangle)
     uint indexBits = (cluster.packing >> 15) & 15u;
     uint materialBits = (cluster.packing >> 19) & 7u;
     uint bit = clusterTriangle * (3u * indexBits + materialBits);
-    uint4 window = uint4(_VgMeshData.Load2((cluster.triangleStart + (bit >> 5)) * 4u), 0u, 0u);
+    uint4 window = uint4(VgMeshWords2(cluster.triangleStart + (bit >> 5)), 0u, 0u);
     uint shift = bit & 31u;
     return uint3(VgWindowBits(window, shift, indexBits), VgWindowBits(window, shift + indexBits, indexBits),
         VgWindowBits(window, shift + 2u * indexBits, indexBits));
@@ -364,7 +411,7 @@ bool VgIsCardReference(VgClusterRecord cluster)
 }
 
 // The card record of an assembly card (VgScene.WriteCardRecords): VG_CARD_RECORD_ROWS rows of four words in
-// _VgMeshData. The GPU copy of a card reference keeps the first word of its record in positionStart.
+// the mesh pool. The GPU copy of a card reference keeps the first word of its record in positionStart.
 // Row 0: x = the mesh slot of the part (VG_DEAD_MESH: no part), y = the corner channels (bit 0 normals, bit 1 colours,
 // bit 2 + n UV channel n). Row 1: corner 0 position, w = the card scale (VgAssemblyData.CardScales). Rows 2 and 3:
 // edge 1 (corner 1 - corner 0) and edge 2 (corner 2 - corner 0). Row 4: the unit card normal. Rows 5 to 7: the corner
@@ -459,7 +506,7 @@ struct VgBrick
 VgBrick VgLoadBrick(VgClusterRecord cluster, uint brick)
 {
     brick = min(brick, VgBrickCount(cluster) - 1u);
-    uint4 header = _VgMeshData.Load4((cluster.triangleStart + brick * VG_BRICK_HEADER_WORDS) * 4u);
+    uint4 header = VgMeshWords4(cluster.triangleStart + brick * VG_BRICK_HEADER_WORDS);
     uint3 corner = uint3(header.x & 1023u, (header.x >> 10) & 1023u, (header.x >> 20) & 1023u);
     VgBrick result;
     result.origin = (float3)cluster.gridMin * cluster.positionStep + (float3)corner * VgVoxelEdge(cluster);
@@ -509,7 +556,7 @@ VgVoxel VgLoadVoxel(VgClusterRecord cluster, uint rank)
 {
     uint maximum = VgBrickCount(cluster) * VG_BRICK_VOXELS;
     rank = min(rank, max(min(cluster.vertexCount, maximum), 1u) - 1u);
-    uint value = _VgMeshData.Load((cluster.triangleStart + VgBrickCount(cluster) * VG_BRICK_HEADER_WORDS + rank) * 4u);
+    uint value = VgMeshWord(cluster.triangleStart + VgBrickCount(cluster) * VG_BRICK_HEADER_WORDS + rank);
     VgVoxel voxel;
     // Codes 1 to 255 = 2^-10 to 2^6 on a log scale (VgMeshData.DecodeVoxelDensity).
     voxel.density = exp2((float)(max(value & 255u, 1u) - 1u) * (16.0 / 254.0) - 10.0);
@@ -520,11 +567,20 @@ VgVoxel VgLoadVoxel(VgClusterRecord cluster, uint rank)
     return voxel;
 }
 
-// The layout of the visible lists (VgFrameBuffers): the triangle lists of _VgMaxVisible entries each, then from list
-// _VgFirstBrickList the brick lists of _VgMaxBricks entries each.
+// The layout of the visible lists (VgFrameBuffers): the triangle lists, then from list _VgFirstBrickList the brick
+// lists. With _VgListLayout 1, each list has its own capacity (_VgListRanges); else each triangle list has _VgMaxVisible
+// entries and each brick list _VgMaxBricks entries.
 uint _VgMaxVisible;
 uint _VgMaxBricks;
 uint _VgFirstBrickList;
+// Per list (two lists per vector: xy list 2n, zw list 2n + 1): the first entry and the capacity. The first entry of a
+// triangle list is a global entry; the first entry of a brick list counts from _VgTriangleEntries. All values are below
+// 2^24, so floats hold them exactly. _VgListLayout 0 (not set, for example while the C# side of a change still
+// compiles) keeps the uniform layout.
+#define VG_LIST_RANGE_VECTORS 6u
+float4 _VgListRanges[VG_LIST_RANGE_VECTORS];
+uint _VgListLayout;
+uint _VgTriangleEntries;
 
 // A layout without a first brick list (0: not set, for example while the C# side of a change still compiles) is one
 // capacity for all lists, so the lists cannot overlap.
@@ -533,9 +589,28 @@ bool VgUniformLists()
     return _VgFirstBrickList == 0u;
 }
 
+// True when each list has its own capacity (_VgListRanges).
+bool VgPerListLayout()
+{
+    return _VgListLayout != 0u && !VgUniformLists();
+}
+
+// The first entry and the capacity of a list in _VgListRanges.
+uint2 VgListRange(uint list)
+{
+    float4 ranges = _VgListRanges[min(list >> 1, VG_LIST_RANGE_VECTORS - 1u)];
+    return (uint2)((list & 1u) != 0u ? ranges.zw : ranges.xy);
+}
+
 // The global entry of the first entry of a list.
 uint VgListStart(uint list)
 {
+    if (VgPerListLayout())
+    {
+        uint start = VgListRange(list).x;
+        return list < _VgFirstBrickList ? start : _VgTriangleEntries + start;
+    }
+
     return VgUniformLists() || list < _VgFirstBrickList ? list * _VgMaxVisible :
         _VgFirstBrickList * _VgMaxVisible + (list - _VgFirstBrickList) * _VgMaxBricks;
 }
@@ -543,6 +618,8 @@ uint VgListStart(uint list)
 // The capacity of a list.
 uint VgListCapacity(uint list)
 {
+    if (VgPerListLayout()) return VgListRange(list).y;
+
     return VgUniformLists() || list < _VgFirstBrickList ? _VgMaxVisible : _VgMaxBricks;
 }
 
@@ -552,19 +629,36 @@ uint VgListCapacity(uint list)
 #define VG_TRIANGLE_ENTRY_WORDS 3u
 #define VG_BRICK_ENTRY_WORDS 2u
 
+// The entries of all triangle lists (the brick lists follow them).
+uint VgTriangleEntries()
+{
+    return VgPerListLayout() ? _VgTriangleEntries : _VgFirstBrickList * _VgMaxVisible;
+}
+
 // The byte address of a global entry in the visible lists.
 uint VgEntryAddress(uint entry)
 {
     if (VgUniformLists()) return entry * VG_TRIANGLE_ENTRY_WORDS * 4u;
 
-    uint triangleEntries = _VgFirstBrickList * _VgMaxVisible;
+    uint triangleEntries = VgTriangleEntries();
     return entry < triangleEntries ? entry * VG_TRIANGLE_ENTRY_WORDS * 4u :
         (triangleEntries * VG_TRIANGLE_ENTRY_WORDS + (entry - triangleEntries) * VG_BRICK_ENTRY_WORDS) * 4u;
 }
 
-// The list of a global entry.
+// The list of a global entry (debug views).
 uint VgEntryList(uint entry)
 {
+    if (VgPerListLayout())
+    {
+        uint found = 0u;
+        [loop]
+        for (uint list = 0u; list < 2u * VG_LIST_RANGE_VECTORS; list++)
+        {
+            uint start = VgListStart(list);
+            if (entry >= start && entry < start + VgListCapacity(list)) found = list;
+        }
+        return found;
+    }
     if (VgUniformLists()) return entry / max(_VgMaxVisible, 1u);
 
     uint triangleEntries = _VgFirstBrickList * _VgMaxVisible;
@@ -809,11 +903,11 @@ VgAttributeLayout VgFindAttribute(uint meshSlot, VgMeshEntry mesh, uint clusterI
         uint word = component / 4u;
         for (uint full = 0u; full < word; full++)
         {
-            layout.bitOffset += VgByteSum(_VgMeshData.Load((bitsBase + full) * 4u));
+            layout.bitOffset += VgByteSum(VgMeshWord(bitsBase + full));
         }
         // The bit counts of the channel's codes: the bytes from the channel's first component, over at most two
         // words.
-        uint2 countWords = _VgMeshData.Load2((bitsBase + word) * 4u);
+        uint2 countWords = VgMeshWords2(bitsBase + word);
         uint shift = component % 4u * 8u;
         layout.bitOffset += VgByteSum(countWords.x & ((1u << shift) - 1u));
         uint low = shift == 0u ? countWords.x : (countWords.x >> shift) | (countWords.y << (32u - shift));
@@ -831,7 +925,7 @@ VgAttributeLayout VgFindAttribute(uint meshSlot, VgMeshEntry mesh, uint clusterI
             layout.bits.y = 0u;
         }
         layout.totalBits = layout.bits.x + layout.bits.y + layout.bits.z + layout.bits.w;
-        layout.minimum = _VgMeshData.Load4((rangeStart + component) * 4u);
+        layout.minimum = VgMeshWords4(rangeStart + component);
     }
     return layout;
 }
@@ -1023,7 +1117,7 @@ float4 VgReadAttribute(VgClusterRecord cluster, VgAttributeLayout layout, uint l
         {
             // One load reads all codes of the channel; the codes then leave the front of the window one after
             // another.
-            uint4 window = VgShiftWindow(_VgMeshData.Load4((cluster.attributeStart + (bit >> 5)) * 4u), shift);
+            uint4 window = VgShiftWindow(VgMeshWords4(cluster.attributeStart + (bit >> 5)), shift);
             codes.x = VgTakeBits(window, layout.bits.x);
             codes.y = VgTakeBits(window, layout.bits.y);
             codes.z = VgTakeBits(window, layout.bits.z);

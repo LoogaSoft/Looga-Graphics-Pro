@@ -1,4 +1,5 @@
 using NUnit.Framework;
+using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry.Tests
 {
@@ -6,12 +7,14 @@ namespace LoogaSoft.VirtualGeometry.Tests
     {
         #region Tests
         [Test]
-        public void ListsGrowToTheNextPowerOfTwoWithAMargin()
+        public void ListsGrowWithAMarginToAnEighthOfAPowerOfTwo()
         {
             Assert.That(VgCapacity.Grow(1024, 1000, 1 << 22), Is.EqualTo(1024), "fits");
-            Assert.That(VgCapacity.Grow(1024, 1025, 1 << 22), Is.EqualTo(2048), "1025 + 256 -> 2048");
-            Assert.That(VgCapacity.Grow(64, 17589, 1 << 22), Is.EqualTo(32768), "one step from 64");
-            Assert.That(VgCapacity.Grow(64, 30000, 1 << 22), Is.EqualTo(65536), "margin crosses 32768");
+            Assert.That(VgCapacity.Grow(1024, 1025, 1 << 22), Is.EqualTo(1536), "1025 + 256 = 1281 -> 6 x 256");
+            Assert.That(VgCapacity.Grow(64, 17589, 1 << 22), Is.EqualTo(24576), "21986 -> 6 x 4096");
+            Assert.That(VgCapacity.Grow(64, 30000, 1 << 22), Is.EqualTo(40960), "37500 -> 5 x 8192");
+            Assert.That(VgCapacity.Grow(1, 878000, 1 << 22), Is.EqualTo(1310720),
+                "a full refill of a coarse Kubera World level: 1,097,500 -> 5 x 262144, not 2 M");
             Assert.That(VgCapacity.Grow(1024, 5000, 4096), Is.EqualTo(4096), "maximum");
             Assert.That(VgCapacity.Grow(8192, 9000, 4096), Is.EqualTo(8192), "never below the current");
         }
@@ -38,6 +41,66 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(capacity.Minimum, Is.EqualTo(1 << 18), "the minimum is at most the initial capacity");
             capacity.Minimum = 1;
             Assert.That(capacity.Minimum, Is.EqualTo(64));
+        }
+
+        [Test]
+        public void BudgetMembersGrowWithinTheBudgetAndShrinkOnlyIdleMembers()
+        {
+            var budget = new VgCapacityBudget("test fill lists");
+            budget.SetLimits(1 << 20, 1 << 22);
+            var a = new VgCapacity("a", 1 << 16, 1 << 22, 1 << 12);
+            var b = new VgCapacity("b", 1 << 16, 1 << 22, 1 << 12);
+            var c = new VgCapacity("c", 1 << 16, 1 << 22, 1 << 12);
+            budget.Add(a);
+            budget.Add(b);
+            budget.Add(c);
+            Assert.That(a.ShrinksOverTime, Is.False, "a member keeps its size");
+
+            a.Update(100000, 0);
+            Assert.That(a.List, Is.EqualTo(131072), "fits the budget: the normal grow");
+
+            // b needs 900000 (wanted 2 M): c is idle and shrinks to its minimum, a keeps its peak, b takes the rest.
+            b.Update(900000, 0);
+            Assert.That(c.List, Is.EqualTo(1 << 12), "the idle member shrinks");
+            Assert.That(a.List, Is.EqualTo(131072), "a member with a large peak keeps its lists");
+            Assert.That(b.List, Is.EqualTo((1 << 20) - 131072 - (1 << 12)), "b grows to the rest of the budget");
+            Assert.That(budget.UsedListEntries, Is.EqualTo(1 << 20));
+
+            // c now needs more than the budget allows: it keeps its lists and the budget warns once.
+            UnityEngine.TestTools.LogAssert.Expect(UnityEngine.LogType.Warning,
+                new System.Text.RegularExpressions.Regex("shared budget"));
+            c.Update(200000, 0);
+            Assert.That(c.List, Is.EqualTo(1 << 12), "no room");
+            Assert.That(b.List, Is.EqualTo((1 << 20) - 131072 - (1 << 12)), "b keeps its peak");
+        }
+
+        [Test]
+        public void EachListGrowsToItsOwnNeed()
+        {
+            var capacity = new VgCapacity("test lists", 1 << 12, 1 << 22, 1 << 10, 5);
+            capacity.Update(new[] { 0, 100, 30000, 0, 2000 }, 0);
+            Assert.That(capacity.Lists.ToArray(), Is.EqualTo(new[] { 4096, 4096, 40960, 4096, 4096 }),
+                "only the size bin that needs more grows");
+            Assert.That(capacity.List, Is.EqualTo(40960), "the largest list");
+            Assert.That(capacity.ListEntries, Is.EqualTo(40960 + 4 * 4096));
+        }
+
+        [Test]
+        public void ListLayoutPlacesEachListAfterTheLastOne()
+        {
+            using var buffers = new VgFrameBuffers(VgView.PassLists);
+            buffers.EnsureLists(new[] { 64, 128, 4096, 64, 256 }, 1, 512, masked: true, bricks: true);
+            var ranges = new Vector4[VgFrameBuffers.ListRangeVectors];
+            buffers.GetListRanges(ranges);
+            Assert.That(ranges[0], Is.EqualTo(new Vector4(0, 64, 64, 128)), "lists 0 and 1");
+            Assert.That(ranges[1], Is.EqualTo(new Vector4(192, 4096, 4288, 64)), "lists 2 and 3");
+            Assert.That(ranges[2], Is.EqualTo(new Vector4(4352, 256, 0, 512)),
+                "the masked list, then the brick list from the end of the triangle lists");
+            Assert.That(buffers.TriangleEntries, Is.EqualTo(4608));
+            Assert.That(buffers.ListCapacity, Is.EqualTo(4096));
+            Assert.That(buffers.MaskedBinCapacity, Is.EqualTo(256));
+            Assert.That(buffers.Visible.count, Is.EqualTo(4608 * VgFrameBuffers.TriangleEntryWords +
+                512 * VgFrameBuffers.BrickEntryWords));
         }
 
         [Test]

@@ -155,6 +155,27 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        /// <summary>
+        /// Checks the route again after the background queue stored the virtual geometry of a mesh
+        /// (<see cref="VgMeshes.DataBuilt"/>): only an automatic fallback of a prototype whose LOD0 uses the mesh. True
+        /// when the prototype now draws through virtual geometry.
+        /// </summary>
+        internal bool RetryVirtualGeometry(Mesh mesh)
+        {
+            if (VirtualGeometry != null || VirtualGeometryIssueIsWarning || Source == null) return false;
+
+            bool usesMesh = false;
+            foreach (Part part in Parts)
+            {
+                usesMesh |= part.Lod == 0 && part.MeshLevel == 0 && part.Mesh == mesh;
+            }
+            if (!usesMesh) return false;
+
+            VirtualGeometryIssue = null;
+            ApplySourceVirtualGeometry(Source);
+            return VirtualGeometry != null;
+        }
+
         // Checks the LOD0 renderers, their materials and motion first, so a mesh that cannot draw through virtual
         // geometry never builds automatic data.
         private bool TryCreateVirtualGeometry(VgMeshAsset asset, bool shadowBiasAlongLight,
@@ -168,9 +189,9 @@ namespace LoogaSoft.Instancing
                 reason = "A baked virtual geometry mesh needs one mesh renderer in LOD0.";
                 return false;
             }
-            // Skeleton wind draws through virtual geometry as skinning (a bone palette, WIND_VG_PLAN.md); any other
-            // motion keeps the meshes.
-            if (Deforms && !DeformsBySkeletonWindOnly())
+            // Skeleton wind draws through virtual geometry as skinning (a bone palette, WIND_VG_PLAN.md). A prototype
+            // without a skeleton that moves its vertices keeps the meshes.
+            if (Deforms && !DeformsAsSkeletonTree())
             {
                 reason = "A material or the material profile moves the vertices (wind or vertex animation).";
                 return false;
@@ -269,33 +290,30 @@ namespace LoogaSoft.Instancing
             return reason == null;
         }
 
-        // True when every part that moves its vertices does so with a Looga wind skeleton only, and the material profile
-        // adds no bounds padding of its own.
-        private bool DeformsBySkeletonWindOnly()
+        // True when a LOD0 part moves its vertices with a Looga wind skeleton, and the material profile adds no bounds
+        // padding of its own. The prototype is then one skinned tree, as a Nanite skeletal foliage asset: the other
+        // moving LOD0 materials (plants that grow on the tree) follow the skeleton where their mesh carries its element
+        // channel, and draw still where it does not. Their own vertex wind is not drawn. Virtual geometry draws only the
+        // LOD0 parts; the coarser levels (impostors, billboards) keep their own motion in the views that draw the meshes.
+        private bool DeformsAsSkeletonTree()
         {
             if (Profile && !Profile.IsStill(Source) && Profile.BoundsPadding > 0) return false;
 
             foreach (Part part in Parts)
             {
-                if (InstanceShaderInspection.CanDeform(part.Material) && !VgMaterials.HasWindSkeleton(part.Material))
-                {
-                    return false;
-                }
+                if (part.Lod == 0 && part.MeshLevel == 0 && VgMaterials.HasWindSkeleton(part.Material)) return true;
             }
-            return true;
+            return false;
         }
 
-        // The automatic data takes the finer position grid when a material is masked (VgMeshSettings.Masked), and the
-        // exact skeleton element channel when a material has a wind skeleton (VgMeshRule.GetBuildSettings).
+        // The automatic data follows the materials (VgMeshes.TryGet): the finer position grid and voxel bricks when a
+        // material is masked, opaque leaf geometry for leaf cards, and the exact skeleton element channel when a material
+        // has a wind skeleton (VgMeshRule.GetBuildSettings).
         private static bool TryGetData(VgMeshAsset asset, Mesh mesh, Material[] materials, out VgMeshData data,
             out string reason)
         {
             reason = null;
-            if (asset == null)
-            {
-                VgMaterials.TryGetWindSkeletonGrid(materials, out Vector2 grid);
-                return VgMeshes.TryGet(mesh, VgMaterials.AnyMasked(materials), grid, out data, out reason);
-            }
+            if (asset == null) return VgMeshes.TryGet(mesh, materials, out data, out reason);
 
             data = asset.Data;
             if (data != null && data.Clusters != null && data.Clusters.Length > 0) return true;
@@ -305,10 +323,18 @@ namespace LoogaSoft.Instancing
         }
 
         // The baked positions are on a grid, so the bounds can differ by some grid steps and a small part of the size.
+        // Opaque leaf geometry (VgMeshData.OpaqueLeafSlots) is cut inside its cards, so its bounds only lie inside.
         private static bool BoundsMatch(VgMeshData data, Bounds bounds)
         {
             Bounds source = SourceBounds(data);
             float tolerance = bounds.size.magnitude * 0.01f + data.PositionStep * 4f + 0.001f;
+            if (data.OpaqueLeafSlots != 0u)
+            {
+                Vector3 below = bounds.min - source.min;
+                Vector3 above = source.max - bounds.max;
+                return Mathf.Max(Mathf.Max(Mathf.Max(below.x, below.y), below.z),
+                    Mathf.Max(Mathf.Max(above.x, above.y), above.z)) <= tolerance;
+            }
             return (source.min - bounds.min).magnitude <= tolerance && (source.max - bounds.max).magnitude <= tolerance;
         }
 

@@ -1,13 +1,17 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
 {
     /// <summary>
-    /// The capacities of a set of cluster lists (the visible lists, the brick lists and the deferred list). The lists
-    /// start at the initial capacity and grow at once when a frame needs more. They shrink when the largest need of
+    /// The capacities of a set of cluster lists (the visible lists, the brick lists and the deferred list). Each triangle
+    /// list has its own capacity: the lists of a view need very different sizes (in a Kubera World shadow fill, the
+    /// 65 to 128 triangle size bin holds almost all clusters, the software list none). The lists start at the initial
+    /// capacity and grow at once when a frame needs more. They shrink when the largest need of
     /// <see cref="ShrinkFrames"/> frames is at most a quarter of the capacity, to at least twice that need and never
-    /// below the minimum capacity. Both changes apply in the next frame.
+    /// below the minimum capacity. Both changes apply in the next frame. Lists with a <see cref="Budget"/> and
+    /// <see cref="ShrinksOverTime"/> false keep their size: they grow within the budget and shrink only for it.
     /// </summary>
     internal sealed class VgCapacity
     {
@@ -15,24 +19,30 @@ namespace LoogaSoft.VirtualGeometry
         public const int ShrinkFrames = 600;
 
         private readonly string _name;
+        private readonly int[] _lists;
+        private readonly int[] _peakLists;
         private int _initial;
         private int _minimum;
         private int _maximum;
-        private int _peakList;
         private int _peakDeferred;
         private int _peakBricks;
         private int _peakParts;
         private int _peakStartFrame;
         private bool _reportedLimit;
 
-        /// <summary>Creates the capacities of a set of lists. The name goes into the warning at the maximum.</summary>
-        public VgCapacity(string name, int initial, int maximum, int minimum)
+        /// <summary>
+        /// Creates the capacities of a set of lists. The name goes into the warning at the maximum. lists: the triangle
+        /// lists of the views (each with its own capacity), at most <see cref="VgFrameBuffers.MaximumLists"/>.
+        /// </summary>
+        public VgCapacity(string name, int initial, int maximum, int minimum, int lists = 1)
         {
             _name = name;
+            _lists = new int[Math.Clamp(lists, 1, VgFrameBuffers.MaximumLists)];
+            _peakLists = new int[_lists.Length];
             _maximum = Math.Clamp(maximum, 64, VgFrameBuffers.MaximumListCapacity);
             _initial = Math.Clamp(initial, 64, _maximum);
             _minimum = Math.Clamp(minimum, 64, _initial);
-            List = _initial;
+            Array.Fill(_lists, _initial);
             Deferred = _initial;
             Bricks = _initial;
             PartInstances = _initial;
@@ -40,8 +50,33 @@ namespace LoogaSoft.VirtualGeometry
             RestartPeaks();
         }
 
-        /// <summary>The capacity of each visible list in the next frame.</summary>
-        public int List { get; private set; }
+        /// <summary>The largest capacity of the triangle lists in the next frame.</summary>
+        public int List
+        {
+            get
+            {
+                int largest = 0;
+                foreach (int capacity in _lists) largest = Math.Max(largest, capacity);
+                return largest;
+            }
+        }
+
+        /// <summary>The capacity of each triangle list in the next frame (list number = index).</summary>
+        public ReadOnlySpan<int> Lists => _lists;
+
+        /// <summary>The entries of all triangle lists in the next frame.</summary>
+        public long ListEntries
+        {
+            get
+            {
+                long entries = 0;
+                foreach (int capacity in _lists) entries += capacity;
+                return entries;
+            }
+        }
+
+        /// <summary>Counts the grows of any capacity: a change tells that the lists of the next frame are larger.</summary>
+        public int Version { get; private set; }
 
         /// <summary>The capacity of the deferred list in the next frame.</summary>
         public int Deferred { get; private set; }
@@ -59,6 +94,15 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public int PartInstances { get; private set; }
 
+        /// <summary>
+        /// True when the lists shrink after <see cref="ShrinkFrames"/> frames of low use. False keeps the size: only the
+        /// <see cref="Budget"/> shrinks the lists, when another member needs the room.
+        /// </summary>
+        public bool ShrinksOverTime { get; set; } = true;
+
+        /// <summary>The shared budget of the lists, or null (no limit other than the maximum).</summary>
+        public VgCapacityBudget Budget { get; set; }
+
         /// <summary>The first capacity. A change restarts the lists at this capacity.</summary>
         public int Initial
         {
@@ -70,7 +114,7 @@ namespace LoogaSoft.VirtualGeometry
 
                 _initial = capacity;
                 _minimum = Math.Min(_minimum, capacity);
-                List = capacity;
+                Array.Fill(_lists, capacity);
                 Deferred = capacity;
                 Bricks = capacity;
                 PartInstances = capacity;
@@ -97,26 +141,50 @@ namespace LoogaSoft.VirtualGeometry
                 _maximum = capacity;
                 _initial = Math.Min(_initial, capacity);
                 _minimum = Math.Min(_minimum, _initial);
-                List = Math.Min(List, capacity);
+                for (int list = 0; list < _lists.Length; list++) _lists[list] = Math.Min(_lists[list], capacity);
                 Deferred = Math.Min(Deferred, capacity);
                 _reportedLimit = false;
             }
         }
 
         /// <summary>
-        /// Takes the needs of one frame (from a readback): the fullest triangle list, the deferred count, the fullest
-        /// brick list and the larger part instance count of the two passes.
+        /// Takes the needs of one frame (from a readback) with the same need for every triangle list: the fullest
+        /// triangle list, the deferred count, the fullest brick list and the larger part instance count of the two passes.
         /// </summary>
         public void Update(int largestList, int deferredClusters, int largestBricks = 0, int partInstances = 0)
         {
-            _peakList = Math.Max(_peakList, largestList);
+            Span<int> needs = stackalloc int[_lists.Length];
+            needs.Fill(largestList);
+            Update(needs, deferredClusters, largestBricks, partInstances);
+        }
+
+        /// <summary>
+        /// Takes the needs of one frame (from a readback): the count of each triangle list (index = list number; a list
+        /// past the span needs nothing), the deferred count, the fullest brick list and the larger part instance count.
+        /// </summary>
+        public void Update(ReadOnlySpan<int> listCounts, int deferredClusters, int largestBricks = 0,
+            int partInstances = 0)
+        {
+            int brickMaximum = Math.Max(_maximum, VgFrameBuffers.MaximumBrickCapacity);
+            bool grew = false;
+            int largestList = 0;
+            for (int list = 0; list < _lists.Length; list++)
+            {
+                int count = list < listCounts.Length ? Math.Max(listCounts[list], 0) : 0;
+                largestList = Math.Max(largestList, count);
+                _peakLists[list] = Math.Max(_peakLists[list], count);
+                int capacity = Grow(_lists[list], count, _maximum);
+                if (Budget != null) capacity = Budget.Fit(this, _lists[list], capacity, count, false);
+                grew |= capacity != _lists[list];
+                // At once, so the budget sees this list in the fit of the next list.
+                _lists[list] = capacity;
+            }
             _peakDeferred = Math.Max(_peakDeferred, deferredClusters);
             _peakBricks = Math.Max(_peakBricks, largestBricks);
             _peakParts = Math.Max(_peakParts, partInstances);
-            int brickMaximum = Math.Max(_maximum, VgFrameBuffers.MaximumBrickCapacity);
-            int list = Grow(List, largestList, _maximum);
             int deferred = Grow(Deferred, deferredClusters, brickMaximum);
             int bricks = Grow(Bricks, largestBricks, brickMaximum);
+            if (Budget != null) bricks = Budget.Fit(this, Bricks, bricks, largestBricks, true);
             int parts = Grow(PartInstances, partInstances, brickMaximum);
             if ((largestList > _maximum || deferredClusters > brickMaximum || largestBricks > brickMaximum ||
                 partInstances > brickMaximum) && !_reportedLimit)
@@ -126,18 +194,22 @@ namespace LoogaSoft.VirtualGeometry
                     $"{brickMaximum} bricks and deferred clusters). Some clusters do not draw.");
                 _reportedLimit = true;
             }
-            if (list != List || deferred != Deferred || bricks != Bricks || parts != PartInstances)
+            if (grew || deferred != Deferred || bricks != Bricks || parts != PartInstances)
             {
-                List = list;
                 Deferred = deferred;
                 Bricks = bricks;
                 PartInstances = parts;
-                RestartPeaks();
+                Version++;
+                // A budget member keeps its peaks: they tell the budget how much the member needs (ShrinkToPeaks).
+                if (ShrinksOverTime) RestartPeaks();
                 return;
             }
-            if (Time.renderedFrameCount - _peakStartFrame < ShrinkFrames) return;
+            if (!ShrinksOverTime || Time.renderedFrameCount - _peakStartFrame < ShrinkFrames) return;
 
-            List = Shrink(List, _peakList, _minimum);
+            for (int list = 0; list < _lists.Length; list++)
+            {
+                _lists[list] = Shrink(_lists[list], _peakLists[list], _minimum);
+            }
             Deferred = Shrink(Deferred, _peakDeferred, _minimum);
             Bricks = Shrink(Bricks, _peakBricks, _minimum);
             PartInstances = Shrink(PartInstances, _peakParts, _minimum);
@@ -145,14 +217,38 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
-        /// The capacity after a frame that needed the given count: unchanged when it fits, else the next power of two
-        /// of the count plus a quarter, at most the maximum.
+        /// Shrinks the lists to the largest need since the last shrink (<see cref="Shrink"/>), for the budget. A shrink
+        /// restarts the peaks. Returns true when a capacity changed.
+        /// </summary>
+        public bool ShrinkToPeaks()
+        {
+            bool changed = false;
+            for (int list = 0; list < _lists.Length; list++)
+            {
+                int capacity = Shrink(_lists[list], _peakLists[list], _minimum);
+                changed |= capacity != _lists[list];
+                _lists[list] = capacity;
+            }
+            int bricks = Shrink(Bricks, _peakBricks, _minimum);
+            changed |= bricks != Bricks;
+            Bricks = bricks;
+            if (changed) RestartPeaks();
+            return changed;
+        }
+
+        /// <summary>
+        /// The capacity after a frame that needed the given count: unchanged when it fits, else the count plus a quarter,
+        /// rounded up to an eighth of its next power of two (at most 12.5 % more), at most the maximum. A whole power of
+        /// two wastes up to half of a large list, and fill views keep their lists (VgCapacityBudget).
         /// </summary>
         public static int Grow(int current, int needed, int maximum)
         {
             if (needed <= current) return current;
 
-            return Math.Max(current, Math.Min(maximum, NextPowerOfTwo(needed + needed / 4)));
+            long wanted = (long)needed + needed / 4;
+            long step = Math.Max(NextPowerOfTwo((int)Math.Min(wanted, 1 << 30)) / 8, 64);
+            long rounded = (wanted + step - 1) / step * step;
+            return Math.Max(current, (int)Math.Min(maximum, rounded));
         }
 
         /// <summary>
@@ -169,7 +265,7 @@ namespace LoogaSoft.VirtualGeometry
 
         private void RestartPeaks()
         {
-            _peakList = 0;
+            Array.Clear(_peakLists, 0, _peakLists.Length);
             _peakDeferred = 0;
             _peakBricks = 0;
             _peakParts = 0;
@@ -184,6 +280,94 @@ namespace LoogaSoft.VirtualGeometry
                 power <<= 1;
             }
             return power;
+        }
+    }
+
+    /// <summary>
+    /// A shared budget of list entries for several capacities, as the fixed Nanite cluster budget. The VgShadowCaster
+    /// fill views use one budget: their lists keep their size, so the memory stays constant after warm-up. Only members
+    /// with <see cref="VgCapacity.ShrinksOverTime"/> false count. A member grows only while the sum of the members'
+    /// capacities stays within the budget. When the budget is full, the other members first shrink to their peak need.
+    /// A member that still does not fit grows as far as the budget allows, and the budget logs one warning.
+    /// </summary>
+    internal sealed class VgCapacityBudget
+    {
+        private readonly string _name;
+        private readonly List<VgCapacity> _members = new();
+        private bool _reportedLimit;
+
+        public VgCapacityBudget(string name)
+        {
+            _name = name;
+        }
+
+        /// <summary>The most visible list entries of all members together (all triangle lists of each member).</summary>
+        public int ListEntries { get; private set; } = int.MaxValue;
+
+        /// <summary>The most brick list entries of all members together (each member's Bricks).</summary>
+        public int BrickEntries { get; private set; } = int.MaxValue;
+
+        /// <summary>The visible list entries of the members now.</summary>
+        public long UsedListEntries => Used(false);
+
+        /// <summary>The brick list entries of the members now.</summary>
+        public long UsedBrickEntries => Used(true);
+
+        /// <summary>Sets the budget. A change allows a new warning.</summary>
+        public void SetLimits(int listEntries, int brickEntries)
+        {
+            if (listEntries == ListEntries && brickEntries == BrickEntries) return;
+
+            ListEntries = listEntries;
+            BrickEntries = brickEntries;
+            _reportedLimit = false;
+        }
+
+        /// <summary>Makes the capacity a member: it keeps its size and grows within the budget.</summary>
+        public void Add(VgCapacity capacity)
+        {
+            capacity.ShrinksOverTime = false;
+            capacity.Budget = this;
+            if (!_members.Contains(capacity)) _members.Add(capacity);
+        }
+
+        /// <summary>
+        /// The capacity that a member can grow to: wanted when it fits the budget (after the other members shrink to
+        /// their peaks), else the most that fits, never below current. needed: the entries that the frame needed.
+        /// </summary>
+        public int Fit(VgCapacity member, int current, int wanted, int needed, bool bricks)
+        {
+            if (wanted <= current || member.ShrinksOverTime) return wanted;
+
+            long limit = bricks ? BrickEntries : ListEntries;
+            if (Used(bricks) - current + wanted > limit)
+            {
+                foreach (VgCapacity other in _members)
+                {
+                    if (other != member && !other.ShrinksOverTime) other.ShrinkToPeaks();
+                }
+            }
+            long room = limit - (Used(bricks) - current);
+            int fitted = (int)Math.Max(current, Math.Min(wanted, room));
+            if (fitted < needed && !_reportedLimit)
+            {
+                Debug.LogWarning($"Looga virtual geometry: the {_name} need {needed} {(bricks ? "brick" : "cluster")} " +
+                    $"entries in one list, more than their shared budget allows ({ListEntries} cluster and " +
+                    $"{BrickEntries} brick entries for all lists). Some clusters do not draw. Raise the maximum cluster " +
+                    "capacity to raise the budget.");
+                _reportedLimit = true;
+            }
+            return fitted;
+        }
+
+        private long Used(bool bricks)
+        {
+            long used = 0;
+            foreach (VgCapacity member in _members)
+            {
+                if (!member.ShrinksOverTime) used += bricks ? member.Bricks : member.ListEntries;
+            }
+            return used;
         }
     }
 }

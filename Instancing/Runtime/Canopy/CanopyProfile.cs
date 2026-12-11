@@ -260,7 +260,16 @@ namespace LoogaSoft.Instancing
             long read = Stopwatch.GetTimestamp();
             Times.MeshReads += read - start;
 
+            // A streamed alpha texture must have the mip that the read needs. The caller tries again later.
+            Texture2D alphaTexture = AlphaTexture(part.Material);
+            if (alphaTexture && !alphaMaps.ContainsKey(part.Material) &&
+                !TextureStreaming.RequireForRead(alphaTexture, Mathf.Min(alphaTexture.width, MaxAlphaSize)))
+            {
+                failure = "the alpha texture '" + alphaTexture.name + "' is streaming in";
+                return false;
+            }
             AlphaMap alpha = GetAlphaMap(part.Material, alphaMaps);
+            if (alphaTexture) TextureStreaming.Release(alphaTexture);
             long sampling = Stopwatch.GetTimestamp();
             bool hasUv = uvs.Length == vertices.Length && alpha != null;
             int triangles = indices.Length / 3;
@@ -510,6 +519,14 @@ namespace LoogaSoft.Instancing
             Times.AlphaMaps++;
             Times.AlphaReads += Stopwatch.GetTimestamp() - start;
             return map;
+        }
+
+        private static Texture2D AlphaTexture(Material material)
+        {
+            if (!material || !ClipsAlpha(material)) return null;
+
+            string property = AlphaProperty(material);
+            return property == null ? null : material.GetTexture(property) as Texture2D;
         }
 
         private static string AlphaProperty(Material material)

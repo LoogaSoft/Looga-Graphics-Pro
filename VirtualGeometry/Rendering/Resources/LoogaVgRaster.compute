@@ -284,12 +284,12 @@ groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
 [numthreads(128, 1, 1)]
 void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
-    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), _VgMaxVisible);
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
     uint clusterEntry;
     // The same for the whole group, so no thread misses the barrier.
     if (!VgRasterEntry(VgDispatchEntry(group.xy, VgRasterRowWidth()), count, clusterEntry)) return;
 
-    uint visibleEntry = _VgRasterList * _VgMaxVisible + clusterEntry;
+    uint visibleEntry = VgListStart(_VgRasterList) + clusterEntry;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(visibleEntry));
     // The instance and the cluster record load in parallel: the record needs no mesh table entry.
     VgInstanceRecord instance = VgLoadInstance(visible.x);
