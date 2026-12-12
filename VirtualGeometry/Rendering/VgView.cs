@@ -1074,6 +1074,22 @@ namespace LoogaSoft.VirtualGeometry
             return grew;
         }
 
+        /// <summary>The entries of the hierarchy node list.</summary>
+        internal int HierarchyNodeCapacity => _nodeCapacity;
+
+        /// <summary>The entries of the hierarchy candidate cluster list.</summary>
+        internal int HierarchyCandidateCapacity => _candidateCapacity;
+
+        /// <summary>
+        /// Raises the hierarchy list capacities to at least these entries (the needs of other views). The lists only
+        /// grow. Call before the first pass of the view.
+        /// </summary>
+        internal void ReserveHierarchyLists(int nodes, int candidates)
+        {
+            _nodeCapacity = Math.Min(Math.Max(_nodeCapacity, nodes), MaximumHierarchyEntries);
+            _candidateCapacity = Math.Min(Math.Max(_candidateCapacity, candidates), MaximumHierarchyEntries);
+        }
+
         private void RecordParts(CommandBuffer cmd, VgScene scene)
         {
             if (scene.AssemblyMeshCount == 0) return;

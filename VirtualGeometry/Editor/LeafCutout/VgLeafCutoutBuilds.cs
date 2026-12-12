@@ -15,7 +15,8 @@ namespace LoogaSoft.VirtualGeometry.Editor
     internal sealed class VgLeafCutoutBuilds : IVgLeafCutout
     {
         // Change this value when the cutout output changes, so that all opaque leaf data builds again.
-        private const int Version = 1;
+        // 2: outlines snap to the card corners and edges (watertight shared card edges).
+        private const int Version = 2;
 
         static VgLeafCutoutBuilds()
         {

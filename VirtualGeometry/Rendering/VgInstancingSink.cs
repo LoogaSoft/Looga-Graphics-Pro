@@ -73,5 +73,10 @@ namespace LoogaSoft.VirtualGeometry
         {
             VgScene.Default.Remove(handle);
         }
+
+        public bool Draws(int handle)
+        {
+            return VgScene.Default.IsMeshResident(handle);
+        }
     }
 }

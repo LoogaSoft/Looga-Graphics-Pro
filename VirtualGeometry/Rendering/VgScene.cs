@@ -673,6 +673,16 @@ namespace LoogaSoft.VirtualGeometry
                 BitsFloat(_records[word + 3]));
         }
 
+        /// <summary>
+        /// True when the mesh data of a live instance is in the GPU pool. The instance record uploads in the same flush,
+        /// so the instance draws from that flush. Mesh data uploads over frames (<see cref="MeshUploadBytesPerFrame"/>).
+        /// </summary>
+        public bool IsMeshResident(int handle)
+        {
+            CheckLive(handle);
+            return _instanceMeshes[handle].Offset >= 0;
+        }
+
         /// <summary>Removes an instance. Its mesh leaves the pool when no other instance uses it.</summary>
         public void Remove(int handle)
         {

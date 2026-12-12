@@ -15,13 +15,20 @@ namespace LoogaSoft.VirtualGeometry.Editor
     /// Traces the leaf outlines of an alpha-masked card triangle: the region where the texture alpha passes the cutoff,
     /// inside the UV triangle of the card. The outline is the iso line of the alpha at the cutoff between texel centers,
     /// as a bilinear sampler sees it. At the triangle edges the outline follows the edge, so two triangles of a card
-    /// meet at their shared edge.
+    /// meet at their shared edge: an outline point near a triangle corner moves onto the corner and a point near an
+    /// edge onto the edge, and an edge run keeps only its two end points. A fully covered shared edge then has the same
+    /// two vertices (its corners) in both triangles, without the T-junctions that open as cracks (as Unreal Nanite
+    /// needs watertight source geometry).
     /// </summary>
     public static class VgLeafOutline
     {
         // The edge term of the traced field, per texel of distance into the triangle. The outline follows the alpha
         // where the alpha term is smaller, and the triangle edge where the edge term is smaller.
         private const float EdgeTermPerTexel = 0.25f;
+
+        // Outline points nearer than this to a triangle edge move onto the edge, in texels. The marching squares cut a
+        // triangle corner by up to about one cell diagonal, so the points of that cut move onto the corner.
+        private const float CardSnapTexels = 1.5f;
 
         // The most samples of one traced region (about 4096 x 4096 texels).
         private const int MaximumSamples = 1 << 24;
@@ -36,9 +43,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
         public static List<VgLeafPolygon> Trace(VgLeafMask mask, float cutoff, Vector2 uv0, Vector2 uv1, Vector2 uv2,
             float tolerance, float minimumArea)
         {
+            if (mask == null) return new List<VgLeafPolygon>();
+
             List<List<Vector2>> rings = TraceRings(mask, cutoff, uv0, uv1, uv2);
-            return mask == null ? new List<VgLeafPolygon>() : Polygons(rings, new Vector2(mask.Width, mask.Height),
-                tolerance, minimumArea);
+            Vector2 size = new(mask.Width, mask.Height);
+            Vector2[] card = { uv0 * size - Vector2.one * 0.5f, uv1 * size - Vector2.one * 0.5f,
+                uv2 * size - Vector2.one * 0.5f };
+            return Polygons(rings, size, tolerance, minimumArea, card);
         }
 
         /// <summary>
@@ -77,6 +88,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
         public static List<VgLeafPolygon> Polygons(List<List<Vector2>> rings, Vector2 size, float tolerance,
             float minimumArea)
         {
+            return Polygons(rings, size, tolerance, minimumArea, null);
+        }
+
+        // The card is the triangle in texel-center space, or null: the outlines then keep their traced points.
+        private static List<VgLeafPolygon> Polygons(List<List<Vector2>> rings, Vector2 size, float tolerance,
+            float minimumArea, Vector2[] card)
+        {
             var polygons = new List<VgLeafPolygon>();
             var outers = new List<(List<Vector2> Ring, float Area)>();
             var holes = new List<List<Vector2>>();
@@ -86,6 +104,15 @@ namespace LoogaSoft.VirtualGeometry.Editor
                 if (simplified.Count < 3) continue;
 
                 float area = SignedArea(simplified);
+                // Holes stay inside: only the outlines reach the triangle edges.
+                if (card != null && area > 0f)
+                {
+                    simplified = SnapToCard(simplified, card);
+                    if (simplified.Count < 3) continue;
+
+                    area = SignedArea(simplified);
+                    if (area <= 0f) continue;
+                }
                 if (Mathf.Abs(area) < minimumArea) continue;
 
                 if (area > 0f)
@@ -324,6 +351,104 @@ namespace LoogaSoft.VirtualGeometry.Editor
             Vector2 pointA = new(x0 + x + (a == 1 || a == 2 ? 1 : 0), y0 + y + (a >= 2 ? 1 : 0));
             Vector2 pointB = new(x0 + x + (b == 1 || b == 2 ? 1 : 0), y0 + y + (b >= 2 ? 1 : 0));
             return Vector2.Lerp(pointA, pointB, Mathf.Clamp01(t));
+        }
+        #endregion
+
+        #region Card edges
+        // Moves the points of an outline near a triangle corner onto the corner and the points near an edge onto the
+        // edge, then removes the points inside an edge run (the run keeps its two end points). Edge k goes from corner k
+        // to corner k + 1. Each point keeps a bit for each edge it lies on.
+        private static List<Vector2> SnapToCard(List<Vector2> ring, Vector2[] card)
+        {
+            var points = new List<Vector2>(ring.Count);
+            var edges = new List<int>(ring.Count);
+            foreach (Vector2 point in ring)
+            {
+                int near = 0;
+                for (int edge = 0; edge < 3; edge++)
+                {
+                    if (SegmentDistance(point, card[edge], card[(edge + 1) % 3]) <= CardSnapTexels) near |= 1 << edge;
+                }
+                Vector2 snapped = point;
+                if (near == 7)
+                {
+                    // A triangle of a few texels: the nearest corner.
+                    int corner = NearestCorner(point, card);
+                    snapped = card[corner];
+                    near = CornerEdges(corner);
+                }
+                else if (near == 3 || near == 6 || near == 5)
+                {
+                    // Edges 0 and 1 meet at corner 1, edges 1 and 2 at corner 2, edges 2 and 0 at corner 0.
+                    int corner = near == 3 ? 1 : near == 6 ? 2 : 0;
+                    snapped = card[corner];
+                }
+                else if (near != 0)
+                {
+                    int edge = near == 1 ? 0 : near == 2 ? 1 : 2;
+                    snapped = OnSegment(point, card[edge], card[(edge + 1) % 3]);
+                }
+                // A point that moves onto the previous point joins it.
+                if (points.Count > 0 && points[^1] == snapped)
+                {
+                    edges[^1] |= near;
+                    continue;
+                }
+                points.Add(snapped);
+                edges.Add(near);
+            }
+            while (points.Count > 1 && points[^1] == points[0])
+            {
+                edges[0] |= edges[^1];
+                points.RemoveAt(points.Count - 1);
+                edges.RemoveAt(edges.Count - 1);
+            }
+            // A point on one edge between two points on the same edge adds nothing but a T-junction.
+            bool removed = true;
+            while (removed && points.Count > 3)
+            {
+                removed = false;
+                for (int index = 0; index < points.Count && points.Count > 3; index++)
+                {
+                    int edge = edges[index];
+                    if (edge != 1 && edge != 2 && edge != 4) continue;
+
+                    int previous = edges[(index + points.Count - 1) % points.Count];
+                    int next = edges[(index + 1) % points.Count];
+                    if ((previous & edge) == 0 || (next & edge) == 0) continue;
+
+                    points.RemoveAt(index);
+                    edges.RemoveAt(index);
+                    index--;
+                    removed = true;
+                }
+            }
+            return points;
+        }
+
+        private static int NearestCorner(Vector2 point, Vector2[] card)
+        {
+            int nearest = 0;
+            for (int corner = 1; corner < 3; corner++)
+            {
+                if ((point - card[corner]).sqrMagnitude < (point - card[nearest]).sqrMagnitude) nearest = corner;
+            }
+            return nearest;
+        }
+
+        // The bits of the two edges at a corner: corner k ends edge k - 1 and starts edge k.
+        private static int CornerEdges(int corner)
+        {
+            return (1 << corner) | (1 << ((corner + 2) % 3));
+        }
+
+        private static Vector2 OnSegment(Vector2 point, Vector2 a, Vector2 b)
+        {
+            Vector2 segment = b - a;
+            float lengthSquared = segment.sqrMagnitude;
+            if (lengthSquared < 1e-12f) return a;
+
+            return a + segment * Mathf.Clamp01(Vector2.Dot(point - a, segment) / lengthSquared);
         }
         #endregion
 

@@ -61,6 +61,38 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void SharedCardEdgesHaveTheSameVerticesInBothTriangles()
+        {
+            var p0 = new Vector2(0.1f, 0.1f);
+            var p1 = new Vector2(0.9f, 0.15f);
+            var p2 = new Vector2(0.85f, 0.9f);
+            var p3 = new Vector2(0.1f, 0.9f);
+            // A full card: the shared diagonal has its two corners only, in both triangles (no T-junction, no cut
+            // corner).
+            var full = new byte[Size * Size];
+            for (int index = 0; index < full.Length; index++)
+            {
+                full[index] = 255;
+            }
+            var fullMask = new VgLeafMask(Size, Size, full);
+            List<Vector2> first = EdgePoints(VgLeafOutline.Trace(fullMask, 0.5f, p0, p1, p2, 2f, 1f), p0, p2);
+            List<Vector2> second = EdgePoints(VgLeafOutline.Trace(fullMask, 0.5f, p0, p2, p3, 2f, 1f), p0, p2);
+            AssertCorners(first, p0, p2, "first triangle");
+            AssertCorners(second, p0, p2, "second triangle");
+            // A leaf across the diagonal: both triangles end their edge run near the same two crossings.
+            VgLeafMask disc = Disc(20f, 0f);
+            first = EdgePoints(VgLeafOutline.Trace(disc, 0.5f, p0, p1, p2, 2f, 1f), p0, p2);
+            second = EdgePoints(VgLeafOutline.Trace(disc, 0.5f, p0, p2, p3, 2f, 1f), p0, p2);
+            Assert.That(first.Count, Is.EqualTo(2), "first triangle: two crossings");
+            Assert.That(second.Count, Is.EqualTo(2), "second triangle: two crossings");
+            foreach (Vector2 point in first)
+            {
+                float nearest = Mathf.Min((point - second[0]).magnitude, (point - second[1]).magnitude) * Size;
+                Assert.That(nearest, Is.LessThan(1.5f), "the same crossing within a texel and a half");
+            }
+        }
+
+        [Test]
         public void RepeatedFootprintsShareOnePartAndCardsKeepTheirTriangles()
         {
             Shader shader = Shader.Find("LoogaSoft/Foliage");
@@ -145,6 +177,33 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 }
             }
             return area * Size * Size;
+        }
+
+        private static void AssertCorners(List<Vector2> points, Vector2 a, Vector2 b, string message)
+        {
+            Assert.That(points.Count, Is.EqualTo(2), message + ": the two corners only");
+            Assert.That(Mathf.Min((points[0] - a).magnitude, (points[1] - a).magnitude), Is.LessThan(1e-5f),
+                message + ": first corner");
+            Assert.That(Mathf.Min((points[0] - b).magnitude, (points[1] - b).magnitude), Is.LessThan(1e-5f),
+                message + ": second corner");
+        }
+
+        // The outline points (UV) on the segment from a to b, within 1e-5 of its line.
+        private static List<Vector2> EdgePoints(List<VgLeafPolygon> polygons, Vector2 a, Vector2 b)
+        {
+            var points = new List<Vector2>();
+            Vector2 edge = b - a;
+            foreach (VgLeafPolygon polygon in polygons)
+            {
+                foreach (Vector2 point in polygon.Outer)
+                {
+                    Vector2 offset = point - a;
+                    float along = Vector2.Dot(offset, edge) / edge.sqrMagnitude;
+                    float across = Mathf.Abs(offset.x * edge.y - offset.y * edge.x) / edge.magnitude;
+                    if (across < 1e-5f && along >= -1e-5f && along <= 1f + 1e-5f) points.Add(point);
+                }
+            }
+            return points;
         }
 
         private static float TriangulatedArea(List<VgLeafPolygon> polygons)

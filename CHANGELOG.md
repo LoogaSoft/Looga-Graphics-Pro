@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- Fix: the cluster, level and triangle debug views of URP cameras no longer change their colors each frame. The debug
+  pass read the visible list that the last pass had bound (the Looga Shadows page fill runs after the visibility pass
+  and binds the lists of the virtual geometry shadow views), and the visible list changes its order each frame. The
+  pass now binds the lists and the visibility of its camera's view again, as `RecordDebugStandalone` does (an unsafe
+  render graph pass). The shading was correct: the resolve runs before the shadow pass. Kubera World readback: the
+  camera drew the same instance, cluster and triangle at 77 of 77 samples in three frames, with other list entries.
+- Fix: opaque leaf geometry (the leaf cutout) no longer shows cracks along the card triangle edges up close. Each card
+  triangle traces its leaf outline alone, and the two triangles of a shared edge did not put the same vertices on it:
+  the marching squares cut each triangle corner by up to a texel, and the simplified outline then ran as a chord
+  slightly inside the edge (T-junctions and thin gaps). The 1/2048 m position grid of the mesh data moved those
+  vertices off the neighbour's edge, so near leaves showed dashed cracks of the background (Kubera World: Jungle Bush 2
+  at 1-2 m). `VgLeafOutline` now moves outline points within 1.5 texels of a card corner onto the corner and points
+  near a card edge onto the edge, and an edge run keeps only its two end points; the cutout gives exact weights for
+  points on an edge. A fully covered shared edge now has the same two corners in both triangles, as the watertight
+  source geometry that Unreal Nanite expects. Jungle Bush 2: shared card edges with the same vertices on both sides 95 %
+  (was 29 % of the covered ones; the rest differ only at the leaf border). The cutout version is 2, so all opaque leaf
+  data builds again. Test: `VgLeafCutoutTests.SharedCardEdgesHaveTheSameVerticesInBothTriangles`.
+- Fix: a population that moves to the virtual geometry sink no longer disappears until its mesh data is on the GPU.
+  `VgScene` uploads mesh data over frames (`MeshUploadBytesPerFrame`, 8 MB), and an instance draws only from the flush
+  that uploads its mesh. Before, the instance renderer stopped the meshes of the population at once. Kubera World:
+  after the skeleton wind lever came back on, 34 meshes (1.18 GB) took about 25 renders to upload, and the last kinds
+  (the newest material bins) showed the terrain in their place. Now the population draws its meshes and mesh shadows
+  until the sink draws it. New `IInstanceVirtualGeometrySink.Draws(handle)` (implementers must add it) and
+  `VgScene.IsMeshResident(handle)`. The VG flush runs before the cameras cull, so the switch has no gap and no double
+  draw. The route reason tells "The virtual geometry data is not on the GPU yet." meanwhile. Unreal Nanite draws an
+  instance after its root pages are resident; small root pages keep that wait short there. Tests:
+  `VgInstancingTests.MeshesDrawUntilTheSinkDrawsThePopulation`, `VgSceneTests` (upload spread).
+- Fix: a new camera view no longer drops whole instances until its cluster hierarchy lists grow. Each view starts
+  with 16k node and 64k candidate entries, and the lists grow only from the asynchronous statistics readback. In the
+  dense Kubera World play area a view needs 163k-262k candidates, so the first frames of a new view (a capture camera,
+  a new scene view, a view that came back after `UnusedViewFrames`) did not draw some trees. Now
+  `VgCameraRenderer` keeps the largest node and candidate capacity that a live view grew to, and a new view reserves
+  that size (`VgView.ReserveHierarchyLists`), as the renderer-wide tile list minimum. Unreal Nanite has no such
+  transient: its node and candidate buffers have fixed budgets for all views (`r.Nanite.MaxNodes` 2M,
+  `r.Nanite.MaxCandidateClusters` 16M). Kubera World: a new camera draws the dense spot fully from its first frame;
+  50k forest camera time unchanged (inside 14.45, edge 10.58, overlook 6.96, high 9.02 ms; 7b2 gate 14.55, 10.88,
+  6.97, 9.23 ms). No automated test: the growth needs the GPU statistics readback.
+- `InstanceVirtualGeometryHost.AllowSkeletonWind` (default true): off sends the virtual geometry prototypes that deform
+  with a wind skeleton (trees and plants drawn as skinned virtual geometry) back to their meshes, while the other
+  virtual geometry prototypes stay on the sink (as the Unreal switch `r.Nanite.AllowSkinnedMeshes`). A lever to compare
+  skinned foliage on virtual geometry with its meshes (look review, player A/B). The instance renderers move only the
+  populations whose route changed. Kubera World: 35 foliage kinds (294,767 instances, 1.18 GB of VG data) move, 19 rock
+  and prop kinds stay. Test: `VgInstancingTests.InstancesFollowTheSink` (a still prototype ignores the lever).
 - Virtual geometry cluster selection traverses the cluster hierarchy on the GPU, as Unreal Nanite (UE 5.8
   `NANITE_CULLING_TYPE_NODES`: one dispatch for each hierarchy level, no persistent threads). `VgScene` builds the
   `VgClusterHierarchy` of each new mesh without an assembly (~0.8 ms per 1000 clusters, `HierarchyBuildMilliseconds`)

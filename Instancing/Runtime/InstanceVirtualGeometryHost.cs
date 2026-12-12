@@ -34,6 +34,12 @@ namespace LoogaSoft.Instancing
 
         /// <summary>Removes an instance.</summary>
         void Remove(int handle);
+
+        /// <summary>
+        /// True when the sink draws the instance. A sink can hold an instance before its data is on the GPU.
+        /// Until then, the instance renderer draws the meshes of the population, so a route change shows no gap.
+        /// </summary>
+        bool Draws(int handle);
     }
 
     /// <summary>
@@ -44,8 +50,12 @@ namespace LoogaSoft.Instancing
     {
         private static IInstanceVirtualGeometrySink s_Sink;
         private static bool s_Enabled = true;
+        private static bool s_AllowSkeletonWind = true;
 
-        /// <summary>Occurs after the sink or <see cref="Enabled"/> changed. Instance renderers move their instances.</summary>
+        /// <summary>
+        /// Occurs after the sink, <see cref="Enabled"/> or <see cref="AllowSkeletonWind"/> changed. Instance renderers move
+        /// their instances.
+        /// </summary>
         public static event Action Changed;
 
         /// <summary>The attached sink, or null.</summary>
@@ -68,6 +78,24 @@ namespace LoogaSoft.Instancing
                 if (s_Enabled == value) return;
 
                 s_Enabled = value;
+                Changed?.Invoke();
+            }
+        }
+
+        /// <summary>
+        /// True (default): virtual geometry prototypes whose vertices move with a wind skeleton (trees and plants drawn as
+        /// skinned virtual geometry) draw through the sink. False: they draw their meshes, and the other virtual geometry
+        /// prototypes stay on the sink. As the Unreal switch r.Nanite.AllowSkinnedMeshes: a lever to compare the skinned
+        /// foliage on virtual geometry with its meshes. The value is not saved.
+        /// </summary>
+        public static bool AllowSkeletonWind
+        {
+            get => s_AllowSkeletonWind;
+            set
+            {
+                if (s_AllowSkeletonWind == value) return;
+
+                s_AllowSkeletonWind = value;
                 Changed?.Invoke();
             }
         }

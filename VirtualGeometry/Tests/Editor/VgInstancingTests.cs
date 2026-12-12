@@ -21,6 +21,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private Material _material;
         private VgMeshAsset _asset;
         private bool _previousRule;
+        private bool _previousSkeletonWind;
 
         #region Setup
         [SetUp]
@@ -34,6 +35,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 InstanceVirtualGeometryHost.Detach(_previousSink);
             }
             InstanceVirtualGeometryHost.Enabled = true;
+            _previousSkeletonWind = InstanceVirtualGeometryHost.AllowSkeletonWind;
+            InstanceVirtualGeometryHost.AllowSkeletonWind = true;
             // The project rule may be off in the project (Kubera until its rollout). The tests turn it on in memory.
             _previousRule = VgMeshRule.instance.Enabled;
             VgMeshRule.instance.Enabled = true;
@@ -46,6 +49,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         public void TearDown()
         {
             InstanceVirtualGeometryHost.Enabled = _previousEnabled;
+            InstanceVirtualGeometryHost.AllowSkeletonWind = _previousSkeletonWind;
             VgMeshRule.instance.Enabled = _previousRule;
             VgMeshCache.ClearMemory();
             if (_previousSink != null)
@@ -182,6 +186,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(renderer.DrawsThroughVirtualGeometry(index), Is.False);
             InstanceVirtualGeometryHost.Enabled = true;
             Assert.That(sink.Live.Count, Is.EqualTo(2));
+            // The skinned virtual geometry lever moves only prototypes that deform: a still prototype stays on the sink.
+            InstanceVirtualGeometryHost.AllowSkeletonWind = false;
+            Assert.That(sink.Live.Count, Is.EqualTo(2), "a still prototype ignores the skeleton wind lever");
+            InstanceVirtualGeometryHost.AllowSkeletonWind = true;
+            Assert.That(sink.Live.Count, Is.EqualTo(2));
             renderer.RenderingEnabled = false;
             Assert.That(sink.Live.Count, Is.Zero);
             renderer.RenderingEnabled = true;
@@ -193,6 +202,35 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(sink.Live.Count, Is.EqualTo(2));
             renderer.Dispose();
             Assert.That(sink.Live.Count, Is.Zero, "dispose");
+        }
+
+        [Test]
+        public void MeshesDrawUntilTheSinkDrawsThePopulation()
+        {
+            RequireInstanceRenderer();
+            InstancePrototype prototype = InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset));
+            var sink = new FakeSink { Resident = false };
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer();
+            int index = renderer.Register(prototype);
+            renderer.Add(index, Matrix4x4.identity);
+            Assert.That(renderer.DrawsThroughVirtualGeometry(index), Is.True, "the sink holds the instance");
+            Assert.That(Route(renderer, index).Reason, Does.Contain("not on the GPU"), "the meshes draw meanwhile");
+
+            sink.Resident = true;
+            Assert.That(Route(renderer, index).Reason, Is.Null, "the sink draws the population");
+            // A new route starts again from the meshes.
+            InstanceVirtualGeometryHost.Enabled = false;
+            sink.Resident = false;
+            InstanceVirtualGeometryHost.Enabled = true;
+            Assert.That(Route(renderer, index).Reason, Does.Contain("not on the GPU"));
+        }
+
+        private static InstanceVirtualGeometryRoute Route(InstanceRenderer renderer, int prototype)
+        {
+            var routes = new List<InstanceVirtualGeometryRoute>();
+            renderer.GetVirtualGeometryRoutes(routes);
+            return routes[prototype];
         }
 
         [Test]
@@ -508,6 +546,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
         {
             public readonly Dictionary<int, Matrix4x4> Live = new();
             public bool Refuse;
+            // False while the data of the instances is not on the GPU (VgScene.IsMeshResident).
+            public bool Resident = true;
             private int _next;
 
             public bool DrawsCamera(Camera camera) => true;
@@ -537,6 +577,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
             public void Remove(int handle)
             {
                 Assert.That(Live.Remove(handle), Is.True, "remove of a live handle");
+            }
+
+            public bool Draws(int handle)
+            {
+                Assert.That(Live.ContainsKey(handle), Is.True);
+                return Resident;
             }
 
             public List<Matrix4x4> Matrices() => new(Live.Values);
@@ -569,6 +615,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
             public void SetCustomData(int handle, Vector4 customData) => _scene.SetCustomData(handle, customData);
 
             public void Remove(int handle) => _scene.Remove(handle);
+
+            public bool Draws(int handle) => _scene.IsMeshResident(handle);
         }
         #endregion
     }

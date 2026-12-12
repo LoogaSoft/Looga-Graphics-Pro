@@ -203,6 +203,10 @@ namespace LoogaSoft.VirtualGeometry
 
         private float _tileListFactor = 8f;
         private int _tileListMinimum;
+        // The largest hierarchy list capacities of the camera views. A new camera view starts with them, so it does not
+        // drop clusters until its own readback (Unreal sizes these lists up front: r.Nanite.MaxCandidateClusters).
+        private int _hierarchyNodeMinimum;
+        private int _hierarchyCandidateMinimum;
         private bool _disposed;
         private bool _castShadows;
         private float _shadowErrorTexels = 1f;
@@ -723,6 +727,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 view = new VgView(_frame, _capacity, _cullShader, UsesSoftwareRaster ? _rasterShader : null,
                     _classifyShader);
+                view.ReserveHierarchyLists(_hierarchyNodeMinimum, _hierarchyCandidateMinimum);
                 _views.Add(camera, view);
             }
             view.LastFrame = Time.renderedFrameCount;
@@ -831,6 +836,11 @@ namespace LoogaSoft.VirtualGeometry
                 view.LastStatistics.PartInstances);
             // A grown hierarchy list: the frame dropped node or candidate entries (some clusters did not draw).
             bool hierarchyGrew = view.GrowHierarchyLists(words.AsReadOnlySpan());
+            if (hierarchyGrew && _views.ContainsValue(view))
+            {
+                _hierarchyNodeMinimum = Math.Max(_hierarchyNodeMinimum, view.HierarchyNodeCapacity);
+                _hierarchyCandidateMinimum = Math.Max(_hierarchyCandidateMinimum, view.HierarchyCandidateCapacity);
+            }
             // Some clusters of the overflowed fill are missing in the level cache. The grown lists fit in the next fill.
             // A view at the maximum capacity does not grow, so it does not redraw again and again. Only the fill's pages
             // redraw (a GPU-owned page table), else the fill's level. A redraw of all levels needs much larger lists, so it
@@ -1629,20 +1639,25 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        // After the opaques: the debug view over the camera color.
+        // After the opaques: the debug view over the camera color. Other passes run between the visibility pass and this
+        // pass (the shadow views bind their own visible lists), so the pass binds the lists and the visibility of its
+        // camera's view again, as RecordDebugStandalone does. The visible list changes its order each frame: a list of
+        // another view gives colors that change each frame.
         private sealed class DebugPass : ScriptableRenderPass
         {
-            private static readonly int VisibilityTextureId = Shader.PropertyToID("_VgVisibilityTexture");
-
             private readonly VgCameraRenderer _owner;
             private readonly int _debugPass;
 
             private sealed class PassData
             {
+                public VgCameraRenderer Owner;
+                public VgView View;
                 public Material Material;
                 public int Pass;
-                public int View;
+                public int DebugView;
                 public TextureHandle Visibility;
+                public TextureHandle Color;
+                public TextureHandle Depth;
             }
 
             public DebugPass(VgCameraRenderer owner)
@@ -1662,28 +1677,33 @@ namespace LoogaSoft.VirtualGeometry
                 if (frame.View == null) return;
 
                 var resources = frameData.Get<UniversalResourceData>();
-                using IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass("Looga VG Debug",
-                    out PassData data);
+                using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga VG Debug", out PassData data);
+                data.Owner = _owner;
+                data.View = frame.View;
                 data.Material = _owner._material;
                 data.Pass = _debugPass;
-                data.View = (int)_owner.DebugView;
+                data.DebugView = (int)_owner.DebugView;
                 data.Visibility = frame.Visibility;
-                // In buffer mode the visibility pass bound the visibility buffer (VgLoadVisibility).
+                data.Color = resources.activeColorTexture;
+                data.Depth = resources.activeDepthTexture;
+                // In buffer mode the view holds the visibility buffer and the texture is null.
                 if (frame.Visibility.IsValid())
                 {
                     builder.UseTexture(frame.Visibility);
                 }
-                builder.SetRenderAttachment(resources.activeColorTexture, 0);
-                builder.SetRenderAttachmentDepth(resources.activeDepthTexture, AccessFlags.Read);
+                builder.UseTexture(data.Color, AccessFlags.ReadWrite);
+                builder.UseTexture(data.Depth);
                 builder.AllowGlobalStateModification(true);
-                builder.SetRenderFunc((PassData pass, RasterGraphContext context) =>
+                builder.SetRenderFunc((PassData pass, UnsafeGraphContext context) =>
                 {
-                    context.cmd.SetGlobalInt(DebugViewId, pass.View);
-                    if (pass.Visibility.IsValid())
-                    {
-                        context.cmd.SetGlobalTexture(VisibilityTextureId, pass.Visibility);
-                    }
-                    context.cmd.DrawProcedural(Matrix4x4.identity, pass.Material, pass.Pass, MeshTopology.Triangles, 3);
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    VgCameraRenderer owner = pass.Owner;
+                    pass.View.BindForDraws(cmd, owner.Scene);
+                    owner.BindVisibility(cmd, pass.View, pass.Visibility.IsValid() ? pass.Visibility :
+                        new RenderTargetIdentifier(owner._placeholderTexture));
+                    cmd.SetRenderTarget(pass.Color, pass.Depth);
+                    cmd.SetGlobalInt(DebugViewId, pass.DebugView);
+                    cmd.DrawProcedural(Matrix4x4.identity, pass.Material, pass.Pass, MeshTopology.Triangles, 3);
                 });
             }
         }

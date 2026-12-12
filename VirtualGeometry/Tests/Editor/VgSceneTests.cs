@@ -279,7 +279,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
             scene.UploadFrame = () => frame++;
             scene.Add(Instance(first, Matrix4x4.identity, true));
             int waiting = scene.Add(Instance(second, Matrix4x4.identity, true));
+            Assert.That(scene.IsMeshResident(waiting), Is.False, "before the first flush");
             scene.Flush();
+            Assert.That(scene.IsMeshResident(waiting), Is.False, "the mesh waits for the next flush");
             Assert.That(scene.LastFlushMeshes, Is.EqualTo(1), "a flush uploads at least one mesh");
             Assert.That(scene.PendingMeshCount, Is.EqualTo(1));
             Assert.That(scene.LastFlushUploads, Is.EqualTo(1), "only the instance with a resident mesh");
@@ -293,6 +295,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(scene.PendingMeshCount, Is.Zero);
             Assert.That(scene.LastFlushUploads, Is.EqualTo(1));
             Assert.That(scene.PendingUploadCount, Is.Zero);
+            Assert.That(scene.IsMeshResident(waiting), Is.True);
             CheckGpu(scene, first, second);
         }
 

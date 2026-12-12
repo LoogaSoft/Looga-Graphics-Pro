@@ -74,7 +74,9 @@ namespace LoogaSoft.Instancing
                 return InstanceVirtualGeometryHost.Enabled ? "No virtual geometry renderer is active." :
                     "Virtual geometry is off for this session.";
             }
-            return population.VirtualGeometryRefused ? "The virtual geometry renderer refused an instance." : null;
+            if (population.VirtualGeometryRefused) return "The virtual geometry renderer refused an instance.";
+            return UsesSink(population) && population.VirtualGeometryHandles.Count > 0 &&
+                !VirtualGeometryDrawn(population) ? "The virtual geometry data is not on the GPU yet." : null;
         }
 
         private sealed partial class Population
@@ -84,6 +86,8 @@ namespace LoogaSoft.Instancing
             // True after the sink refused an instance (for example its material limit). The population then draws its
             // meshes in all views until the sink changes.
             internal bool VirtualGeometryRefused;
+            // True after the sink drew the population (its data reached the GPU). Until then the meshes draw.
+            internal bool VirtualGeometryDrawn;
         }
 
         #region Lifetime
@@ -127,7 +131,12 @@ namespace LoogaSoft.Instancing
 
             IInstanceVirtualGeometrySink target = _renderingEnabled && !_gpuResident ?
                 InstanceVirtualGeometryHost.ActiveSink : null;
-            if (ReferenceEquals(target, _virtualGeometrySink)) return;
+            if (ReferenceEquals(target, _virtualGeometrySink))
+            {
+                // The same sink: InstanceVirtualGeometryHost.AllowSkeletonWind may have changed.
+                if (target != null) RefreshSinkPopulations();
+                return;
+            }
 
             ReleaseVirtualGeometry();
             _virtualGeometrySink = target;
@@ -136,6 +145,23 @@ namespace LoogaSoft.Instancing
             foreach (Population population in _populations)
             {
                 AddAllVirtualGeometry(population);
+            }
+        }
+
+        // Moves each population whose route changed with the sink kept: to the sink, or back to its meshes.
+        private void RefreshSinkPopulations()
+        {
+            foreach (Population population in _populations)
+            {
+                bool uses = UsesSink(population);
+                if (!uses && population.VirtualGeometryHandles.Count > 0)
+                {
+                    RemoveAllVirtualGeometry(population);
+                }
+                else if (uses && population.VirtualGeometryHandles.Count == 0)
+                {
+                    AddAllVirtualGeometry(population);
+                }
             }
         }
 
@@ -151,10 +177,13 @@ namespace LoogaSoft.Instancing
         #endregion
 
         #region Instances
+        // A virtual geometry prototype that deforms draws as skinned virtual geometry (a wind skeleton), only while the
+        // host allows it.
         private bool UsesSink(Population population)
         {
             return _virtualGeometrySink != null && population.Prototype.VirtualGeometry != null &&
-                !population.VirtualGeometryRefused;
+                !population.VirtualGeometryRefused &&
+                (InstanceVirtualGeometryHost.AllowSkeletonWind || !population.Prototype.Deforms);
         }
 
         private void AddAllVirtualGeometry(Population population)
@@ -178,6 +207,7 @@ namespace LoogaSoft.Instancing
             }
             VirtualGeometryInstanceCount -= population.VirtualGeometryHandles.Count;
             population.VirtualGeometryHandles.Clear();
+            population.VirtualGeometryDrawn = false;
         }
 
         // Adds a live, visible slot to the sink. A refused instance sends the whole population back to its meshes.
@@ -283,7 +313,27 @@ namespace LoogaSoft.Instancing
 
         private bool SkippedForVirtualGeometry(Population population)
         {
-            return _virtualGeometryView && population.VirtualGeometryHandles.Count > 0;
+            return _virtualGeometryView && population.VirtualGeometryHandles.Count > 0 &&
+                VirtualGeometryDrawn(population);
+        }
+
+        // The sink can hold instances before their data is on the GPU (VgScene uploads mesh data over frames). The
+        // population draws its meshes and shadows until then, so a route change or a world load shows no gap. All
+        // instances of a population share their part meshes, so the parts of one slot tell for all slots.
+        private bool VirtualGeometryDrawn(Population population)
+        {
+            if (population.VirtualGeometryDrawn) return true;
+
+            foreach (int[] handles in population.VirtualGeometryHandles.Values)
+            {
+                foreach (int handle in handles)
+                {
+                    if (!_virtualGeometrySink.Draws(handle)) return false;
+                }
+                population.VirtualGeometryDrawn = true;
+                return true;
+            }
+            return false;
         }
         #endregion
     }

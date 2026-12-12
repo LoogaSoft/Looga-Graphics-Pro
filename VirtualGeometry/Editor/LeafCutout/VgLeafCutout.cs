@@ -14,6 +14,10 @@ namespace LoogaSoft.VirtualGeometry.Editor
         /// <summary>The default outline tolerance: 1/1024 of the alpha texture size (2 texels at 2048).</summary>
         public const float DefaultTolerance = 1f / 1024f;
 
+        // Weights nearer than this to 0 or to the opposite edge (sum 1) are on the edge: float error of the UV
+        // conversion of an outline point that lies on the edge (1e-5 of a 2048 texel edge is 0.02 texels).
+        private const float EdgeWeight = 1e-5f;
+
         /// <summary>The default smallest outline or hole, in square texels.</summary>
         public const float DefaultMinimumArea = 4f;
 
@@ -158,7 +162,8 @@ namespace LoogaSoft.VirtualGeometry.Editor
         }
 
         // The weights of corners 1 and 2 of a point in a UV triangle, clamped into the triangle (outline points can be
-        // a fraction of a texel outside).
+        // a fraction of a texel outside). A point on an edge or a corner (VgLeafOutline moves the outline there) gets
+        // exact weights, so the two cards of a shared edge place its vertices at the same position.
         private static Vector2 Weights(Vector2 point, Vector2 uv0, Vector2 uv1, Vector2 uv2)
         {
             Vector2 edge1 = uv1 - uv0;
@@ -167,13 +172,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
             Vector2 offset = point - uv0;
             float w1 = Cross(offset, edge2) / determinant;
             float w2 = Cross(edge1, offset) / determinant;
-            w1 = Mathf.Max(0f, w1);
-            w2 = Mathf.Max(0f, w2);
-            float sum = w1 + w2;
-            if (sum > 1f)
+            w1 = w1 < EdgeWeight ? 0f : w1;
+            w2 = w2 < EdgeWeight ? 0f : w2;
+            if (w1 + w2 > 1f - EdgeWeight)
             {
+                float sum = w1 + w2;
                 w1 /= sum;
-                w2 /= sum;
+                w2 = 1f - w1;
             }
             return new Vector2(w1, w2);
         }
