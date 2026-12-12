@@ -107,6 +107,20 @@ namespace LoogaSoft.VirtualGeometry
         private int[] _wantedFrames = Array.Empty<int>();
         private bool[] _dynamic = Array.Empty<bool>();
         private readonly List<int> _list = new();
+        // The instances in the dynamic set, and the slot of each instance in it (-1: not in the set).
+        private readonly List<int> _dynamicList = new();
+        private int[] _dynamicSlot = Array.Empty<int>();
+        // The wind instances in cells of the ground plane (x, z) by the center of their world bounds, so that the dynamic
+        // set tests only the instances near a camera and the instances in the set (UpdateDynamic), not every wind
+        // instance each frame. An instance takes its cell at the next update after it is tracked or moved.
+        private const float CellSize = 32f;
+        private readonly Dictionary<(int, int), Cell> _cells = new();
+        private (int, int)[] _cellKey = Array.Empty<(int, int)>();
+        private int[] _cellSlot = Array.Empty<int>();
+        private readonly List<int> _unplaced = new();
+        // The largest reach (bounds extents length) of a placed instance: the cell search margin.
+        private float _largestReach;
+        private readonly List<int> _candidates = new();
         // The palette entries that all wind instances need at full depth (the palette size bound).
         private long _entryBound;
         private bool _listDirty;
@@ -219,13 +233,31 @@ namespace LoogaSoft.VirtualGeometry
                 for (int index = old; index < capacity; index++) _listIndex[index] = -1;
                 Array.Resize(ref _wantedFrames, capacity);
                 Array.Resize(ref _dynamic, capacity);
+                Array.Resize(ref _dynamicSlot, capacity);
+                Array.Resize(ref _cellKey, capacity);
+                Array.Resize(ref _cellSlot, capacity);
+                for (int index = old; index < capacity; index++)
+                {
+                    _dynamicSlot[index] = -1;
+                    _cellSlot[index] = -1;
+                }
             }
             _instanceMeshes[handle] = mesh;
             _entryBound += HeaderEntries + mesh.BoneCount;
             _listIndex[handle] = _list.Count;
             _list.Add(handle);
+            _unplaced.Add(handle);
             _listDirty = true;
             return true;
+        }
+
+        /// <summary>The bounds of a wind instance changed (VgScene.SetTransform): it takes its cell again.</summary>
+        public void Moved(int handle)
+        {
+            if (handle < 0 || handle >= _instanceMeshes.Length || _instanceMeshes[handle] == null) return;
+
+            RemoveFromCell(handle);
+            _unplaced.Add(handle);
         }
 
         /// <summary>Stops the wind of an instance (VgScene.Remove).</summary>
@@ -244,6 +276,8 @@ namespace LoogaSoft.VirtualGeometry
             _listIndex[handle] = -1;
             if (_dynamic[handle]) DynamicCount--;
             _dynamic[handle] = false;
+            SetInDynamicList(handle, false);
+            RemoveFromCell(handle);
             _wantedFrames[handle] = 0;
             _listDirty = true;
         }
@@ -617,8 +651,8 @@ namespace LoogaSoft.VirtualGeometry
         // strength bound of the field), and while it is within ShadowDistance of that camera (Unreal: the material position
         // invalidation range): farther shadows keep the frozen motion of their cache. The instances that VgWindSelect moves are a subset: it uses the wind of this frame, the set the
         // strongest wind. A change reports the instance to the shadow cache (VgScene.SetWindDynamic). Every camera of a
-        // frame adds to the set.
-        private void UpdateDynamic(VgScene scene, Vector3 camera, float pixelsPerRadian)
+        // frame adds to the set. Internal for the tests (CPU only).
+        internal void UpdateDynamic(VgScene scene, Vector3 camera, float pixelsPerRadian)
         {
             int frame = Time.renderedFrameCount;
             bool field = Shader.GetGlobalVector(FieldDirectionId).w != 0f;
@@ -638,7 +672,13 @@ namespace LoogaSoft.VirtualGeometry
                     Mathf.Max(mesh.Material.GetVector(InteractionParamsId).x, 0f) : 0f;
             }
             float threshold = Mathf.Max(PixelThreshold, 0.01f);
-            foreach (int handle in _list)
+            // Only an instance in the set or within ShadowDistance can be in the set after this camera; the others keep
+            // their state, as the full test would leave them.
+            PlaceUnplaced(scene);
+            _candidates.Clear();
+            _candidates.AddRange(_dynamicList);
+            AddCellInstances(camera, ShadowDistance);
+            foreach (int handle in _candidates)
             {
                 WindMesh mesh = _instanceMeshes[handle];
                 ReadOnlySpan<uint> record = scene.GetRecord(handle);
@@ -653,9 +693,102 @@ namespace LoogaSoft.VirtualGeometry
                 if (dynamic == _dynamic[handle]) continue;
 
                 _dynamic[handle] = dynamic;
+                SetInDynamicList(handle, dynamic);
                 DynamicCount += dynamic ? 1 : -1;
                 scene.SetWindDynamic(handle, dynamic, move + mesh.Interaction * scale);
             }
+        }
+
+        // Adds the instances of the cells whose instances can be within the distance of the camera (by the horizontal
+        // distance to the cell and the reach of its instances). A distance that covers too many cells takes every
+        // instance.
+        private void AddCellInstances(Vector3 camera, float distance)
+        {
+            if (!(distance > 0f)) return;
+
+            float margin = distance + _largestReach;
+            if (float.IsInfinity(margin) || margin > CellSize * 64f)
+            {
+                _candidates.AddRange(_list);
+                return;
+            }
+            int x0 = Mathf.FloorToInt((camera.x - margin) / CellSize);
+            int x1 = Mathf.FloorToInt((camera.x + margin) / CellSize);
+            int z0 = Mathf.FloorToInt((camera.z - margin) / CellSize);
+            int z1 = Mathf.FloorToInt((camera.z + margin) / CellSize);
+            for (int z = z0; z <= z1; z++)
+            {
+                for (int x = x0; x <= x1; x++)
+                {
+                    if (!_cells.TryGetValue((x, z), out Cell cell) || cell.Handles.Count == 0) continue;
+
+                    float dx = Mathf.Max(Mathf.Max(x * CellSize - camera.x, camera.x - (x + 1) * CellSize), 0f);
+                    float dz = Mathf.Max(Mathf.Max(z * CellSize - camera.z, camera.z - (z + 1) * CellSize), 0f);
+                    float reach = distance + cell.Reach;
+                    if (dx * dx + dz * dz <= reach * reach) _candidates.AddRange(cell.Handles);
+                }
+            }
+        }
+
+        private void PlaceUnplaced(VgScene scene)
+        {
+            foreach (int handle in _unplaced)
+            {
+                if (_instanceMeshes[handle] == null || _cellSlot[handle] >= 0) continue;
+
+                Bounds bounds = scene.GetWorldBounds(handle);
+                var key = (Mathf.FloorToInt(bounds.center.x / CellSize), Mathf.FloorToInt(bounds.center.z / CellSize));
+                if (!_cells.TryGetValue(key, out Cell cell))
+                {
+                    cell = new Cell();
+                    _cells[key] = cell;
+                }
+                float reach = bounds.extents.magnitude;
+                cell.Reach = Mathf.Max(cell.Reach, reach);
+                _largestReach = Mathf.Max(_largestReach, reach);
+                _cellKey[handle] = key;
+                _cellSlot[handle] = cell.Handles.Count;
+                cell.Handles.Add(handle);
+            }
+            _unplaced.Clear();
+        }
+
+        private void RemoveFromCell(int handle)
+        {
+            int slot = _cellSlot[handle];
+            if (slot < 0) return;
+
+            List<int> handles = _cells[_cellKey[handle]].Handles;
+            int last = handles[^1];
+            handles[slot] = last;
+            _cellSlot[last] = slot;
+            handles.RemoveAt(handles.Count - 1);
+            _cellSlot[handle] = -1;
+        }
+
+        private void SetInDynamicList(int handle, bool inSet)
+        {
+            int slot = _dynamicSlot[handle];
+            if (inSet == slot >= 0) return;
+
+            if (inSet)
+            {
+                _dynamicSlot[handle] = _dynamicList.Count;
+                _dynamicList.Add(handle);
+                return;
+            }
+            int last = _dynamicList[^1];
+            _dynamicList[slot] = last;
+            _dynamicSlot[last] = slot;
+            _dynamicList.RemoveAt(_dynamicList.Count - 1);
+            _dynamicSlot[handle] = -1;
+        }
+
+        // The wind instances of one grid cell, and the largest reach of the instances placed in it (it never shrinks).
+        private sealed class Cell
+        {
+            public readonly List<int> Handles = new();
+            public float Reach;
         }
 
         private static float Column(ReadOnlySpan<uint> record, int column)

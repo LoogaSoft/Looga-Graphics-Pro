@@ -772,6 +772,7 @@ namespace LoogaSoft.VirtualGeometry
             uint flags = _records[record + 26] & ~MirroredFlag;
             _records[record + 26] = flags | (localToWorld.determinant < 0f ? MirroredFlag : 0u);
             _worldBounds[handle] = TransformBounds(_instanceMeshes[handle].Bounds, localToWorld);
+            _wind.Moved(handle);
             QueueUpload(handle);
         }
 

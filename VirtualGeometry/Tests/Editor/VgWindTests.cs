@@ -117,6 +117,88 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // The shadow dynamic set (VgWind.UpdateDynamic) tests only the instances near the camera (a grid of the wind
+        // instances): the instance within ShadowDistance joins it, a far one does not, and an instance that moves next to
+        // the camera joins it at the next update.
+        [Test]
+        public void DynamicSetTakesTheInstancesNearTheCamera()
+        {
+            const int gridWidth = 8;
+            Shader shader = Shader.Find("LoogaSoft/Foliage");
+            if (shader == null) Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+
+            var texture = new Texture2D(gridWidth, 3, TextureFormat.RGBAFloat, false, true);
+            var material = new Material(shader);
+            int fieldDirection = Shader.PropertyToID("_LoogaFieldDirection");
+            Vector4 field = Shader.GetGlobalVector(fieldDirection);
+            try
+            {
+                var pixels = new Color[gridWidth * 3];
+                for (int element = 0; element < 7; element++)
+                {
+                    pixels[element] = new Color(0f, element * 0.5f, 0f, Parents[element]);
+                    pixels[gridWidth + element] = new Color(1f, 0f, 0f, 1f + Levels[element]);
+                    pixels[2 * gridWidth + element] = new Color(Levels[element], element * 0.1f, 0f, 0f);
+                }
+                texture.SetPixels(pixels);
+                texture.Apply(false, false);
+                material.EnableKeyword(VgMaterials.WindSkeletonKeyword);
+                material.SetTexture("_WindSkeleton", texture);
+                material.SetVector("_WindSkeletonGrid", new Vector4(gridWidth, 1f, 7f, 2f));
+                material.SetVector("_WindSkeletonAngle", new Vector4(0.2f, 0.2f, 0.2f, 0.2f));
+                VgMeshSource source = VgMeshTests.MakeRockSource(4, 1f);
+                int[] used = { 3, 4, 5 };
+                for (int vertex = 0; vertex < source.Positions.Length; vertex++)
+                {
+                    int element = used[vertex % used.Length];
+                    source.Uvs[1][vertex] = new Vector4((element + 0.5f) / gridWidth, 0.5f, 0f, 0f);
+                }
+                VgMeshData data = VgMeshBuilder.Build(source, VgMeshRule.GetBuildSettings(false, new Vector2(gridWidth, 1f)));
+                // Without a wind field the strength bound is 1.
+                Shader.SetGlobalVector(fieldDirection, Vector4.zero);
+
+                using var scene = new VgScene();
+                int near = scene.Add(Instance(data, material, Vector3.zero));
+                int far = scene.Add(Instance(data, material, new Vector3(500f, 0f, 0f)));
+                int moved = scene.Add(Instance(data, material, new Vector3(1000f, 0f, 0f)));
+                VgWind wind = scene.Wind;
+                wind.ShadowDistance = 20f;
+                var camera = new Vector3(0f, 0f, -5f);
+                wind.UpdateDynamic(scene, camera, 2000f);
+                Assert.That(wind.DynamicCount, Is.EqualTo(1), "the near instance only");
+                Assert.That(Dynamic(scene, near), "near instance");
+                Assert.That(Dynamic(scene, far), Is.False, "far instance");
+
+                scene.SetTransform(moved, Matrix4x4.Translate(new Vector3(3f, 0f, 0f)));
+                wind.UpdateDynamic(scene, camera, 2000f);
+                Assert.That(wind.DynamicCount, Is.EqualTo(2), "the moved instance joins");
+                Assert.That(Dynamic(scene, moved), "moved instance");
+                Assert.That(Dynamic(scene, far), Is.False, "far instance");
+            }
+            finally
+            {
+                Shader.SetGlobalVector(fieldDirection, field);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        private static VgInstance Instance(VgMeshData data, Material material, Vector3 position)
+        {
+            return new VgInstance
+            {
+                Mesh = data,
+                LocalToWorld = Matrix4x4.Translate(position),
+                Materials = new[] { material },
+                CastShadows = true
+            };
+        }
+
+        private static bool Dynamic(VgScene scene, int handle)
+        {
+            return (scene.GetRecord(handle)[26] & VgScene.WindDynamicFlag) != 0;
+        }
+
         // The ancestor of an element at a cut level (the element itself at or above the cut).
         private static int Ancestor(int element, int cut)
         {

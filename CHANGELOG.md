@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix: the shadow dynamic set of the virtual geometry wind (`VgWind.UpdateDynamic`) no longer tests every wind instance
+  on the CPU for each camera. Only an instance within `ShadowDistance` of the camera can join the set, so the wind
+  instances now sit in a grid of 32 m ground cells (by the center of their world bounds, placed again after
+  `VgScene.SetTransform`), and each update tests the instances of the cells near the camera and the instances in the set.
+  The result is the same set. Kubera World (294,826 wind instances since the plants moved to virtual geometry): 37.4 ->
+  0.06 ms for each update in the editor; the player main thread was about 46 ms slower with the foliage on virtual
+  geometry than on meshes. Unreal evaluates its position invalidation range on the GPU. Test:
+  `VgWindTests.DynamicSetTakesTheInstancesNearTheCamera`.
 - Fix: the cluster, level and triangle debug views of URP cameras no longer change their colors each frame. The debug
   pass read the visible list that the last pass had bound (the Looga Shadows page fill runs after the visibility pass
   and binds the lists of the virtual geometry shadow views), and the visible list changes its order each frame. The
