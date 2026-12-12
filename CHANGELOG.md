@@ -138,6 +138,14 @@
   the pixel takes its own bin test as before. The foliage resolve (`LoogaFoliageVgResolvePass.hlsl`) reads the corner
   values of a brick pixel once (its three corners are one voxel). Same image (test forest without wind at the noise
   floor). Test forest of 50,000 trees with wind: camera high 13.75 -> 13.33 ms, inside 20.36 -> 19.92 ms.
+- Wind skeleton baker (`LoogaWindSkeletonBaker`): `SubmeshKind.Mixed` for a plant whose stems and leaves share
+  one material. Each island is a leaf when it is an open sheet that faces mostly one way (area weighted normal sum at
+  least 0.3 of its area), else bark (a stem tube or a closed body). `Transfer` sorts the target islands the same way.
+  A plant without bark (a fern) now has one root element for each leaf island, turning at its vertex nearest to the
+  base of the plant, as the fronds of Pivot Painter data; before, the whole plant was one rigid element. Leaf roots
+  get their own sway phase. New `minLeafLength` argument of `Bake`: shorter leaves ride their bark element, as Pivot
+  Painter data of a bush with small leaves (fewer bones in the virtual geometry palette). Kubera World bakes the pack
+  plants whose Pivot Painter data does not fit their mesh.
 - Virtual geometry voxel brick shadow casters (`LoogaVgShadowBricks.hlsl`, passes `VgShadowBricks` and
   `VgShadowPagesBricks`): the vertex function now sets up each brick once, as Unreal Nanite does in
   `ClusterTraceBricks`: the ray start in grid units of the brick (it interpolates), the ray direction, the voxel edge

@@ -13,6 +13,8 @@ namespace LoogaSoft.Lighting.Editor
     /// trunks, so a mesh can hold more than one tree. Inside each bark island, a geodesic distance from its base
     /// is cut into bands; where a band splits into separate pieces, a branch starts. Other bark islands hang on the
     /// nearest bark that already has elements. Each leaf island (card) is an element on its nearest bark element.
+    /// A submesh can hold both (SubmeshKind.Mixed): then the shape of each island decides. In a plant without bark,
+    /// each leaf island is a root element that turns at its vertex nearest to the base of the plant.
     /// </remarks>
     public static class LoogaWindSkeletonBaker
     {
@@ -22,7 +24,12 @@ namespace LoogaSoft.Lighting.Editor
             /// <summary>Not part of the skeleton, for example a plant or a rock in the same mesh.</summary>
             Ignore,
             Bark,
-            Leaf
+            Leaf,
+            /// <summary>
+            /// Bark and leaves in one submesh (one material for a whole plant). Each island is a leaf when it is an open
+            /// sheet that faces mostly one way (a card or a leaf blade), else bark (a stem tube or a closed body).
+            /// </summary>
+            Mixed
         }
 
         /// <summary>The UV channel that holds the element of each vertex.</summary>
@@ -43,6 +50,9 @@ namespace LoogaSoft.Lighting.Editor
         // A branch shorter than this share of the trunk length, or with fewer vertices, joins its parent element.
         private const float MinBranchShare = 0.06f;
         private const int MinBranchVertices = 12;
+        // A mixed island is a leaf when the length of its area weighted normal sum is at least this share of its area.
+        // A flat or bent leaf faces one way (0.5 to 1). The normals of a tube or a closed body cancel (near 0).
+        private const float LeafFacing = 0.3f;
 
         /// <summary>One skeleton element in object space.</summary>
         public struct Element
@@ -72,12 +82,20 @@ namespace LoogaSoft.Lighting.Editor
 
         /// <summary>Bakes the skeleton of one mesh. Vertices of ignored submeshes get element 0.</summary>
         /// <param name="mesh">A readable mesh, usually the first LOD.</param>
-        /// <param name="submeshKinds">For each submesh: bark, leaf or ignore. Missing entries are ignored.</param>
-        public static Skeleton Bake(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds)
+        /// <param name="submeshKinds">For each submesh: bark, leaf, mixed or ignore. Missing entries are ignored.</param>
+        /// <param name="minLeafLength">A leaf island shorter than this (meters, from its pivot) rides its bark element
+        /// instead of an element of its own, as Pivot Painter data of a bush with small leaves. Fewer elements cost less
+        /// in the virtual geometry bone palette. 0 gives every leaf an element.</param>
+        /// <param name="maxLevel">The deepest level, 0 to <see cref="MaxLevel"/>. Deeper parts join their parent. The
+        /// wind angle of a level is meant for parts of one size: Pivot Painter data of a bush can have two levels
+        /// only, and its deeper angles are for small twigs.</param>
+        public static Skeleton Bake(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds, float minLeafLength = 0,
+            int maxLevel = MaxLevel)
         {
+            maxLevel = Mathf.Clamp(maxLevel, 0, MaxLevel);
             Vector3[] positions = mesh.vertices;
             int count = positions.Length;
-            SubmeshKind[] kinds = VertexKinds(mesh, submeshKinds);
+            SubmeshKind[] kinds = VertexKinds(mesh, submeshKinds, positions);
             var isLeaf = new bool[count];
             for (int i = 0; i < count; i++)
             {
@@ -124,19 +142,34 @@ namespace LoogaSoft.Lighting.Editor
             for (int i = 0; i < count; i++) weldElement[i] = -1;
             if (bark.Count == 0)
             {
-                // A plant without bark: one root element at the base, axis up.
+                // A plant without bark (a fern or a tuft): each leaf island is a root element that turns at its vertex
+                // nearest to the base of the plant, as a frond turns at its stalk (Pivot Painter level 0). Without
+                // leaves, one root element at the base, axis up.
                 Bounds bounds = UsedBounds(positions, used);
-                skeleton.Elements.Add(new Element
+                var basePoint = new Vector3(bounds.center.x, bounds.min.y, bounds.center.z);
+                foreach (List<int> island in leaves)
                 {
-                    Pivot = new Vector3(bounds.center.x, bounds.min.y, bounds.center.z), Axis = Vector3.up,
-                    Length = Mathf.Max(bounds.size.y, 0.01f), Parent = 0, Level = 0
-                });
-                for (int i = 0; i < count; i++) weldElement[i] = 0;
+                    int pivotVertex = island[0];
+                    foreach (int v in island)
+                    {
+                        float distance = (positions[v] - basePoint).sqrMagnitude;
+                        if (distance < (positions[pivotVertex] - basePoint).sqrMagnitude) pivotVertex = v;
+                    }
+                    AddLeaf(positions, island, pivotVertex, -1, 0, maxLevel, skeleton, weldElement);
+                }
+                if (skeleton.Elements.Count == 0)
+                {
+                    skeleton.Elements.Add(new Element
+                    {
+                        Pivot = basePoint, Axis = Vector3.up, Length = Mathf.Max(bounds.size.y, 0.01f), Parent = 0, Level = 0
+                    });
+                }
+                for (int i = 0; i < count; i++) weldElement[i] = Mathf.Max(weldElement[i], 0);
             }
             else
             {
-                BuildBark(positions, neighbors, bark, skeleton, weldElement);
-                AttachLeaves(positions, leaves, bark, skeleton, weldElement);
+                BuildBark(positions, neighbors, bark, maxLevel, skeleton, weldElement);
+                AttachLeaves(positions, leaves, bark, minLeafLength, maxLevel, skeleton, weldElement);
             }
 
             skeleton.VertexElements = new int[count];
@@ -162,14 +195,14 @@ namespace LoogaSoft.Lighting.Editor
             IReadOnlyList<SubmeshKind> targetKinds)
         {
             Vector3[] sourcePositions = source.vertices;
-            SubmeshKind[] sourceKind = VertexKinds(source, sourceKinds);
+            SubmeshKind[] sourceKind = VertexKinds(source, sourceKinds, sourcePositions);
             var grids = new[]
             {
                 new PointGrid(sourcePositions, Select(sourceKind, SubmeshKind.Bark)),
                 new PointGrid(sourcePositions, Select(sourceKind, SubmeshKind.Leaf))
             };
             Vector3[] targetPositions = target.vertices;
-            SubmeshKind[] targetKind = VertexKinds(target, targetKinds);
+            SubmeshKind[] targetKind = VertexKinds(target, targetKinds, targetPositions);
             var result = new int[targetPositions.Length];
             for (int i = 0; i < targetPositions.Length; i++)
             {
@@ -192,7 +225,8 @@ namespace LoogaSoft.Lighting.Editor
         }
 
         /// <summary>The skeleton texture: one column per element. Row 0 pivot and parent, row 1 axis and length,
-        /// row 2 level and phase. Roots have phase 0, so trunks of one mesh sway together.</summary>
+        /// row 2 level and phase. Bark roots have phase 0, so trunks of one mesh sway together. Leaf roots (the fronds of
+        /// a plant without bark) sway on their own.</summary>
         public static Texture2D CreateTexture(IReadOnlyList<Element> elements, string name)
         {
             int count = elements.Count;
@@ -200,7 +234,7 @@ namespace LoogaSoft.Lighting.Editor
             for (int i = 0; i < count; i++)
             {
                 Element element = elements[i];
-                float phase = element.Parent == i ? 0 : Mathf.Repeat(i * 0.618034f, 1);
+                float phase = element.Parent == i && !element.IsLeaf ? 0 : Mathf.Repeat(i * 0.618034f, 1);
                 pixels[i] = new Color(element.Pivot.x, element.Pivot.y, element.Pivot.z, element.Parent);
                 pixels[count + i] = new Color(element.Axis.x, element.Axis.y, element.Axis.z, element.Length);
                 pixels[2 * count + i] = new Color(element.Level, phase, 0, 0);
@@ -226,8 +260,8 @@ namespace LoogaSoft.Lighting.Editor
         }
 
         #region Bark
-        private static void BuildBark(Vector3[] positions, List<int>[] neighbors, List<List<int>> bark, Skeleton skeleton,
-            int[] weldElement)
+        private static void BuildBark(Vector3[] positions, List<int>[] neighbors, List<List<int>> bark, int maxLevel,
+            Skeleton skeleton, int[] weldElement)
         {
             // Height range of each island. The island with the lowest vertex is the first trunk.
             var islandLow = new float[bark.Count];
@@ -280,7 +314,7 @@ namespace LoogaSoft.Lighting.Editor
                         trunkBase.Add(v);
                     }
                 }
-                Segment(positions, neighbors, bark[trunk], trunkBase, -1, minBranch, skeleton, weldElement);
+                Segment(positions, neighbors, bark[trunk], trunkBase, -1, minBranch, maxLevel, skeleton, weldElement);
                 placed[trunk] = true;
                 placedVertices.AddRange(bark[trunk]);
             }
@@ -303,14 +337,14 @@ namespace LoogaSoft.Lighting.Editor
                 }
                 placed[best] = true;
                 Segment(positions, neighbors, bark[best], new List<int> { bestVertex }, weldElement[bestPlaced], minBranch,
-                    skeleton, weldElement);
+                    maxLevel, skeleton, weldElement);
                 placedVertices.AddRange(bark[best]);
             }
         }
 
         // Splits one bark island into elements with a level-set skeleton of the geodesic distance from its base.
         private static void Segment(Vector3[] positions, List<int>[] neighbors, List<int> island, List<int> start,
-            int parentElement, float minBranch, Skeleton skeleton, int[] weldElement)
+            int parentElement, float minBranch, int maxLevel, Skeleton skeleton, int[] weldElement)
         {
             var distance = new Dictionary<int, float>(island.Count);
             Geodesic(positions, neighbors, start, distance);
@@ -437,7 +471,7 @@ namespace LoogaSoft.Lighting.Editor
                 foreach (int part in parts) vertices += components[part].Count;
                 int owner = chainParent[chain] >= 0 ? chainElement[chainParent[chain]] : parentElement;
                 bool keep = owner < 0 || ((tip - pivot).magnitude >= minBranch && vertices >= MinBranchVertices &&
-                                          skeleton.Elements[owner].Level < MaxLevel);
+                                          skeleton.Elements[owner].Level < maxLevel);
                 if (!keep)
                 {
                     chainElement[chain] = owner;
@@ -489,8 +523,8 @@ namespace LoogaSoft.Lighting.Editor
 
         #region Leaves
         // Each leaf island is an element on the bark element nearest to it. Its pivot is its vertex nearest to that bark.
-        private static void AttachLeaves(Vector3[] positions, List<List<int>> leaves, List<List<int>> bark, Skeleton skeleton,
-            int[] weldElement)
+        private static void AttachLeaves(Vector3[] positions, List<List<int>> leaves, List<List<int>> bark,
+            float minLeafLength, int maxLevel, Skeleton skeleton, int[] weldElement)
         {
             var barkVertices = new List<int>();
             foreach (List<int> island in bark) barkVertices.AddRange(island);
@@ -505,29 +539,38 @@ namespace LoogaSoft.Lighting.Editor
                     float distance = (positions[nearest] - positions[v]).sqrMagnitude;
                     if (distance < best) { best = distance; pivotVertex = v; barkVertex = nearest; }
                 }
-                int owner = weldElement[barkVertex];
-                if (skeleton.Elements[owner].Level >= MaxLevel)
-                {
-                    foreach (int v in island) weldElement[v] = owner;
-                    continue;
-                }
-                Vector3 pivot = positions[pivotVertex];
-                Vector3 far = pivot;
-                foreach (int v in island)
-                    if ((positions[v] - pivot).sqrMagnitude > (far - pivot).sqrMagnitude) far = positions[v];
-                Vector3 axis = Center(positions, island) - pivot;
-                int element = skeleton.Elements.Count;
-                skeleton.Elements.Add(new Element
-                {
-                    Pivot = pivot,
-                    Axis = axis.sqrMagnitude > 1e-8f ? axis.normalized : Vector3.up,
-                    Length = Mathf.Max((far - pivot).magnitude, 0.01f),
-                    Parent = owner,
-                    Level = skeleton.Elements[owner].Level + 1,
-                    IsLeaf = true
-                });
-                foreach (int v in island) weldElement[v] = element;
+                AddLeaf(positions, island, pivotVertex, weldElement[barkVertex], minLeafLength, maxLevel, skeleton,
+                    weldElement);
             }
+        }
+
+        // One leaf island as an element on the owner element (a root when the owner is -1), with its pivot at the pivot
+        // vertex. Below the deepest level (maxLevel), or when it is shorter than minLeafLength, the island joins the
+        // owner.
+        private static void AddLeaf(Vector3[] positions, List<int> island, int pivotVertex, int owner,
+            float minLeafLength, int maxLevel, Skeleton skeleton, int[] weldElement)
+        {
+            Vector3 pivot = positions[pivotVertex];
+            Vector3 far = pivot;
+            foreach (int v in island)
+                if ((positions[v] - pivot).sqrMagnitude > (far - pivot).sqrMagnitude) far = positions[v];
+            if (owner >= 0 && (skeleton.Elements[owner].Level >= maxLevel || (far - pivot).magnitude < minLeafLength))
+            {
+                foreach (int v in island) weldElement[v] = owner;
+                return;
+            }
+            Vector3 axis = Center(positions, island) - pivot;
+            int element = skeleton.Elements.Count;
+            skeleton.Elements.Add(new Element
+            {
+                Pivot = pivot,
+                Axis = axis.sqrMagnitude > 1e-8f ? axis.normalized : Vector3.up,
+                Length = Mathf.Max((far - pivot).magnitude, 0.01f),
+                Parent = owner >= 0 ? owner : element,
+                Level = owner >= 0 ? skeleton.Elements[owner].Level + 1 : 0,
+                IsLeaf = true
+            });
+            foreach (int v in island) weldElement[v] = element;
         }
         #endregion
 
@@ -586,20 +629,69 @@ namespace LoogaSoft.Lighting.Editor
             return submesh < submeshKinds.Count ? submeshKinds[submesh] : SubmeshKind.Ignore;
         }
 
-        // The kind of each vertex. A vertex in more than one submesh takes the kind of the last one that is not ignored.
-        private static SubmeshKind[] VertexKinds(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds)
+        // The kind of each vertex: bark, leaf or ignore. A vertex in more than one submesh takes the kind of the last one
+        // that is not ignored. The vertices of mixed submeshes take the kind of their island (LeafFacing).
+        private static SubmeshKind[] VertexKinds(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds, Vector3[] positions)
         {
             var kinds = new SubmeshKind[mesh.vertexCount];
+            bool mixed = false;
             for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
             {
                 SubmeshKind kind = KindOf(submeshKinds, submesh);
                 if (kind == SubmeshKind.Ignore) continue;
+                mixed |= kind == SubmeshKind.Mixed;
                 foreach (int v in mesh.GetTriangles(submesh))
                 {
                     kinds[v] = kind;
                 }
             }
+            if (mixed) ResolveMixed(mesh, submeshKinds, positions, kinds);
             return kinds;
+        }
+
+        // Sorts the islands of the mixed submeshes into leaves (open sheets that face one way) and bark.
+        private static void ResolveMixed(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds, Vector3[] positions,
+            SubmeshKind[] kinds)
+        {
+            int count = positions.Length;
+            int[] weld = Weld(positions, new bool[count]);
+            var islandParent = new int[count];
+            for (int i = 0; i < count; i++) islandParent[i] = i;
+            var triangles = new List<int[]>();
+            for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
+            {
+                if (KindOf(submeshKinds, submesh) != SubmeshKind.Mixed) continue;
+                int[] list = mesh.GetTriangles(submesh);
+                triangles.Add(list);
+                for (int t = 0; t < list.Length; t += 3)
+                {
+                    Union(islandParent, weld[list[t]], weld[list[t + 1]]);
+                    Union(islandParent, weld[list[t]], weld[list[t + 2]]);
+                }
+            }
+
+            // Area and area weighted normal sum of each island.
+            var area = new Dictionary<int, float>();
+            var facing = new Dictionary<int, Vector3>();
+            foreach (int[] list in triangles)
+            {
+                for (int t = 0; t < list.Length; t += 3)
+                {
+                    int island = Find(islandParent, weld[list[t]]);
+                    Vector3 cross = Vector3.Cross(positions[list[t + 1]] - positions[list[t]], positions[list[t + 2]] - positions[list[t]]);
+                    area.TryGetValue(island, out float a);
+                    area[island] = a + cross.magnitude * 0.5f;
+                    facing.TryGetValue(island, out Vector3 f);
+                    facing[island] = f + cross * 0.5f;
+                }
+            }
+            for (int i = 0; i < count; i++)
+            {
+                if (kinds[i] != SubmeshKind.Mixed) continue;
+                int island = Find(islandParent, weld[i]);
+                bool leaf = area.TryGetValue(island, out float a) && a > 0 && facing[island].magnitude >= LeafFacing * a;
+                kinds[i] = leaf ? SubmeshKind.Leaf : SubmeshKind.Bark;
+            }
         }
 
         private static List<int> Select(SubmeshKind[] kinds, SubmeshKind kind)
