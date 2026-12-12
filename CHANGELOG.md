@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- `InstanceVirtualGeometryHost.AllowStillVegetation` (default true): false sends the still vegetation prototypes
+  (`InstancePrototype.IsStillVegetation`: a Looga vegetation material and no vertex motion, such as rigid plants,
+  trunks and logs) back to their meshes. The other prototypes keep their route. A benchmark lever beside
+  `AllowSkeletonWind`, for the stage F ground-plant comparison. Tests: `VgInstancingTests`.
+- Foliage ignores the minimum triangle count of the virtual geometry rule (`VgMeshRule.Check(mesh, foliage)`): a
+  mesh whose masked materials build as opaque leaf geometry, or a mesh with a wind skeleton material (`VgMeshCache`,
+  editor and player table builds), gets virtual geometry also below 1,000 triangles. Unreal enables Nanite on foliage
+  where it can, and the leaf cutout adds triangles. Rocks and props keep the rule. Kubera World: Elephant Ear,
+  Heliconia and the Dry Rose Bush (wind skeleton or leaf cards) draw as virtual geometry. Small terrain detail cards
+  (Jungle Under 1/2 Detail) have data now, but GPU-resident renderers keep their meshes until the detail instances can
+  reach the sink. Test:
+  `VgMeshCacheTests.TheRuleSkipsSmallSkinnedAndBlendShapeMeshes`.
+- `InstanceShaderInspection.CanDeform` now reads the material values for a shader with a Looga deformation or
+  displacement tag. A Vegetation material moves its vertices only when a wind amplitude (`_WindParams.x`,
+  `_BranchWind.x`, `_LeafWind.x`), the interaction (`_InteractionParams.x`), the ground conform limit
+  (`_GroundParams.z`) or the billboard is not zero, or the wind skeleton is on. Unreal draws a Nanite mesh as still
+  when its material has no World Position Offset. Before, each material of a tagged shader moved, so rigid
+  `LoogaSoft/Foliage` and `LoogaSoft/Bark` plants (shrooms, spores, rigid trunks and logs) kept their meshes instead of
+  virtual geometry, and their shadows stayed dynamic. Shaders without a Looga tag keep the property name rule.
+  `LoogaShadowRendererSource` no longer caches the answer for each shader. Tests:
+  `InstanceShaderInspectionTests.VegetationMaterialMovesOnlyWithItsValues`, `VgInstancingTests`.
 - Fix: the shadow dynamic set of the virtual geometry wind (`VgWind.UpdateDynamic`) no longer tests every wind instance
   on the CPU for each camera. Only an instance within `ShadowDistance` of the camera can join the set, so the wind
   instances now sit in a grid of 32 m ground cells (by the center of their world bounds, placed again after

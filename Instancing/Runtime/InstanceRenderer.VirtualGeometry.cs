@@ -133,7 +133,7 @@ namespace LoogaSoft.Instancing
                 InstanceVirtualGeometryHost.ActiveSink : null;
             if (ReferenceEquals(target, _virtualGeometrySink))
             {
-                // The same sink: InstanceVirtualGeometryHost.AllowSkeletonWind may have changed.
+                // The same sink: a lever of InstanceVirtualGeometryHost may have changed.
                 if (target != null) RefreshSinkPopulations();
                 return;
             }
@@ -177,13 +177,15 @@ namespace LoogaSoft.Instancing
         #endregion
 
         #region Instances
-        // A virtual geometry prototype that deforms draws as skinned virtual geometry (a wind skeleton), only while the
-        // host allows it.
+        // A virtual geometry prototype that deforms draws as skinned virtual geometry (a wind skeleton), and a still
+        // vegetation prototype draws as virtual geometry, only while the host allows it.
         private bool UsesSink(Population population)
         {
-            return _virtualGeometrySink != null && population.Prototype.VirtualGeometry != null &&
+            InstancePrototype prototype = population.Prototype;
+            return _virtualGeometrySink != null && prototype.VirtualGeometry != null &&
                 !population.VirtualGeometryRefused &&
-                (InstanceVirtualGeometryHost.AllowSkeletonWind || !population.Prototype.Deforms);
+                (InstanceVirtualGeometryHost.AllowSkeletonWind || !prototype.Deforms) &&
+                (InstanceVirtualGeometryHost.AllowStillVegetation || !prototype.IsStillVegetation);
         }
 
         private void AddAllVirtualGeometry(Population population)

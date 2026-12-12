@@ -827,7 +827,7 @@ namespace LoogaSoft.Shadows
         // A static batch member stays on the engine path as a static shadow caster, so the level caches keep it and
         // the scene draws nothing for it in the levels without a cache. Wind shaders stay dynamic: the caches would
         // freeze the wind. A renderer that is already a static shadow caster needs nothing.
-        // Returns false when the renderer must stay dynamic (a shader that moves vertices). A renderer that casts no
+        // Returns false when the renderer must stay dynamic (a material that moves vertices). A renderer that casts no
         // shadow or that is a static shadow caster of its own needs nothing.
         private bool MarkStatic(Entry entry)
         {
@@ -1113,17 +1113,11 @@ namespace LoogaSoft.Shadows
         }
 
         private static readonly Dictionary<Shader, bool> s_DotsShaders = new();
-        private static readonly Dictionary<Shader, bool> s_DeformingShaders = new();
 
-        // Shader tags and properties decide it, so one check per shader is enough.
+        // The material values decide it, and an edit can change them. Only a state refresh calls it, so it has no cache.
         private static bool CanDeform(Material material)
         {
-            if (s_DeformingShaders.TryGetValue(material.shader, out bool deforms))
-                return deforms;
-
-            deforms = LoogaSoft.Instancing.InstanceShaderInspection.CanDeform(material);
-            s_DeformingShaders.Add(material.shader, deforms);
-            return deforms;
+            return LoogaSoft.Instancing.InstanceShaderInspection.CanDeform(material);
         }
 
         private static bool SupportsDotsInstancing(Shader shader)

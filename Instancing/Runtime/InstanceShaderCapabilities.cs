@@ -126,22 +126,54 @@ namespace LoogaSoft.Instancing
         }
 
         /// <summary>
-        /// True when the material's shader can move vertices over time (wind, interaction or displacement), so a
-        /// cached shadow of it would not follow the motion. Deforming: a Looga deformation or displacement tag, or a
-        /// shader property whose name contains "wind" (vendor wind shaders have no Looga tag). A false "deforming"
-        /// result only keeps a caster dynamic.
+        /// True when the material moves its vertices (wind, interaction, ground conform or displacement). Then a cached
+        /// shadow does not follow the motion, and virtual geometry cannot draw the stored mesh as is.
+        /// A Looga tag makes the material values decide, as Unreal draws a Nanite mesh still without World Position
+        /// Offset. A shader without a Looga tag deforms when a property name contains "wind" (vendor wind shaders).
         /// </summary>
         public static bool CanDeform(Material material)
         {
             if (!material || !material.shader) return false;
-            if (GetTag(material, "LoogaInstanceDeformation").Length > 0 ||
-                GetTag(material, "LoogaInstanceDisplacement").Length > 0) return true;
+
+            string deformation = GetTag(material, "LoogaInstanceDeformation");
+            string displacement = GetTag(material, "LoogaInstanceDisplacement");
+            if (deformation.Length > 0 || displacement.Length > 0)
+            {
+                return MovesVegetation(material, deformation) || Displaces(material, displacement);
+            }
             Shader shader = material.shader;
             for (int i = 0; i < shader.GetPropertyCount(); i++)
             {
                 if (shader.GetPropertyName(i).IndexOf("wind", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             }
             return false;
+        }
+
+        // The Vegetation contract (VegetationDeformation.hlsl): each vertex motion scales with one of these values.
+        // All values zero and no wind skeleton is a still material. An unknown deformation tag always moves.
+        private static bool MovesVegetation(Material material, string deformation)
+        {
+            if (deformation.Length == 0) return false;
+            if (deformation != "Vegetation") return true;
+            if (material.IsKeywordEnabled("_LOOGA_WIND_SKELETON")) return true;
+
+            // A NaN value is not equal to zero, so it counts as motion.
+            return Component(material, "_WindParams", 0) != 0 || Component(material, "_BranchWind", 0) != 0 ||
+                Component(material, "_LeafWind", 0) != 0 || Component(material, "_InteractionParams", 0) != 0 ||
+                Component(material, "_GroundParams", 2) != 0 ||
+                material.HasProperty("_Billboard") && material.GetFloat("_Billboard") != 0;
+        }
+
+        // The displacement tag names the material property that holds the largest displacement.
+        private static bool Displaces(Material material, string property)
+        {
+            if (property.Length == 0) return false;
+            return !material.HasProperty(property) || material.GetFloat(property) != 0;
+        }
+
+        private static float Component(Material material, string property, int index)
+        {
+            return material.HasProperty(property) ? material.GetVector(property)[index] : 0;
         }
 
         // Unity 6.3 declares the keyword as 1. Unity 6.7 declares a keyword type flag, for example (1 << 0).

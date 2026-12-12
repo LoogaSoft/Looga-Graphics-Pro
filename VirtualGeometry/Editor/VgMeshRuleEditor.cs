@@ -51,7 +51,8 @@ namespace LoogaSoft.VirtualGeometry.Editor
             bool enabled = EditorGUILayout.Toggle(new GUIContent("Rule Enabled", "Off: only assets with the " +
                 "override Always and .vgmesh files get virtual geometry."), rule.Enabled);
             int minimum = EditorGUILayout.DelayedIntField(new GUIContent("Minimum Triangles", "Meshes with fewer " +
-                "triangles keep the mesh path. The override Always ignores this value."), rule.MinimumTriangles);
+                "triangles keep the mesh path. The override Always and foliage (leaf cards with opaque leaf geometry, " +
+                "meshes with a wind skeleton) ignore this value."), rule.MinimumTriangles);
             if (EditorGUI.EndChangeCheck())
             {
                 rule.Enabled = enabled;

@@ -51,10 +51,11 @@ namespace LoogaSoft.Instancing
         private static IInstanceVirtualGeometrySink s_Sink;
         private static bool s_Enabled = true;
         private static bool s_AllowSkeletonWind = true;
+        private static bool s_AllowStillVegetation = true;
 
         /// <summary>
-        /// Occurs after the sink, <see cref="Enabled"/> or <see cref="AllowSkeletonWind"/> changed. Instance renderers move
-        /// their instances.
+        /// Occurs after the sink, <see cref="Enabled"/>, <see cref="AllowSkeletonWind"/> or
+        /// <see cref="AllowStillVegetation"/> changed. Instance renderers move their instances.
         /// </summary>
         public static event Action Changed;
 
@@ -96,6 +97,23 @@ namespace LoogaSoft.Instancing
                 if (s_AllowSkeletonWind == value) return;
 
                 s_AllowSkeletonWind = value;
+                Changed?.Invoke();
+            }
+        }
+
+        /// <summary>
+        /// True (default): still vegetation prototypes (Looga vegetation materials that move no vertex, such as rigid
+        /// plants, trunks and logs) draw through the sink. False: they draw their meshes, and the other prototypes keep
+        /// their route. A lever to compare still plants on virtual geometry with their meshes. The value is not saved.
+        /// </summary>
+        public static bool AllowStillVegetation
+        {
+            get => s_AllowStillVegetation;
+            set
+            {
+                if (s_AllowStillVegetation == value) return;
+
+                s_AllowStillVegetation = value;
                 Changed?.Invoke();
             }
         }

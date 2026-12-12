@@ -139,7 +139,8 @@ namespace LoogaSoft.VirtualGeometry
             out string reason)
         {
             data = null;
-            reason = VgMeshRule.Check(mesh);
+            // A wind skeleton makes the mesh foliage (VgMeshRule.Check).
+            reason = VgMeshRule.Check(mesh, windSkeletonGrid != Vector2.zero);
             if (reason != null) return false;
 
             VgMeshSettings settings = windSkeletonGrid == Vector2.zero ? VgMeshRule.GetBuildSettings(masked) :
@@ -196,7 +197,7 @@ namespace LoogaSoft.VirtualGeometry
             uint slots = masked && LeafCutout != null ? LeafCutout.LeafSlots(materials) : 0u;
             if (slots == 0u) return TryGet(mesh, masked, grid, out data, out reason);
 
-            reason = VgMeshRule.Check(mesh);
+            reason = VgMeshRule.Check(mesh, true);
             if (reason != null) return false;
 
             VgMeshSettings settings = grid == Vector2.zero ? VgMeshRule.GetBuildSettings(true) :

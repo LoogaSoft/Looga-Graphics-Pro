@@ -37,7 +37,8 @@ namespace LoogaSoft.VirtualGeometry
             "with Always and the .vgmesh files give data.")]
         [SerializeField] private bool _enabled = true;
 
-        [Tooltip("The smallest triangle count of a mesh that gets virtual geometry. Small meshes gain little.")]
+        [Tooltip("The smallest triangle count of a mesh that gets virtual geometry. Small meshes gain little. Foliage " +
+            "(leaf cards with opaque leaf geometry, meshes with a wind skeleton) ignores it.")]
         [Min(1)]
         [SerializeField] private int _minimumTriangles = 1000;
 
@@ -99,7 +100,12 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// Returns null when the mesh gets virtual geometry data, or the reason why it does not.
         /// </summary>
-        public static string Check(Mesh mesh)
+        /// <param name="foliage">
+        /// True for foliage: a mesh with leaf cards that build as opaque leaf geometry, or a mesh with a wind skeleton.
+        /// Then the minimum triangle count does not apply. Unreal enables Nanite on foliage where it can, and the leaf
+        /// cutout adds triangles.
+        /// </param>
+        public static string Check(Mesh mesh, bool foliage = false)
         {
             if (mesh == null) return "There is no mesh.";
 
@@ -126,7 +132,7 @@ namespace LoogaSoft.VirtualGeometry
             }
 
             long triangles = TriangleCount(mesh);
-            if (value == VgMeshOverride.ProjectRule && triangles < instance._minimumTriangles)
+            if (value == VgMeshOverride.ProjectRule && !foliage && triangles < instance._minimumTriangles)
             {
                 return $"'{mesh.name}' has {triangles} triangles. The project rule starts at " +
                     $"{instance._minimumTriangles}.";

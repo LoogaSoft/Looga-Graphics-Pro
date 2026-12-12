@@ -50,6 +50,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         {
             InstanceVirtualGeometryHost.Enabled = _previousEnabled;
             InstanceVirtualGeometryHost.AllowSkeletonWind = _previousSkeletonWind;
+            InstanceVirtualGeometryHost.AllowStillVegetation = true;
             VgMeshRule.instance.Enabled = _previousRule;
             VgMeshCache.ClearMemory();
             if (_previousSink != null)
@@ -191,6 +192,10 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(sink.Live.Count, Is.EqualTo(2), "a still prototype ignores the skeleton wind lever");
             InstanceVirtualGeometryHost.AllowSkeletonWind = true;
             Assert.That(sink.Live.Count, Is.EqualTo(2));
+            // The still plant lever moves only still vegetation: this prototype has no vegetation material.
+            InstanceVirtualGeometryHost.AllowStillVegetation = false;
+            Assert.That(sink.Live.Count, Is.EqualTo(2), "a prototype without vegetation materials ignores the lever");
+            InstanceVirtualGeometryHost.AllowStillVegetation = true;
             renderer.RenderingEnabled = false;
             Assert.That(sink.Live.Count, Is.Zero);
             renderer.RenderingEnabled = true;
@@ -397,6 +402,19 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 wind.GetComponentInChildren<MeshRenderer>().sharedMaterial = Track(new Material(foliage));
                 Assert.That(InstancePrototype.FromPrefab(wind).VirtualGeometryIssue, Does.Contain("moves the vertices"));
 
+                // The same shader with all wind values zero is a still plant (stage F step 7a): it keeps no meshes for
+                // motion.
+                Material rigid = Track(new Material(foliage));
+                rigid.SetVector("_WindParams", new Vector4(0f, 1.5f, 1f, 0f));
+                rigid.SetVector("_BranchWind", new Vector4(0f, 2f, 1.5f, 0f));
+                rigid.SetVector("_LeafWind", new Vector4(0f, 5f, 0f, 0f));
+                GameObject still = MakeAutomaticPrefab(large);
+                still.GetComponentInChildren<MeshRenderer>().sharedMaterial = rigid;
+                InstancePrototype stillPrototype = InstancePrototype.FromPrefab(still);
+                Assert.That(stillPrototype.Deforms, Is.False);
+                Assert.That(stillPrototype.IsStillVegetation, Is.True, "the still plant lever moves it");
+                Assert.That(stillPrototype.VirtualGeometryIssue ?? "", Does.Not.Contain("moves the vertices"));
+
                 // A plant with its own vertex wind on a skeleton tree does not keep the meshes: the prototype draws as
                 // one skinned tree (the reason, if any, is another one).
                 Material skeleton = Track(new Material(foliage));
@@ -409,7 +427,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 plant.transform.SetParent(tree.transform, false);
                 plant.AddComponent<MeshFilter>().sharedMesh = large;
                 plant.AddComponent<MeshRenderer>().sharedMaterial = Track(new Material(foliage));
-                Assert.That(InstancePrototype.FromPrefab(tree).VirtualGeometryIssue ?? "", Does.Not.Contain("moves the vertices"));
+                InstancePrototype treePrototype = InstancePrototype.FromPrefab(tree);
+                Assert.That(treePrototype.VirtualGeometryIssue ?? "", Does.Not.Contain("moves the vertices"));
+                Assert.That(treePrototype.IsStillVegetation, Is.False, "a skeleton tree is not still");
             }
 
             GameObject off = MakePrefab(large, _material, null);

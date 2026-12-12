@@ -138,6 +138,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
         {
             Mesh small = Track(MakeGrid(2, 1f, 3));
             Assert.That(VgMeshRule.Check(small), Does.Contain("triangles"), "small");
+            // Stage F step 7: foliage (leaf cards, wind skeleton meshes) ignores the minimum triangle count.
+            Assert.That(VgMeshRule.Check(small, true), Is.Null, "small foliage");
+            var grid = new Vector2(4f, 1f);
+            VgMeshSource smallSource = null;
+            _keys.Add(VgMeshCache.Key(small, VgMeshRule.GetBuildSettings(false, grid), ref smallSource));
+            Assert.That(VgMeshCache.TryGet(small, false, grid, out _, out string skeletonReason), Is.True, skeletonReason);
             Assert.That(VgMeshes.TryGet(small, out _, out string reason), Is.False);
             Assert.That(reason, Is.Not.Empty);
 

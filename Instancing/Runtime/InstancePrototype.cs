@@ -27,9 +27,10 @@ namespace LoogaSoft.Instancing
         internal bool LegacyProbes { get; private set; }
         internal bool HasLightmaps { get; private set; }
         private int _deforms = -1;
+        private int _stillVegetation = -1;
 
         /// <summary>
-        /// True when a part's shader can move the vertices over time (see
+        /// True when a part's material moves the vertices (see
         /// <see cref="InstanceShaderInspection.CanDeform"/>), or the material profile pads the bounds, and the profile does
         /// not know the source as still (<see cref="InstanceMaterialProfile.IsStill"/>). Cached shadows of such instances do
         /// not follow the motion.
@@ -40,6 +41,20 @@ namespace LoogaSoft.Instancing
             {
                 if (_deforms < 0) _deforms = FindDeformation() ? 1 : 0;
                 return _deforms == 1;
+            }
+        }
+
+        /// <summary>
+        /// True when a part has a Looga vegetation material (the LoogaInstanceDeformation tag Vegetation) and no part moves
+        /// its vertices (<see cref="Deforms"/>): a rigid plant, trunk or log. See
+        /// <see cref="InstanceVirtualGeometryHost.AllowStillVegetation"/>.
+        /// </summary>
+        internal bool IsStillVegetation
+        {
+            get
+            {
+                if (_stillVegetation < 0) _stillVegetation = !Deforms && HasVegetationMaterial() ? 1 : 0;
+                return _stillVegetation == 1;
             }
         }
 
@@ -398,6 +413,15 @@ namespace LoogaSoft.Instancing
             result.LegacyProbes = LegacyProbes;
             CopyVirtualGeometry(result);
             return result;
+        }
+
+        private bool HasVegetationMaterial()
+        {
+            foreach (Part part in Parts)
+            {
+                if (InstanceShaderInspection.GetTag(part.Material, "LoogaInstanceDeformation") == "Vegetation") return true;
+            }
+            return false;
         }
 
         private bool FindDeformation()

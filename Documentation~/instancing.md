@@ -80,6 +80,9 @@ Looga Graphics Pro owns the vegetation wind, interaction and lighting shader cod
 A shader that uses it declares the material properties that the file lists. Tag the shader `LoogaInstanceDeformation` =
 `Vegetation` so that the prototype bounds include the displacement. `InstancePrototype` reads these material properties
 and does not need Graphics Pro.
+A material of a tagged shader moves its vertices only when one of its wind, interaction, ground conform or billboard
+values is not zero, or its wind skeleton is on (`InstanceShaderInspection.CanDeform`). A still material keeps cached
+shadows and can draw as virtual geometry.
 This package keeps the ground contract: `VegetationGround.hlsl`, `VegetationGroundData.hlsl` and
 `VegetationGroundCache.hlsl` read the ground globals. Looga Terrain writes them. Without Looga Terrain, the ground
 functions have no effect.
