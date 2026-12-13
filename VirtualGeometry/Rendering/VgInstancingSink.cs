@@ -78,5 +78,30 @@ namespace LoogaSoft.VirtualGeometry
         {
             return VgScene.Default.IsMeshResident(handle);
         }
+
+        public int AddRange(in VgRange range)
+        {
+            return VgScene.Default.AddRange(range);
+        }
+
+        public void SetRangeStore(int handle, in VgRangeStore store)
+        {
+            VgScene.Default.SetRangeStore(handle, store);
+        }
+
+        public void MarkRangeChanged(int handle)
+        {
+            VgScene.Default.MarkRangeChanged(handle);
+        }
+
+        public void RemoveRange(int handle)
+        {
+            VgScene.Default.RemoveRange(handle);
+        }
+
+        public bool DrawsRange(int handle)
+        {
+            return VgScene.Default.IsRangeMeshResident(handle);
+        }
     }
 }

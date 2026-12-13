@@ -15,6 +15,20 @@ StructuredBuffer<uint4> _VgMeshRows;
 StructuredBuffer<uint4> _VgMeshTableRows;
 // VG_INSTANCE_WORDS words for each instance slot.
 StructuredBuffer<uint4> _VgInstanceRows;
+// Instance ranges (VgScene.AddRange): GPU-written instances of the shared instance store (Looga Instancing
+// InstanceStore), as Unreal GPU Scene ranges. A slot of VG_RANGE_BASE or more is a range slot. Its range entry gives
+// the shared data, and the store gives its matrices and its slot state. The CPU keeps no record for it.
+// VG_RANGE_ROWS rows for each range (VgScene.RangeWords): row 0 the instance tail (mesh slot, material set, flags,
+// rendering layers); row 1 the byte addresses of the first object-to-world and world-to-object matrix, the first slot
+// state and the first range slot (relative to VG_RANGE_BASE); row 2 the bounds center and the count; row 3 the bounds
+// extents.
+StructuredBuffer<uint4> _VgRanges;
+// The range of each range slot (index slot - VG_RANGE_BASE).
+StructuredBuffer<uint> _VgRangeOfSlot;
+// The store: 3 x 4 matrices of 12 floats (four columns of three rows), and two words of slot state for each slot (bit 0
+// of x: the instance is live).
+ByteAddressBuffer _VgStoreData;
+StructuredBuffer<uint2> _VgStoreSlots;
 
 #define VG_INSTANCE_WORDS 32u
 #define VG_MESH_ENTRY_WORDS 32u
@@ -24,6 +38,11 @@ StructuredBuffer<uint4> _VgInstanceRows;
 #define VG_MESH_ENTRY_ROWS 8u
 #define VG_CLUSTER_ROWS 8u
 #define VG_DEAD_MESH 0xFFFFFFFFu
+// The first range slot (VgScene.RangeSlotBase).
+#define VG_RANGE_BASE 0x01000000u
+#define VG_RANGE_ROWS 4u
+// The bytes of one store matrix.
+#define VG_STORE_MATRIX_BYTES 48u
 #define VG_CAST_SHADOWS 1u
 #define VG_MIRRORED 2u
 // Shadow bias along the light only (VgInstance.ShadowBiasAlongLight).
@@ -102,33 +121,96 @@ struct VgClusterRecord
     float positionStep;
 };
 
-VgInstanceRecord VgLoadInstance(uint slot)
+// The first row of the range entry of a range slot.
+uint VgRangeRow(uint slot)
 {
-    uint row = slot * VG_INSTANCE_ROWS;
+    return _VgRangeOfSlot[slot - VG_RANGE_BASE] * VG_RANGE_ROWS;
+}
+
+// A store matrix as a 4 x 4 matrix. The store keeps the columns: (m00 m10 m20 m01) (m11 m21 m02 m12) (m22 m03 m13 m23).
+float4x4 VgLoadStoreMatrix(uint address)
+{
+    float4 a = asfloat(_VgStoreData.Load4(address));
+    float4 b = asfloat(_VgStoreData.Load4(address + 16u));
+    float4 c = asfloat(_VgStoreData.Load4(address + 32u));
+    return float4x4(float4(a.x, a.w, b.z, c.y), float4(a.y, b.x, b.w, c.z), float4(a.z, b.y, c.x, c.w),
+        float4(0.0, 0.0, 0.0, 1.0));
+}
+
+// The record of a range slot: the shared data of its range and the matrices of its store slot. The mirrored flag comes
+// from the matrix, as the CPU sets it for an instance record.
+VgInstanceRecord VgLoadRangeInstance(uint slot)
+{
+    uint row = VgRangeRow(slot);
+    uint4 tail = _VgRanges[row];
+    uint4 store = _VgRanges[row + 1u];
+    uint offset = (slot - VG_RANGE_BASE - store.w) * VG_STORE_MATRIX_BYTES;
     VgInstanceRecord record;
-    record.objectToWorld = float4x4(asfloat(_VgInstanceRows[row]), asfloat(_VgInstanceRows[row + 1u]),
-        asfloat(_VgInstanceRows[row + 2u]), float4(0.0, 0.0, 0.0, 1.0));
-    record.worldToObject = float4x4(asfloat(_VgInstanceRows[row + 3u]), asfloat(_VgInstanceRows[row + 4u]),
-        asfloat(_VgInstanceRows[row + 5u]), float4(0.0, 0.0, 0.0, 1.0));
-    uint4 tail = _VgInstanceRows[row + 6u];
+    record.objectToWorld = VgLoadStoreMatrix(store.x + offset);
+    record.worldToObject = VgLoadStoreMatrix(store.y + offset);
     record.mesh = tail.x;
     record.materialSet = tail.y;
-    record.flags = tail.z;
+    record.flags = tail.z | (determinant((float3x3)record.objectToWorld) < 0.0 ? VG_MIRRORED : 0u);
     record.renderingLayers = tail.w;
     return record;
 }
 
-// The mesh slot of an instance only (the cull reads it before the whole record).
+VgInstanceRecord VgLoadInstance(uint slot)
+{
+    VgInstanceRecord record;
+    [branch]
+    if (slot >= VG_RANGE_BASE)
+    {
+        record = VgLoadRangeInstance(slot);
+    }
+    else
+    {
+        uint row = slot * VG_INSTANCE_ROWS;
+        record.objectToWorld = float4x4(asfloat(_VgInstanceRows[row]), asfloat(_VgInstanceRows[row + 1u]),
+            asfloat(_VgInstanceRows[row + 2u]), float4(0.0, 0.0, 0.0, 1.0));
+        record.worldToObject = float4x4(asfloat(_VgInstanceRows[row + 3u]), asfloat(_VgInstanceRows[row + 4u]),
+            asfloat(_VgInstanceRows[row + 5u]), float4(0.0, 0.0, 0.0, 1.0));
+        uint4 tail = _VgInstanceRows[row + 6u];
+        record.mesh = tail.x;
+        record.materialSet = tail.y;
+        record.flags = tail.z;
+        record.renderingLayers = tail.w;
+    }
+    return record;
+}
+
+// The mesh slot of an instance only (the cull reads it before the whole record). A range slot past the count of its
+// range, or with an inactive slot state, is dead.
 uint VgInstanceMesh(uint slot)
 {
-    return _VgInstanceRows[slot * VG_INSTANCE_ROWS + 6u].x;
+    uint mesh;
+    [branch]
+    if (slot >= VG_RANGE_BASE)
+    {
+        uint row = VgRangeRow(slot);
+        uint4 store = _VgRanges[row + 1u];
+        uint local = slot - VG_RANGE_BASE - store.w;
+        bool live = local < _VgRanges[row + 2u].w && (_VgStoreSlots[store.z + local].x & 1u) != 0u;
+        mesh = live ? _VgRanges[row].x : VG_DEAD_MESH;
+    }
+    else
+    {
+        mesh = _VgInstanceRows[slot * VG_INSTANCE_ROWS + 6u].x;
+    }
+    return mesh;
 }
 
 // The custom data of an instance (VgInstance.CustomData). VgLoadInstance does not read it, so only its readers pay the
-// load.
+// load. Range slots have no custom data (0).
 float4 VgInstanceCustomData(uint slot)
 {
-    return asfloat(_VgInstanceRows[slot * VG_INSTANCE_ROWS + 7u]);
+    float4 data = 0.0;
+    [branch]
+    if (slot < VG_RANGE_BASE)
+    {
+        data = asfloat(_VgInstanceRows[slot * VG_INSTANCE_ROWS + 7u]);
+    }
+    return data;
 }
 
 VgMeshEntry VgLoadMesh(uint slot)
@@ -836,7 +918,17 @@ uint VgMaskedSlots(uint materialSet)
 // The material set of an instance only (row 6, word y of the record).
 uint VgInstanceMaterialSet(uint slot)
 {
-    return _VgInstanceRows[slot * VG_INSTANCE_ROWS + 6u].y;
+    uint materialSet;
+    [branch]
+    if (slot >= VG_RANGE_BASE)
+    {
+        materialSet = _VgRanges[VgRangeRow(slot)].y;
+    }
+    else
+    {
+        materialSet = _VgInstanceRows[slot * VG_INSTANCE_ROWS + 6u].y;
+    }
+    return materialSet;
 }
 
 // Vertex channels (VgVertexChannel) and attribute encodings (VgAttributeEncoding). The values must agree with the C#

@@ -6,5 +6,7 @@ using System.Runtime.CompilerServices;
 
 [assembly: InternalsVisibleTo("LoogaSoft.Instancing.Tests.Editor")]
 [assembly: InternalsVisibleTo("LoogaSoft.Instancing.Editor")]
+// Virtual geometry ranges read the transforms of GPU-resident populations in the shared InstanceStore.
+[assembly: InternalsVisibleTo("LoogaSoft.VirtualGeometry.Rendering")]
 // The virtual geometry tests check the resolve pass name and the prototype parts.
 [assembly: InternalsVisibleTo("LoogaSoft.VirtualGeometry.Tests.Editor")]

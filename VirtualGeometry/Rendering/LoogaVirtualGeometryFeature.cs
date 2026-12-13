@@ -130,7 +130,7 @@ namespace LoogaSoft.VirtualGeometry
             _renderer.ComputeShading = _computeShading;
             _renderer.AddPasses(renderer, camera);
             // The start window of the safe mode: only frames with content can crash in virtual geometry.
-            if (_renderer.Scene.InstanceCount > 0)
+            if (!_renderer.Scene.IsEmpty)
             {
                 VgSafeMode.FrameDrawn();
             }

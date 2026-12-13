@@ -39,7 +39,7 @@ namespace LoogaSoft.VirtualGeometry
     /// A change of a shadow-casting instance reports its old and new world bounds to <see cref="ChangeSink"/>. The
     /// default sink invalidates the Looga Shadows pages and level caches under those bounds.
     /// </remarks>
-    public sealed class VgScene : IDisposable
+    public sealed partial class VgScene : IDisposable
     {
         /// <summary>
         /// The name of the material pass that writes virtual geometry pixels into the G-buffer (the resolve contract of
@@ -566,6 +566,10 @@ namespace LoogaSoft.VirtualGeometry
             VgClusterHierarchy hierarchy = NewMeshHierarchy(instance.Mesh);
             CheckMeshBudget(instance.Mesh, hierarchy);
 
+            if (_freeInstances.Count == 0 && InstanceHighWater >= RangeSlotBase)
+            {
+                throw new InvalidOperationException("Virtual geometry has no free instance slots (16 M).");
+            }
             int handle = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
             if (handle >= _instanceCapacity)
             {
@@ -1530,7 +1534,9 @@ namespace LoogaSoft.VirtualGeometry
             LastFlushUploads = 0;
             LastFlushMeshes = 0;
             LastFlushReports = 0;
-            if (_pendingMeshes.Count == 0 && _pendingUploads.Count == 0 && _dirtySets.Count == 0) return;
+            LastFlushRanges = 0;
+            if (_pendingMeshes.Count == 0 && _pendingUploads.Count == 0 && _dirtySets.Count == 0 && !RangesPending &&
+                _reports.Count == 0) return;
             if (!IsSupported) return;
 
             EnsureBuffers();
@@ -1562,6 +1568,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 UploadInstances();
             }
+            UploadRanges();
             ShrinkMeshData();
             ReportChanges();
         }
@@ -1923,6 +1930,7 @@ namespace LoogaSoft.VirtualGeometry
             _instances?.Release();
             _materialBins?.Release();
             _uploads?.Release();
+            ReleaseRangeBuffers();
             _commands.Release();
             _meshData = null;
             _meshTable = null;

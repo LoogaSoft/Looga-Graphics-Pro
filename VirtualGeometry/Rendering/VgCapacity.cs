@@ -18,6 +18,13 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The frames of low use after which the lists shrink.</summary>
         public const int ShrinkFrames = 600;
 
+        /// <summary>
+        /// The real time after which the peaks of a budget member start again (seconds). Real time, because the frame
+        /// count stands still in edit mode. A spike (a refill of all cached shadow levels at a world load) then stops
+        /// holding the budget for the other members (<see cref="TrimToPeaks"/>).
+        /// </summary>
+        public const double BudgetPeakSeconds = 10.0;
+
         private readonly string _name;
         private readonly int[] _lists;
         private readonly int[] _peakLists;
@@ -28,6 +35,7 @@ namespace LoogaSoft.VirtualGeometry
         private int _peakBricks;
         private int _peakParts;
         private int _peakStartFrame;
+        private double _peakStartTime;
         private bool _reportedLimit;
 
         /// <summary>
@@ -166,6 +174,12 @@ namespace LoogaSoft.VirtualGeometry
             int partInstances = 0)
         {
             int brickMaximum = Math.Max(_maximum, VgFrameBuffers.MaximumBrickCapacity);
+            // A budget member keeps its size, but its peaks age, so they tell the budget the recent need.
+            if (Budget != null && !ShrinksOverTime &&
+                Time.realtimeSinceStartupAsDouble - _peakStartTime >= BudgetPeakSeconds)
+            {
+                RestartPeaks();
+            }
             bool grew = false;
             int largestList = 0;
             for (int list = 0; list < _lists.Length; list++)
@@ -200,7 +214,7 @@ namespace LoogaSoft.VirtualGeometry
                 Bricks = bricks;
                 PartInstances = parts;
                 Version++;
-                // A budget member keeps its peaks: they tell the budget how much the member needs (ShrinkToPeaks).
+                // A budget member keeps its peaks: they tell the budget how much the member needs (TrimToPeaks).
                 if (ShrinksOverTime) RestartPeaks();
                 return;
             }
@@ -217,23 +231,40 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
-        /// Shrinks the lists to the largest need since the last shrink (<see cref="Shrink"/>), for the budget. A shrink
-        /// restarts the peaks. Returns true when a capacity changed.
+        /// Gives room to another budget member: each list and the brick lists shrink to their peak need and a sixteenth
+        /// (<see cref="Tight"/>), never below the minimum. An idle list goes to the minimum. The growth margin of a
+        /// quarter is for one member alone: with it, the members that grew first held the room that a later member
+        /// needed (Kubera World 12-12: 1.57 M entries for a need of 1.25 M, while the coarsest fill dropped 270 k
+        /// clusters). The peaks stay.
+        /// Returns true when a capacity changed.
         /// </summary>
-        public bool ShrinkToPeaks()
+        public bool TrimToPeaks()
         {
             bool changed = false;
             for (int list = 0; list < _lists.Length; list++)
             {
-                int capacity = Shrink(_lists[list], _peakLists[list], _minimum);
-                changed |= capacity != _lists[list];
+                int capacity = Tight(_peakLists[list], _minimum);
+                if (capacity >= _lists[list]) continue;
+
                 _lists[list] = capacity;
+                changed = true;
             }
-            int bricks = Shrink(Bricks, _peakBricks, _minimum);
-            changed |= bricks != Bricks;
-            Bricks = bricks;
-            if (changed) RestartPeaks();
+            int bricks = Tight(_peakBricks, _minimum);
+            if (bricks < Bricks)
+            {
+                Bricks = bricks;
+                changed = true;
+            }
             return changed;
+        }
+
+        /// <summary>
+        /// The capacity for a need under budget pressure: the need and a sixteenth, in steps of 64, at least the minimum.
+        /// </summary>
+        public static int Tight(int needed, int minimum)
+        {
+            long wanted = needed + (long)needed / 16;
+            return (int)Math.Min(int.MaxValue, Math.Max(minimum, (wanted + 63) / 64 * 64));
         }
 
         /// <summary>
@@ -270,6 +301,7 @@ namespace LoogaSoft.VirtualGeometry
             _peakBricks = 0;
             _peakParts = 0;
             _peakStartFrame = Time.renderedFrameCount;
+            _peakStartTime = Time.realtimeSinceStartupAsDouble;
         }
 
         private static int NextPowerOfTwo(int value)
@@ -287,8 +319,10 @@ namespace LoogaSoft.VirtualGeometry
     /// A shared budget of list entries for several capacities, as the fixed Nanite cluster budget. The VgShadowCaster
     /// fill views use one budget: their lists keep their size, so the memory stays constant after warm-up. Only members
     /// with <see cref="VgCapacity.ShrinksOverTime"/> false count. A member grows only while the sum of the members'
-    /// capacities stays within the budget. When the budget is full, the other members first shrink to their peak need.
-    /// A member that still does not fit grows as far as the budget allows, and the budget logs one warning.
+    /// capacities stays within the budget. When the budget is full, the other members first shrink to their recent peak
+    /// need and a sixteenth (<see cref="VgCapacity.TrimToPeaks"/>; the peaks age after
+    /// <see cref="VgCapacity.BudgetPeakSeconds"/>). A member that still does not fit grows as far as the budget allows,
+    /// and the budget logs one warning.
     /// </summary>
     internal sealed class VgCapacityBudget
     {
@@ -344,7 +378,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 foreach (VgCapacity other in _members)
                 {
-                    if (other != member && !other.ShrinksOverTime) other.ShrinkToPeaks();
+                    if (other != member && !other.ShrinksOverTime) other.TrimToPeaks();
                 }
             }
             long room = limit - (Used(bricks) - current);

@@ -61,6 +61,34 @@ namespace LoogaSoft.Instancing
 
         private readonly bool _gpuResident;
         private ComputeShader _writeShader;
+        // Bound to the relayout inputs of an in-place move (the old block is in the store buffer, which the move writes).
+        private GraphicsBuffer _noRelayoutData;
+        private GraphicsBuffer _noRelayoutSlots;
+
+        // The store blocks of a population that a rebuild replaces: the move reads them, then frees them.
+        internal readonly struct StoreBlocks
+        {
+            internal readonly int Data;
+            internal readonly int DataWords;
+            internal readonly int Slots;
+            internal readonly int SlotCount;
+
+            internal StoreBlocks(int data, int dataWords, int slots, int slotCount)
+            {
+                Data = data;
+                DataWords = dataWords;
+                Slots = slots;
+                SlotCount = slotCount;
+            }
+
+            internal bool IsValid => DataWords > 0;
+
+            internal void Free()
+            {
+                if (!IsValid) return;
+                InstanceStore.Free(Data, DataWords, Slots, SlotCount);
+            }
+        }
         private int _writeRangesKernel;
         private int _clearRangesKernel;
         private int _initializeKernel;
@@ -109,6 +137,8 @@ namespace LoogaSoft.Instancing
             population.ResidentCount += count;
             population.SourceRevision++;
             InstanceCount += count;
+            // A range whose slots need a storage rebuild joins the sink after the rebuild (SyncVirtualGeometryRanges).
+            AddVirtualGeometryRange(population, record);
             return new InstanceRange(_owner, prototype, record.Id, count, record.Generation);
         }
 
@@ -122,6 +152,7 @@ namespace LoogaSoft.Instancing
             {
                 IncludeStaticCasterBounds(RangeBounds(population, record), GetStaticCasterLimits(population));
             }
+            RemoveVirtualGeometryRange(population, record);
             population.RemoveRange(record);
             ChangeRangeCells(range.Prototype, record.Pivots, range.Count, -1);
             population.ResidentCount -= range.Count;
@@ -174,6 +205,7 @@ namespace LoogaSoft.Instancing
                     if (write.Range.Prototype != prototype) continue;
                     TryResolve(write.Range, out _, out Population.RangeRecord record);
                     record.Written = true;
+                    MarkVirtualGeometryRange(population, record);
                     if (population.StaticCaster)
                     {
                         IncludeStaticCasterBounds(RangeBounds(population, record), GetStaticCasterLimits(population));
@@ -194,6 +226,7 @@ namespace LoogaSoft.Instancing
                     cmd.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
                     cmd.SetComputeIntParam(_writeShader, "_WriteRangeCount", ranges);
                     population.BindWriteParameters(cmd, _writeShader, _writeRangesKernel);
+                    SetWriteBases(cmd, population);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteSource", transforms);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteRanges", _rangeDescriptors);
                     cmd.SetComputeBufferParam(_writeShader, _writeRangesKernel, "_WriteData", population.Buffer);
@@ -239,12 +272,18 @@ namespace LoogaSoft.Instancing
             _clearRangesKernel = _writeShader.FindKernel("ClearRanges");
             _initializeKernel = _writeShader.FindKernel("InitializeStorage");
             _moveRangesKernel = _writeShader.FindKernel("MoveRanges");
+            _noRelayoutData = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, 4);
+            _noRelayoutSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8);
         }
 
         private void DisposeGpuStorage()
         {
             _rangeDescriptors?.Dispose();
             _rangeDescriptors = null;
+            _noRelayoutData?.Dispose();
+            _noRelayoutSlots?.Dispose();
+            _noRelayoutData = null;
+            _noRelayoutSlots = null;
         }
 
         private static void ValidateGpuPrototype(InstancePrototype prototype)
@@ -292,6 +331,7 @@ namespace LoogaSoft.Instancing
                     UploadDescriptors(clearCommands, clears * 4);
                     clearCommands.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
                     clearCommands.SetComputeIntParam(_writeShader, "_WriteRangeCount", clears);
+                    SetWriteBases(clearCommands, population);
                     clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_ClearRanges", _rangeDescriptors);
                     clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_WriteSlotState",
                         population.SlotState);
@@ -309,7 +349,8 @@ namespace LoogaSoft.Instancing
             population.ClusterDirty = true;
             if (!population.RebuildPending) return;
             int moves = population.PlanRebuild(this, out int largest);
-            int oldCapacity = population.DetachStorage(out GraphicsBuffer oldData, out GraphicsBuffer oldSlotState);
+            int oldCapacity = population.DetachStorage(out GraphicsBuffer oldData, out GraphicsBuffer oldSlotState,
+                out StoreBlocks oldBlocks);
             CommandBuffer cmd = CommandBufferPool.Get("Looga Instances.Rebuild Ranges");
             try
             {
@@ -318,18 +359,27 @@ namespace LoogaSoft.Instancing
                 population.CreateStorage();
                 cmd.BeginSample(StorageGpuSample);
                 cmd.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
+                SetWriteBases(cmd, population);
                 cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteSlotState", population.SlotState);
                 cmd.SetComputeBufferParam(_writeShader, _initializeKernel, "_WriteSpatialOrder", population.SpatialOrder);
                 DispatchSlots(cmd, _writeShader, _initializeKernel, population.Capacity);
-                if (moves > 0 && oldData != null)
+                if (moves > 0 && (oldData != null || oldBlocks.IsValid))
                 {
                     UploadDescriptors(cmd, moves * 4);
                     cmd.SetComputeIntParam(_writeShader, "_WriteRangeCount", moves);
                     cmd.SetComputeIntParam(_writeShader, "_RelayoutCapacity", oldCapacity);
                     cmd.SetComputeIntParam(_writeShader, "_RelayoutArrays", population.MatrixArrayCount);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_MoveRanges", _rangeDescriptors);
-                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutData", oldData);
-                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutSlotState", oldSlotState);
+                    // A store block moves inside the store buffer: the kernel reads the old block from the buffer
+                    // that it writes, and the relayout inputs get placeholders.
+                    bool inPlace = oldBlocks.IsValid;
+                    cmd.SetComputeIntParam(_writeShader, "_RelayoutInPlace", inPlace ? 1 : 0);
+                    cmd.SetComputeIntParam(_writeShader, "_RelayoutDataBase", inPlace ? oldBlocks.Data * 4 : 0);
+                    cmd.SetComputeIntParam(_writeShader, "_RelayoutSlotBase", inPlace ? oldBlocks.Slots : 0);
+                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutData",
+                        inPlace ? _noRelayoutData : oldData);
+                    cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_RelayoutSlotState",
+                        inPlace ? _noRelayoutSlots : oldSlotState);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteData", population.Buffer);
                     cmd.SetComputeBufferParam(_writeShader, _moveRangesKernel, "_WriteSlotState", population.SlotState);
                     DispatchRanges(cmd, _writeShader, _moveRangesKernel, moves, largest);
@@ -340,9 +390,19 @@ namespace LoogaSoft.Instancing
             finally
             {
                 CommandBufferPool.Release(cmd);
-                // Unity defers the native release until submitted GPU work no longer uses the buffers.
-                oldData?.Dispose();
-                oldSlotState?.Dispose();
+                if (oldBlocks.IsValid)
+                {
+                    // The move above is submitted, and later allocations write after it in GPU order.
+                    oldBlocks.Free();
+                }
+                else
+                {
+                    // Unity defers the native release until submitted GPU work no longer uses the buffers.
+                    oldData?.Dispose();
+                    oldSlotState?.Dispose();
+                }
+                // The sink ranges read the new places of the moved ranges before the next draw.
+                SyncVirtualGeometryRanges(population);
             }
         }
 
@@ -364,6 +424,16 @@ namespace LoogaSoft.Instancing
                     Mathf.NextPowerOfTwo(Mathf.Max(64, elements)), 16);
             }
             cmd.SetBufferData(_rangeDescriptors, _rangeDescriptorData, 0, 0, elements * 4);
+        }
+
+        // The store block of the population for the write kernels (0 for a buffer of its own). Compute parameters stay
+        // set between dispatches, so every write dispatch sets them.
+        private void SetWriteBases(CommandBuffer cmd, Population population)
+        {
+            cmd.SetComputeIntParam(_writeShader, "_WriteDataBase", population.DataBaseWords * 4);
+            cmd.SetComputeIntParam(_writeShader, "_WriteSlotBase", population.SlotBase);
+            cmd.SetComputeIntParam(_writeShader, "_WriteBlockBytes", population.UsesStore ? population.DataWords * 4 : 0);
+            cmd.SetComputeIntParam(_writeShader, "_RelayoutInPlace", 0);
         }
 
         // Dispatches one thread for each instance of each range. Group y selects the range. Ranges longer than 65,535
@@ -424,16 +494,24 @@ namespace LoogaSoft.Instancing
             return float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
         }
 
-        /// <summary>Test access to storage buffers. The buffers change when capacity changes.</summary>
-        internal bool TryGetStorage(int prototype, out GraphicsBuffer data, out GraphicsBuffer slotState,
-            out int capacity, out int highWater)
+        /// <summary>
+        /// Test access to the storage of one prototype, read back from the GPU: its data block (16-word header and arrays)
+        /// and its slot states (two words for each slot), at offset 0 also for a block of the shared store.
+        /// </summary>
+        internal bool TryReadStorage(int prototype, out float[] data, out uint[] slotState, out int capacity,
+            out int highWater)
         {
             Population population = _populations[prototype];
-            data = population.Buffer;
-            slotState = population.SlotState;
             capacity = population.Capacity;
             highWater = population.HighWater;
-            return data != null;
+            data = null;
+            slotState = null;
+            if (population.Buffer == null) return false;
+            data = new float[population.DataWords];
+            population.Buffer.GetData(data, 0, population.DataBaseWords, data.Length);
+            slotState = new uint[capacity * 2];
+            population.SlotState.GetData(slotState, 0, population.SlotBase * 2, slotState.Length);
+            return true;
         }
 
         /// <summary>
@@ -768,11 +846,13 @@ namespace LoogaSoft.Instancing
             }
 
             // Remove batches and views. The caller keeps the old source buffers for the move pass.
-            internal int DetachStorage(out GraphicsBuffer data, out GraphicsBuffer slotState)
+            internal int DetachStorage(out GraphicsBuffer data, out GraphicsBuffer slotState, out StoreBlocks blocks)
             {
                 data = Buffer;
                 slotState = SlotState;
                 int capacity = _storageCapacity;
+                // The old store blocks stay allocated for the move: ReleaseBuffers below then frees nothing.
+                blocks = TakeStoreBlocks();
                 Buffer = null;
                 SlotState = null;
                 ReleaseBuffers();

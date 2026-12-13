@@ -210,6 +210,52 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void GpuResidentRangesFollowTheSink()
+        {
+            RequireInstanceRenderer();
+            InstancePrototype prototype = InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset));
+            var sink = new FakeSink();
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer(gpuResident: true);
+            int index = renderer.Register(prototype);
+            Matrix4x4[] first = RangeTransforms(5, 0f);
+            Matrix4x4[] second = RangeTransforms(300, 40f);
+
+            // The first range waits for the storage, which the write builds: the sink gets the range then.
+            InstanceRange a = WriteRange(renderer, index, first);
+            Assert.That(sink.Ranges.Count, Is.EqualTo(1), "one sink range for the instance range");
+            Assert.That(sink.RangeWrites, Is.EqualTo(1), "the write reports the range");
+            Assert.That(renderer.VirtualGeometryInstanceCount, Is.EqualTo(5));
+            Assert.That(renderer.DrawsThroughVirtualGeometry(index), Is.True);
+            int firstHandle = new List<int>(sink.Ranges.Keys)[0];
+            CheckRangeStore(sink.Ranges[firstHandle], first, "first range");
+
+            // A larger second range rebuilds the storage: the first range follows its new place.
+            WriteRange(renderer, index, second);
+            renderer.Flush();
+            Assert.That(sink.Ranges.Count, Is.EqualTo(2));
+            foreach (VgRange range in sink.Ranges.Values)
+            {
+                CheckRangeStore(range, range.Count == first.Length ? first : second, $"{range.Count} instances");
+            }
+
+            Assert.That(renderer.ReleaseRange(a), Is.True);
+            Assert.That(sink.Ranges.Count, Is.EqualTo(1), "a released range leaves the sink");
+            Assert.That(renderer.VirtualGeometryInstanceCount, Is.EqualTo(second.Length));
+
+            InstanceVirtualGeometryHost.Enabled = false;
+            Assert.That(sink.Ranges.Count, Is.Zero, "the switch sends the ranges back to the meshes");
+            InstanceVirtualGeometryHost.Enabled = true;
+            Assert.That(sink.Ranges.Count, Is.EqualTo(1));
+            foreach (VgRange range in sink.Ranges.Values)
+            {
+                CheckRangeStore(range, second, "range after the switch");
+            }
+            renderer.Dispose();
+            Assert.That(sink.Ranges.Count, Is.Zero, "dispose");
+        }
+
+        [Test]
         public void MeshesDrawUntilTheSinkDrawsThePopulation()
         {
             RequireInstanceRenderer();
@@ -561,6 +607,68 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return asset;
         }
 
+        private static Matrix4x4[] RangeTransforms(int count, float x)
+        {
+            var transforms = new Matrix4x4[count];
+            for (int index = 0; index < count; index++)
+            {
+                transforms[index] = Matrix4x4.TRS(new Vector3(x + index, 0f, index * 0.5f),
+                    Quaternion.Euler(0f, index * 37f, 0f), Vector3.one * (1f + index % 3 * 0.25f));
+            }
+            return transforms;
+        }
+
+        private static InstanceRange WriteRange(InstanceRenderer renderer, int prototype, Matrix4x4[] transforms)
+        {
+            var rows = new Vector4[transforms.Length * 3];
+            var pivots = new Bounds(transforms[0].GetColumn(3), Vector3.zero);
+            for (int index = 0; index < transforms.Length; index++)
+            {
+                for (int row = 0; row < 3; row++)
+                {
+                    rows[index * 3 + row] = transforms[index].GetRow(row);
+                }
+                pivots.Encapsulate(transforms[index].GetColumn(3));
+            }
+            using var source = new GraphicsBuffer(GraphicsBuffer.Target.Structured, transforms.Length,
+                InstanceRenderer.RangeTransformStride);
+            source.SetData(rows);
+            InstanceRange range = renderer.AllocateRange(prototype, transforms.Length, pivots, 2f);
+            renderer.WriteRanges(source, new[] { new InstanceRangeWrite(range, 0) });
+            return range;
+        }
+
+        // The store place of a sink range holds the transforms of the range (the part has no local offset): the first and
+        // the last object-to-world and world-to-object matrices, and live slot states.
+        private static void CheckRangeStore(VgRange range, Matrix4x4[] transforms, string name)
+        {
+            Assert.That(range.Count, Is.EqualTo(transforms.Length), $"{name}: count");
+            foreach (int index in new[] { 0, transforms.Length - 1 })
+            {
+                CheckMatrix(range.Store.ObjectToWorldAddress / 4 + index * 12, transforms[index], $"{name} {index}");
+                CheckMatrix(range.Store.WorldToObjectAddress / 4 + index * 12, transforms[index].inverse,
+                    $"{name} {index} inverse");
+                var state = new Vector2Int[1];
+                InstanceStore.SlotStates.GetData(state, 0, range.Store.FirstSlotState + index, 1);
+                Assert.That(state[0].x & 1, Is.EqualTo(1), $"{name} {index}: live slot state");
+            }
+        }
+
+        // The store keeps the four columns of three rows of each matrix (LoogaInstanceWrite.compute StoreMatrix).
+        private static void CheckMatrix(int word, Matrix4x4 expected, string name)
+        {
+            var values = new float[12];
+            InstanceStore.Data.GetData(values, 0, word, 12);
+            for (int column = 0; column < 4; column++)
+            {
+                for (int row = 0; row < 3; row++)
+                {
+                    Assert.That(values[column * 3 + row], Is.EqualTo(expected[row, column]).Within(1e-4f),
+                        $"{name} [{row}, {column}]");
+                }
+            }
+        }
+
         // Records the instances. Refuse throws as VgScene does for a material without a VgResolve pass.
         private sealed class FakeSink : IInstanceVirtualGeometrySink
         {
@@ -606,6 +714,43 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
 
             public List<Matrix4x4> Matrices() => new(Live.Values);
+
+            // The ranges of GPU-resident renderers, and the count of GPU writes into them.
+            public readonly Dictionary<int, VgRange> Ranges = new();
+            public int RangeWrites;
+
+            public int AddRange(in VgRange range)
+            {
+                if (Refuse) throw new ArgumentException("Refused for the test.");
+
+                Assert.That(range.Mesh, Is.Not.Null);
+                Ranges.Add(_next, range);
+                return _next++;
+            }
+
+            public void SetRangeStore(int handle, in VgRangeStore store)
+            {
+                Assert.That(Ranges.TryGetValue(handle, out VgRange range), Is.True, "a live range moves");
+                range.Store = store;
+                Ranges[handle] = range;
+            }
+
+            public void MarkRangeChanged(int handle)
+            {
+                Assert.That(Ranges.ContainsKey(handle), Is.True, "a live range changes");
+                RangeWrites++;
+            }
+
+            public void RemoveRange(int handle)
+            {
+                Assert.That(Ranges.Remove(handle), Is.True, "remove of a live range");
+            }
+
+            public bool DrawsRange(int handle)
+            {
+                Assert.That(Ranges.ContainsKey(handle), Is.True);
+                return Resident;
+            }
         }
 
         // Puts the instances into a test scene.
@@ -637,6 +782,16 @@ namespace LoogaSoft.VirtualGeometry.Tests
             public void Remove(int handle) => _scene.Remove(handle);
 
             public bool Draws(int handle) => _scene.IsMeshResident(handle);
+
+            public int AddRange(in VgRange range) => _scene.AddRange(range);
+
+            public void SetRangeStore(int handle, in VgRangeStore store) => _scene.SetRangeStore(handle, store);
+
+            public void MarkRangeChanged(int handle) => _scene.MarkRangeChanged(handle);
+
+            public void RemoveRange(int handle) => _scene.RemoveRange(handle);
+
+            public bool DrawsRange(int handle) => _scene.IsRangeMeshResident(handle);
         }
         #endregion
     }

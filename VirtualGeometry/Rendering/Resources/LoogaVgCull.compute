@@ -17,6 +17,9 @@
 //   instance with the transform of its record (one group each: the card corner map, or the 3 x 4 transform of a rigid
 //   instance), as Nanite selects assembly parts in its hierarchy descent. The part instance was tested against the
 //   pyramid as its card reference, so its clusters are not tested again.
+// Instance ranges (main pass, VgScene.AddRange): VgCullRanges tests the bounds of each range against the view, as
+//   Unreal culls instance groups before single instances. VgPrepareRangeSlots writes the dispatch of the visible ranges,
+//   and VgCullRangeSlots culls their slots (one group for each range) with the test of VgCullInstances.
 #pragma kernel VgClear
 #pragma kernel VgCullInstances
 #pragma kernel VgPrepareSelect
@@ -39,6 +42,9 @@
 #pragma kernel VgSelectNodes
 #pragma kernel VgPrepareCandidates
 #pragma kernel VgSelectCandidates
+#pragma kernel VgCullRanges
+#pragma kernel VgPrepareRangeSlots
+#pragma kernel VgCullRangeSlots
 // DXC (as LoogaVgRaster.compute): the cluster selection is about 10 % faster than with FXC, with the same code.
 // DXC applies only where Unity supports it (Direct3D 12); Direct3D 11 uses FXC. The kernels use no shader model 6
 // feature, so both compilers accept them.
@@ -103,6 +109,13 @@ RWByteAddressBuffer _VgPartInstances;
 uint _VgMaxPartInstances;
 
 uint _VgInstanceCount;
+// The range entries to scan (VgScene.RangeHighWater).
+uint _VgRangeCount;
+// The visible ranges of the main pass: words 0 to 2 the dispatch of VgCullRangeSlots, word 3 the count, then one word
+// for each visible range (at most _VgRangeCount).
+RWByteAddressBuffer _VgVisibleRanges;
+// The same buffer for VgCullRangeSlots, read-only: it is also the dispatch arguments of that kernel.
+ByteAddressBuffer _VgVisibleRangesRead;
 // The words of one mesh table entry that the C# wrote (VgScene.MeshEntryWords). The selection draws nothing while it
 // differs from VG_MESH_ENTRY_WORDS: after a layout change, the editor imports the shaders before the scripts reload, and
 // an entry read with the wrong stride gives wrong cluster ranges (GPU hangs).
@@ -494,14 +507,13 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     _VgStatistics.Store4(64, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(80, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store2(96, uint2(0u, 0u));
+    _VgVisibleRanges.Store4(0, uint4(0u, 1u, 1u, 0u));
 }
 
-[numthreads(VG_GROUP, 1, 1)]
-void VgCullInstances(uint3 id : SV_DispatchThreadID)
+// The instance cull of one slot (an instance slot or a range slot): a visible instance goes to the visible instance
+// list, an instance hidden behind last frame's pyramid to the post instance list.
+void CullInstance(uint slot)
 {
-    uint slot = id.x;
-    if (slot >= _VgInstanceCount) return;
-
     if (_VgMeshEntryWords != VG_MESH_ENTRY_WORDS) return;
 
     uint meshSlot = VgInstanceMesh(slot);
@@ -533,6 +545,14 @@ void VgCullInstances(uint3 id : SV_DispatchThreadID)
     }
     _VgStatistics.InterlockedAdd(0, 1u, entry);
     _VgVisibleInstances.Store(entry * 4u, slot);
+}
+
+[numthreads(VG_GROUP, 1, 1)]
+void VgCullInstances(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgInstanceCount) return;
+
+    CullInstance(id.x);
 }
 
 #define VG_SKIP 0u
@@ -1538,4 +1558,73 @@ void VgSelectCandidates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     }
     AppendCluster(slot, clusterId, cluster, instance.objectToWorld, instance.flags, 0u);
 #endif
+}
+
+// The most slots of one range (VgScene.MaximumRangeSlots): the slot loop of VgCullRangeSlots never runs longer.
+#define VG_RANGE_MAX_SLOTS 0x100000u
+
+// True when an axis-aligned world box is on the positive side of each view plane (or crosses it).
+bool WorldBoxVisible(float3 center, float3 extent)
+{
+    [unroll]
+    for (uint plane = 0; plane < 10; plane++)
+    {
+        if (plane < _VgPlaneCount &&
+            dot(_VgPlanes[plane].xyz, center) + _VgPlanes[plane].w < -dot(abs(_VgPlanes[plane].xyz), extent))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// One thread for each range entry: a live range whose bounds are in the view (and touch a page to fill in a fill view)
+// goes to the visible ranges. The slot cull tests the occlusion of each instance.
+[numthreads(VG_GROUP, 1, 1)]
+void VgCullRanges(uint3 id : SV_DispatchThreadID)
+{
+    uint range = id.x;
+    if (range >= _VgRangeCount) return;
+    if (_VgMeshEntryWords != VG_MESH_ENTRY_WORDS) return;
+
+    uint row = range * VG_RANGE_ROWS;
+    uint4 tail = _VgRanges[row];
+    if (tail.x == VG_DEAD_MESH) return;
+    if (_VgShadowView != 0u && (tail.z & VG_CAST_SHADOWS) == 0u) return;
+    // Range instances have no wind (VgScene.AddRange): the dynamic wind views draw none of them.
+    if (_VgWindCasters == 2u) return;
+
+    uint4 bounds = _VgRanges[row + 2u];
+    if (bounds.w == 0u) return;
+
+    float3 center = asfloat(bounds.xyz);
+    float3 extent = asfloat(_VgRanges[row + 3u].xyz);
+    if (!WorldBoxVisible(center, extent) || !TouchesFillPage(center, length(extent))) return;
+
+    uint entry;
+    _VgVisibleRanges.InterlockedAdd(12, 1u, entry);
+    _VgVisibleRanges.Store(16u + entry * 4u, range);
+}
+
+[numthreads(1, 1, 1)]
+void VgPrepareRangeSlots(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(_VgVisibleRanges.Load(12), _VgRangeCount);
+    _VgVisibleRanges.Store3(0, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// One group for each visible range: the threads cull its slots.
+[numthreads(VG_GROUP, 1, 1)]
+void VgCullRangeSlots(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint visible = group.y * VG_ROW + group.x;
+    if (visible >= min(_VgVisibleRangesRead.Load(12), _VgRangeCount)) return;
+
+    uint row = _VgVisibleRangesRead.Load(16u + visible * 4u) * VG_RANGE_ROWS;
+    uint first = VG_RANGE_BASE + _VgRanges[row + 1u].w;
+    uint count = min(_VgRanges[row + 2u].w, VG_RANGE_MAX_SLOTS);
+    for (uint local = thread; local < count; local += VG_GROUP)
+    {
+        CullInstance(first + local);
+    }
 }

@@ -65,7 +65,6 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int TimeId = Shader.PropertyToID("_VgWindTime");
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
         private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
-        private static readonly int InstanceRowsId = Shader.PropertyToID("_VgInstanceRows");
 
         // The wind field and interaction globals (VegetationWindField.hlsl, VegetationInteraction.hlsl): the compute
         // pass gets copies, so it reads the values that the mesh draws of this frame read.
@@ -843,7 +842,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             cmd.SetComputeBufferParam(_shader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_shader, kernel, MeshTableRowsId, scene.MeshTable);
-            cmd.SetComputeBufferParam(_shader, kernel, InstanceRowsId, scene.Instances);
+            scene.BindInstances(cmd, _shader, kernel);
         }
 
         private void CopyFieldGlobals(CommandBuffer cmd)

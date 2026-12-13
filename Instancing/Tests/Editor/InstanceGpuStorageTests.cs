@@ -229,9 +229,7 @@ namespace LoogaSoft.Instancing.Tests
             Assert.AreEqual(1, matrices, "Two meshes with one local transform must share one matrix block.");
             Assert.AreEqual(1, appearance, "One material color must give one appearance block.");
             Assert.AreEqual(2, lighting, "Each mesh keeps its own lighting block.");
-            Assert.IsTrue(renderer.TryGetStorage(prototype, out GraphicsBuffer data, out _, out _, out _));
-            var values = new float[16 + 12];
-            data.GetData(values, 0, 0, values.Length);
+            Assert.IsTrue(renderer.TryReadStorage(prototype, out float[] values, out _, out _, out _));
             Matrix4x4 world = transform * first.localToWorldMatrix;
             for (int column = 0; column < 4; column++)
             {
@@ -254,19 +252,19 @@ namespace LoogaSoft.Instancing.Tests
             InstanceHandle handle = renderer.Add(prototype, start);
             renderer.Flush();
             renderer.GetDataBlockCounts(prototype, out int blocks, out _, out _);
-            Assert.IsTrue(renderer.TryGetStorage(prototype, out GraphicsBuffer data, out _, out int capacity, out _));
-            int before = data.count;
+            Assert.IsTrue(renderer.TryReadStorage(prototype, out float[] data, out _, out int capacity, out _));
+            int before = data.Length;
             var current = new float[12];
-            data.GetData(current, 0, 16, 12);
+            Array.Copy(data, 16, current, 0, 12);
 
             Assert.IsTrue(renderer.Update(handle, Matrix4x4.TRS(new Vector3(8, 1, -2), Quaternion.identity, Vector3.one)));
             renderer.Flush();
 
-            Assert.IsTrue(renderer.TryGetStorage(prototype, out data, out _, out int after, out _));
+            Assert.IsTrue(renderer.TryReadStorage(prototype, out data, out _, out int after, out _));
             Assert.AreEqual(capacity, after);
-            Assert.AreEqual(before + blocks * capacity * 12 * 2, data.count, "The first move must add two matrix arrays.");
+            Assert.AreEqual(before + blocks * capacity * 12 * 2, data.Length, "The first move must add two matrix arrays.");
             var previous = new float[12];
-            data.GetData(previous, 0, 16 + blocks * capacity * 2 * 12, 12);
+            Array.Copy(data, 16 + blocks * capacity * 2 * 12, previous, 0, 12);
             for (int index = 0; index < 12; index++)
             {
                 Assert.That(previous[index], Is.EqualTo(current[index]).Within(0.0001f),
@@ -300,6 +298,37 @@ namespace LoogaSoft.Instancing.Tests
             Assert.AreEqual(1u, states[3 * 2] & 1u);
         }
 
+        // Stage F 8b: GPU-resident populations share one store (InstanceStore). A store growth and a compaction keep the
+        // data and the slot states of every block.
+        [Test]
+        public void StoreGrowthAndCompactionKeepTheBlocks()
+        {
+            InstanceRenderer gpu = CreateGpuRenderer(out int prototype);
+            AllocateAndWrite(gpu, prototype, CreateTransforms(40, 5));
+            Assert.IsTrue(gpu.TryReadStorage(prototype, out float[] data, out uint[] states, out _, out _));
+
+            // 60,000 slots need more than the first store buffer (2^20 words), so the store grows.
+            long allocated = InstanceStore.Bytes;
+            InstanceRenderer large = CreateGpuRenderer(out int largePrototype);
+            AllocateAndWrite(large, largePrototype, CreateTransforms(60000, 6));
+            Assert.Greater(InstanceStore.Bytes, allocated, "The large range must grow the store.");
+            AssertStorageUnchanged(gpu, prototype, data, states, "after the growth");
+
+            large.Dispose();
+            int compactions = InstanceStore.Compactions;
+            Assert.IsTrue(InstanceStore.TryCompact(true));
+            Assert.AreEqual(compactions + 1, InstanceStore.Compactions);
+            AssertStorageUnchanged(gpu, prototype, data, states, "after the compaction");
+        }
+
+        private static void AssertStorageUnchanged(InstanceRenderer renderer, int prototype, float[] data, uint[] states,
+            string when)
+        {
+            Assert.IsTrue(renderer.TryReadStorage(prototype, out float[] current, out uint[] currentStates, out _, out _));
+            Assert.AreEqual(data, current, "Data " + when);
+            Assert.AreEqual(states, currentStates, "Slot states " + when);
+        }
+
         [Test]
         public void CapacityGrowthPreservesWrittenRanges()
         {
@@ -307,7 +336,7 @@ namespace LoogaSoft.Instancing.Tests
             Matrix4x4[] second = CreateTransforms(100, 4);
             InstanceRenderer gpu = CreateGpuRenderer(out int prototype);
             AllocateAndWrite(gpu, prototype, first);
-            gpu.TryGetStorage(prototype, out _, out _, out int before, out _);
+            gpu.TryReadStorage(prototype, out _, out _, out int before, out _);
             Assert.AreEqual(64, before);
             InstanceRange grown = AllocateAndWrite(gpu, prototype, second);
             Assert.AreEqual(40, gpu.GetRangeStart(grown));
@@ -348,7 +377,7 @@ namespace LoogaSoft.Instancing.Tests
             Assert.IsTrue(gpu.ReleaseRange(second));
             gpu.TrimExcess();
             gpu.FlushBudget(long.MaxValue);
-            gpu.TryGetStorage(prototype, out _, out _, out int capacity, out highWater);
+            gpu.TryReadStorage(prototype, out _, out _, out int capacity, out highWater);
             Assert.AreEqual(30, highWater);
             Assert.AreEqual(64, capacity, "Storage must shrink after the high-water mark falls to a quarter.");
             Assert.AreEqual(30, WorldCellTotal(gpu), "Released ranges must leave the world cells.");
@@ -359,7 +388,7 @@ namespace LoogaSoft.Instancing.Tests
             gpu.TrimExcess();
             gpu.FlushBudget(long.MaxValue);
             Assert.AreEqual(0, gpu.InstanceCount);
-            Assert.IsFalse(gpu.TryGetStorage(prototype, out _, out _, out capacity, out _));
+            Assert.IsFalse(gpu.TryReadStorage(prototype, out _, out _, out capacity, out _));
             Assert.AreEqual(0, capacity);
         }
 
@@ -374,7 +403,7 @@ namespace LoogaSoft.Instancing.Tests
             InstanceRange middle = AllocateAndWrite(gpu, prototype, second);
             InstanceRange last = AllocateAndWrite(gpu, prototype, third);
             gpu.FlushBudget(long.MaxValue);
-            gpu.TryGetStorage(prototype, out _, out _, out int capacity, out int highWater);
+            gpu.TryReadStorage(prototype, out _, out _, out int capacity, out int highWater);
             // Above 4,096 slots a capacity grows by an eighth, rounded up to 1,024-slot blocks.
             Assert.AreEqual(22528, capacity);
             Assert.AreEqual(20000, highWater);
@@ -383,7 +412,7 @@ namespace LoogaSoft.Instancing.Tests
             Assert.IsTrue(gpu.ReleaseRange(middle));
             Assert.IsTrue(gpu.HasPendingUploads);
             gpu.FlushBudget(long.MaxValue);
-            gpu.TryGetStorage(prototype, out _, out _, out capacity, out highWater);
+            gpu.TryReadStorage(prototype, out _, out _, out capacity, out highWater);
             Assert.AreEqual(10000, highWater);
             Assert.AreEqual(11264, capacity);
             Assert.AreEqual(5000, gpu.GetRangeStart(last), "Compaction must move the last range down.");
@@ -562,25 +591,18 @@ namespace LoogaSoft.Instancing.Tests
         private static uint[] ReadSlotStates(InstanceRenderer renderer, int prototype, out int capacity,
             out int highWater)
         {
-            Assert.IsTrue(renderer.TryGetStorage(prototype, out _, out GraphicsBuffer slotState, out capacity,
-                out highWater));
-            var result = new uint[capacity * 2];
-            slotState.GetData(result);
+            Assert.IsTrue(renderer.TryReadStorage(prototype, out _, out uint[] result, out capacity, out highWater));
             return result;
         }
 
         private static void AssertStorageEqual(InstanceRenderer cpu, int cpuPrototype, InstanceRenderer gpu,
             int gpuPrototype, int count)
         {
-            Assert.IsTrue(cpu.TryGetStorage(cpuPrototype, out GraphicsBuffer cpuData, out _, out int cpuCapacity, out _));
-            Assert.IsTrue(gpu.TryGetStorage(gpuPrototype, out GraphicsBuffer gpuData, out _, out int gpuCapacity, out _));
+            Assert.IsTrue(cpu.TryReadStorage(cpuPrototype, out float[] expected, out _, out int cpuCapacity, out _));
+            Assert.IsTrue(gpu.TryReadStorage(gpuPrototype, out float[] actual, out _, out int gpuCapacity, out _));
             // One add at a time and one range write can reach different capacities (growth by an eighth), so each
             // storage is read with its own capacity.
-            Assert.AreEqual((cpuData.count - 16) / cpuCapacity, (gpuData.count - 16) / gpuCapacity);
-            var expected = new float[cpuData.count];
-            var actual = new float[gpuData.count];
-            cpuData.GetData(expected);
-            gpuData.GetData(actual);
+            Assert.AreEqual((expected.Length - 16) / cpuCapacity, (actual.Length - 16) / gpuCapacity);
             // The bounds that the cull derives from the matrices and slot states.
             Vector4[] expectedItems = cpu.DeriveItems(cpuPrototype);
             Vector4[] actualItems = gpu.DeriveItems(gpuPrototype);

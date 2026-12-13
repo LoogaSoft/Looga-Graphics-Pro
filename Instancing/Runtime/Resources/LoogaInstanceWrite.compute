@@ -2,10 +2,14 @@
 #pragma kernel ClearRanges
 #pragma kernel InitializeStorage
 #pragma kernel MoveRanges
+#pragma kernel CopyStoreWords
+#pragma kernel CopyStoreSlots
 #pragma target 5.0
 
 // GPU-resident storage. The layout matches the CPU upload path in InstanceRenderer.Population.
-// Matrix array a, slot s starts at float (16 + (a * capacity + s) * 12). Each matrix stores four columns of three rows.
+// Matrix array a, slot s starts at float (16 + (a * capacity + s) * 12) of the population block. Each matrix stores four
+// columns of three rows. The blocks of all GPU-resident populations share one buffer (InstanceStore): _WriteDataBase is
+// the first byte of the block, and _WriteSlotBase the first slot state of the block. Both are 0 for a buffer of its own.
 // The cull derives the bounds of a slot from its matrix and the slot state (LoogaInstanceCulling DeriveItem).
 
 struct SourceTransform
@@ -34,6 +38,15 @@ RWStructuredBuffer<uint> _WriteSpatialOrder;
 ByteAddressBuffer _RelayoutData;
 StructuredBuffer<uint2> _RelayoutSlotState;
 int _WriteCapacity;
+uint _WriteDataBase;
+uint _WriteSlotBase;
+// The bytes of the population block for MoveRanges. 0: the size of the bound buffer (a buffer of its own).
+uint _WriteBlockBytes;
+// MoveRanges: 1 when the old block is in the same buffer as the new block (_WriteData and _WriteSlotState). The old
+// block starts at byte _RelayoutDataBase and slot _RelayoutSlotBase. A buffer cannot be bound for read and write at once.
+int _RelayoutInPlace;
+uint _RelayoutDataBase;
+uint _RelayoutSlotBase;
 int _WriteDataParts;
 int _WriteRangeCount;
 int _RelayoutCapacity;
@@ -99,7 +112,7 @@ Affine LoadPart(uint index)
 
 void StoreMatrix(uint array, uint slot, Affine value)
 {
-    uint address = (16 + (array * (uint)_WriteCapacity + slot) * 12) * 4;
+    uint address = _WriteDataBase + (16 + (array * (uint)_WriteCapacity + slot) * 12) * 4;
     float3x3 r = value.rotation;
     _WriteData.Store4(address, asuint(float4(r[0][0], r[1][0], r[2][0], r[0][1])));
     _WriteData.Store4(address + 16, asuint(float4(r[1][1], r[2][1], r[0][2], r[1][2])));
@@ -125,13 +138,13 @@ void WriteRanges(uint3 id : SV_DispatchThreadID)
     // Zero or invalid transforms are inactive slots. Culling never reads their matrices.
     if (!finite || abs(determinant) < 0.000001)
     {
-        _WriteSlotState[slot] = 0;
+        _WriteSlotState[_WriteSlotBase + slot] = 0;
         return;
     }
     // The same position hash as InstanceRenderer.Population.InitializeSlot keeps density thinning stable.
     uint key = asuint(transform.translation.x) * 73856093u ^ asuint(transform.translation.y) * 19349663u ^
         asuint(transform.translation.z) * 83492791u;
-    _WriteSlotState[slot] = uint2(range.w << 1 | 1u, Hash(key) & 0x00ffffffu);
+    _WriteSlotState[_WriteSlotBase + slot] = uint2(range.w << 1 | 1u, Hash(key) & 0x00ffffffu);
     Affine inverse = Invert(transform, determinant);
     uint partRows, partStride;
     _WriteParts.GetDimensions(partRows, partStride);
@@ -153,7 +166,7 @@ void ClearRanges(uint3 id : SV_DispatchThreadID)
     if (instance >= range.y) return;
     uint slot = range.x + instance;
     if (slot >= (uint)_WriteCapacity) return;
-    _WriteSlotState[slot] = 0;
+    _WriteSlotState[_WriteSlotBase + slot] = 0;
 }
 
 // New storage starts inactive, with identity spatial order. Each range is spatially coherent.
@@ -163,7 +176,7 @@ void InitializeStorage(uint3 id : SV_DispatchThreadID)
     uint slot = DispatchIndex(id.x, id.y);
     if (slot >= (uint)_WriteCapacity) return;
     _WriteSpatialOrder[slot] = slot;
-    _WriteSlotState[slot] = 0;
+    _WriteSlotState[_WriteSlotBase + slot] = 0;
 }
 
 // Copy written ranges from the previous storage. Group y selects the range.
@@ -178,18 +191,55 @@ void MoveRanges(uint3 id : SV_DispatchThreadID)
     if (instance >= move.z) return;
     uint source = move.x + instance;
     uint destination = move.y + instance;
-    _WriteSlotState[destination] = _RelayoutSlotState[source];
+    _WriteSlotState[_WriteSlotBase + destination] = _RelayoutInPlace != 0 ?
+        _WriteSlotState[_RelayoutSlotBase + source] : _RelayoutSlotState[source];
     // The new storage holds every matrix array: 48 bytes for each slot after a 64-byte header.
-    uint writeBytes;
-    _WriteData.GetDimensions(writeBytes);
+    uint writeBytes = _WriteBlockBytes;
+    if (writeBytes == 0) _WriteData.GetDimensions(writeBytes);
     uint arrayBytes = 48 * (uint)max(_WriteCapacity, 1);
     uint arrays = LoopCount(_RelayoutArrays, writeBytes > 64 ? (writeBytes - 64) / arrayBytes : 0);
     for (uint array = 0; array < arrays; array++)
     {
         uint from = (16 + (array * (uint)_RelayoutCapacity + source) * 12) * 4;
-        uint to = (16 + (array * (uint)_WriteCapacity + destination) * 12) * 4;
-        _WriteData.Store4(to, _RelayoutData.Load4(from));
-        _WriteData.Store4(to + 16, _RelayoutData.Load4(from + 16));
-        _WriteData.Store4(to + 32, _RelayoutData.Load4(from + 32));
+        uint to = _WriteDataBase + (16 + (array * (uint)_WriteCapacity + destination) * 12) * 4;
+        if (_RelayoutInPlace != 0)
+        {
+            from += _RelayoutDataBase;
+            _WriteData.Store4(to, _WriteData.Load4(from));
+            _WriteData.Store4(to + 16, _WriteData.Load4(from + 16));
+            _WriteData.Store4(to + 32, _WriteData.Load4(from + 32));
+        }
+        else
+        {
+            _WriteData.Store4(to, _RelayoutData.Load4(from));
+            _WriteData.Store4(to + 16, _RelayoutData.Load4(from + 16));
+            _WriteData.Store4(to + 32, _RelayoutData.Load4(from + 32));
+        }
     }
+}
+
+// InstanceStore growth and compaction: copy words (four per thread) or slot states from one buffer to another, from
+// _CopySourceOffset to _CopyDestinationOffset (in those units).
+ByteAddressBuffer _CopySource;
+RWByteAddressBuffer _CopyDestination;
+StructuredBuffer<uint2> _CopySlotSource;
+RWStructuredBuffer<uint2> _CopySlotDestination;
+int _CopyCount;
+uint _CopySourceOffset;
+uint _CopyDestinationOffset;
+
+[numthreads(64, 1, 1)]
+void CopyStoreWords(uint3 id : SV_DispatchThreadID)
+{
+    uint index = DispatchIndex(id.x, id.y);
+    if (index >= (uint)max(_CopyCount, 0)) return;
+    _CopyDestination.Store4((_CopyDestinationOffset + index) * 16, _CopySource.Load4((_CopySourceOffset + index) * 16));
+}
+
+[numthreads(64, 1, 1)]
+void CopyStoreSlots(uint3 id : SV_DispatchThreadID)
+{
+    uint index = DispatchIndex(id.x, id.y);
+    if (index >= (uint)max(_CopyCount, 0)) return;
+    _CopySlotDestination[_CopyDestinationOffset + index] = _CopySlotSource[_CopySourceOffset + index];
 }

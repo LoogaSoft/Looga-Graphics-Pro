@@ -1298,7 +1298,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 VgScene scene = _owner.Scene;
                 scene.Flush();
-                if (scene.Instances == null || scene.MeshData == null || scene.InstanceCount == 0) return;
+                if (scene.Instances == null || scene.MeshData == null || scene.IsEmpty) return;
 
                 var resources = frameData.Get<UniversalResourceData>();
                 var cameraData = frameData.Get<UniversalCameraData>();

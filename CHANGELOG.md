@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- Virtual geometry shadow fill budget: when a fill slot needs room, the other members now trim to their peak need and
+  a sixteenth (`VgCapacity.TrimToPeaks`, `VgCapacity.Tight`), not only when their need fell to a quarter. The peaks of a
+  budget member age after `VgCapacity.BudgetPeakSeconds` (10 s, real time). Before, the members that grew first kept
+  their growth margin of a quarter, so the budget stayed full after a world load: in Kubera World the coarsest shadow
+  fill got 1.09 M entries for a need of 1.37 M and dropped ~270 k clusters in every fill. Its cast shadows were lighter
+  and patchy. Test: `VgCapacityTests.BudgetMembersGrowWithinTheBudgetAndTrimToTheirNeed`.
+- Virtual geometry instance ranges (the shape of Unreal GPU Scene ranges): `VgScene.AddRange(VgRange)`, `RemoveRange`,
+  `SetRangeCount`, `SetRangeStore` and `MarkRangeChanged` draw GPU-written instances whose transforms and slot states
+  are in the shared `InstanceStore`. The CPU keeps no record for an instance. Range slots start at
+  `VgScene.RangeSlotBase` (2^24) in the index space of the instance slots: 4 bytes for each slot (its range) and 16 words
+  for each range (shared data, store addresses, bounds, count). `VgLoadInstance` and the other instance helpers of
+  `LoogaVgData.hlsl` read a range slot from the store; an inactive slot state or a slot past the count is dead. The
+  cull tests each range against the view first (`VgCullRanges`), then culls only the slots of the visible ranges
+  (`VgCullRangeSlots`, indirect; kernels appended at the end of `LoogaVgCull.compute`). A range reports its bounds to the
+  shadow change sink when it starts or stops drawing, when its count changes and after a GPU write. Every pass that
+  reads instances binds the range buffers (`VgScene.BindInstances`). Range instances have no wind and no custom data
+  yet. Tests: `VgRangeTests` (a range draws like the same instances added one by one).
+- GPU-resident instance renderers draw through the virtual geometry sink: each instance range of a prototype with
+  virtual geometry becomes a sink range (`IInstanceVirtualGeometrySink.AddRange` and the other range calls) that reads
+  the transforms of the population block. The sink range follows store moves and storage rebuilds. Prototypes with
+  moving vertices keep their meshes until ranges get wind. New lever `InstanceVirtualGeometryHost.AllowGpuRanges`
+  (default true). Kubera World: Jungle Under 1/2 and Jungle Debris Rocks 1 (323,528 instances) draw as virtual geometry.
+  Tests: `VgInstancingTests.GpuResidentRangesFollowTheSink`.
+- GPU-resident instance populations share one storage (`InstanceStore`, the shape of the Unreal GPU Scene): one raw
+  data buffer and one slot state buffer with block allocators, in place of two buffers for each population. BRG batch
+  metadata, the write, clear, initialize and move kernels (`LoogaInstanceWrite.compute`) and the cull
+  (`LoogaInstanceCulling.compute`, `_InstanceDataBase`, `_SlotStateBase`) address the block of the population; a
+  rebuild moves its ranges inside the store buffer. The store grows by a quarter and copies the old contents to the same
+  offsets; when the free space passes a quarter of the live blocks, `TryCompact` packs the blocks (a sixteenth of
+  headroom). After both, the owners re-register their batches (`IInstanceStoreOwner.Relocated`). Other systems
+  (virtual geometry, stage F step 8) can read every GPU-resident instance with one binding. Kubera World: 66.9 MB of
+  live blocks in a 73.5 MB store after compaction (+6.6 MB headroom). Test hook `TryReadStorage` reads a block back.
+  Tests: `InstanceGpuStorageTests` (new `StoreGrowthAndCompactionKeepTheBlocks`).
 - `InstanceVirtualGeometryHost.AllowStillVegetation` (default true): false sends the still vegetation prototypes
   (`InstancePrototype.IsStillVegetation`: a Looga vegetation material and no vertex motion, such as rigid plants,
   trunks and logs) back to their meshes. The other prototypes keep their route. A benchmark lever beside

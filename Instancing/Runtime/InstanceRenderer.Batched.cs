@@ -471,6 +471,9 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.LodHistory, history);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.MeshHistory, _disabledHistory);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.InstanceData, _noInstanceData);
+                // The batch path has CPU storage of its own: no store block.
+                cmd.SetComputeIntParam(_shader, CullIds.InstanceDataBase, 0);
+                cmd.SetComputeIntParam(_shader, CullIds.SlotStateBase, 0);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.Arguments, view.Arguments);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.Visible, view.Visible);
                 cmd.SetComputeBufferParam(_shader, _batchCull, CullIds.BucketRegions, view.Regions);

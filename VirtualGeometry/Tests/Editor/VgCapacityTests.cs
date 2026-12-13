@@ -44,7 +44,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
-        public void BudgetMembersGrowWithinTheBudgetAndShrinkOnlyIdleMembers()
+        public void BudgetMembersGrowWithinTheBudgetAndTrimToTheirNeed()
         {
             var budget = new VgCapacityBudget("test fill lists");
             budget.SetLimits(1 << 20, 1 << 22);
@@ -59,11 +59,14 @@ namespace LoogaSoft.VirtualGeometry.Tests
             a.Update(100000, 0);
             Assert.That(a.List, Is.EqualTo(131072), "fits the budget: the normal grow");
 
-            // b needs 900000 (wanted 2 M): c is idle and shrinks to its minimum, a keeps its peak, b takes the rest.
+            // b needs 900000 (wanted 1.18 M): c is idle and goes to its minimum, a gives up its growth margin and keeps
+            // its need and a sixteenth, b takes the rest, which holds its need.
             b.Update(900000, 0);
             Assert.That(c.List, Is.EqualTo(1 << 12), "the idle member shrinks");
-            Assert.That(a.List, Is.EqualTo(131072), "a member with a large peak keeps its lists");
-            Assert.That(b.List, Is.EqualTo((1 << 20) - 131072 - (1 << 12)), "b grows to the rest of the budget");
+            Assert.That(a.List, Is.EqualTo(VgCapacity.Tight(100000, 1 << 12)), "a keeps its need and a sixteenth");
+            Assert.That(a.List, Is.EqualTo(106304));
+            Assert.That(b.List, Is.EqualTo((1 << 20) - 106304 - (1 << 12)), "b grows to the rest of the budget");
+            Assert.That(b.List, Is.GreaterThanOrEqualTo(900000), "the rest holds the need of b");
             Assert.That(budget.UsedListEntries, Is.EqualTo(1 << 20));
 
             // c now needs more than the budget allows: it keeps its lists and the budget warns once.
@@ -71,7 +74,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 new System.Text.RegularExpressions.Regex("shared budget"));
             c.Update(200000, 0);
             Assert.That(c.List, Is.EqualTo(1 << 12), "no room");
-            Assert.That(b.List, Is.EqualTo((1 << 20) - 131072 - (1 << 12)), "b keeps its peak");
+            Assert.That(b.List, Is.EqualTo((1 << 20) - 106304 - (1 << 12)), "b keeps its need");
         }
 
         [Test]

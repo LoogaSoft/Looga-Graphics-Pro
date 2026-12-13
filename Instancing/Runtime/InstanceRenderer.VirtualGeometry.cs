@@ -9,6 +9,8 @@ namespace LoogaSoft.Instancing
     // Virtual geometry prototypes (InstancePrototype.UsesVirtualGeometry). While a sink is active, each visible
     // instance of such a prototype also lives in the sink, and the cull skips the population in the views that the
     // sink draws. Other views and renderers without a sink draw the meshes, so no view loses the instances.
+    // A GPU-resident renderer has no instance on the CPU: each instance range goes to the sink as a range that reads
+    // its transforms from the shared InstanceStore (Unreal GPU Scene shape, stage F step 8).
     public sealed partial class InstanceRenderer
     {
         // The sink that holds the virtual geometry instances of this renderer, or null.
@@ -31,8 +33,8 @@ namespace LoogaSoft.Instancing
         }
 
         /// <summary>
-        /// The number of instances of this renderer that the virtual geometry sink draws. An instance of a prototype with
-        /// several LOD0 renderers has one sink instance for each of them.
+        /// The number of instances of this renderer that the virtual geometry sink draws (instances and the slots of
+        /// ranges). An instance of a prototype with several LOD0 renderers has one sink instance for each of them.
         /// </summary>
         public int VirtualGeometryInstanceCount { get; private set; }
 
@@ -67,7 +69,18 @@ namespace LoogaSoft.Instancing
         private string RouteReason(Population population)
         {
             if (population.Prototype.VirtualGeometry == null) return population.Prototype.VirtualGeometryIssue;
-            if (_gpuResident) return "The renderer keeps its instances on the GPU only.";
+            if (_gpuResident && !InstanceVirtualGeometryHost.AllowGpuRanges)
+            {
+                return "GPU-resident ranges are off for this session (InstanceVirtualGeometryHost.AllowGpuRanges).";
+            }
+            if (_gpuResident && population.Prototype.Deforms)
+            {
+                return "GPU-resident instances with moving vertices draw as meshes until ranges get wind (step 8c).";
+            }
+            if (_gpuResident && RangeDataParts(population).Length == 0)
+            {
+                return "A virtual geometry part has no matrix block of the same local transform.";
+            }
             if (!_renderingEnabled) return "The renderer draws through its native fallback.";
             if (_virtualGeometrySink == null)
             {
@@ -75,7 +88,7 @@ namespace LoogaSoft.Instancing
                     "Virtual geometry is off for this session.";
             }
             if (population.VirtualGeometryRefused) return "The virtual geometry renderer refused an instance.";
-            return UsesSink(population) && population.VirtualGeometryHandles.Count > 0 &&
+            return UsesSink(population) && HoldsVirtualGeometry(population) &&
                 !VirtualGeometryDrawn(population) ? "The virtual geometry data is not on the GPU yet." : null;
         }
 
@@ -88,6 +101,45 @@ namespace LoogaSoft.Instancing
             internal bool VirtualGeometryRefused;
             // True after the sink drew the population (its data reached the GPU). Until then the meshes draw.
             internal bool VirtualGeometryDrawn;
+            // GPU-resident populations: the sink ranges of each instance range (key RangeRecord.Id), one for each virtual
+            // geometry part.
+            internal readonly Dictionary<int, int[]> VirtualGeometryRanges = new();
+            // The matrix block of each virtual geometry part (empty when a part has none), or null before the first use.
+            internal int[] VirtualGeometryDataParts;
+            // The renderer updates the sink ranges after the store moved the blocks (IInstanceStoreOwner.Relocated).
+            internal Action<Population> StoreMoved;
+
+            // The matrix block whose part has this local transform, or -1. The store keeps one matrix array for each
+            // block (LoogaInstanceWrite.compute), so a virtual geometry part reads the array of its block.
+            internal int FindDataPart(Matrix4x4 local)
+            {
+                for (int block = 0; block < _dataSource.Length; block++)
+                {
+                    Matrix4x4 blockLocal = Prototype.Parts[_dataSource[block]].Local;
+                    bool equal = true;
+                    for (int element = 0; element < 16 && equal; element++)
+                    {
+                        equal = Mathf.Abs(blockLocal[element] - local[element]) <= 1e-5f;
+                    }
+                    if (equal) return block;
+                }
+                return -1;
+            }
+
+            // The place of a range of one matrix block in the store: the object-to-world array (block), the
+            // world-to-object array (block + data parts) and the slot states. The layout follows the built storage.
+            internal VgRangeStore RangeStore(int block, RangeRecord record)
+            {
+                long first = DataBaseWords + 16L;
+                long objectToWorld = first + ((long)block * _storageCapacity + record.Start) * 12;
+                long worldToObject = first + ((long)(_dataSource.Length + block) * _storageCapacity + record.Start) * 12;
+                return new VgRangeStore
+                {
+                    ObjectToWorldAddress = checked((int)(objectToWorld * 4)),
+                    WorldToObjectAddress = checked((int)(worldToObject * 4)),
+                    FirstSlotState = SlotBase + record.Start
+                };
+            }
         }
 
         #region Lifetime
@@ -123,14 +175,12 @@ namespace LoogaSoft.Instancing
         }
 #endif
 
-        // Moves the instances to the sink that must hold them now. GPU-resident renderers keep no transforms on the CPU,
-        // so they always draw their meshes.
+        // Moves the instances to the sink that must hold them now. GPU-resident renderers give their instance ranges.
         private void SynchronizeVirtualGeometry()
         {
             if (_disposed) return;
 
-            IInstanceVirtualGeometrySink target = _renderingEnabled && !_gpuResident ?
-                InstanceVirtualGeometryHost.ActiveSink : null;
+            IInstanceVirtualGeometrySink target = _renderingEnabled ? InstanceVirtualGeometryHost.ActiveSink : null;
             if (ReferenceEquals(target, _virtualGeometrySink))
             {
                 // The same sink: a lever of InstanceVirtualGeometryHost may have changed.
@@ -154,11 +204,11 @@ namespace LoogaSoft.Instancing
             foreach (Population population in _populations)
             {
                 bool uses = UsesSink(population);
-                if (!uses && population.VirtualGeometryHandles.Count > 0)
+                if (!uses && HoldsVirtualGeometry(population))
                 {
                     RemoveAllVirtualGeometry(population);
                 }
-                else if (uses && population.VirtualGeometryHandles.Count == 0)
+                else if (uses && !HoldsVirtualGeometry(population))
                 {
                     AddAllVirtualGeometry(population);
                 }
@@ -178,19 +228,52 @@ namespace LoogaSoft.Instancing
 
         #region Instances
         // A virtual geometry prototype that deforms draws as skinned virtual geometry (a wind skeleton), and a still
-        // vegetation prototype draws as virtual geometry, only while the host allows it.
+        // vegetation prototype draws as virtual geometry, only while the host allows it. A GPU-resident prototype needs a
+        // matrix block for each part and no moving vertices: ranges have no wind yet (step 8c).
         private bool UsesSink(Population population)
         {
             InstancePrototype prototype = population.Prototype;
             return _virtualGeometrySink != null && prototype.VirtualGeometry != null &&
                 !population.VirtualGeometryRefused &&
                 (InstanceVirtualGeometryHost.AllowSkeletonWind || !prototype.Deforms) &&
-                (InstanceVirtualGeometryHost.AllowStillVegetation || !prototype.IsStillVegetation);
+                (InstanceVirtualGeometryHost.AllowStillVegetation || !prototype.IsStillVegetation) &&
+                (!_gpuResident || InstanceVirtualGeometryHost.AllowGpuRanges && !prototype.Deforms &&
+                    RangeDataParts(population).Length > 0);
+        }
+
+        private static bool HoldsVirtualGeometry(Population population)
+        {
+            return population.VirtualGeometryHandles.Count > 0 || population.VirtualGeometryRanges.Count > 0;
+        }
+
+        // The matrix block of each virtual geometry part, or an empty array when a part has none.
+        private static int[] RangeDataParts(Population population)
+        {
+            if (population.VirtualGeometryDataParts != null) return population.VirtualGeometryDataParts;
+
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            var blocks = new int[parts?.Length ?? 0];
+            for (int part = 0; part < blocks.Length; part++)
+            {
+                blocks[part] = population.FindDataPart(parts[part].Local);
+                if (blocks[part] >= 0) continue;
+
+                blocks = Array.Empty<int>();
+                break;
+            }
+            population.VirtualGeometryDataParts = blocks;
+            return blocks;
         }
 
         private void AddAllVirtualGeometry(Population population)
         {
             if (!UsesSink(population)) return;
+
+            if (_gpuResident)
+            {
+                SyncVirtualGeometryRanges(population);
+                return;
+            }
 
             for (int slot = 0; slot < population.HighWater && UsesSink(population); slot++)
             {
@@ -206,9 +289,21 @@ namespace LoogaSoft.Instancing
                 {
                     RemoveHandles(handles, handles.Length);
                 }
+                foreach (int[] handles in population.VirtualGeometryRanges.Values)
+                {
+                    RemoveRangeHandles(handles, handles.Length);
+                }
             }
             VirtualGeometryInstanceCount -= population.VirtualGeometryHandles.Count;
+            foreach (int id in population.VirtualGeometryRanges.Keys)
+            {
+                if (population.Ranges.TryGetValue(id, out Population.RangeRecord record))
+                {
+                    VirtualGeometryInstanceCount -= record.Count;
+                }
+            }
             population.VirtualGeometryHandles.Clear();
+            population.VirtualGeometryRanges.Clear();
             population.VirtualGeometryDrawn = false;
         }
 
@@ -284,11 +379,108 @@ namespace LoogaSoft.Instancing
         // A quality change can change the shadow mode, so the population registers again.
         private void RefreshVirtualGeometry(Population population)
         {
-            if (population.VirtualGeometryHandles.Count == 0) return;
+            if (!HoldsVirtualGeometry(population)) return;
 
             RemoveAllVirtualGeometry(population);
             AddAllVirtualGeometry(population);
         }
+
+        #region Ranges
+        // Adds the sink ranges of an instance range of a GPU-resident population. The storage must be built (no rebuild
+        // pending), so the store places are final. A refused range sends the whole population back to its meshes.
+        private void AddVirtualGeometryRange(Population population, Population.RangeRecord record)
+        {
+            if (!UsesSink(population) || !population.UsesStore || population.RebuildPending ||
+                population.VirtualGeometryRanges.ContainsKey(record.Id)) return;
+
+            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            int[] blocks = RangeDataParts(population);
+            Bounds bounds = RangeBounds(population, record);
+            var handles = new int[parts.Length];
+            int added = 0;
+            try
+            {
+                for (; added < parts.Length; added++)
+                {
+                    InstancePrototype.VirtualGeometryPart part = parts[added];
+                    handles[added] = _virtualGeometrySink.AddRange(new VgRange
+                    {
+                        Mesh = part.Mesh,
+                        Materials = part.Materials,
+                        CastShadows = castShadows && part.CastShadows,
+                        ShadowBiasAlongLight = part.ShadowBiasAlongLight,
+                        Layer = _layer,
+                        RenderingLayerMask = part.RenderingLayers,
+                        Store = population.RangeStore(blocks[added], record),
+                        Count = record.Count,
+                        WorldBounds = bounds
+                    });
+                }
+                population.VirtualGeometryRanges.Add(record.Id, handles);
+                VirtualGeometryInstanceCount += record.Count;
+            }
+            catch (ArgumentException exception)
+            {
+                RemoveRangeHandles(handles, added);
+                Debug.LogError("Looga Instancing: the virtual geometry renderer refused a range of " +
+                    $"'{PrototypeName(population)}'. Its meshes draw instead. {exception.Message}");
+                RemoveAllVirtualGeometry(population);
+                population.VirtualGeometryRefused = true;
+            }
+        }
+
+        // Before the population releases the range.
+        private void RemoveVirtualGeometryRange(Population population, Population.RangeRecord record)
+        {
+            if (!population.VirtualGeometryRanges.Remove(record.Id, out int[] handles)) return;
+
+            RemoveRangeHandles(handles, handles.Length);
+            VirtualGeometryInstanceCount -= record.Count;
+        }
+
+        // After a GPU write into the range: the shadow pages under it refill.
+        private void MarkVirtualGeometryRange(Population population, Population.RangeRecord record)
+        {
+            if (!population.VirtualGeometryRanges.TryGetValue(record.Id, out int[] handles)) return;
+
+            foreach (int handle in handles)
+            {
+                _virtualGeometrySink.MarkRangeChanged(handle);
+            }
+        }
+
+        // After a storage rebuild or a store move: the sink ranges get their new places, and the ranges that waited for
+        // the storage are added. The places come from the built storage, so a pending rebuild adds no range.
+        private void SyncVirtualGeometryRanges(Population population)
+        {
+            if (_virtualGeometrySink == null || !population.UsesStore || !HoldsVirtualGeometry(population) &&
+                !UsesSink(population)) return;
+
+            int[] blocks = RangeDataParts(population);
+            foreach (Population.RangeRecord record in population.Ranges.Values)
+            {
+                if (!population.VirtualGeometryRanges.TryGetValue(record.Id, out int[] handles))
+                {
+                    AddVirtualGeometryRange(population, record);
+                    if (population.VirtualGeometryRefused) return;
+                    continue;
+                }
+                for (int part = 0; part < handles.Length; part++)
+                {
+                    _virtualGeometrySink.SetRangeStore(handles[part], population.RangeStore(blocks[part], record));
+                }
+            }
+        }
+
+        private void RemoveRangeHandles(int[] handles, int count)
+        {
+            for (int part = 0; part < count; part++)
+            {
+                _virtualGeometrySink.RemoveRange(handles[part]);
+            }
+        }
+        #endregion
 
         private static string PrototypeName(Population population)
         {
@@ -315,8 +507,7 @@ namespace LoogaSoft.Instancing
 
         private bool SkippedForVirtualGeometry(Population population)
         {
-            return _virtualGeometryView && population.VirtualGeometryHandles.Count > 0 &&
-                VirtualGeometryDrawn(population);
+            return _virtualGeometryView && HoldsVirtualGeometry(population) && VirtualGeometryDrawn(population);
         }
 
         // The sink can hold instances before their data is on the GPU (VgScene uploads mesh data over frames). The
@@ -331,6 +522,15 @@ namespace LoogaSoft.Instancing
                 foreach (int handle in handles)
                 {
                     if (!_virtualGeometrySink.Draws(handle)) return false;
+                }
+                population.VirtualGeometryDrawn = true;
+                return true;
+            }
+            foreach (int[] handles in population.VirtualGeometryRanges.Values)
+            {
+                foreach (int handle in handles)
+                {
+                    if (!_virtualGeometrySink.DrawsRange(handle)) return false;
                 }
                 population.VirtualGeometryDrawn = true;
                 return true;

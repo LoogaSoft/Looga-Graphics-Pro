@@ -65,6 +65,7 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _deferredClusters;
         private GraphicsBuffer _visibleInstances;
         private GraphicsBuffer _postInstances;
+        private GraphicsBuffer _visibleRanges;
         private GraphicsBuffer _rasterTarget;
         private GraphicsBuffer _tileMasks;
         private GraphicsBuffer _binTiles;
@@ -91,6 +92,12 @@ namespace LoogaSoft.VirtualGeometry
 
         public GraphicsBuffer VisibleInstances => _visibleInstances;
         public GraphicsBuffer PostInstances => _postInstances;
+
+        /// <summary>
+        /// The visible ranges of the main pass (LoogaVgCull.compute VgCullRanges): the dispatch of the range slot cull
+        /// (three words), the count, then one word for each visible range.
+        /// </summary>
+        public GraphicsBuffer VisibleRanges => _visibleRanges;
 
         /// <summary>The software raster target (two words per pixel). Null when no view uses the software raster.</summary>
         public GraphicsBuffer RasterTarget => _rasterTarget;
@@ -143,8 +150,8 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The bytes of all buffers.</summary>
         public long GpuBytes => Bytes(_visible) + Bytes(_partInstances) + Bytes(_deferredClusters) +
-            Bytes(_visibleInstances) + Bytes(_postInstances) + Bytes(_rasterTarget) + Bytes(_tileMasks) + Bytes(_binTiles) +
-            Bytes(_maskedBinEntries);
+            Bytes(_visibleInstances) + Bytes(_postInstances) + Bytes(_visibleRanges) + Bytes(_rasterTarget) +
+            Bytes(_tileMasks) + Bytes(_binTiles) + Bytes(_maskedBinEntries);
 
         /// <summary>Creates the buffers of views with the given number of opaque visible lists.</summary>
         public VgFrameBuffers(int listCount = VgView.ListCount)
@@ -281,9 +288,21 @@ namespace LoogaSoft.VirtualGeometry
             };
         }
 
-        /// <summary>Makes the visible and post instance lists for the given instance count, or larger.</summary>
-        public void EnsureInstances(int instanceCount)
+        /// <summary>
+        /// Makes the visible and post instance lists for the given instance count (instance and range slots), and the
+        /// visible range list for the given range count, or larger.
+        /// </summary>
+        public void EnsureInstances(int instanceCount, int rangeCount)
         {
+            int ranges = 4 + Math.Max(64, rangeCount);
+            if (_visibleRanges == null || _visibleRanges.count < ranges)
+            {
+                _visibleRanges?.Release();
+                _visibleRanges = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+                    ranges + ranges / 2, 4) { name = "Looga VG Visible Ranges" };
+                // An empty dispatch until the first clear: a new buffer has undefined contents.
+                _visibleRanges.SetData(new uint[] { 0u, 1u, 1u, 0u });
+            }
             int instances = Math.Max(1024, instanceCount);
             if (_visibleInstances != null && _visibleInstances.count >= instances) return;
 
@@ -348,6 +367,7 @@ namespace LoogaSoft.VirtualGeometry
             _deferredClusters?.Release();
             _visibleInstances?.Release();
             _postInstances?.Release();
+            _visibleRanges?.Release();
             _rasterTarget?.Release();
             _tileMasks?.Release();
             _binTiles?.Release();
@@ -358,6 +378,7 @@ namespace LoogaSoft.VirtualGeometry
             _deferredClusters = null;
             _visibleInstances = null;
             _postInstances = null;
+            _visibleRanges = null;
             _rasterTarget = null;
             _tileMasks = null;
             _binTiles = null;

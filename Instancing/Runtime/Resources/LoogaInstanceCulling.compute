@@ -371,9 +371,14 @@ struct PartTransform
     float3 t;
 };
 
+// The first byte of the population block in _InstanceData, and its first slot in _SlotState: GPU-resident populations
+// share one buffer of each (InstanceStore). 0 for a population with buffers of its own.
+uint _InstanceDataBase;
+uint _SlotStateBase;
+
 PartTransform LoadPartTransform(uint index, uint dataPart)
 {
-    uint address = 64 + (dataPart * _Capacity + index) * 48;
+    uint address = _InstanceDataBase + 64 + (dataPart * _Capacity + index) * 48;
     PartTransform transform;
     transform.x = asfloat(_InstanceData.Load3(address));
     transform.y = asfloat(_InstanceData.Load3(address + 12));
@@ -415,7 +420,7 @@ SlotTransform LoadSlotTransform(uint index)
 InstanceBounds DeriveItem(uint index)
 {
     InstanceBounds item = (InstanceBounds)0;
-    uint2 state = _SlotState[index];
+    uint2 state = _SlotState[_SlotStateBase + index];
     if ((state.x & 1u) == 0) return item;
     SlotTransform slot = LoadSlotTransform(index);
     float3x3 r = slot.rotation;
@@ -446,7 +451,7 @@ float2 LoadSlotGeneration(CullContext c, uint index)
     float2 value;
     if (c.derivedBounds)
     {
-        uint state = _SlotState[index].x;
+        uint state = _SlotState[_SlotStateBase + index].x;
         value = (state & 1u) != 0 ? float2(1, (float)(state >> 1)) : float2(0, 0);
     }
     else

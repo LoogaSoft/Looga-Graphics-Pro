@@ -669,6 +669,7 @@ namespace LoogaSoft.Instancing
             }
             // The first cull classifies automatic static casters. Explicit static casters are static from the start.
             population.StaticCaster = _staticShadowCaster;
+            population.StoreMoved = SyncVirtualGeometryRanges;
             AddCasterBoxes(population);
             _populations.Add(population);
             _prototypeRegistrations.Add(registration);
@@ -1023,6 +1024,8 @@ namespace LoogaSoft.Instancing
             {
                 long remaining = byteBudget;
                 EnsureGroupWhenNeeded();
+                // Outside culling and before the commits: no block is in transit.
+                if (_gpuResident) InstanceStore.TryCompact();
                 foreach (Population population in _populations)
                 {
                     if (_gpuResident)
@@ -1627,6 +1630,9 @@ namespace LoogaSoft.Instancing
             internal static readonly int DerivedExtents = Shader.PropertyToID("_DerivedExtents");
             internal static readonly int DerivedLod = Shader.PropertyToID("_DerivedLod");
             internal static readonly int DerivedInverse = Shader.PropertyToID("_DerivedInverse");
+            // The store block of a GPU-resident population (InstanceStore): its first data byte and first slot state.
+            internal static readonly int InstanceDataBase = Shader.PropertyToID("_InstanceDataBase");
+            internal static readonly int SlotStateBase = Shader.PropertyToID("_SlotStateBase");
             internal static readonly int DerivedBounds = Shader.PropertyToID("_DerivedBounds");
             internal static readonly int DerivedOrientation = Shader.PropertyToID("_DerivedOrientation");
             internal static readonly int SlotState = Shader.PropertyToID("_SlotState");
@@ -3189,7 +3195,7 @@ namespace LoogaSoft.Instancing
             cmd.DispatchCompute(shader, kernel, x, rows, 1);
         }
 
-        private sealed partial class Population : IDisposable
+        private sealed partial class Population : IDisposable, IInstanceStoreOwner
         {
             internal readonly InstancePrototype Prototype;
             internal readonly int BucketsPerPart;
@@ -3230,6 +3236,12 @@ namespace LoogaSoft.Instancing
             // The slot state of derived bounds (memory stage M4c): 8 B per slot (SlotStateValue). The cull derives the
             // bounds of a slot from its transform; only the CPU keeps bounds (_bounds: spatial order and the arena).
             internal GraphicsBuffer SlotState;
+            // GPU-resident storage lives in the shared InstanceStore (Unreal GPU Scene shape): the first word of this
+            // population's data block and its first slot state. -1 without a block (CPU storage or no storage).
+            private int _storeData = -1;
+            private int _storeDataWords;
+            private int _storeSlots = -1;
+            private int _storeSlotCount;
             internal GraphicsBuffer Clusters;
             internal GraphicsBuffer SpatialOrder;
             // The cull selection of all views of the population (InstanceRenderer.EnsureSelection).
@@ -3463,7 +3475,7 @@ namespace LoogaSoft.Instancing
                 get
                 {
                     if (Buffer == null) return 0;
-                    long bytes = (long)Buffer.count * 4 + (long)SlotState.count * 8 +
+                    long bytes = (long)DataWords * 4 + (UsesStore ? _storeSlotCount : SlotState.count) * 8L +
                         (long)_histories.Count * Capacity * 8;
                     foreach (var view in Views)
                     {
@@ -4012,14 +4024,26 @@ namespace LoogaSoft.Instancing
                 _windFrame = -1;
                 _storageCapacity = Capacity;
                 StorageVersion++;
-                // The upload compute shader requires a GPU-writable destination.
-                Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Raw, length, 4);
-                SlotState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 8);
+                if (_gpuResident)
+                {
+                    // A block of the shared store. A store growth moves no block, it only replaces the buffers.
+                    _storeDataWords = length;
+                    _storeSlotCount = Capacity;
+                    InstanceStore.Allocate(this, length, Capacity, out _storeData, out _storeSlots);
+                    Buffer = InstanceStore.Data;
+                    SlotState = InstanceStore.SlotStates;
+                }
+                else
+                {
+                    // The upload compute shader requires a GPU-writable destination.
+                    Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Raw, length, 4);
+                    SlotState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 8);
+                }
                 SpatialOrder = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 4);
                 if (_gpuResident)
                 {
                     // The relayout pass fills the slot states and spatial order. The header stays zero for BRG defaults.
-                    Buffer.SetData(HeaderZeros, 0, 0, 16);
+                    Buffer.SetData(HeaderZeros, 0, DataBaseWords, 16);
                 }
                 else
                 {
@@ -4031,7 +4055,7 @@ namespace LoogaSoft.Instancing
                 }
                 if (_crowns != null)
                 {
-                    Buffer.SetData(_crowns, 0, _crownOffset / 4, _crowns.Length);
+                    Buffer.SetData(_crowns, 0, (DataBaseWords + _crownOffset) / 4, _crowns.Length);
                     if (_packed != null)
                     {
                         for (int vector = 0; vector < _crowns.Length; vector++)
@@ -4040,6 +4064,15 @@ namespace LoogaSoft.Instancing
                         }
                     }
                 }
+                CreateBatches();
+            }
+
+            // One batch for each part. The metadata offsets are bytes of the storage buffer: the store block base for
+            // GPU-resident storage, else 0.
+            private void CreateBatches()
+            {
+                int matrixFloats = DataParts * Capacity * 12;
+                int b = DataBaseWords;
                 for (int part = 0; part < Prototype.PartCount; part++)
                 {
                     int data = _dataPart[part];
@@ -4047,20 +4080,20 @@ namespace LoogaSoft.Instancing
                     int effectorMetadata = EffectorMetadataCount(part);
                     var metadata = new NativeArray<MetadataValue>(4 + (Prototype.LegacyProbes ? 1 : 0) + (Prototype.HasLightmaps ? 1 : 0) + (_appearance == null ? 0 : 3) + (_wind == null ? 0 : _wind.PropertyIds.Length) + (crown ? 2 : 0) + effectorMetadata, Allocator.Temp);
                     metadata[0] = new MetadataValue { NameID = Shader.PropertyToID("unity_ObjectToWorld"),
-                        Value = 0x80000000u | (uint)((16 + data * Capacity * 12) * 4) };
+                        Value = 0x80000000u | (uint)((b + 16 + data * Capacity * 12) * 4) };
                     metadata[1] = new MetadataValue { NameID = Shader.PropertyToID("unity_WorldToObject"),
-                        Value = 0x80000000u | (uint)((16 + matrixFloats + data * Capacity * 12) * 4) };
+                        Value = 0x80000000u | (uint)((b + 16 + matrixFloats + data * Capacity * 12) * 4) };
                     metadata[2] = new MetadataValue { NameID = Shader.PropertyToID("unity_MatrixPreviousM"),
-                        Value = 0x80000000u | (uint)((16 + (_previous == null ? 0 : matrixFloats * 2) + data * Capacity * 12) * 4) };
+                        Value = 0x80000000u | (uint)((b + 16 + (_previous == null ? 0 : matrixFloats * 2) + data * Capacity * 12) * 4) };
                     metadata[3] = new MetadataValue { NameID = Shader.PropertyToID("unity_MatrixPreviousMI"),
-                        Value = 0x80000000u | (uint)((16 + (_previous == null ? matrixFloats : matrixFloats * 3) + data * Capacity * 12) * 4) };
+                        Value = 0x80000000u | (uint)((b + 16 + (_previous == null ? matrixFloats : matrixFloats * 3) + data * Capacity * 12) * 4) };
                     if (_appearance != null)
                     {
                         string[] names = { "_BaseColor", "_LoogaLightmapColor", "_LoogaInstanceData" };
                         for (int channel = 0; channel < names.Length; channel++)
                         {
                             metadata[4 + channel] = new MetadataValue { NameID = Shader.PropertyToID(names[channel]),
-                                Value = 0x80000000u | (uint)((_appearanceOffset + (_appearancePart[part] * 3 + channel) *
+                                Value = 0x80000000u | (uint)((b + _appearanceOffset + (_appearancePart[part] * 3 + channel) *
                                     Capacity * 4) * 4) };
                         }
                     }
@@ -4068,7 +4101,7 @@ namespace LoogaSoft.Instancing
                     {
                         for (int i = 0; i < _wind.PropertyIds.Length; i++)
                         {
-                            metadata[4 + (_appearance == null ? 0 : 3) + i] = new MetadataValue { NameID = _wind.PropertyIds[i], Value = (uint)(_windOffset * 4 + i * 16) };
+                            metadata[4 + (_appearance == null ? 0 : 3) + i] = new MetadataValue { NameID = _wind.PropertyIds[i], Value = (uint)((b + _windOffset) * 4 + i * 16) };
                         }
                     }
                     if (crown)
@@ -4076,9 +4109,9 @@ namespace LoogaSoft.Instancing
                         // One value for the whole batch: no per-instance flag.
                         int crownMetadata = 4 + (_appearance == null ? 0 : 3) + (_wind == null ? 0 : _wind.PropertyIds.Length);
                         metadata[crownMetadata] = new MetadataValue { NameID = CanopyCrownId,
-                            Value = (uint)((_crownOffset + part * 8) * 4) };
+                            Value = (uint)((b + _crownOffset + part * 8) * 4) };
                         metadata[crownMetadata + 1] = new MetadataValue { NameID = CanopyCrownSizeId,
-                            Value = (uint)((_crownOffset + part * 8 + 4) * 4) };
+                            Value = (uint)((b + _crownOffset + part * 8 + 4) * 4) };
                     }
                     if (effectorMetadata > 0)
                     {
@@ -4089,17 +4122,70 @@ namespace LoogaSoft.Instancing
                     if (Prototype.LegacyProbes)
                     {
                         metadata[lightingMetadata++] = new MetadataValue { NameID = Shader.PropertyToID("unity_SHCoefficients"),
-                            Value = 0x80000000u | (uint)((_lightingOffset + _lightingPart[part] * Capacity * LightingFloats) * 4) };
+                            Value = 0x80000000u | (uint)((b + _lightingOffset + _lightingPart[part] * Capacity * LightingFloats) * 4) };
                     }
                     if (Prototype.HasLightmaps)
                     {
                         metadata[lightingMetadata] = new MetadataValue { NameID = Shader.PropertyToID("unity_LightmapST"),
-                            Value = 0x80000000u | (uint)((_lightingOffset + _lightingPart[part] * Capacity * LightingFloats +
+                            Value = 0x80000000u | (uint)((b + _lightingOffset + _lightingPart[part] * Capacity * LightingFloats +
                                 (Prototype.LegacyProbes ? Capacity * 32 : 0)) * 4) };
                     }
                     Batches[part] = _group.AddBatch(metadata, Buffer.bufferHandle);
                     metadata.Dispose();
                 }
+            }
+
+            /// <summary>The first word of this population's block in <see cref="Buffer"/>: 0 for a buffer of its own.</summary>
+            internal int DataBaseWords => _storeData < 0 ? 0 : _storeData;
+
+            /// <summary>The first slot of this population in <see cref="SlotState"/>: 0 for a buffer of its own.</summary>
+            internal int SlotBase => _storeSlots < 0 ? 0 : _storeSlots;
+
+            /// <summary>The words of this population's data block.</summary>
+            internal int DataWords => _storeData < 0 ? (Buffer == null ? 0 : Buffer.count) : _storeDataWords;
+
+            /// <summary>True when the storage is a block of the shared <see cref="InstanceStore"/>.</summary>
+            internal bool UsesStore => _storeData >= 0;
+
+            // The store replaced its buffers (growth or compaction) and may have moved the blocks. The batches bind the
+            // new buffer with the new offsets.
+            void IInstanceStoreOwner.Relocated(int data, int slots)
+            {
+                if (!UsesStore) return;
+                _storeData = data;
+                _storeSlots = slots;
+                foreach (BatchID batch in Batches)
+                {
+                    _group.RemoveBatch(batch);
+                }
+                Buffer = InstanceStore.Data;
+                SlotState = InstanceStore.SlotStates;
+                StorageVersion++;
+                CreateBatches();
+                StoreMoved?.Invoke(this);
+            }
+
+            // Gives the store blocks back. The caller has removed the batches.
+            private void ReleaseStoreBlocks()
+            {
+                if (!UsesStore) return;
+                InstanceStore.Free(this);
+                _storeData = -1;
+                _storeSlots = -1;
+            }
+
+            /// <summary>
+            /// Hands the store blocks to the caller: a rebuild copies its ranges from them, then frees them
+            /// (<see cref="StoreBlocks.Free"/>).
+            /// </summary>
+            internal StoreBlocks TakeStoreBlocks()
+            {
+                if (!UsesStore) return default;
+                InstanceStore.Release(this);
+                var blocks = new StoreBlocks(_storeData, _storeDataWords, _storeSlots, _storeSlotCount);
+                _storeData = -1;
+                _storeSlots = -1;
+                return blocks;
             }
 
             internal long Upload(long budget)
@@ -4374,7 +4460,7 @@ namespace LoogaSoft.Instancing
             {
                 if (_wind == null || Buffer == null || _windFrame == Time.frameCount) return 0;
                 _wind.Update(_windData);
-                Buffer.SetData(_windData, 0, _windOffset / 4, _windData.Length);
+                Buffer.SetData(_windData, 0, (DataBaseWords + _windOffset) / 4, _windData.Length);
                 _windFrame = Time.frameCount;
                 return _windData.Length * 16L;
             }
@@ -4587,8 +4673,15 @@ namespace LoogaSoft.Instancing
                         _group.RemoveBatch(batch);
                     }
                 }
-                Buffer?.Dispose();
-                SlotState?.Dispose();
+                if (UsesStore)
+                {
+                    ReleaseStoreBlocks();
+                }
+                else
+                {
+                    Buffer?.Dispose();
+                    SlotState?.Dispose();
+                }
                 ReleaseBatchBounds();
                 SpatialOrder?.Dispose();
                 Selection?.Dispose();
@@ -4697,6 +4790,8 @@ namespace LoogaSoft.Instancing
                 cmd.SetComputeVectorParam(shader, CullIds.DerivedLod,
                     new Vector4(lodCenter.x, lodCenter.y, lodCenter.z, Prototype.LodSize));
                 cmd.SetComputeVectorArrayParam(shader, CullIds.DerivedInverse, _derivedInverse);
+                cmd.SetComputeIntParam(shader, CullIds.InstanceDataBase, DataBaseWords * 4);
+                cmd.SetComputeIntParam(shader, CullIds.SlotStateBase, SlotBase);
             }
         }
     }

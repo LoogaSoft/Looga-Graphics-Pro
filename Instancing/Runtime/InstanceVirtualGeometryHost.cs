@@ -40,6 +40,24 @@ namespace LoogaSoft.Instancing
         /// Until then, the instance renderer draws the meshes of the population, so a route change shows no gap.
         /// </summary>
         bool Draws(int handle);
+
+        /// <summary>
+        /// Adds a range of GPU-written instances that the sink reads from the shared instance store, and returns its
+        /// handle. GPU-resident renderers use ranges instead of instances.
+        /// </summary>
+        int AddRange(in VgRange range);
+
+        /// <summary>Gives a range its new place in the store after its block moved.</summary>
+        void SetRangeStore(int handle, in VgRangeStore store);
+
+        /// <summary>Tells the sink that a GPU pass wrote new transforms into a range (shadow pages refill).</summary>
+        void MarkRangeChanged(int handle);
+
+        /// <summary>Removes a range.</summary>
+        void RemoveRange(int handle);
+
+        /// <summary>True when the sink draws the range (its data is on the GPU), as <see cref="Draws"/>.</summary>
+        bool DrawsRange(int handle);
     }
 
     /// <summary>
@@ -52,10 +70,12 @@ namespace LoogaSoft.Instancing
         private static bool s_Enabled = true;
         private static bool s_AllowSkeletonWind = true;
         private static bool s_AllowStillVegetation = true;
+        private static bool s_AllowGpuRanges = true;
 
         /// <summary>
-        /// Occurs after the sink, <see cref="Enabled"/>, <see cref="AllowSkeletonWind"/> or
-        /// <see cref="AllowStillVegetation"/> changed. Instance renderers move their instances.
+        /// Occurs after the sink, <see cref="Enabled"/>, <see cref="AllowSkeletonWind"/>,
+        /// <see cref="AllowStillVegetation"/> or <see cref="AllowGpuRanges"/> changed. Instance renderers move their
+        /// instances.
         /// </summary>
         public static event Action Changed;
 
@@ -114,6 +134,23 @@ namespace LoogaSoft.Instancing
                 if (s_AllowStillVegetation == value) return;
 
                 s_AllowStillVegetation = value;
+                Changed?.Invoke();
+            }
+        }
+
+        /// <summary>
+        /// True (default): the instance ranges of GPU-resident renderers draw through the sink as ranges. False: they draw
+        /// their meshes. A lever to compare GPU-resident details on virtual geometry with their meshes. The value is not
+        /// saved.
+        /// </summary>
+        public static bool AllowGpuRanges
+        {
+            get => s_AllowGpuRanges;
+            set
+            {
+                if (s_AllowGpuRanges == value) return;
+
+                s_AllowGpuRanges = value;
                 Changed?.Invoke();
             }
         }

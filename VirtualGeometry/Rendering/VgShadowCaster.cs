@@ -54,7 +54,6 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int LightDirectionId = Shader.PropertyToID("_LightDirection");
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
         private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
-        private static readonly int InstanceRowsId = Shader.PropertyToID("_VgInstanceRows");
         private static readonly int VisibleId = Shader.PropertyToID("_VgVisible");
         private static readonly int DrawArgumentsId = Shader.PropertyToID("_VgDrawArguments");
         private static readonly int SelectArgumentsId = Shader.PropertyToID("_VgSelectArguments");
@@ -270,7 +269,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             VgScene scene = _owner.Scene;
             return _shadowPass >= 0 && _owner.DrawsShadowsFor(camera) && scene.Instances != null &&
-                scene.MeshData != null && scene.InstanceCount > 0;
+                scene.MeshData != null && !scene.IsEmpty;
         }
 
         public void PrepareShadowViews(CommandBuffer cmd, LoogaShadowCasterViews views)
@@ -282,7 +281,7 @@ namespace LoogaSoft.VirtualGeometry
             _replayCount = 0;
             VgScene scene = _owner.Scene;
             if (_shadowPass < 0 || !_owner.DrawsShadowsFor(views.Camera)) return;
-            if (scene.Instances == null || scene.MeshData == null || scene.InstanceCount == 0) return;
+            if (scene.Instances == null || scene.MeshData == null || scene.IsEmpty) return;
 
             // The shadow dynamic set of the wind (VgWind.UpdateDynamic) follows the motion only within this distance.
             scene.Wind.ShadowDistance = views.WindCacheDistance;
@@ -815,7 +814,7 @@ namespace LoogaSoft.VirtualGeometry
             scene.Wind.Bind(cmd, shader, kernel);
             cmd.SetComputeBufferParam(shader, kernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(shader, kernel, MeshTableRowsId, scene.MeshTable);
-            cmd.SetComputeBufferParam(shader, kernel, InstanceRowsId, scene.Instances);
+            scene.BindInstances(cmd, shader, kernel);
             cmd.SetComputeBufferParam(shader, kernel, VisibleId, slot.Visible);
             cmd.SetComputeBufferParam(shader, kernel, DrawArgumentsId, slot.DrawArguments);
             cmd.SetComputeBufferParam(shader, kernel, SelectArgumentsId, slot.SelectArguments);
