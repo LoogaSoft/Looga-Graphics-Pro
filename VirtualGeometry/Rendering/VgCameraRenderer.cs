@@ -169,9 +169,11 @@ namespace LoogaSoft.VirtualGeometry
         private readonly VgFrameBuffers _frame = new();
         // The list and the bin of each masked bin draw (the command buffer copies the values at each draw).
         private readonly MaterialPropertyBlock _maskedProperties = new();
-        // A camera view has 8 pass lists and 2 masked lists, each with its own capacity.
+        // A camera view has 8 pass lists and 2 masked lists, each with its own capacity. The lists keep their largest
+        // size, as Unreal's fixed Nanite cluster budgets: lists that shrank after a quiet time dropped clusters (random
+        // missing rocks and leaves) at the next denser view until a readback grew them again.
         private readonly VgCapacity _capacity = new("visible cluster lists", 1 << 18, VgFrameBuffers.MaximumListCapacity,
-            1 << 14, VgView.ListCount + 2);
+            1 << 14, VgView.ListCount + 2) { ShrinksOverTime = false };
         private readonly VgCapacity _shadowCapacity = new("shadow cluster lists", 1 << 15,
             VgFrameBuffers.MaximumListCapacity, 1 << 12);
         private readonly VgShadowCaster _shadowCaster;
@@ -284,24 +286,17 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The first capacity of each visible cluster list and of the deferred list (64 to
-        /// <see cref="MaximumClusterCapacity"/>). The lists grow when a frame needs more. A change restarts the lists at
-        /// this capacity in the next frame. Each entry costs 8 bytes in 9 lists.
+        /// <see cref="MaximumClusterCapacity"/>). The lists grow when a frame needs more and keep that size. A change
+        /// restarts the lists at this capacity in the next frame. Each entry costs 8 bytes in 9 lists.
         /// </summary>
+        /// <remarks>
+        /// A frame that needs more than the capacity does not draw some clusters; the readback a frame or two later grows
+        /// the lists and raises <see cref="CameraListsGrew"/>.
+        /// </remarks>
         public int InitialClusterCapacity
         {
             get => _capacity.Initial;
             set => _capacity.Initial = value;
-        }
-
-        /// <summary>
-        /// The smallest capacity of each camera cluster list after a shrink (64 to
-        /// <see cref="InitialClusterCapacity"/>). After 600 frames whose largest need is at most a quarter of the
-        /// capacity, the lists shrink to twice that need, not below this value.
-        /// </summary>
-        public int MinimumClusterCapacity
-        {
-            get => _capacity.Minimum;
-            set => _capacity.Minimum = value;
         }
 
         /// <summary>
@@ -317,6 +312,13 @@ namespace LoogaSoft.VirtualGeometry
                 _shadowCapacity.Maximum = value;
             }
         }
+
+        /// <summary>
+        /// Raised on the main thread after a camera frame dropped clusters and the camera lists grew: the next frame
+        /// draws them. A Scene view draws only on demand, so the editor redraws its views at this event, else the last
+        /// frame with missing clusters stays on screen.
+        /// </summary>
+        public static event Action CameraListsGrew;
 
         /// <summary>The capacity of each visible cluster list in the next frame.</summary>
         public int ClusterListCapacity => _capacity.List;
@@ -878,6 +880,11 @@ namespace LoogaSoft.VirtualGeometry
             {
                 _hierarchyNodeMinimum = Math.Max(_hierarchyNodeMinimum, view.HierarchyNodeCapacity);
                 _hierarchyCandidateMinimum = Math.Max(_hierarchyCandidateMinimum, view.HierarchyCandidateCapacity);
+            }
+            bool cameraView = _views.ContainsValue(view);
+            if (cameraView && ((view.LastStatistics.Overflow && view.Capacity.Version != version) || hierarchyGrew))
+            {
+                CameraListsGrew?.Invoke();
             }
             // Some clusters of the overflowed fill are missing in the level cache. The grown lists fit in the next fill.
             // A view at the maximum capacity does not grow, so it does not redraw again and again. Only the fill's pages

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Virtual geometry camera cluster lists keep their largest size, as Unreal's fixed Nanite cluster budgets. They used to
+  shrink after 600 quiet frames, so the next denser view dropped clusters (random missing rocks and leaves) until a
+  readback grew them again. `MinimumClusterCapacity` is removed (it only bounded that shrink). A camera frame that
+  drops clusters and grows the lists raises `VgCameraRenderer.CameraListsGrew`; the editor redraws its views then, so
+  the frame with missing clusters no longer stays on a Scene view (it draws only on demand).
 - The Looga/Sky Atmosphere skybox draws exactly on the far plane. Unity draws the skybox mesh a little inside the
   far plane, so with a small camera near clip plane (0.01 m and less) its depth was larger than that of far terrain
   and the sky covered it (only the fog silhouette of a 36 km backdrop peak showed in a Scene view).
