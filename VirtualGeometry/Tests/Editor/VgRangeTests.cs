@@ -22,7 +22,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         // Generation 1, active (LoogaInstanceWrite.compute WriteRanges).
         private const int ActiveState = 3;
 
-        private sealed class StoreOwner : IInstanceStoreOwner
+        internal sealed class StoreOwner : IInstanceStoreOwner
         {
             public int Data;
             public int Slots;
@@ -169,6 +169,87 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(none, Is.Empty, "a removed range selects nothing");
             Assert.That(Coverage(image), Is.Zero, "a removed range draws no pixel");
         }
+
+        // The camera view rules of a range (VgRangeView) cull like the mesh path of Looga Instancing: past the view
+        // distance, and by the stable fraction of each slot in the thinning and the fade band. Without rules every slot
+        // draws.
+        [Test]
+        public void ViewRulesCullLikeTheMeshPath()
+        {
+            VgMeshData mesh = VgSceneTests.MakeMesh(3, 1f);
+            // (x, z, stable fraction). The camera is at z = -14. View distance 100, fade 20, thinning from 40 m to 0.25.
+            (float X, float Z, float Fraction)[] slots =
+            {
+                (0f, 6f, 0.9f),   // 20 m: before the thinning, kept.
+                (0f, 56f, 0.3f),  // 70 m: thinning admits 0.625, kept.
+                (4f, 56f, 0.9f),  // 70 m: thinned.
+                (0f, 76f, 0.1f),  // 90 m: thinning admits 0.375, the fade about 0.58, kept.
+                (4f, 76f, 0.5f),  // 90 m: thinned.
+                (0f, 126f, 0f)    // 140 m: past the view distance.
+            };
+            var transforms = new Matrix4x4[slots.Length];
+            for (int index = 0; index < slots.Length; index++)
+            {
+                transforms[index] = Matrix4x4.Translate(new Vector3(slots[index].X, 0f, slots[index].Z));
+            }
+            using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+            StoreOwner owner = WriteStore(transforms);
+            var states = new Vector2Int[slots.Length];
+            for (int index = 0; index < slots.Length; index++)
+            {
+                states[index] = new Vector2Int(ActiveState, (int)(slots[index].Fraction * 16777216f));
+            }
+            InstanceStore.SlotStates.SetData(states, 0, owner.Slots, states.Length);
+            VgRange range = Range(mesh, owner, transforms, slots.Length);
+            range.View = new VgRangeView
+            {
+                Distance = 100f, FadeDistance = 20f, FalloffDistance = 40f, FarDensity = 0.25f, Density = 1f
+            };
+            int handle = scene.AddRange(range);
+            scene.Flush();
+            Draw(scene, RangeIndex(scene, handle), out HashSet<(int, int)> selection, out _,
+                out VgViewStatistics statistics);
+            Assert.That(statistics.VisibleInstances, Is.EqualTo(3), "visible slots with the view rules");
+            Assert.That(Indices(selection), Is.EquivalentTo(new[] { 0, 1, 3 }), "the slots that the rules keep");
+
+            scene.RemoveRange(handle);
+            range.View = default;
+            handle = scene.AddRange(range);
+            scene.Flush();
+            Draw(scene, RangeIndex(scene, handle), out selection, out _, out statistics);
+            Assert.That(statistics.VisibleInstances, Is.EqualTo(slots.Length), "every slot draws without rules");
+        }
+
+        // A range with a shadow distance casts only while a camera is near its bounds. It starts without shadows, and
+        // each change of its caster state reports its bounds, so the cached shadow pages under it refill.
+        [Test]
+        public void ShadowDistanceSwitchesTheRangeCasterWithReports()
+        {
+            VgMeshData mesh = VgSceneTests.MakeMesh(3, 1f);
+            Matrix4x4[] transforms = Transforms();
+            var reports = new List<Bounds>();
+            using var scene = new VgScene { ChangeSink = reports.Add, MeshUploadBytesPerFrame = int.MaxValue };
+            StoreOwner owner = WriteStore(transforms);
+            VgRange range = Range(mesh, owner, transforms, Count);
+            range.View = new VgRangeView { ShadowDistance = 30f };
+            int handle = scene.AddRange(range);
+            scene.Flush();
+            Assert.That(reports, Is.Empty, "a range starts without shadows until a camera is near");
+            Assert.That(scene.GetRangeWords(handle)[2] & VgScene.CastShadowsFlag, Is.Zero, "no caster flag at the start");
+
+            scene.UpdateRangeShadows(new Vector3(0f, 0f, -20f), 10);
+            scene.Flush();
+            Assert.That(scene.GetRangeWords(handle)[2] & VgScene.CastShadowsFlag, Is.Not.Zero, "a near camera: it casts");
+            Assert.That(reports, Has.Count.EqualTo(1), "starting to cast reports the bounds");
+
+            reports.Clear();
+            scene.UpdateRangeShadows(new Vector3(0f, 0f, -500f), 11);
+            Assert.That(scene.GetRangeWords(handle)[2] & VgScene.CastShadowsFlag, Is.Not.Zero, "the last frame still counts");
+            scene.UpdateRangeShadows(new Vector3(0f, 0f, -500f), 12);
+            scene.Flush();
+            Assert.That(scene.GetRangeWords(handle)[2] & VgScene.CastShadowsFlag, Is.Zero, "a far camera: no shadows");
+            Assert.That(reports, Has.Count.EqualTo(1), "stopping to cast reports the bounds");
+        }
         #endregion
 
         #region Store
@@ -187,17 +268,35 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return transforms;
         }
 
-        // A store block with the object-to-world matrices, then the world-to-object matrices, and active slot states.
         private StoreOwner WriteStore(Matrix4x4[] transforms)
+        {
+            StoreOwner owner = AllocateStore(transforms);
+            _owners.Add(owner);
+            return owner;
+        }
+
+        // A store block with the object-to-world matrices, then the world-to-object matrices, and active slot states. The
+        // caller frees it (InstanceStore.Free). VgWindTests uses it too.
+        internal static StoreOwner AllocateStore(Matrix4x4[] transforms)
         {
             var owner = new StoreOwner();
             InstanceStore.Allocate(owner, transforms.Length * 24, transforms.Length, out owner.Data, out owner.Slots);
-            _owners.Add(owner);
             WriteMatrices(owner, transforms);
             var states = new Vector2Int[transforms.Length];
             Array.Fill(states, new Vector2Int(ActiveState, 0));
             InstanceStore.SlotStates.SetData(states, 0, owner.Slots, states.Length);
             return owner;
+        }
+
+        // The store place of a block of AllocateStore.
+        internal static VgRangeStore StorePlace(StoreOwner owner, int count)
+        {
+            return new VgRangeStore
+            {
+                ObjectToWorldAddress = owner.Data * 4,
+                WorldToObjectAddress = (owner.Data + count * 12) * 4,
+                FirstSlotState = owner.Slots
+            };
         }
 
         // The store keeps the four columns of three rows of each matrix (LoogaInstanceWrite.compute StoreMatrix).
@@ -238,12 +337,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Mesh = mesh,
                 Materials = new[] { _material },
                 CastShadows = true,
-                Store = new VgRangeStore
-                {
-                    ObjectToWorldAddress = owner.Data * 4,
-                    WorldToObjectAddress = (owner.Data + transforms.Length * 12) * 4,
-                    FirstSlotState = owner.Slots
-                },
+                Store = StorePlace(owner, transforms.Length),
                 Count = count,
                 WorldBounds = bounds
             };

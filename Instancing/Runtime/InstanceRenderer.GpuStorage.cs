@@ -114,7 +114,7 @@ namespace LoogaSoft.Instancing
                 throw new ArgumentException("Range bounds must be finite.", nameof(pivots));
             }
             Population population = _populations[prototype];
-            Population.RangeRecord record = population.AddRange(count, pivots);
+            Population.RangeRecord record = population.AddRange(count, pivots, maximumScale);
             // Rotation can grow an axis-aligned extent by up to the square root of three.
             Bounds local = population.Prototype.Bounds;
             float reach = (local.center.magnitude + local.extents.magnitude * 1.7320508f) * maximumScale;
@@ -601,6 +601,8 @@ namespace LoogaSoft.Instancing
                 internal int Count;
                 internal uint Generation;
                 internal Bounds Pivots;
+                // The largest axis scale of an instance (AllocateRange): the virtual geometry wind of the range uses it.
+                internal float MaximumScale;
                 // Only written ranges hold data that a rebuild must copy.
                 internal bool Written;
             }
@@ -634,7 +636,7 @@ namespace LoogaSoft.Instancing
             internal int Resizes { get; private set; }
             internal int Compactions { get; private set; }
 
-            internal RangeRecord AddRange(int count, Bounds pivots)
+            internal RangeRecord AddRange(int count, Bounds pivots, float maximumScale)
             {
                 int start = AllocateSlots(count);
                 // Zero is reserved so that cleared LOD history never matches a live generation.
@@ -644,7 +646,8 @@ namespace LoogaSoft.Instancing
                 }
                 var record = new RangeRecord
                 {
-                    Id = _nextRangeId++, Start = start, Count = count, Generation = _rangeGeneration, Pivots = pivots
+                    Id = _nextRangeId++, Start = start, Count = count, Generation = _rangeGeneration, Pivots = pivots,
+                    MaximumScale = maximumScale
                 };
                 Ranges.Add(record.Id, record);
                 QueueClear(start, count);

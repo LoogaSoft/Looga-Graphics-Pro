@@ -23,6 +23,36 @@ namespace LoogaSoft.VirtualGeometry
     }
 
     /// <summary>
+    /// The camera view rules of a range: the rules of the Looga Instancing mesh path (InstanceQualitySettings), so a
+    /// range draws the same instances as the meshes. Unreal also culls Nanite foliage instances by a cull distance. A
+    /// stable fraction of each instance (the low 24 bits of its second slot state word) decides the thinning and the
+    /// fade, so an instance does not flicker. Shadow views apply only <see cref="ShadowDistance"/>, to the whole range.
+    /// </summary>
+    public struct VgRangeView
+    {
+        /// <summary>The camera distance in meters past which no instance draws. 0: no view rules.</summary>
+        public float Distance;
+
+        /// <summary>The band before <see cref="Distance"/> in which a stable fraction stops drawing. 0: no fade.</summary>
+        public float FadeDistance;
+
+        /// <summary>The camera distance where the stable thinning starts. 0: no thinning.</summary>
+        public float FalloffDistance;
+
+        /// <summary>The admitted fraction at <see cref="Distance"/>. The thinning is linear from its start.</summary>
+        public float FarDensity;
+
+        /// <summary>The admitted fraction at every distance, above 0. 1 keeps every instance.</summary>
+        public float Density;
+
+        /// <summary>
+        /// The camera distance in meters past which the whole range casts no shadow (by its bounds, so the cached shadow
+        /// pages stay correct: a change refills the pages under the range). 0: no limit.
+        /// </summary>
+        public float ShadowDistance;
+    }
+
+    /// <summary>
     /// A range of instances that a GPU pass writes (VgScene.AddRange in LoogaSoft.VirtualGeometry.Rendering). All
     /// instances of a range share the mesh, the materials and the flags. The type is in the runtime assembly, so systems
     /// without a rendering reference (Looga Instancing) can describe ranges.
@@ -58,5 +88,14 @@ namespace LoogaSoft.VirtualGeometry
         /// scale. The range cull tests them, and the shadow change reports use them.
         /// </summary>
         public Bounds WorldBounds;
+
+        /// <summary>
+        /// The largest scale of an instance (the largest stretch of its matrix). A range with skeleton wind materials
+        /// must give a value above 0: its wind uses it for the motion bounds and the 1 pixel rule.
+        /// </summary>
+        public float MaximumScale;
+
+        /// <summary>The camera view rules (view distance, fade and thinning). The default has no rules.</summary>
+        public VgRangeView View;
     }
 }

@@ -510,6 +510,37 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     _VgVisibleRanges.Store4(0, uint4(0u, 1u, 1u, 0u));
 }
 
+// The camera view rules of a range slot (VgRangeView, the rules of the Looga Instancing mesh path SelectInstance and
+// its view fade): past the view distance the slot culls; its stable fraction culls it in the fade band and past the
+// thinning start. center, radius: the world sphere of the slot. Camera views only.
+bool RangeSlotViewCulled(uint slot, float3 center, float radius)
+{
+    uint row = VgRangeRow(slot);
+    float4 view = asfloat(_VgRanges[row + 5u]);
+    bool culled = false;
+    [branch]
+    if (view.x > 0.0 && _VgShadowView == 0u)
+    {
+        uint4 store = _VgRanges[row + 1u];
+        float fraction = (float)(_VgStoreSlots[store.z + slot - VG_RANGE_BASE - store.w].y & 0x00FFFFFFu) /
+            16777216.0;
+        float density = asfloat(_VgRanges[row + 6u].x);
+        float range = distance(center, _VgLodCamera.xyz);
+        float edge = max(0.0, range - radius);
+        culled = fraction >= density || range - radius > view.x;
+        if (view.z > 0.0)
+        {
+            float falloff = saturate((range - view.z) / max(view.x - view.z, 0.001));
+            culled = culled || fraction >= density * lerp(1.0, view.w, falloff);
+        }
+        if (view.y > 0.0)
+        {
+            culled = culled || fraction / max(density, 0.000001) >= saturate((view.x - edge) / view.y);
+        }
+    }
+    return culled;
+}
+
 // The instance cull of one slot (an instance slot or a range slot): a visible instance goes to the visible instance
 // list, an instance hidden behind last frame's pyramid to the post instance list.
 void CullInstance(uint slot)
@@ -534,6 +565,7 @@ void CullInstance(uint slot)
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float radius = (mesh.sphere.w + reach) * VgMaximumScale(instance.objectToWorld);
     if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return;
+    if (slot >= VG_RANGE_BASE && RangeSlotViewCulled(slot, center, radius)) return;
 
     uint entry;
     // An instance hidden behind last frame's pyramid waits for the post pass.
@@ -1591,14 +1623,26 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
     uint4 tail = _VgRanges[row];
     if (tail.x == VG_DEAD_MESH) return;
     if (_VgShadowView != 0u && (tail.z & VG_CAST_SHADOWS) == 0u) return;
-    // Range instances have no wind (VgScene.AddRange): the dynamic wind views draw none of them.
-    if (_VgWindCasters == 2u) return;
+    // A range of the wind dynamic set (VgWind ranges) is one caster for the cache: the cached fills skip it and the
+    // dynamic wind views take it, as CullInstance does for each instance.
+    bool dynamicWind = (tail.z & VG_WIND_DYNAMIC) != 0u;
+    if ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind)) return;
 
     uint4 bounds = _VgRanges[row + 2u];
     if (bounds.w == 0u) return;
 
     float3 center = asfloat(bounds.xyz);
-    float3 extent = asfloat(_VgRanges[row + 3u].xyz);
+    float4 extentScale = asfloat(_VgRanges[row + 3u]);
+    float3 extent = extentScale.xyz;
+    // A moving range: its bounds grow by the wind growth of its slots (VgWindReach) at the largest instance scale.
+    if ((tail.z & VG_WIND) != 0u)
+    {
+        extent += asfloat(VgRangeWind(row).z) * extentScale.w;
+    }
+    // A range past its view distance draws nothing in a camera view (RangeSlotViewCulled).
+    float viewDistance = asfloat(_VgRanges[row + 5u].x);
+    if (viewDistance > 0.0 && _VgShadowView == 0u &&
+        length(max(abs(_VgLodCamera.xyz - center) - extent, 0.0)) > viewDistance) return;
     if (!WorldBoxVisible(center, extent) || !TouchesFillPage(center, length(extent))) return;
 
     uint entry;

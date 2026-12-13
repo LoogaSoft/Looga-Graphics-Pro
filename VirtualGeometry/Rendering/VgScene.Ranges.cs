@@ -19,9 +19,11 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// The words of one range entry: the instance tail (mesh slot, material set, flags, rendering layers), the store
         /// places (object-to-world and world-to-object byte addresses, first slot state) and the first range slot, the
-        /// bounds center and the count, the bounds extents and a free word.
+        /// bounds center and the count, the bounds extents and the largest instance scale, the range wind (wind mesh,
+        /// first state entry, growth, first slice entry: LoogaVgWind.hlsl VgRangeWind), and the view rules (distance,
+        /// fade, falloff start, far density, then the density: <see cref="VgRangeView"/>).
         /// </summary>
-        internal const int RangeWords = 16;
+        internal const int RangeWords = 28;
 
         // A range has at most this many slots (LoogaVgCull.compute VG_RANGE_MAX_SLOTS clamps the slot loop).
         private const int MaximumRangeSlots = 1 << 20;
@@ -47,6 +49,14 @@ namespace LoogaSoft.VirtualGeometry
             public int SlotCapacity;
             public int Count;
             public Bounds Bounds;
+            public float MaximumScale;
+            public VgRangeView View;
+            // With a shadow distance: the last frame that a camera was within it (UpdateRangeShadows), and whether the
+            // range casts. A range starts without shadows until a camera is near.
+            public long ShadowFrame = long.MinValue / 4;
+            public bool ShadowNear;
+            // The wind of the range as VgWind sets it (SetRangeWind): it gives the wind flags and row 4 of the entry.
+            public VgWind.RangeWind Wind = VgWind.RangeWind.None;
         }
 
         private RangeEntry[] _ranges = Array.Empty<RangeEntry>();
@@ -107,6 +117,12 @@ namespace LoogaSoft.VirtualGeometry
             }
             CheckStore(range.Store);
             CheckMaterials(range.Materials, range.Mesh.MaterialCount, range.Mesh.OpaqueLeafSlots);
+            CheckView(range.View);
+            if (VgWind.FindWindMaterial(range.Materials) != null && !(range.MaximumScale > 0f))
+            {
+                throw new ArgumentException("A range with skeleton wind materials needs a maximum scale above 0.",
+                    nameof(range));
+            }
             CheckMeshData(range.Mesh);
             VgClusterHierarchy hierarchy = NewMeshHierarchy(range.Mesh);
             CheckMeshBudget(range.Mesh, hierarchy);
@@ -126,13 +142,16 @@ namespace LoogaSoft.VirtualGeometry
                 FirstSlot = firstSlot,
                 SlotCapacity = range.Count,
                 Count = range.Count,
-                Bounds = range.WorldBounds
+                Bounds = range.WorldBounds,
+                MaximumScale = range.MaximumScale,
+                View = range.View
             };
-            // No wind flag: range instances draw their rest pose until ranges get shared wind palettes (step 8c).
+            // The wind flags come from VgWind while the range moves (SetRangeWind).
             entry.Flags = (range.CastShadows ? CastShadowsFlag : 0u) |
                 (range.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) | MaterialSetFlags(entry.MaterialSet) |
                 (uint)Mathf.Clamp(range.Layer, 0, 31) << LayerShift;
             _ranges[handle] = entry;
+            _wind.TrackRange(handle, range.Mesh, range.Materials, range.WorldBounds, range.Count, range.MaximumScale);
             Array.Fill(_rangeOfSlot, (uint)handle, firstSlot, range.Count);
             _pendingSlotSpans.Add((firstSlot, range.Count));
             QueueRange(handle);
@@ -146,6 +165,7 @@ namespace LoogaSoft.VirtualGeometry
             if (!IsRangeLive(handle)) return;
 
             RangeEntry entry = _ranges[handle];
+            _wind.UntrackRange(handle);
             ReleaseMesh(entry.Mesh);
             ReleaseMaterialSet(entry.MaterialSet);
             _rangeSlots.Free(entry.FirstSlot, entry.SlotCapacity);
@@ -198,6 +218,72 @@ namespace LoogaSoft.VirtualGeometry
             ReportRange(_ranges[handle]);
         }
 
+        /// <summary>
+        /// Sets the wind of a range (VgWind ranges): a range with state entries moves (<see cref="WindFlag"/>), a dynamic
+        /// one is also in the shadow dynamic set (<see cref="WindDynamicFlag"/>). The GPU entry changes at once, because
+        /// the wind pass of a camera runs after the flush of the frame. A shadow-casting range that joins or leaves the
+        /// dynamic set reports its bounds, grown by the wind growth, so the cached shadow pages under it refill.
+        /// </summary>
+        internal void SetRangeWind(int handle, in VgWind.RangeWind wind)
+        {
+            if (!IsRangeLive(handle)) return;
+
+            RangeEntry entry = _ranges[handle];
+            VgWind.RangeWind previous = entry.Wind;
+            entry.Wind = wind;
+            WriteRangeWords(handle);
+            // A queued range gets its entry and its slots in the next flush (its slots can map to another range before).
+            if (!_rangeQueued[handle] && _rangeBuffer != null && (handle + 1) * RangeWords <= WordCount(_rangeBuffer))
+            {
+                _rangeBuffer.SetData(_rangeWords, handle * RangeWords, handle * RangeWords, RangeWords);
+            }
+            if (previous.Dynamic == wind.Dynamic || !Casts(entry) || entry.Mesh.Offset < 0) return;
+
+            Bounds bounds = entry.Bounds;
+            bounds.Expand(2f * Mathf.Max(previous.Reach, wind.Reach) * entry.MaximumScale);
+            _reports.Add(bounds);
+        }
+
+        // True when a range casts shadows now: a shadow-casting range without a shadow distance, or one near a camera.
+        private static bool Casts(RangeEntry entry)
+        {
+            return (entry.Flags & CastShadowsFlag) != 0 && (!(entry.View.ShadowDistance > 0f) || entry.ShadowNear);
+        }
+
+        /// <summary>
+        /// The shadow casters of the ranges with a shadow distance (<see cref="VgRangeView.ShadowDistance"/>), for one
+        /// camera: a range casts while its bounds are within the distance of a camera of this or the last frame, as the
+        /// wind dynamic set. It leaves only past the distance over 0.8, so it does not flicker at the border. A change
+        /// writes the GPU entry at once and reports the range bounds, so the cached shadow pages under it refill.
+        /// </summary>
+        internal void UpdateRangeShadows(Vector3 camera, int frame)
+        {
+            for (int handle = 0; handle < RangeHighWater; handle++)
+            {
+                RangeEntry entry = _ranges[handle];
+                if (entry == null || !(entry.View.ShadowDistance > 0f) || (entry.Flags & CastShadowsFlag) == 0) continue;
+
+                float limit = entry.View.ShadowDistance * (entry.ShadowNear ? 1.25f : 1f);
+                if (entry.Bounds.SqrDistance(camera) <= limit * limit) entry.ShadowFrame = frame;
+                bool near = frame - entry.ShadowFrame <= 1;
+                if (near == entry.ShadowNear) continue;
+
+                entry.ShadowNear = near;
+                WriteRangeWords(handle);
+                if (!_rangeQueued[handle] && _rangeBuffer != null &&
+                    (handle + 1) * RangeWords <= WordCount(_rangeBuffer))
+                {
+                    _rangeBuffer.SetData(_rangeWords, handle * RangeWords, handle * RangeWords, RangeWords);
+                }
+                if (entry.Mesh.Offset >= 0 && entry.Count > 0)
+                {
+                    Bounds bounds = entry.Bounds;
+                    bounds.Expand(2f * entry.Wind.Reach * entry.MaximumScale);
+                    _reports.Add(bounds);
+                }
+            }
+        }
+
         /// <summary>True when the handle is a live range.</summary>
         public bool IsRangeLive(int handle)
         {
@@ -229,6 +315,22 @@ namespace LoogaSoft.VirtualGeometry
             if (!IsRangeLive(handle)) throw new ArgumentException("The range handle is not live.", nameof(handle));
         }
 
+        private static void CheckView(in VgRangeView view)
+        {
+            if (!(view.ShadowDistance >= 0f) || float.IsInfinity(view.ShadowDistance))
+            {
+                throw new ArgumentException("The range shadow distance must be finite and 0 or more.", "range");
+            }
+            if (!(view.Distance > 0f)) return;
+
+            if (!(view.Density > 0f && view.Density <= 1f) || !(view.FarDensity >= 0f && view.FarDensity <= 1f) ||
+                !(view.FadeDistance >= 0f) || !(view.FalloffDistance >= 0f) || float.IsInfinity(view.Distance))
+            {
+                throw new ArgumentException("The range view rules need a finite distance, a density in (0, 1], a far " +
+                    "density in [0, 1] and distances of 0 or more.", "range");
+            }
+        }
+
         // The shaders load 16-byte rows of the store, so the matrix addresses must be multiples of 16.
         private static void CheckStore(in VgRangeStore store)
         {
@@ -243,7 +345,7 @@ namespace LoogaSoft.VirtualGeometry
         // A change of the instances of a range: the shadow pages under a range that draws now refill.
         private void ReportRange(RangeEntry entry)
         {
-            if ((entry.Flags & CastShadowsFlag) != 0 && entry.Mesh.Offset >= 0) _reports.Add(entry.Bounds);
+            if (Casts(entry) && entry.Mesh.Offset >= 0) _reports.Add(entry.Bounds);
         }
 
         private void QueueRange(int handle)
@@ -297,7 +399,8 @@ namespace LoogaSoft.VirtualGeometry
             }
             _rangeWords[word] = entry.Mesh.Offset >= 0 ? (uint)entry.Mesh.Slot : DeadMesh;
             _rangeWords[word + 1] = (uint)entry.MaterialSet;
-            _rangeWords[word + 2] = entry.Flags;
+            uint windFlags = (entry.Wind.StateStart >= 0 ? WindFlag : 0u) | (entry.Wind.Dynamic ? WindDynamicFlag : 0u);
+            _rangeWords[word + 2] = (Casts(entry) ? entry.Flags : entry.Flags & ~CastShadowsFlag) | windFlags;
             _rangeWords[word + 3] = entry.RenderingLayers;
             _rangeWords[word + 4] = (uint)entry.Store.ObjectToWorldAddress;
             _rangeWords[word + 5] = (uint)entry.Store.WorldToObjectAddress;
@@ -305,7 +408,17 @@ namespace LoogaSoft.VirtualGeometry
             _rangeWords[word + 7] = (uint)entry.FirstSlot;
             WriteVector(_rangeWords, word + 8, entry.Bounds.center, 0f);
             _rangeWords[word + 11] = (uint)entry.Count;
-            WriteVector(_rangeWords, word + 12, entry.Bounds.extents, 0f);
+            WriteVector(_rangeWords, word + 12, entry.Bounds.extents, entry.MaximumScale);
+            bool moving = entry.Wind.StateStart >= 0;
+            _rangeWords[word + 16] = moving ? (uint)entry.Wind.Mesh : 0u;
+            _rangeWords[word + 17] = moving ? (uint)entry.Wind.StateStart : VgWind.Inactive;
+            _rangeWords[word + 18] = (uint)BitConverter.SingleToInt32Bits(moving ? entry.Wind.Reach : 0f);
+            _rangeWords[word + 19] = moving ? (uint)entry.Wind.SliceStart : 0u;
+            VgRangeView view = entry.View;
+            bool rules = view.Distance > 0f;
+            WriteVector4(_rangeWords, word + 20, rules ?
+                new Vector4(view.Distance, view.FadeDistance, view.FalloffDistance, view.FarDensity) : Vector4.zero);
+            WriteVector4(_rangeWords, word + 24, new Vector4(rules ? view.Density : 1f, 0f, 0f, 0f));
         }
         #endregion
 
@@ -366,7 +479,7 @@ namespace LoogaSoft.VirtualGeometry
                 _rangeBuffer.SetData(_rangeWords, range * RangeWords, range * RangeWords, RangeWords);
                 LastFlushRanges++;
 
-                bool casts = entry != null && !waiting && (entry.Flags & CastShadowsFlag) != 0 && entry.Count > 0;
+                bool casts = entry != null && !waiting && Casts(entry) && entry.Count > 0;
                 Bounds bounds = casts ? entry.Bounds : default;
                 if (_gpuRangeCasts[range] && (!casts || _gpuRangeBounds[range] != bounds))
                 {

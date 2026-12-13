@@ -73,10 +73,6 @@ namespace LoogaSoft.Instancing
             {
                 return "GPU-resident ranges are off for this session (InstanceVirtualGeometryHost.AllowGpuRanges).";
             }
-            if (_gpuResident && population.Prototype.Deforms)
-            {
-                return "GPU-resident instances with moving vertices draw as meshes until ranges get wind (step 8c).";
-            }
             if (_gpuResident && RangeDataParts(population).Length == 0)
             {
                 return "A virtual geometry part has no matrix block of the same local transform.";
@@ -229,7 +225,7 @@ namespace LoogaSoft.Instancing
         #region Instances
         // A virtual geometry prototype that deforms draws as skinned virtual geometry (a wind skeleton), and a still
         // vegetation prototype draws as virtual geometry, only while the host allows it. A GPU-resident prototype needs a
-        // matrix block for each part and no moving vertices: ranges have no wind yet (step 8c).
+        // matrix block for each part. Its ranges share the wind palettes of their meshes (VgWind ranges).
         private bool UsesSink(Population population)
         {
             InstancePrototype prototype = population.Prototype;
@@ -237,8 +233,7 @@ namespace LoogaSoft.Instancing
                 !population.VirtualGeometryRefused &&
                 (InstanceVirtualGeometryHost.AllowSkeletonWind || !prototype.Deforms) &&
                 (InstanceVirtualGeometryHost.AllowStillVegetation || !prototype.IsStillVegetation) &&
-                (!_gpuResident || InstanceVirtualGeometryHost.AllowGpuRanges && !prototype.Deforms &&
-                    RangeDataParts(population).Length > 0);
+                (!_gpuResident || InstanceVirtualGeometryHost.AllowGpuRanges && RangeDataParts(population).Length > 0);
         }
 
         private static bool HoldsVirtualGeometry(Population population)
@@ -386,6 +381,28 @@ namespace LoogaSoft.Instancing
         }
 
         #region Ranges
+        // The view rules of the mesh path for the sink ranges of a population: the camera view distance, view fade and
+        // stable distance thinning, as the camera cull builds them (_ViewFade, _Quality), and the shadow distance. No
+        // camera rules without a finite distance.
+        private VgRangeView RangeView(Population population)
+        {
+            InstanceQualitySettings quality = population.Quality;
+            float shadowDistance = GetShadowDistance(population);
+            shadowDistance = shadowDistance < float.MaxValue ? shadowDistance : 0f;
+            float distance = FilteredViewDistance(population);
+            if (!(distance < float.MaxValue)) return new VgRangeView { ShadowDistance = shadowDistance };
+
+            return new VgRangeView
+            {
+                ShadowDistance = shadowDistance,
+                Distance = distance,
+                FadeDistance = quality.ViewFadeDistance,
+                FalloffDistance = quality.DensityFalloffDistance < distance ? quality.DensityFalloffDistance : 0f,
+                FarDensity = quality.FarDensity,
+                Density = Mathf.Max(quality.Density, 0.000001f)
+            };
+        }
+
         // Adds the sink ranges of an instance range of a GPU-resident population. The storage must be built (no rebuild
         // pending), so the store places are final. A refused range sends the whole population back to its meshes.
         private void AddVirtualGeometryRange(Population population, Population.RangeRecord record)
@@ -414,7 +431,9 @@ namespace LoogaSoft.Instancing
                         RenderingLayerMask = part.RenderingLayers,
                         Store = population.RangeStore(blocks[added], record),
                         Count = record.Count,
-                        WorldBounds = bounds
+                        WorldBounds = bounds,
+                        MaximumScale = record.MaximumScale,
+                        View = RangeView(population)
                     });
                 }
                 population.VirtualGeometryRanges.Add(record.Id, handles);

@@ -285,6 +285,8 @@ namespace LoogaSoft.VirtualGeometry
 
             // The shadow dynamic set of the wind (VgWind.UpdateDynamic) follows the motion only within this distance.
             scene.Wind.ShadowDistance = views.WindCacheDistance;
+            // The ranges with a shadow distance cast only near the camera (VgRangeView.ShadowDistance).
+            scene.UpdateRangeShadows(views.Camera.transform.position, Time.renderedFrameCount);
             ReadOnlySpan<Plane> planes = views.Planes;
             planes.Slice(0, Math.Min(planes.Length, _planes.Length)).CopyTo(_planes);
             int frame = Time.renderedFrameCount;
@@ -319,10 +321,10 @@ namespace LoogaSoft.VirtualGeometry
                 VgWindCasters windCasters = VgWindCasters.All;
                 if (!shadowView.StaticCasters)
                 {
-                    if (!shadowView.DynamicCasters || shadowView.WindCached || scene.Wind.InstanceCount == 0) continue;
+                    if (!shadowView.DynamicCasters || shadowView.WindCached || scene.Wind.IsEmpty) continue;
                     windCasters = VgWindCasters.Only;
                 }
-                else if (!shadowView.WindCached && scene.Wind.InstanceCount > 0)
+                else if (!shadowView.WindCached && !scene.Wind.IsEmpty)
                 {
                     windCasters = VgWindCasters.Without;
                 }

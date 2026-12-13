@@ -9,11 +9,18 @@
 // 3. VgWindArgs writes the dispatch of the palette groups.
 // 4. VgWindPalette runs one group for each moving instance: the wind field at its pivot once, then for each bone its
 //    turn (VegetationSkeletonJointAt, the function of the mesh wind shader).
+// Range wind (instance ranges, VgScene.AddRange; Epic Dynamic Wind shape: shared per mesh, chosen per instance):
+// 5. VgWindSlices writes the phase-slice palettes of the wind meshes of the ranges: push and swing of each bone at
+//    strength 1 for VG_WIND_SLICES instance phases (three turns). The cost does not depend on the instance count.
+// 6. VgWindRangeStates runs one group for each moving range: for each slot the wind field at its pivot, its slice
+//    coordinate and its cut level (the 1 pixel rule of VgWindSelect).
 #pragma kernel VgWindReset
 #pragma kernel VgWindSelect
 #pragma kernel VgWindArgs
 #pragma kernel VgWindPalette
 #pragma kernel VgWindCount
+#pragma kernel VgWindSlices
+#pragma kernel VgWindRangeStates
 
 #define VG_WIND_WRITE 1
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
@@ -78,22 +85,15 @@ struct VgWindLevels
     float interaction;
 };
 
-VgWindLevels VgWindLoadLevels(uint2 item)
+// The bone levels of an instance with the wind strength at its pivot.
+VgWindLevels VgWindLevelsAt(VgInstanceRecord instance, uint meshRow, float strength)
 {
-    VgInstanceRecord instance = VgLoadInstance(item.x);
-    uint meshRow = item.y * VG_WIND_MESH_ROWS;
     uint4 row0 = _VgWindMeshes[meshRow];
     uint4 row1 = _VgWindMeshes[meshRow + 1u];
     float4 angles = asfloat(_VgWindMeshes[meshRow + 2u]);
     float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
     float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
     float4 reach = asfloat(_VgWindMeshes[meshRow + 7u]);
-    float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
-    VgWindWorldToObject = instance.worldToObject;
-    float strength, lean, baseStrength;
-    float2 flow = direction.xy / max(length(direction.xy), 0.001);
-    VegetationField(flow, pivot, VgWindMaterialTime(direction), false, strength, lean, baseStrength);
-
     VgMeshEntry mesh = VgLoadMesh(instance.mesh);
     float scale = VgMaximumScale(instance.objectToWorld);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
@@ -106,6 +106,19 @@ VgWindLevels VgWindLoadLevels(uint2 item)
     levels.bones = uint4(row1.y, row1.z, row1.w, row0.w);
     levels.interaction = max(direction.w, 0.0);
     return levels;
+}
+
+VgWindLevels VgWindLoadLevels(uint2 item)
+{
+    VgInstanceRecord instance = VgLoadInstance(item.x);
+    uint meshRow = item.y * VG_WIND_MESH_ROWS;
+    float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
+    float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
+    VgWindWorldToObject = instance.worldToObject;
+    float strength, lean, baseStrength;
+    float2 flow = direction.xy / max(length(direction.xy), 0.001);
+    VegetationField(flow, pivot, VgWindMaterialTime(direction), false, strength, lean, baseStrength);
+    return VgWindLevelsAt(instance, meshRow, strength);
 }
 
 // The deepest level that moves at least threshold pixels (the 1 pixel rule), or -1.
@@ -271,5 +284,93 @@ void VgWindCount(uint3 id : SV_DispatchThreadID)
         int cut = VgWindCut(levels, _VgWindPixels * (float)(1u << step));
         if (cut < 0) break;
         _VgWindCounters.InterlockedAdd(VG_WIND_NEED_WORD + step * 4u, VG_WIND_HEADER_ENTRIES + levels.bones[cut]);
+    }
+}
+
+// The wind meshes of the ranges: x the wind mesh, y the first slice palette entry (VgWind.LayoutSlices).
+StructuredBuffer<uint2> _VgWindSliceMeshes;
+uint _VgWindSliceMeshCount;
+
+// One thread for each bone and slice of a wind mesh (group y: the mesh). Slice q is the palette of an instance with the
+// instance phase q x VG_WIND_SLICE_STEP at strength 1: push and swing are linear in the strength and do not depend on
+// the wind direction (VegetationSkeletonJointAt), so the draw path scales them and builds the axes from the slot wind.
+[numthreads(VG_WIND_GROUP, 1, 1)]
+void VgWindSlices(uint3 id : SV_DispatchThreadID)
+{
+    if (id.y >= _VgWindSliceMeshCount) return;
+
+    uint2 item = _VgWindSliceMeshes[id.y];
+    uint meshRow = item.x * VG_WIND_MESH_ROWS;
+    uint bones = min(_VgWindMeshes[meshRow].w, 4096u);
+    if (id.x >= bones * VG_WIND_SLICES) return;
+
+    uint slice = id.x / bones;
+    uint bone = id.x - slice * bones;
+    uint restStart = _VgWindMeshes[meshRow + 1u].x;
+    float4 angles = asfloat(_VgWindMeshes[meshRow + 2u]);
+    float4 frequency = asfloat(_VgWindMeshes[meshRow + 3u]);
+    float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
+    float4 windParams = asfloat(_VgWindMeshes[meshRow + 5u]);
+    float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
+    // The lean of VegetationField: the same at every pivot (0 without a field).
+    float lean = _LoogaFieldDirection.w != 0.0 ? saturate(_LoogaFieldWave.y) : 0.0;
+    float instancePhase = (float)slice * VG_WIND_SLICE_STEP;
+    uint parent;
+    VegetationSkeletonJoint joint = VgWindRestJoint(restStart, bone, VgWindMaterialTime(direction),
+        float4(windParams.y, instancePhase, 1.0, lean), float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), angles,
+        frequency, params, parent);
+    _VgWindSlices[item.y + id.x] = float2(joint.push, joint.swing);
+}
+
+// The moving ranges: x the range, y the first state row, z the wind mesh, w the slot capacity of the range.
+StructuredBuffer<uint4> _VgWindMoving;
+uint _VgWindMovingCount;
+
+// One group for each moving range (VgWind ranges): the threads write the state rows of its slots. A dead slot and a slot
+// below the 1 pixel rule keep the rest pose (VG_WIND_INACTIVE).
+[numthreads(VG_WIND_GROUP, 1, 1)]
+void VgWindRangeStates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint index = group.y * VG_MAX_GROUP_ROW + group.x;
+    if (index >= _VgWindMovingCount) return;
+
+    uint4 moving = _VgWindMoving[index];
+    uint row = moving.x * VG_RANGE_ROWS;
+    // A range whose mesh is not resident draws nothing.
+    if (_VgRanges[row].x == VG_DEAD_MESH) return;
+
+    uint4 store = _VgRanges[row + 1u];
+    uint count = min(_VgRanges[row + 2u].w, moving.w);
+    uint meshRow = moving.z * VG_WIND_MESH_ROWS;
+    float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
+    float time = VgWindMaterialTime(direction);
+    float2 materialFlow = direction.xy / max(length(direction.xy), 0.001);
+    _InteractionParams = float4(direction.w, 0.0, 0.0, 0.0);
+    for (uint local = thread; local < count; local += VG_WIND_GROUP)
+    {
+        float4 state0 = 0.0;
+        float4 state1 = float4(0.0, 0.0, 0.0, asfloat(VG_WIND_INACTIVE));
+        [branch]
+        if ((_VgStoreSlots[store.z + local].x & 1u) != 0u)
+        {
+            VgInstanceRecord instance = VgLoadRangeInstance(VG_RANGE_BASE + store.w + local);
+            float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
+            VgWindWorldToObject = instance.worldToObject;
+            float strength, lean, baseStrength;
+            float2 flow = VegetationField(materialFlow, pivot, time, false, strength, lean, baseStrength);
+            int cut = VgWindCut(VgWindLevelsAt(instance, meshRow, strength), _VgWindPixels);
+            [branch]
+            if (cut >= 0)
+            {
+                // The instance phase of the mesh path without custom data (range slots have none), as a slice
+                // coordinate: the phase modulo the slice period in slice steps.
+                float turns = dot(pivot.xz, float2(0.173, 0.317)) / (VG_WIND_SLICE_STEP * (float)VG_WIND_SLICES);
+                state0 = float4(flow, strength, frac(turns) * (float)VG_WIND_SLICES);
+                state1 = float4(VegetationInteraction(pivot, false), 0.0, asfloat((uint)cut));
+            }
+        }
+        uint stateRow = (moving.y + local) * VG_WIND_STATE_ROWS;
+        _VgWindRangeStates[stateRow] = state0;
+        _VgWindRangeStates[stateRow + 1u] = state1;
     }
 }

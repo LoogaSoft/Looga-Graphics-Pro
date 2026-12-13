@@ -8,6 +8,7 @@
 #pragma kernel VgDecodeBricks
 #pragma kernel VgReadDepth
 #pragma kernel VgReadVisibility
+#pragma kernel VgWindPositions
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
@@ -163,4 +164,33 @@ void VgReadVisibility(uint3 id : SV_DispatchThreadID)
     if (id.x >= _VgTestDepthCount) return;
 
     _VgTestVisibilityOut[id.x] = _VgTestVisibility.Load(int3(id.x % _VgTestDepthWidth, id.x / _VgTestDepthWidth, 0));
+}
+
+// The instance slots of VgWindPositions.
+StructuredBuffer<uint> _VgTestSlots;
+// The vertices of all clusters of the mesh: the output of slot index i starts at i x _VgTestVertexTotal.
+uint _VgTestVertexTotal;
+
+// The object space position of every vertex of every triangle cluster of the mesh for each test slot, moved by the
+// skeleton wind of the slot (VgWindLoadCluster, VgWindPosition), w = 1 when the wind of the cluster is active. Group x:
+// the cluster, group y: the slot index.
+[numthreads(64, 1, 1)]
+void VgWindPositions(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    uint clusterId = VgClusterId(mesh, clusterIndex);
+    VgClusterRecord cluster = VgLoadCluster(clusterId);
+    if (VgIsBrick(cluster)) return;
+
+    uint slot = _VgTestSlots[group.y];
+    VgWindCluster w = VgWindLoadCluster(VgLoadInstance(slot), slot, clusterId, 0u);
+    uint base = _VgTestBase[clusterIndex] + group.y * _VgTestVertexTotal;
+    for (uint local = thread; local < cluster.vertexCount; local += 64u)
+    {
+        _VgTestAttributes[base + local] = float4(VgWindPosition(w, cluster, local, VgClusterPosition(cluster, local)),
+            w.active ? 1.0 : 0.0);
+    }
 }

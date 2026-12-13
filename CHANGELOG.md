@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- GPU-resident populations with skeleton wind now draw through virtual geometry ranges, under the same
+  `InstanceVirtualGeometryHost.AllowSkeletonWind` rule as other populations. `AllocateRange` keeps the largest scale of
+  the range for its wind (`VgRange.MaximumScale`). Kubera World: all GPU-resident detail kinds with virtual geometry
+  (605 k instances) draw as virtual geometry; only two small ground leaf kinds stay on meshes by the triangle rule.
+- Virtual geometry ranges apply the camera view rules of the mesh path (`VgRangeView`): view distance, view fade and
+  stable distance thinning, with the same stable fraction of each slot as the instance culling, so a range draws the
+  same instances as the meshes (Unreal also culls Nanite foliage by a cull distance). The route builds the rules from
+  the population quality. Shadow views do not apply them yet. The range entry grows to 28 words. Test:
+  `VgRangeTests.ViewRulesCullLikeTheMeshPath`.
+- Virtual geometry skeleton wind for instance ranges (the shape of Epic Dynamic Wind: shared per mesh, chosen per
+  instance on the GPU). For each wind mesh of a range, `VgWindSlices` writes 48 phase slices (three turns of the
+  instance phase, 16 slices each) with the push and swing of each bone at strength 1. A range moves while its mesh can
+  move one pixel at its bounds (`VgWind` moving set). Each frame `VgWindRangeStates` writes the state of each slot of a
+  moving range: the object space wind, the strength, the slice coordinate, the interaction offset and the cut level of
+  the 1 pixel rule. The position sites blend two slices times the strength and build the turn axes from the wind of the
+  slot (`VegetationSkeletonAxes`, shared with `VegetationSkeletonJointAt`), so the axes are exact. A moving range within
+  the wind shadow distance is in the shadow dynamic set: `VgCullRanges` keeps it out of the cached fills and draws it in
+  the dynamic wind views, and a change reports its bounds. The range entry grows to 20 words (largest scale and the wind
+  row). `VgRange.MaximumScale` is required for ranges with wind materials. Tests:
+  `VgWindTests.MovingRangeDeformsLikeWindInstances`, `VgWindTests.FarRangeRestsAndDynamicChangesReportBounds`.
 - Virtual geometry shadow fill budget: when a fill slot needs room, the other members now trim to their peak need and
   a sixteenth (`VgCapacity.TrimToPeaks`, `VgCapacity.Tight`), not only when their need fell to a quarter. The peaks of a
   budget member age after `VgCapacity.BudgetPeakSeconds` (10 s, real time). Before, the members that grew first kept

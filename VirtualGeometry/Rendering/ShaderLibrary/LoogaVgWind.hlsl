@@ -36,12 +36,26 @@
 // One entry for each instance slot: x the palette entry of its header (VG_WIND_INACTIVE: rest pose this frame), y the
 // wind mesh, z the cut level (0 to 3), w (float) the largest move of a vertex this frame in object space meters (the
 // bounds growth of VgWindReach). The palette pass writes it for the wind instances.
+// Range wind (VgWind ranges, stage F 8c): the instances of a moving range share phase-slice palettes. For each wind mesh
+// of a range, VG_WIND_SLICES slices hold the push and swing angle of each bone at strength 1, with the instance phase of
+// the slice (slice q: q x VG_WIND_SLICE_STEP), slice-major. The slices cover three turns of the phase: the wave terms
+// (phase x 1.73 and x 1.37, VegetationSkeletonJointAt) are almost periodic over three turns, so the blend from the last
+// slice back to slice 0 stays close to the mesh motion. Each slot of a moving range has VG_WIND_STATE_ROWS state
+// rows: row 0 the object space wind direction (xz), the wind strength and the slice coordinate (0 to VG_WIND_SLICES);
+// row 1 the interaction offset (xy, object space xz) and (w, uint) the cut level, VG_WIND_INACTIVE for the rest pose.
+#define VG_WIND_SLICES 48u
+#define VG_WIND_SLICE_STEP (6.283185 / 16.0)
+#define VG_WIND_STATE_ROWS 2u
 #if defined(VG_WIND_WRITE)
 RWStructuredBuffer<uint4> _VgWindInstances;
 RWStructuredBuffer<float4> _VgWindPalette;
+RWStructuredBuffer<float4> _VgWindRangeStates;
+RWStructuredBuffer<float2> _VgWindSlices;
 #else
 StructuredBuffer<uint4> _VgWindInstances;
 StructuredBuffer<float4> _VgWindPalette;
+StructuredBuffer<float4> _VgWindRangeStates;
+StructuredBuffer<float2> _VgWindSlices;
 #endif
 StructuredBuffer<uint4> _VgWindMeshes;
 // For each skeleton element of a wind mesh: x bits 0 to 15 the bone of the element, bits 16 to 31 the bone at cut 2;
@@ -53,6 +67,14 @@ StructuredBuffer<float4> _VgWindRest;
 // spheres and boxes by it, so moved vertices are not culled with their rest bounds (as Nanite's skinned cluster bounds,
 // conservative: one value for the whole instance). 0 for an instance without wind and a rest pose instance. flags: the
 // instance flags. instanceSlot: the instance slot (not a part record).
+// The wind row of a range (row 4 of its entry, VgScene.SetRangeWind): x the wind mesh, y the state entry of its first
+// slot (VG_WIND_STATE_ROWS rows for each slot; VG_WIND_INACTIVE: the range is at rest), z (float) the largest move of a
+// vertex at the strongest wind in object space meters (the bounds growth), w the first slice entry of its wind mesh.
+uint4 VgRangeWind(uint rangeRow)
+{
+    return _VgRanges[rangeRow + 4u];
+}
+
 float VgWindReach(uint flags, uint instanceSlot)
 {
     // One exit (FXC X4000 with an early return): only wind instances load their state.
@@ -60,8 +82,17 @@ float VgWindReach(uint flags, uint instanceSlot)
     [branch]
     if ((flags & VG_WIND) != 0u)
     {
-        uint4 state = _VgWindInstances[instanceSlot];
-        reach = state.x == VG_WIND_INACTIVE ? 0.0 : asfloat(state.w);
+        [branch]
+        if (instanceSlot >= VG_RANGE_BASE)
+        {
+            // A range slot: the growth of its moving range, one value for all slots.
+            reach = asfloat(VgRangeWind(VgRangeRow(instanceSlot)).z);
+        }
+        else
+        {
+            uint4 state = _VgWindInstances[instanceSlot];
+            reach = state.x == VG_WIND_INACTIVE ? 0.0 : asfloat(state.w);
+        }
     }
     return reach;
 }
@@ -86,7 +117,36 @@ struct VgWindCluster
     float3 wind;
     float3 across;
     VgAttributeLayout layout;
+    // A range slot: the bones take the blend of two phase slices (sliceRow, nextSliceRow: the entries of bone 0) times
+    // the strength, and the axes from the wind of the slot.
+    bool slices;
+    uint sliceRow;
+    uint nextSliceRow;
+    float blend;
+    float strength;
 };
+
+// The values of a wind mesh that every vertex of a cluster needs.
+void VgWindLoadMesh(inout VgWindCluster w, VgInstanceRecord instance, uint clusterId, uint windMesh)
+{
+    uint meshRow = windMesh * VG_WIND_MESH_ROWS;
+    uint4 row0 = _VgWindMeshes[meshRow];
+    uint4 row1 = _VgWindMeshes[meshRow + 1u];
+    float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
+    float4 windParams = asfloat(_VgWindMeshes[meshRow + 5u]);
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    w.layout = VgFindAttribute(instance.mesh, mesh, clusterId - mesh.clusterStart / VG_CLUSTER_WORDS, VG_CHANNEL_UV1);
+    w.active = w.layout.found;
+    w.mapStart = row0.x;
+    w.grid = max(row0.yz, 1u);
+    w.mapCount = row0.y * row0.z;
+    w.restStart = row1.x;
+    w.bendShare = params.x;
+    w.power = params.z;
+    w.anchor = params.w;
+    w.windHeight = windParams.z;
+    w.windBase = windParams.w;
+}
 
 // The wind of a cluster of an instance. Inactive for an instance without wind, a rest pose instance this frame and an
 // assembly part (card != 0: wind meshes draw as plain meshes).
@@ -96,34 +156,52 @@ VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, ui
     [branch]
     if ((instance.flags & VG_WIND) != 0u && card == 0u)
     {
-        uint4 state = _VgWindInstances[instanceSlot];
         [branch]
-        if (state.x != VG_WIND_INACTIVE)
+        if (instanceSlot >= VG_RANGE_BASE)
         {
-            uint meshRow = state.y * VG_WIND_MESH_ROWS;
-            uint4 row0 = _VgWindMeshes[meshRow];
-            uint4 row1 = _VgWindMeshes[meshRow + 1u];
-            float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
-            float4 windParams = asfloat(_VgWindMeshes[meshRow + 5u]);
-            VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-            w.layout = VgFindAttribute(instance.mesh, mesh, clusterId - mesh.clusterStart / VG_CLUSTER_WORDS,
-                VG_CHANNEL_UV1);
-            w.active = w.layout.found;
-            uint header = state.x * VG_WIND_ENTRY_ROWS;
-            w.paletteRow = header + VG_WIND_HEADER_ENTRIES * VG_WIND_ENTRY_ROWS;
-            w.cut = min(state.z, 3u);
-            w.mapStart = row0.x;
-            w.grid = max(row0.yz, 1u);
-            w.mapCount = row0.y * row0.z;
-            w.restStart = row1.x;
-            w.bendShare = params.x;
-            w.power = params.z;
-            w.anchor = params.w;
-            w.windHeight = windParams.z;
-            w.windBase = windParams.w;
-            w.interaction = _VgWindPalette[header].xy;
-            w.wind = _VgWindPalette[header + 1u].xyz;
-            w.across = _VgWindPalette[header + 2u].xyz;
+            // A slot of a moving range: its state rows (VgWindRangeStates) and the slices of its wind mesh.
+            uint rangeRow = VgRangeRow(instanceSlot);
+            uint4 range = VgRangeWind(rangeRow);
+            uint local = instanceSlot - VG_RANGE_BASE - _VgRanges[rangeRow + 1u].w;
+            [branch]
+            if (range.y != VG_WIND_INACTIVE)
+            {
+                uint stateRow = (range.y + local) * VG_WIND_STATE_ROWS;
+                float4 state0 = _VgWindRangeStates[stateRow];
+                float4 state1 = _VgWindRangeStates[stateRow + 1u];
+                uint cut = asuint(state1.w);
+                [branch]
+                if (cut != VG_WIND_INACTIVE)
+                {
+                    VgWindLoadMesh(w, instance, clusterId, range.x);
+                    uint bones = _VgWindMeshes[range.x * VG_WIND_MESH_ROWS].w;
+                    uint slice = min((uint)max(state0.w, 0.0), VG_WIND_SLICES - 1u);
+                    w.slices = true;
+                    w.blend = saturate(state0.w - (float)slice);
+                    w.sliceRow = range.w + slice * bones;
+                    w.nextSliceRow = range.w + ((slice + 1u) % VG_WIND_SLICES) * bones;
+                    w.strength = state0.z;
+                    w.cut = min(cut, 3u);
+                    w.interaction = state1.xy;
+                    w.wind = float3(state0.x, 0.0, state0.y);
+                    w.across = float3(-state0.y, 0.0, state0.x);
+                }
+            }
+        }
+        else
+        {
+            uint4 state = _VgWindInstances[instanceSlot];
+            [branch]
+            if (state.x != VG_WIND_INACTIVE)
+            {
+                VgWindLoadMesh(w, instance, clusterId, state.y);
+                uint header = state.x * VG_WIND_ENTRY_ROWS;
+                w.paletteRow = header + VG_WIND_HEADER_ENTRIES * VG_WIND_ENTRY_ROWS;
+                w.cut = min(state.z, 3u);
+                w.interaction = _VgWindPalette[header].xy;
+                w.wind = _VgWindPalette[header + 1u].xyz;
+                w.across = _VgWindPalette[header + 2u].xyz;
+            }
         }
     }
     return w;
@@ -149,19 +227,33 @@ VegetationSkeletonJoint VgWindJoint(VgWindCluster w, uint bone, out uint parent)
     float4 pivot = _VgWindRest[rest];
     float4 axis = _VgWindRest[rest + 1u];
     float4 info = _VgWindRest[rest + 2u];
-    uint row = w.paletteRow + bone * VG_WIND_ENTRY_ROWS;
-    float4 turn = _VgWindPalette[row];
-    float4 side = _VgWindPalette[row + 1u];
     parent = (uint)axis.w;
     VegetationSkeletonJoint joint;
     joint.pivot = pivot.xyz;
     joint.axis = axis.xyz;
     joint.bendLength = pivot.w * w.bendShare;
     joint.root = info.z > 0.5;
-    joint.turn = turn.xyz;
-    joint.push = turn.w;
-    joint.side = side.xyz;
-    joint.swing = side.w;
+    [branch]
+    if (w.slices)
+    {
+        // Push and swing are linear in the strength and do not depend on the wind direction
+        // (VegetationSkeletonJointAt): the slice blend times the strength, and the axes from the wind of the slot.
+        float2 motion = lerp(_VgWindSlices[w.sliceRow + bone], _VgWindSlices[w.nextSliceRow + bone], w.blend) *
+            w.strength;
+        joint.push = motion.x;
+        joint.swing = motion.y;
+        VegetationSkeletonAxes(axis.xyz, w.wind, w.across, joint.turn, joint.side);
+    }
+    else
+    {
+        uint row = w.paletteRow + bone * VG_WIND_ENTRY_ROWS;
+        float4 turn = _VgWindPalette[row];
+        float4 side = _VgWindPalette[row + 1u];
+        joint.turn = turn.xyz;
+        joint.push = turn.w;
+        joint.side = side.xyz;
+        joint.swing = side.w;
+    }
     return joint;
 }
 

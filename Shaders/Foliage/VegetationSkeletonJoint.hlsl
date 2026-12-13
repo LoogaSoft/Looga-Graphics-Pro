@@ -25,6 +25,18 @@ struct VegetationSkeletonJoint
     float swing;
 };
 
+// The turn and side axes of an element: the turn moves the element tip toward the wind. An element along the wind
+// droops around the cross axis. axis: the unit rest axis. wind, across: the object space wind and cross-wind directions.
+void VegetationSkeletonAxes(float3 axis, float3 wind, float3 across, out float3 turnAxis, out float3 sideAxis)
+{
+    float3 turn = cross(axis, wind);
+    float turnLength = length(turn);
+    turnAxis = turnLength > 0.05 ? turn / turnLength : cross(float3(0, 1, 0), wind);
+    float3 side = cross(axis, across);
+    float sideLength = length(side);
+    sideAxis = sideLength > 0.05 ? side / sideLength : cross(float3(0, 1, 0), across);
+}
+
 // The turn of an element at a time. pivot, axis and info are rows 0 to 2 of the skeleton texture (axis.w = the element
 // length, info.x = the level, info.y = the phase). speed: _WindParams.y. instancePhase: from the pivot and the instance
 // data. strength, lean, wind and across: the wind field at the pivot (object space wind and cross-wind directions).
@@ -41,13 +53,7 @@ VegetationSkeletonJoint VegetationSkeletonJointAt(float4 pivot, float4 axis, flo
     // Mostly downwind with a small swing back, plus a smaller cross-wind sway.
     joint.push = angle * (lean + (1 - lean) * (0.35 + 0.65 * wave));
     joint.swing = angle * params.y * sin(phase * 1.37 + 2.3);
-    // The turn moves the element tip toward the wind. An element along the wind droops around the cross axis.
-    float3 turn = cross(axis.xyz, wind);
-    float turnLength = length(turn);
-    joint.turn = turnLength > 0.05 ? turn / turnLength : cross(float3(0, 1, 0), wind);
-    float3 side = cross(axis.xyz, across);
-    float sideLength = length(side);
-    joint.side = sideLength > 0.05 ? side / sideLength : cross(float3(0, 1, 0), across);
+    VegetationSkeletonAxes(axis.xyz, wind, across, joint.turn, joint.side);
     joint.pivot = pivot.xyz;
     joint.axis = axis.xyz;
     joint.bendLength = axis.w * params.x;

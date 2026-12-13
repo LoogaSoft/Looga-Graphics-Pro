@@ -21,7 +21,8 @@ StructuredBuffer<uint4> _VgInstanceRows;
 // VG_RANGE_ROWS rows for each range (VgScene.RangeWords): row 0 the instance tail (mesh slot, material set, flags,
 // rendering layers); row 1 the byte addresses of the first object-to-world and world-to-object matrix, the first slot
 // state and the first range slot (relative to VG_RANGE_BASE); row 2 the bounds center and the count; row 3 the bounds
-// extents.
+// extents and the largest instance scale; row 4 the range wind (LoogaVgWind.hlsl VgRangeWind); row 5 the camera view
+// rules (VgRangeView: distance, fade width, thinning start, far density; distance 0: no rules); row 6 x the density.
 StructuredBuffer<uint4> _VgRanges;
 // The range of each range slot (index slot - VG_RANGE_BASE).
 StructuredBuffer<uint> _VgRangeOfSlot;
@@ -40,7 +41,7 @@ StructuredBuffer<uint2> _VgStoreSlots;
 #define VG_DEAD_MESH 0xFFFFFFFFu
 // The first range slot (VgScene.RangeSlotBase).
 #define VG_RANGE_BASE 0x01000000u
-#define VG_RANGE_ROWS 4u
+#define VG_RANGE_ROWS 7u
 // The bytes of one store matrix.
 #define VG_STORE_MATRIX_BYTES 48u
 #define VG_CAST_SHADOWS 1u
