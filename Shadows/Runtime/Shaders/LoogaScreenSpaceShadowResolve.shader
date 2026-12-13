@@ -60,9 +60,9 @@ Shader "Hidden/LoogaSoft/Shadows/VirtualShadowResolve"
         bool LoogaIsSky(float deviceDepth)
         {
         #if UNITY_REVERSED_Z
-            return deviceDepth <= 0.000001;
+            return deviceDepth == 0.0;
         #else
-            return deviceDepth >= 0.999999;
+            return deviceDepth == 1.0;
         #endif
         }
 

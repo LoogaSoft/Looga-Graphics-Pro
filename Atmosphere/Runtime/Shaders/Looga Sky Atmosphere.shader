@@ -50,6 +50,9 @@ Shader "Looga/Sky Atmosphere"
                 UNITY_SETUP_INSTANCE_ID(input);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
                 output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
+                // Put the sky exactly on the far plane. Unity draws the skybox mesh a little inside it, so with a small
+                // near clip plane its depth was larger than that of far terrain, and the sky covered the terrain.
+                output.positionCS.z = UNITY_RAW_FAR_CLIP_VALUE * output.positionCS.w;
                 // The skybox mesh surrounds the camera. Its object space position is the view direction.
                 output.directionWS = input.positionOS.xyz;
                 return output;

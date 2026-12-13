@@ -229,9 +229,9 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
 
         float deviceDepth = _LoogaPageMarkDepth.Load(int3(pixel, 0));
     #if UNITY_REVERSED_Z
-        bool isSky = deviceDepth <= 0.000001;
+        bool isSky = deviceDepth == 0.0;
     #else
-        bool isSky = deviceDepth >= 0.999999;
+        bool isSky = deviceDepth == 1.0;
     #endif
         // The resolve's full-screen UV of this pixel. Its depth sample reads the same texel.
         float2 uv = (pixel + 0.5) * _LoogaPageMarkScreen.zw;

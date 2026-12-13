@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The Looga/Sky Atmosphere skybox draws exactly on the far plane. Unity draws the skybox mesh a little inside the
+  far plane, so with a small camera near clip plane (0.01 m and less) its depth was larger than that of far terrain
+  and the sky covered it (only the fog silhouette of a 36 km backdrop peak showed in a Scene view).
+- Sky tests compare the device depth with the clear value. The deferred lighting composite, GTBN, Impasto, the shadow
+  page marks, the receiver depth bounds and the screen-space shadow resolve took a device depth of 1e-6 or less as
+  sky. The device depth is about near / distance, so with a near clip plane of 0.01 m all pixels beyond 10 km were
+  sky.
 - Virtual geometry shadows: small casters stay out of the coarse shadow levels, as Unreal keeps "detail geometry" out
   of coarse virtual shadow pages (`IsDetailGeometry`). The coarse levels are the coarsest levels that keep their whole
   window without screen requests (`LoogaShadowCasterView.Coarse`, the 4 always resident levels of the GPU page table).

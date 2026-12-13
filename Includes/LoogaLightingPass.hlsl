@@ -162,9 +162,9 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
 
     half sourceAlpha = SAMPLE_TEXTURE2D_X_LOD(_LoogaSourceColorTexture, sampler_LinearClamp, uv, 0).a;
     #if UNITY_REVERSED_Z
-        half sceneAlpha = rawDepth > 0.000001 ? 1.0h : 0.0h;
+        half sceneAlpha = rawDepth != 0.0 ? 1.0h : 0.0h;
     #else
-        half sceneAlpha = rawDepth < 0.999999 ? 1.0h : 0.0h;
+        half sceneAlpha = rawDepth != 1.0 ? 1.0h : 0.0h;
     #endif
     half outputAlpha = max(sourceAlpha, sceneAlpha);
 

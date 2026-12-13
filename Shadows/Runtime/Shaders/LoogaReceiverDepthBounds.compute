@@ -34,9 +34,9 @@ void ReduceBounds(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV_G
     {
         float deviceDepth = _LoogaReceiverDepthTexture.Load(int3(dispatchId.xy, 0));
     #if UNITY_REVERSED_Z
-        bool isSky = deviceDepth <= 0.000001;
+        bool isSky = deviceDepth == 0.0;
     #else
-        bool isSky = deviceDepth >= 0.999999;
+        bool isSky = deviceDepth == 1.0;
     #endif
         // OpenGL-style clip space stores depth as z * 0.5 + 0.5.
         if (UNITY_NEAR_CLIP_VALUE < 0.0)

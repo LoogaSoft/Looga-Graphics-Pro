@@ -41,9 +41,9 @@ float3 ReconstructViewPos(float2 uv, float depth)
 bool IsRawFarDepth(float rawDepth)
 {
     #if UNITY_REVERSED_Z
-        return rawDepth <= 0.000001;
+        return rawDepth == 0.0;
     #else
-        return rawDepth >= 0.999999;
+        return rawDepth == 1.0;
     #endif
 }
 
