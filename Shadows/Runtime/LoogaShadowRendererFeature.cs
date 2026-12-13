@@ -2569,13 +2569,14 @@ namespace LoogaSoft.Shadows
 
                     atlasRect.z = atlasRect.x + 0.5f;
                     atlasRect.w = atlasRect.y + 0.5f;
+                    bool coarse = level >= settings.ClipmapCount - LoogaShadowGpuPages.AlwaysResidentLevels;
                     if (pass == 0)
                     {
                         for (int rect = 0; entry != null && rect < entry.ExposedCount; rect++)
                         {
                             int slot = level * LoogaShadowCasterCache.MaximumExposedRects + rect;
                             _exposedViews[slot] = _casterViews.Add(level, true, true, false, _windCached[level],
-                                texelSize, _exposedSplits[slot], worldToTarget, atlasRect, casterBias);
+                                coarse, texelSize, _exposedSplits[slot], worldToTarget, atlasRect, casterBias);
                             SetCasterPageMask(camera, settings, level, _exposedViews[slot]);
                         }
 
@@ -2584,8 +2585,8 @@ namespace LoogaSoft.Shadows
 
                     // A level that uses its cache takes its static casters from the cache.
                     _levelViews[level] = _casterViews.Add(level, false, entry == null, true,
-                        entry == null || _windCached[level], texelSize, _clipmapSplits[level], worldToTarget, atlasRect,
-                        casterBias);
+                        entry == null || _windCached[level], coarse, texelSize, _clipmapSplits[level], worldToTarget,
+                        atlasRect, casterBias);
                 }
             }
         }

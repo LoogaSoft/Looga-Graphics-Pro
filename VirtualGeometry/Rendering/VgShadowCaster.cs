@@ -367,7 +367,9 @@ namespace LoogaSoft.VirtualGeometry
                     PlaneOffset = shadowView.PlaneOffset,
                     PlaneCount = shadowView.PlaneCount,
                     ShadowView = true,
-                    WindCasters = windCasters
+                    WindCasters = windCasters,
+                    CoarseCasterPixels = GetCoarseCasterPixels(shadowView.Coarse, windCasters,
+                        _owner.CoarseShadowPixels, _owner.CoarseDynamicShadowPixels)
                 };
                 // A fill view of a GPU-owned page table selects only the casters above its pages to fill.
                 LoogaShadowPageMask pageMask = default;
@@ -517,6 +519,23 @@ namespace LoogaSoft.VirtualGeometry
         private bool DrawsBricks(VgView slot, int pass)
         {
             return pass >= 0 && _owner.Scene.BrickMeshCount > 0 && slot.BrickBinFlags != null;
+        }
+
+        /// <summary>
+        /// The smallest estimated footprint of an instance in a shadow view, in texels (twice its bounds radius); a
+        /// smaller instance draws nothing in the view. Unreal draws small instances only into the virtual shadow pages
+        /// that screen pixels ask for at that resolution (VirtualShadowMapPageOverlap.ush IsDetailGeometry): they stay
+        /// out of coarse pages under r.Shadow.Virtual.CoarsePagePixelThresholdStatic (cached, default 1) and
+        /// ...DynamicNanite (moving, default 4). Here the coarse pages are the coarsest levels, which keep their whole
+        /// window without screen requests (LoogaShadowCasterView.Coarse): their fills take the static threshold, their
+        /// dynamic wind views the dynamic one. The finer levels hold only the pages that the screen reads and keep every
+        /// instance. 0 = no culling.
+        /// </summary>
+        internal static float GetCoarseCasterPixels(bool coarse, VgWindCasters windCasters, float staticPixels,
+            float dynamicPixels)
+        {
+            if (!coarse || !VgCameraRenderer.AllowCoarseCasterCulling) return 0f;
+            return windCasters == VgWindCasters.Only ? dynamicPixels : staticPixels;
         }
 
         // The properties of the brick draw (LoogaVgShadowBricks.hlsl). True for the indexed draw (the view wrote its

@@ -141,6 +141,11 @@ float _VgErrorPixels;
 // The dynamic wind views (_VgWindCasters = 2): the largest error of their coarser cut (MeshErrorLimit). At most
 // _VgErrorPixels = no coarser cut.
 float _VgWindErrorPixels;
+// Shadow views of the cached coarse levels: an instance whose estimated footprint (twice its rest bounds radius, in
+// texels) is under this value draws nothing. Unreal keeps such "detail geometry" out of coarse virtual shadow pages
+// (VirtualShadowMapPageOverlap.ush IsDetailGeometry). Instance level only, so no holes. 0 = off (camera views, fine
+// levels).
+float _VgCoarseCasterPixels;
 // Software raster: a cluster whose screen box is at most this many pixels on its longer side goes to the software list.
 // 0 = hardware raster only.
 float _VgSoftwarePixels;
@@ -541,6 +546,13 @@ bool RangeSlotViewCulled(uint slot, float3 center, float radius)
     return culled;
 }
 
+// True when a caster of this rest bounds radius (world units) is too small for this coarse shadow view. Orthographic
+// shadow views: _VgLodCamera.w is texels per world unit.
+bool CoarseCasterCulled(float radius)
+{
+    return _VgCoarseCasterPixels > 0.0 && _VgShadowView != 0u && 2.0 * radius * _VgLodCamera.w < _VgCoarseCasterPixels;
+}
+
 // The instance cull of one slot (an instance slot or a range slot): a visible instance goes to the visible instance
 // list, an instance hidden behind last frame's pyramid to the post instance list.
 void CullInstance(uint slot)
@@ -560,10 +572,12 @@ void CullInstance(uint slot)
     if ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind)) return;
 
     VgMeshEntry mesh = VgLoadMesh(meshSlot);
+    float scale = VgMaximumScale(instance.objectToWorld);
+    if (CoarseCasterCulled(mesh.sphere.w * scale)) return;
     // A moving wind instance: its bounds grow by the largest move of its vertices this frame.
     float reach = VgWindReach(instance.flags, slot);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-    float radius = (mesh.sphere.w + reach) * VgMaximumScale(instance.objectToWorld);
+    float radius = (mesh.sphere.w + reach) * scale;
     if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return;
     if (slot >= VG_RANGE_BASE && RangeSlotViewCulled(slot, center, radius)) return;
 
@@ -1633,6 +1647,9 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
 
     float3 center = asfloat(bounds.xyz);
     float4 extentScale = asfloat(_VgRanges[row + 3u]);
+    // Its largest instance is too small for this coarse shadow view: so is every slot (CullInstance). A largest scale of
+    // 0 is not known (VgRange.MaximumScale is optional without wind): the slots test themselves.
+    if (extentScale.w > 0.0 && CoarseCasterCulled(VgLoadMesh(tail.x).sphere.w * extentScale.w)) return;
     float3 extent = extentScale.xyz;
     // A moving range: its bounds grow by the wind growth of its slots (VgWindReach) at the largest instance scale.
     if ((tail.z & VG_WIND) != 0u)

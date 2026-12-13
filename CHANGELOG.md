@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Virtual geometry shadows: small casters stay out of the coarse shadow levels, as Unreal keeps "detail geometry" out
+  of coarse virtual shadow pages (`IsDetailGeometry`). The coarse levels are the coarsest levels that keep their whole
+  window without screen requests (`LoogaShadowCasterView.Coarse`, the 4 always resident levels of the GPU page table).
+  There an instance or range slot whose shadow footprint (twice its bounds radius in texels) is under
+  `CoarseShadowPixels` (default 1, Unreal `r.Shadow.Virtual.CoarsePagePixelThresholdStatic`) draws nothing into the
+  level fills, and under `CoarseDynamicShadowPixels` (default 4, `...DynamicNanite`) nothing into the level's dynamic
+  wind view. A range whose largest instance is under the threshold skips all its slots. The finer levels hold only the
+  pages that the screen reads and keep every caster. Settings on the Looga Virtual Geometry feature; `VgCameraRenderer.AllowCoarseCasterCulling` switches it
+  off for comparisons. This lowers the coarse fill list need of the GPU-resident detail ranges. Test:
+  `VgCoarseCasterTests`.
 - GPU-resident populations with skeleton wind now draw through virtual geometry ranges, under the same
   `InstanceVirtualGeometryHost.AllowSkeletonWind` rule as other populations. `AllocateRange` keeps the largest scale of
   the range for its wind (`VgRange.MaximumScale`). Kubera World: all GPU-resident detail kinds with virtual geometry

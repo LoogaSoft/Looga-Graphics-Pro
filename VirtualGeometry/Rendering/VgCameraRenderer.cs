@@ -212,6 +212,8 @@ namespace LoogaSoft.VirtualGeometry
         private float _shadowErrorTexels = 1f;
         private float _shadowErrorLimit = 0.25f;
         private float _windShadowDetailCap = 4f;
+        private float _coarseShadowPixels = 1f;
+        private float _coarseDynamicShadowPixels = 4f;
         // The camera of the last AddPasses call and its frame: the shadow views draw only for that camera.
         private Camera _queuedCamera;
         private int _queuedFrame = -1;
@@ -454,6 +456,42 @@ namespace LoogaSoft.VirtualGeometry
             get => _windShadowDetailCap;
             set => _windShadowDetailCap = Mathf.Max(1f, value);
         }
+
+        /// <summary>
+        /// The smallest shadow footprint in texels (twice the bounds radius) of an instance in the coarse shadow levels
+        /// (the coarsest levels, which keep their whole window; default 1, Unreal r.Shadow.Virtual.CoarsePagePixelThresholdStatic). Smaller instances do not
+        /// draw there. 0 = off.
+        /// </summary>
+        public float CoarseShadowPixels
+        {
+            get => _coarseShadowPixels;
+            set
+            {
+                float pixels = Mathf.Max(0f, value);
+                if (pixels == _coarseShadowPixels) return;
+
+                _coarseShadowPixels = pixels;
+                if (_castShadows)
+                {
+                    InvalidateShadowCaches();
+                }
+            }
+        }
+
+        /// <summary>
+        /// The smallest shadow footprint in texels of a moving wind instance in the dynamic views of the coarse levels (default 4, Unreal r.Shadow.Virtual.CoarsePagePixelThresholdDynamicNanite). 0 = off.
+        /// </summary>
+        public float CoarseDynamicShadowPixels
+        {
+            get => _coarseDynamicShadowPixels;
+            set => _coarseDynamicShadowPixels = Mathf.Max(0f, value);
+        }
+
+        /// <summary>
+        /// A switch for comparisons (default true, not saved): false draws every instance into the coarse shadow levels
+        /// (<see cref="CoarseShadowPixels"/>). Invalidate the shadow caches after a change.
+        /// </summary>
+        public static bool AllowCoarseCasterCulling { get; set; } = true;
 
         /// <summary>
         /// The error of the shadow cut in texels of a view with the given texel size: <paramref name="errorTexels"/>,

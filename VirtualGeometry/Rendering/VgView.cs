@@ -32,6 +32,9 @@ namespace LoogaSoft.VirtualGeometry
         // Dynamic wind views (VgWindCasters.Only): the largest error of their coarser cut, which stays above the voxel
         // clusters of each mesh (LoogaVgCull.compute, MeshErrorLimit). At most ErrorPixels = no coarser cut.
         public float WindErrorPixels;
+        // Shadow views of coarse levels: an instance whose estimated footprint (twice its bounds radius in texels) is
+        // under this many texels draws nothing (Unreal IsDetailGeometry, VgShadowCaster.GetCoarseCasterPixels). 0 = off.
+        public float CoarseCasterPixels;
         public Matrix4x4 CullingMatrix;
         // Software raster: the largest cluster screen box and triangle area in pixels (0 = hardware raster only).
         public float SoftwarePixels;
@@ -255,6 +258,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int OrthographicId = Shader.PropertyToID("_VgOrthographic");
         private static readonly int ErrorPixelsId = Shader.PropertyToID("_VgErrorPixels");
         private static readonly int WindErrorPixelsId = Shader.PropertyToID("_VgWindErrorPixels");
+        private static readonly int CoarseCasterPixelsId = Shader.PropertyToID("_VgCoarseCasterPixels");
         private static readonly int MeshEntryWordsId = Shader.PropertyToID("_VgMeshEntryWords");
         private static readonly int SoftwarePixelsId = Shader.PropertyToID("_VgSoftwarePixels");
         private static readonly int SoftwareTriangleAreaId = Shader.PropertyToID("_VgSoftwareTriangleArea");
@@ -756,6 +760,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_shader, OrthographicId, view.Orthographic ? 1 : 0);
             cmd.SetComputeFloatParam(_shader, ErrorPixelsId, view.ErrorPixels);
             cmd.SetComputeFloatParam(_shader, WindErrorPixelsId, view.WindErrorPixels);
+            cmd.SetComputeFloatParam(_shader, CoarseCasterPixelsId, view.ShadowView ? view.CoarseCasterPixels : 0f);
             cmd.SetComputeFloatParam(_shader, SoftwarePixelsId, view.SoftwarePixels);
             _waveAppendEnabled = view.SoftwarePixels <= 0f;
             cmd.SetKeyword(_shader, _waveAppend, _waveAppendEnabled);

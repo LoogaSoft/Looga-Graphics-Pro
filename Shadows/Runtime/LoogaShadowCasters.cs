@@ -199,6 +199,12 @@ namespace LoogaSoft.Shadows
         /// </summary>
         public readonly bool WindCached;
 
+        /// <summary>
+        /// True for the coarsest levels, which keep their whole window whether or not a screen pixel reads a page (the
+        /// coarse pages of Unreal virtual shadow maps). A caster may leave its small instances out of them.
+        /// </summary>
+        public readonly bool Coarse;
+
         /// <summary>The world size of one shadow texel of the view.</summary>
         public readonly float TexelSize;
 
@@ -228,10 +234,11 @@ namespace LoogaSoft.Shadows
         public readonly Vector4 CasterBias;
 
         internal LoogaShadowCasterView(int level, bool persistent, bool staticCasters, bool dynamicCasters,
-            bool windCached, float texelSize, int planeOffset, int planeCount, Matrix4x4 worldToShadow,
+            bool windCached, bool coarse, float texelSize, int planeOffset, int planeCount, Matrix4x4 worldToShadow,
             Vector4 atlasRect, Vector4 casterBias)
         {
             WindCached = windCached;
+            Coarse = coarse;
             CasterBias = casterBias;
             Level = level;
             Persistent = persistent;
@@ -408,7 +415,8 @@ namespace LoogaSoft.Shadows
 
         // Returns the view index, or -1 when the frame has no room for the view.
         internal int Add(int level, bool persistent, bool staticCasters, bool dynamicCasters, bool windCached,
-            float texelSize, in ShadowSplitData split, Matrix4x4 worldToShadow, Vector4 atlasRect, Vector4 casterBias)
+            bool coarse, float texelSize, in ShadowSplitData split, Matrix4x4 worldToShadow, Vector4 atlasRect,
+            Vector4 casterBias)
         {
             int planeCount = split.cullingPlaneCount;
             if (Count >= MaximumViews || _planeCount + planeCount > _planes.Length)
@@ -423,6 +431,7 @@ namespace LoogaSoft.Shadows
                 staticCasters,
                 dynamicCasters,
                 windCached,
+                coarse,
                 texelSize,
                 _planeCount,
                 planeCount,

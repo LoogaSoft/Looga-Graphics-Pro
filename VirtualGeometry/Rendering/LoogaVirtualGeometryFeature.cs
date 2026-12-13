@@ -50,6 +50,17 @@ namespace LoogaSoft.VirtualGeometry
         [Min(1f)]
         [SerializeField] private float _windShadowDetailCap = 4f;
 
+        [Tooltip("Instances whose shadow footprint is under this many texels draw nothing into the coarsest shadow " +
+            "levels, which keep their whole window (Unreal r.Shadow.Virtual.CoarsePagePixelThresholdStatic). 0 = off.")]
+        [Min(0f)]
+        [SerializeField] private float _coarseShadowPixels = 1f;
+
+        [Tooltip("Moving wind instances whose shadow footprint is under this many texels draw nothing into the " +
+            "dynamic views of the coarsest shadow levels (Unreal r.Shadow.Virtual.CoarsePagePixelThresholdDynamicNanite). " +
+            "0 = off.")]
+        [Min(0f)]
+        [SerializeField] private float _coarseDynamicShadowPixels = 4f;
+
         [Tooltip("Shadow clusters with a texel box of at most this many shadow texels (up to 64) take the compute " +
             "raster in the shadow levels. 0 = hardware raster only.")]
         [Range(0f, 64f)]
@@ -125,6 +136,8 @@ namespace LoogaSoft.VirtualGeometry
             _renderer.ShadowErrorTexels = _shadowErrorTexels;
             _renderer.ShadowErrorLimit = _shadowErrorLimit;
             _renderer.WindShadowDetailCap = _windShadowDetailCap;
+            _renderer.CoarseShadowPixels = _coarseShadowPixels;
+            _renderer.CoarseDynamicShadowPixels = _coarseDynamicShadowPixels;
             _renderer.ShadowSoftwarePixels = _shadowSoftwarePixels;
             _renderer.Occlusion = _occlusion;
             _renderer.ComputeShading = _computeShading;

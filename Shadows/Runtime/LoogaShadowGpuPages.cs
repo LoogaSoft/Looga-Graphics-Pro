@@ -36,7 +36,7 @@ namespace LoogaSoft.Shadows
         public const int FillMaskWord = MaskWords;
 
         // The coarsest levels that always keep their whole window (U-D16).
-        private const int AlwaysResidentLevels = 4;
+        internal const int AlwaysResidentLevels = 4;
         // An unwanted page stays for these frames while the pool has room.
         private const int KeepFrames = 32;
         // The feedback calls a page clean when it was wanted in these last frames. The page then stays until the feedback
