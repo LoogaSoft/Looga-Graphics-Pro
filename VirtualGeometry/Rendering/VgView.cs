@@ -1123,10 +1123,13 @@ namespace LoogaSoft.VirtualGeometry
             cmd.DispatchCompute(_shader, _partsKernel, SelectArguments, PartDispatchOffset);
         }
 
-        /// <summary>True when the view rasters the software list of a pass.</summary>
+        /// <summary>
+        /// True when the view rasters the software list and the brick list of a pass. A software limit of 0 empties only
+        /// the software list. The voxel bricks of masked meshes still need the raster, as in Unreal Nanite.
+        /// </summary>
         public bool HasSoftwareRaster(in VgViewParameters view, int pass)
         {
-            if (view.SoftwarePixels <= 0f || _rasterShader == null) return false;
+            if (_rasterShader == null) return false;
 
             return pass == 0 || view.Occlusion;
         }
@@ -1139,6 +1142,7 @@ namespace LoogaSoft.VirtualGeometry
         public void RecordRasterClear(CommandBuffer cmd, in VgViewParameters view)
         {
             // All views of a renderer use the same raster setting: without the software raster no view needs the target.
+            // A software limit of 0 keeps the target: the voxel bricks raster into it also without software clusters.
             if (!HasSoftwareRaster(view, 0) && !view.VisibilityBuffer)
             {
                 _frame.ReleaseRasterTarget();
