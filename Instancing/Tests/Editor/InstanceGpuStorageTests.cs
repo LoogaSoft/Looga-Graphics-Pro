@@ -321,6 +321,21 @@ namespace LoogaSoft.Instancing.Tests
             AssertStorageUnchanged(gpu, prototype, data, states, "after the compaction");
         }
 
+        // A range that grows a population queues a clear of its new slots before the rebuild. The clear runs on the old
+        // block, so it must stop at the end of that block: past it are the slots of the next block in the store.
+        [Test]
+        public void GrowthClearKeepsTheNextStoreBlock()
+        {
+            InstanceRenderer growing = CreateGpuRenderer(out int growingPrototype);
+            AllocateAndWrite(growing, growingPrototype, CreateTransforms(40, 7));
+            InstanceRenderer neighbor = CreateGpuRenderer(out int neighborPrototype);
+            AllocateAndWrite(neighbor, neighborPrototype, CreateTransforms(40, 8));
+            Assert.IsTrue(neighbor.TryReadStorage(neighborPrototype, out float[] data, out uint[] states, out _, out _));
+
+            AllocateAndWrite(growing, growingPrototype, CreateTransforms(100, 9));
+            AssertStorageUnchanged(neighbor, neighborPrototype, data, states, "after the growth of the block before it");
+        }
+
         private static void AssertStorageUnchanged(InstanceRenderer renderer, int prototype, float[] data, uint[] states,
             string when)
         {

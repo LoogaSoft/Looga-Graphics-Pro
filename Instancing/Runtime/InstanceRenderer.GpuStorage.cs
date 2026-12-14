@@ -329,7 +329,10 @@ namespace LoogaSoft.Instancing
                 {
                     clearCommands.BeginSample(StorageGpuSample);
                     UploadDescriptors(clearCommands, clears * 4);
-                    clearCommands.SetComputeIntParam(_writeShader, "_WriteCapacity", population.Capacity);
+                    // The slots of the current block, not Capacity: a pending growth raised Capacity, but the block is
+                    // still the old one. Slots past it belong to the next block of the shared store. The rebuild
+                    // initializes the new slots.
+                    clearCommands.SetComputeIntParam(_writeShader, "_WriteCapacity", population.StorageCapacity);
                     clearCommands.SetComputeIntParam(_writeShader, "_WriteRangeCount", clears);
                     SetWriteBases(clearCommands, population);
                     clearCommands.SetComputeBufferParam(_writeShader, _clearRangesKernel, "_ClearRanges", _rangeDescriptors);

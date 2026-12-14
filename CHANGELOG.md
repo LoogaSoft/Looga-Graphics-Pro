@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- GPU-resident instance ranges no longer turn off instances of other populations. A range that grows a population
+  clears its new slots before the storage rebuild, on the old block of the shared `InstanceStore`, and that clear
+  stopped at the new capacity instead of the end of the block. It wrote zero slot states into the start of the next
+  block, so whole ranges of other populations stopped drawing (since stage F 8b). Kubera World: grass ended at tile
+  seams and in patches; 60 of 66 streamed detail populations had dead ranges. Test:
+  `InstanceGpuStorageTests.GrowthClearKeepsTheNextStoreBlock`.
 - Virtual geometry meshes upload as pages (streaming stage S2, all pages resident): the cluster records, attribute
   ranges, card records and hierarchy in one resident range, each `VgPageLayout` page in its own range of the mesh
   pool, and the cluster records point into their pages (as the Nanite fix-ups of an installed page). The shaders read
