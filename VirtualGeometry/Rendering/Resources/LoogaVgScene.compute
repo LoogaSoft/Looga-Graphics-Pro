@@ -1,7 +1,10 @@
-// Looga virtual geometry GPU scene: the copy of a buffer that grows, and the upload of changed instance records.
+// Looga virtual geometry GPU scene: the copy of a buffer that grows, the upload of changed instance records, and the
+// row writes of geometry streaming.
 #pragma kernel VgCopyWords
 #pragma kernel VgScatterInstances
 #pragma kernel VgCopyRows
+// New kernels go at the end: the C# keeps kernel indices.
+#pragma kernel VgScatterRows
 
 // The words of one instance record (VgScene.InstanceWords).
 #define INSTANCE_WORDS 32
@@ -50,4 +53,24 @@ void VgCopyRows(uint3 id : SV_DispatchThreadID)
     if (id.x >= _VgCopyCount) return;
 
     _VgCopyTargetRows[_VgCopyStart + id.x] = _VgCopySourceRows[_VgCopyStart + id.x];
+}
+
+// Row writes of geometry streaming (VgScene, as the Unreal Nanite scatter updates of a page install): for each write two
+// rows of _VgScatterUploads, the target row (x) and its four words. The CPU sends each row at most once in a dispatch,
+// so the order of the writes does not matter. Rows past the pool are not written.
+StructuredBuffer<uint4> _VgScatterUploads;
+uint _VgScatterCount;
+uint _VgScatterTargetRows;
+RWStructuredBuffer<uint4> _VgScatterTarget;
+
+[numthreads(64, 1, 1)]
+void VgScatterRows(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgScatterCount) return;
+
+    uint row = _VgScatterUploads[id.x * 2u].x;
+    if (row < _VgScatterTargetRows)
+    {
+        _VgScatterTarget[row] = _VgScatterUploads[id.x * 2u + 1u];
+    }
 }

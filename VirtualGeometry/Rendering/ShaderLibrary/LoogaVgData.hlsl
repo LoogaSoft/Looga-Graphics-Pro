@@ -91,12 +91,27 @@ struct VgMeshEntry
     float3 boxCenter;
     float positionStep;
     float3 boxExtent;
+    // The vertex field count (bits 0 to 7 of mesh table word 15).
     uint fieldCount;
     float4 sphere;
     // The smallest LOD error of the voxel clusters (VgCluster.IsBrick), in object units: a cut below it has no voxel
     // cluster. VgScene.NoBrickError when the mesh has no voxel clusters; 0 in a zeroed row (no cut limit).
     float brickError;
+    // Geometry streaming (mesh table word 31): the first pool word of the cluster states + 1, or 0 when all clusters of
+    // the mesh are resident (VgClusterState).
+    uint stateBase;
+    // Geometry streaming (bits 8 to 31 of mesh table word 15): the first request stamp of the mesh + 1, or 0. A cluster
+    // sends its request once in a frame (LoogaVgCull.compute RequestChildren).
+    uint stampBase;
 };
+
+// The streaming state of a cluster of a streamed mesh (VgScene geometry streaming, one word for each cluster): bit 0 the
+// cluster is resident (all pages of its group are), bit 1 it is a streaming leaf (the group it was made from is not
+// resident: it draws also above the error limit, as Unreal NANITE_CLUSTER_FLAG_STREAMING_LEAF), bits 8 to 31 the pool
+// slot + 1 of its page (0 for a root page, which is always resident).
+#define VG_STATE_RESIDENT 1u
+#define VG_STATE_STREAMING_LEAF 2u
+#define VG_STATE_SLOT_SHIFT 8u
 
 // The GPU copy of a VgCluster record (VgScene): self-contained, so the rasters need no mesh table entry. The position,
 // attribute and triangle starts are absolute words in _VgMeshRows, and the last word (the group on the CPU) holds the
@@ -233,10 +248,13 @@ VgMeshEntry VgLoadMesh(uint slot)
     mesh.boxCenter = asfloat(row2.xyz);
     mesh.positionStep = asfloat(row2.w);
     mesh.boxExtent = asfloat(row3.xyz);
-    mesh.fieldCount = row3.w;
+    mesh.fieldCount = row3.w & 0xFFu;
+    mesh.stampBase = row3.w >> 8;
     mesh.sphere = asfloat(_VgMeshTableRows[row + 4u]);
     // Rows 5 and 6 hold the vertex fields (VgFindAttribute).
-    mesh.brickError = asfloat(_VgMeshTableRows[row + 7u].x);
+    uint4 row7 = _VgMeshTableRows[row + 7u];
+    mesh.brickError = asfloat(row7.x);
+    mesh.stateBase = row7.w;
     return mesh;
 }
 

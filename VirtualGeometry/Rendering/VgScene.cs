@@ -205,10 +205,24 @@ namespace LoogaSoft.VirtualGeometry
             // is deeper than MaximumHierarchyLevels), and its depth (0 without a hierarchy).
             public VgClusterHierarchy Hierarchy;
             public int HierarchyDepth;
-            // With PagedMeshData: the words of the resident range at Offset, and the offset and words of each page.
+            // With PagedMeshData: the words of the resident range at Offset, and the offset and words of each page (of
+            // each root page for a streamed mesh).
             public int ResidentWords;
             public int[] PageOffsets;
             public int[] PageWords;
+            // Geometry streaming: the page layout before the upload, the decision (made once, before the upload), the
+            // words that the upload allocates, and the streaming state after the upload.
+            public VgPageLayout Layout;
+            // The pages that stay resident outside the slots (VgPageStreamer.ResidentPages), until the upload.
+            public bool[] ResidentPages;
+            public bool? Stream;
+            public bool StreamRefused;
+            public int UploadWords;
+            public VgPageStreamer.Mesh Streamed;
+            // The first request stamp of a streamed mesh (VgScene.Streaming).
+            public int StampOffset;
+            // The mesh is a part of an assembly (parts stay resident).
+            public bool IsPart;
         }
 
         private sealed class MaterialSet
@@ -227,6 +241,8 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _copyKernel;
         private readonly int _scatterKernel;
         private readonly int _copyRowsKernel;
+        // VgScatterRows (geometry streaming), -1 while the shader is older than the scripts.
+        private readonly int _scatterRowsKernel = -1;
         private readonly CommandBuffer _commands = new() { name = "Looga Virtual Geometry Scene" };
         private readonly VgWind _wind = new();
 
@@ -296,6 +312,7 @@ namespace LoogaSoft.VirtualGeometry
                 _copyKernel = _shader.FindKernel("VgCopyWords");
                 _scatterKernel = _shader.FindKernel("VgScatterInstances");
                 _copyRowsKernel = _shader.FindKernel("VgCopyRows");
+                _scatterRowsKernel = _shader.HasKernel("VgScatterRows") ? _shader.FindKernel("VgScatterRows") : -1;
             }
             ChangeSink = ReportToShadows;
         }
@@ -948,6 +965,7 @@ namespace LoogaSoft.VirtualGeometry
                 ScanMeshCount--;
             }
             _meshWordsTotal -= entry.Words;
+            if (entry.StreamRefused) _streamResidentMeshes--;
             if (entry.Offset >= 0)
             {
                 int resident = entry.PageOffsets != null ? entry.ResidentWords : Math.Max(1, entry.Words);
@@ -956,6 +974,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     _meshAllocator.Free(entry.PageOffsets[page], entry.PageWords[page]);
                 }
+                if (entry.Streamed != null) ReleaseStreamed(entry);
             }
             _meshSlots[entry.Slot] = null;
             _freeMeshSlots.Push(entry.Slot);
@@ -981,6 +1000,7 @@ namespace LoogaSoft.VirtualGeometry
 
                 CheckMeshData(data);
                 parts[part] = AcquireMesh(data, null);
+                parts[part].IsPart = true;
             }
             return parts;
         }
@@ -991,15 +1011,30 @@ namespace LoogaSoft.VirtualGeometry
         private void ReserveMeshWords()
         {
             long need = _meshAllocator.Used;
+            bool newStreamer = false;
             foreach (MeshEntry entry in _pendingMeshes)
             {
-                need += Math.Max(1, entry.Words);
+                need += Math.Max(1, PendingUploadWords(entry));
+                newStreamer |= _streamer == null && entry.Stream == true;
             }
+            // The page slots of geometry streaming are allocated with the first streamed mesh.
+            if (newStreamer) need += StreamingSlotWords();
             if (need <= _meshAllocator.Capacity) return;
 
             long capacity = Math.Min(need + need / 64, MaximumMeshWords);
             capacity = (capacity + ClusterWords - 1) / ClusterWords * ClusterWords;
             if (capacity > _meshAllocator.Capacity) GrowMeshData((int)capacity);
+        }
+
+        // The words that a pending mesh allocates at its upload. Decides the streaming of the mesh the first time.
+        private int PendingUploadWords(MeshEntry entry)
+        {
+            if (entry.Stream == null)
+            {
+                entry.Stream = DecideStreaming(entry);
+                entry.UploadWords = entry.Stream == true ? StreamedUploadWords(entry) : entry.Words;
+            }
+            return entry.UploadWords;
         }
 
         // Places a mesh in the pool and writes its words and its table entry.
@@ -1011,6 +1046,11 @@ namespace LoogaSoft.VirtualGeometry
                 throw new InvalidOperationException("An assembly mesh must upload after its parts.");
             }
             VgMeshData data = entry.Data;
+            if (entry.Stream == true)
+            {
+                UploadStreamedMesh(entry);
+                return;
+            }
             if (PagedMeshData && data.Clusters.Length > 0)
             {
                 UploadPagedMesh(entry);
@@ -1046,7 +1086,8 @@ namespace LoogaSoft.VirtualGeometry
         private void UploadPagedMesh(MeshEntry entry)
         {
             VgMeshData data = entry.Data;
-            VgPageLayout layout = VgPageLayout.Build(data);
+            VgPageLayout layout = entry.Layout ?? VgPageLayout.Build(data);
+            entry.Layout = null;
             int clusterWords = data.Clusters.Length * ClusterWords;
             int cardWords = data.Assembly != null ? data.Assembly.CardCount * RecordWords(data.Assembly) : 0;
             int hierarchyWords = entry.Hierarchy != null ? RowAligned(HierarchyWordCount(entry.Hierarchy)) : 0;
@@ -1115,8 +1156,10 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // Writes the table entry of a mesh.
+        // stateKey: the first word of the cluster states + 1 of a streamed mesh (word 31), else 0. stampKey: its first
+        // request stamp + 1 (bits 8 to 31 of word 15), else 0.
         private void WriteMeshTable(MeshEntry entry, VgMeshData data, int offset, int positionBase, int attributeBase,
-            int rangeBase, int triangleBase, int hierarchyBase)
+            int rangeBase, int triangleBase, int hierarchyBase, uint stateKey = 0u, uint stampKey = 0u)
         {
             if (entry.Slot >= _meshTableSlots)
             {
@@ -1135,7 +1178,7 @@ namespace LoogaSoft.VirtualGeometry
             table[12] = FloatBits(data.Bounds.extents.x);
             table[13] = FloatBits(data.Bounds.extents.y);
             table[14] = FloatBits(data.Bounds.extents.z);
-            table[15] = (uint)data.Fields.Length;
+            table[15] = (uint)Math.Min(data.Fields.Length, 255) | stampKey << 8;
             WriteVector(table, 16, data.Sphere, data.Sphere.w);
             for (int field = 0; field < data.Fields.Length && field < 8; field++)
             {
@@ -1149,9 +1192,11 @@ namespace LoogaSoft.VirtualGeometry
                 table[29] = (uint)hierarchyBase;
                 table[30] = (uint)entry.Hierarchy.NodeCount | (uint)entry.Hierarchy.Depth << 24;
             }
+            table[31] = stateKey;
             _meshTable.SetData(table, 0, entry.Slot * MeshEntryWords, MeshEntryWords);
             entry.Data = null;
             entry.Hierarchy = null;
+            entry.Layout = null;
         }
 
         // The words of a cluster hierarchy in the mesh pool: its children, then its leaf entries.
@@ -1629,7 +1674,11 @@ namespace LoogaSoft.VirtualGeometry
             LastFlushReports = 0;
             LastFlushRanges = 0;
             if (_pendingMeshes.Count == 0 && _pendingUploads.Count == 0 && _dirtySets.Count == 0 && !RangesPending &&
-                _reports.Count == 0) return;
+                _reports.Count == 0)
+            {
+                if (_streamer != null && IsSupported) StreamStep();
+                return;
+            }
             if (!IsSupported) return;
 
             EnsureBuffers();
@@ -1648,7 +1697,7 @@ namespace LoogaSoft.VirtualGeometry
             while (uploaded < _pendingMeshes.Count)
             {
                 MeshEntry entry = _pendingMeshes[uploaded];
-                int words = Math.Max(1, entry.Words);
+                int words = Math.Max(1, PendingUploadWords(entry));
                 if (_uploadFrameWords > 0 && _uploadFrameWords + words > budget) break;
 
                 UploadMesh(entry);
@@ -1663,6 +1712,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             UploadRanges();
             ShrinkMeshData();
+            StreamStep();
             ReportChanges();
         }
 
@@ -2024,6 +2074,7 @@ namespace LoogaSoft.VirtualGeometry
             _materialBins?.Release();
             _uploads?.Release();
             ReleaseRangeBuffers();
+            ReleaseStreamingBuffers();
             _commands.Release();
             _meshData = null;
             _meshTable = null;

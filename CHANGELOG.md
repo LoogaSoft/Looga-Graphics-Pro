@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Virtual geometry streams its mesh data, as Unreal Nanite (stage S3). The pages of each streamed mesh install on demand
+  into a fixed slot range of the mesh pool (`VgScene.StreamingPoolBytes`, default 512 MB); the cluster records, the
+  hierarchy, one state word per cluster and the root pages stay resident. The cut (`SelectCluster`) draws a streaming
+  leaf where finer data is missing (no holes), requests the missing group once per frame (camera views before shadow
+  views) and marks the used page slots. `VgPageStreamer` installs requested groups with their missing parents first, up
+  to 128 pages per frame, and evicts the least recently used pages that no view drew from in the last 2 s and that no
+  resident child group needs. Row fix-ups run in the new `VgScatterRows` kernel. `VgScene.StreamGeometry` (default on)
+  applies to `VgScene.Default`; other scenes stream with `StreamsGeometry`. Kubera World: VG mesh data 628 MB on the
+  GPU instead of 1,260 MB, no holes at 300 m/s, new spots settle in under 1 s, the same frame cost. Tests:
+  `VgStreamingTests`.
+
 - GPU-resident instance ranges no longer turn off instances of other populations. A range that grows a population
   clears its new slots before the storage rebuild, on the old block of the shared `InstanceStore`, and that clear
   stopped at the new capacity instead of the end of the block. It wrote zero slot states into the start of the next

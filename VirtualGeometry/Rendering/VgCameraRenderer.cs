@@ -802,6 +802,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (_disposed || !Scene.IsSupported) return;
 
+            Scene.BeginStreamingFrame();
             Scene.Flush();
         }
 

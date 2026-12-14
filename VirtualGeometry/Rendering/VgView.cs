@@ -1877,6 +1877,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeTextureParam(_shader, kernel, HzbId, _hzb);
             // The wind state of each instance: the culling grows the bounds of moving wind instances (VgWindReach).
             scene.Wind.Bind(cmd, _shader, kernel);
+            // The geometry streaming feedback: used page slots and requests of the cut (SelectCluster).
+            scene.BindStreaming(cmd, _shader, kernel);
         }
         #endregion
     }

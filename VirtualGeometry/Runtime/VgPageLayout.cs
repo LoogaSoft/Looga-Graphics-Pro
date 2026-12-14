@@ -59,6 +59,18 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The group of each cluster.</summary>
         public int[] ClusterGroups { get; private set; }
 
+        /// <summary>
+        /// The group that each cluster was made from (its children: the group of the next finer level whose parent error
+        /// and parent sphere are the error and sphere of the cluster), or -1 (level 0, or no such group).
+        /// </summary>
+        public int[] ClusterChildGroups { get; private set; }
+
+        /// <summary>The pages of each group, in order (a group spans pages at cluster boundaries).</summary>
+        public int[][] GroupPages { get; private set; }
+
+        /// <summary>True for the group of the root clusters.</summary>
+        public bool[] RootGroups { get; private set; }
+
         /// <summary>The page of each cluster.</summary>
         public int[] ClusterPages { get; private set; }
 
@@ -138,6 +150,7 @@ namespace LoogaSoft.VirtualGeometry
             var layout = new VgPageLayout
             {
                 ClusterGroups = new int[clusters.Length],
+                ClusterChildGroups = new int[clusters.Length],
                 ClusterPages = new int[clusters.Length],
                 PositionOffsets = new int[clusters.Length],
                 AttributeOffsets = new int[clusters.Length],
@@ -161,7 +174,8 @@ namespace LoogaSoft.VirtualGeometry
             bool newPage = true;
             for (; next < groups.Count; next++)
             {
-                Place(groups[next], pages, PageWords, clusters, newPage);
+                // The stream pads go into the page too, so a streaming page fits one pool slot of PageWords.
+                Place(groups[next], pages, PageWords - 3 * StreamPadWords, clusters, newPage);
                 newPage = false;
             }
             layout.Finish(data, pages, groups);
@@ -174,25 +188,38 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public uint[] WritePage(VgMeshData data, int page)
         {
-            VgPage target = Pages[page];
-            var words = new uint[target.Words];
-            foreach (int index in target.Clusters)
+            var words = new uint[Pages[page].Words];
+            WritePage(data, page, words);
+            return words;
+        }
+
+        /// <summary>
+        /// Writes the words of a page into the first <see cref="VgPage.Words"/> words of target (no allocation, for the
+        /// page installs of geometry streaming).
+        /// </summary>
+        public void WritePage(VgMeshData data, int page, uint[] target)
+        {
+            VgPage source = Pages[page];
+            if (target.Length < source.Words) throw new ArgumentException("The target is smaller than the page.");
+            Array.Clear(target, 0, source.Words);
+            foreach (int index in source.Clusters)
             {
                 VgCluster cluster = data.Clusters[index];
-                Array.Copy(data.Positions, cluster.PositionStart, words, PositionOffsets[index],
+                Array.Copy(data.Positions, cluster.PositionStart, target, PositionOffsets[index],
                     PositionWords(cluster));
-                Array.Copy(data.Attributes, cluster.AttributeStart, words, AttributeOffsets[index],
+                Array.Copy(data.Attributes, cluster.AttributeStart, target, AttributeOffsets[index],
                     AttributeWords(cluster));
-                Array.Copy(data.Triangles, cluster.TriangleStart, words, TriangleOffsets[index],
+                Array.Copy(data.Triangles, cluster.TriangleStart, target, TriangleOffsets[index],
                     TriangleWords(cluster));
             }
-            return words;
         }
 
         #region Build
         private sealed class Group
         {
             public readonly List<int> Clusters = new();
+            // The index of the group in ClusterGroups (FindGroups order; SortGroups reorders the list).
+            public int Index;
             public int Level;
             public float ParentError;
             public Vector4 ParentSphere;
@@ -256,7 +283,7 @@ namespace LoogaSoft.VirtualGeometry
                     if (rootGroup < 0)
                     {
                         rootGroup = groups.Count;
-                        groups.Add(new Group { Root = true, Level = cluster.LevelIndex });
+                        groups.Add(new Group { Index = rootGroup, Root = true, Level = cluster.LevelIndex });
                     }
                     group = rootGroup;
                 }
@@ -269,7 +296,7 @@ namespace LoogaSoft.VirtualGeometry
                         byKey.Add(key, group);
                         groups.Add(new Group
                         {
-                            Level = cluster.LevelIndex, ParentError = cluster.ParentError,
+                            Index = group, Level = cluster.LevelIndex, ParentError = cluster.ParentError,
                             ParentSphere = cluster.ParentSphere
                         });
                     }
@@ -360,23 +387,36 @@ namespace LoogaSoft.VirtualGeometry
                 Pages[page] = new VgPage(members.ToArray(), cursor, page < RootPageCount);
             }
 
+            // The groups by their index in ClusterGroups.
+            var byIndex = new Group[groups.Count];
+            foreach (Group group in groups) byIndex[group.Index] = group;
+            GroupPages = new int[byIndex.Length][];
+            RootGroups = new bool[byIndex.Length];
+            for (int group = 0; group < byIndex.Length; group++)
+            {
+                GroupPages[group] = byIndex[group].Pages.ToArray();
+                RootGroups[group] = byIndex[group].Root;
+            }
+
             // The clusters made from a group have its parent error and parent sphere as their own error and sphere.
             var madeFrom = new Dictionary<GroupKey, int>();
-            for (int group = 0; group < groups.Count; group++)
+            for (int group = 0; group < byIndex.Length; group++)
             {
-                if (groups[group].Root) continue;
-                madeFrom[new GroupKey(groups[group].Level + 1, groups[group].ParentError, groups[group].ParentSphere)] =
-                    group;
+                if (byIndex[group].Root) continue;
+                madeFrom[new GroupKey(byIndex[group].Level + 1, byIndex[group].ParentError,
+                    byIndex[group].ParentSphere)] = group;
             }
             var dependencies = new HashSet<int>[Pages.Length];
             for (int index = 0; index < clusters.Length; index++)
             {
                 VgCluster cluster = clusters[index];
+                ClusterChildGroups[index] = -1;
                 if (cluster.LevelIndex == 0 ||
                     !madeFrom.TryGetValue(new GroupKey(cluster.LevelIndex, cluster.LodError, cluster.LodSphere),
                         out int source))
                     continue;
-                foreach (int page in groups[source].Pages)
+                ClusterChildGroups[index] = source;
+                foreach (int page in byIndex[source].Pages)
                 {
                     if (page == ClusterPages[index]) continue;
                     (dependencies[page] ??= new HashSet<int>()).Add(ClusterPages[index]);

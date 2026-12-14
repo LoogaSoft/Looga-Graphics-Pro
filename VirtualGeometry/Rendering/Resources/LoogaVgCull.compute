@@ -605,6 +605,59 @@ void VgCullInstances(uint3 id : SV_DispatchThreadID)
 #define VG_DRAW 1u
 #define VG_OCCLUDED 2u
 
+// Geometry streaming feedback of all views of a frame (VgScene geometry streaming, as the Unreal Nanite streaming
+// requests): word 0 the request count (not clamped), words 1 to 3 zero, then _VgStreamUsedWords words of used page slot
+// bits (bit slot % 32 of word slot / 32: a selected cluster is on the page in that slot), then up to
+// _VgStreamRequestCapacity requests of four words (the state base of the mesh, the cluster, the priority as float bits,
+// the priority category: 1 camera, 0 shadow view). The CPU reads it back and clears it once per frame.
+// _VgStreamUsedWords 0: no streamed mesh (no feedback).
+RWByteAddressBuffer _VgStreamFeedback;
+uint _VgStreamUsedWords;
+uint _VgStreamRequestCapacity;
+// One request stamp for each cluster of the streamed meshes (VgMeshEntry.stampBase): the step and category of its last
+// request, as _VgStreamStep * 2 + category. All views and instances of a frame send a cluster's request once (the
+// camera category once more after a shadow view), so the feedback holds distinct requests.
+RWByteAddressBuffer _VgStreamStamps;
+uint _VgStreamStep;
+
+// Marks the page slot of a selected cluster as used this frame (the least recent use of the streamer). A load first: most
+// clusters find their bit set already, so few of them pay the atomic.
+void MarkPageUsed(uint state)
+{
+    uint slot = state >> VG_STATE_SLOT_SHIFT;
+    if (slot == 0u || slot > _VgStreamUsedWords * 32u) return;
+
+    uint address = (4u + (slot - 1u) / 32u) * 4u;
+    uint bit = 1u << ((slot - 1u) & 31u);
+    if ((_VgStreamFeedback.Load(address) & bit) == 0u)
+    {
+        _VgStreamFeedback.InterlockedOr(address, bit);
+    }
+}
+
+// A streaming leaf that draws above the error limit asks for the group it was made from (its finer clusters): priority =
+// its projected error / the limit, so the clusters that miss the most detail install first. Camera views rank above
+// shadow views (Unreal: primary views priority category 3, virtual shadow maps 0).
+void RequestChildren(VgMeshEntry mesh, uint index, float priority)
+{
+    uint category = _VgShadowView == 0u ? 1u : 0u;
+    [branch]
+    if (mesh.stampBase != 0u)
+    {
+        uint key = _VgStreamStep * 2u + category;
+        uint previous;
+        _VgStreamStamps.InterlockedMax((mesh.stampBase - 1u + index) * 4u, key, previous);
+        if (previous >= key) return;
+    }
+    uint entry;
+    _VgStreamFeedback.InterlockedAdd(0, 1u, entry);
+    if (entry < _VgStreamRequestCapacity)
+    {
+        _VgStreamFeedback.Store4((4u + _VgStreamUsedWords + entry * 4u) * 4u,
+            uint4(mesh.stateBase, index, asuint(priority), category));
+    }
+}
+
 [numthreads(1, 1, 1)]
 void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
 {
@@ -616,6 +669,11 @@ void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
 // pyramid, else VG_SKIP. Each test reads only its own fields: most clusters fail the first test. reach: the wind bounds
 // growth (VgWindReach, object space). The LOD errors keep the rest spheres. The returned cluster carries the grown box,
 // so the raster choice and the shadow bins use it too.
+// A streamed mesh (mesh.stateBase) reads the state of the cluster (VG_STATE_*): a cluster that is not resident never
+// draws, and a streaming leaf draws also above the limit, so its parent level draws where finer data is missing (no
+// holes). A selected cluster marks its page slot used, and a streaming leaf that draws above the limit requests its
+// children (Unreal requests the pages of the visible leaf nodes, also from the shadow views). All cut paths (scan, spans,
+// hierarchy candidates, post pass, shadow views) call this function.
 uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float scale, bool occlusion, float reach,
     float limit, out uint clusterId, out VgClusterRecord cluster)
 {
@@ -623,10 +681,25 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
     cluster = (VgClusterRecord)0;
     uint row = VgClusterRow(mesh, index);
     float lodError = ProjectedError(VgClusterLodError(row), VgClusterLodSphere(row), objectToWorld, scale);
-    if (lodError > limit) return VG_SKIP;
+    uint state = VG_STATE_RESIDENT;
+    bool streamed = mesh.stateBase != 0u;
+    if (lodError > limit)
+    {
+        if (!streamed) return VG_SKIP;
+
+        state = VgMeshWord(mesh.stateBase - 1u + index);
+        if ((state & VG_STATE_STREAMING_LEAF) == 0u) return VG_SKIP;
+    }
 
     float parentError = ProjectedError(VgClusterParentError(row), VgClusterParentSphere(row), objectToWorld, scale);
     if (parentError <= limit) return VG_SKIP;
+
+    // A cluster under the limit reads its state only here: most clusters of a scan fail a test before it.
+    if (streamed && lodError <= limit)
+    {
+        state = VgMeshWord(mesh.stateBase - 1u + index);
+    }
+    if ((state & VG_STATE_RESIDENT) == 0u) return VG_SKIP;
 
     float4 sphere = VgClusterSphere(row);
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
@@ -636,7 +709,17 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
     clusterId = VgClusterId(mesh, index);
     cluster = VgLoadCluster(clusterId);
     cluster.boxExtent += reach;
-    return occlusion && BoxOccluded(objectToWorld, cluster.boxCenter, cluster.boxExtent) ? VG_OCCLUDED : VG_DRAW;
+    uint result = occlusion && BoxOccluded(objectToWorld, cluster.boxCenter, cluster.boxExtent) ? VG_OCCLUDED : VG_DRAW;
+    [branch]
+    if (streamed)
+    {
+        MarkPageUsed(state);
+        if (result == VG_DRAW && lodError > limit)
+        {
+            RequestChildren(mesh, index, lodError / max(limit, 1e-6));
+        }
+    }
+    return result;
 }
 
 // An occluded cluster: in the main pass it waits for the post pass, in the post pass it stays hidden.
