@@ -32,15 +32,16 @@ namespace LoogaSoft.VirtualGeometry
         {
             writer.Write(Magic);
             // Data without bricks keeps the first version and data without opaque leaf slots the brick version, so
-            // readers of those versions still read it.
-            int version = data.OpaqueLeafSlots != 0 ? VgMeshData.OpaqueLeafFormatVersion :
+            // readers of those versions still read it. Paged player data has its own version.
+            int version = data.Paged != null ? VgMeshData.PagedFormatVersion :
+                data.OpaqueLeafSlots != 0 ? VgMeshData.OpaqueLeafFormatVersion :
                 data.HasBricks ? VgMeshData.BrickFormatVersion : VgMeshData.FormatVersion;
             writer.Write(version);
             writer.Write(data.SourceHash.ToString());
             writer.Write(data.SourceTriangles);
             writer.Write(data.LevelCount);
             writer.Write(data.MaterialCount);
-            if (version == VgMeshData.OpaqueLeafFormatVersion) writer.Write(data.OpaqueLeafSlots);
+            if (version >= VgMeshData.OpaqueLeafFormatVersion) writer.Write(data.OpaqueLeafSlots);
             writer.Write(data.PositionStep);
             WriteVector(writer, data.Bounds.center);
             WriteVector(writer, data.Bounds.extents);
@@ -60,6 +61,7 @@ namespace LoogaSoft.VirtualGeometry
             WriteArray(writer, data.Attributes);
             WriteArray(writer, data.AttributeRanges);
             WriteArray(writer, data.Triangles);
+            if (version == VgMeshData.PagedFormatVersion) WritePaged(writer, data.Paged);
         }
 
         /// <summary>Reads data that <see cref="Write(VgMeshData)"/> wrote.</summary>
@@ -87,11 +89,11 @@ namespace LoogaSoft.VirtualGeometry
                 int version = reader.ReadInt32();
                 // Formats 2 to 4 (power-of-two voxel edges, older brick layouts) are not read: their bricks build again.
                 if (version != VgMeshData.FormatVersion && version != VgMeshData.BrickFormatVersion &&
-                    version != VgMeshData.OpaqueLeafFormatVersion)
+                    version != VgMeshData.OpaqueLeafFormatVersion && version != VgMeshData.PagedFormatVersion)
                 {
                     throw new InvalidDataException($"Virtual geometry format {version} is not supported (expected " +
-                        $"{VgMeshData.FormatVersion}, {VgMeshData.BrickFormatVersion} or " +
-                        $"{VgMeshData.OpaqueLeafFormatVersion}).");
+                        $"{VgMeshData.FormatVersion}, {VgMeshData.BrickFormatVersion}, " +
+                        $"{VgMeshData.OpaqueLeafFormatVersion} or {VgMeshData.PagedFormatVersion}).");
                 }
                 var data = new VgMeshData
                 {
@@ -100,7 +102,7 @@ namespace LoogaSoft.VirtualGeometry
                     LevelCount = reader.ReadInt32(),
                     MaterialCount = reader.ReadInt32()
                 };
-                if (version == VgMeshData.OpaqueLeafFormatVersion) data.OpaqueLeafSlots = reader.ReadUInt32();
+                if (version >= VgMeshData.OpaqueLeafFormatVersion) data.OpaqueLeafSlots = reader.ReadUInt32();
                 data.PositionStep = reader.ReadSingle();
                 Vector3 center = ReadVector(reader);
                 Vector3 extents = ReadVector(reader);
@@ -124,6 +126,7 @@ namespace LoogaSoft.VirtualGeometry
                 data.Attributes = ReadArray<uint>(reader);
                 data.AttributeRanges = ReadArray<uint>(reader);
                 data.Triangles = ReadArray<uint>(reader);
+                if (version == VgMeshData.PagedFormatVersion) data.Paged = ReadPaged(reader);
                 string damage = data.FindDamage();
                 if (damage == null && version == VgMeshData.FormatVersion && data.HasBricks)
                 {
@@ -142,6 +145,51 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         #region Helpers
+        private static void WritePaged(BinaryWriter writer, VgPagedPayload paged)
+        {
+            writer.Write(paged.File ?? string.Empty);
+            writer.Write(paged.FileOffset);
+            writer.Write(paged.Signature);
+            WriteArray(writer, paged.ResidentPages);
+            WriteArray(writer, paged.ResidentWords);
+            writer.Write(paged.Winds.Length);
+            foreach (VgPagedWind wind in paged.Winds)
+            {
+                writer.Write(wind.Key);
+                writer.Write(wind.Cells);
+                WriteArray(writer, wind.Used);
+                WriteVector(writer, wind.Reach);
+            }
+        }
+
+        // Paged data has empty payload streams: the pages hold the payload.
+        private static VgPagedPayload ReadPaged(BinaryReader reader)
+        {
+            var paged = new VgPagedPayload
+            {
+                File = reader.ReadString(),
+                FileOffset = reader.ReadInt64(),
+                Signature = reader.ReadUInt32(),
+                ResidentPages = ReadArray<int>(reader),
+                ResidentWords = ReadArray<uint>(reader)
+            };
+            if (paged.FileOffset < 0) throw new InvalidDataException("The virtual geometry data is damaged.");
+
+            paged.Winds = new VgPagedWind[ReadCount(reader, 4096)];
+            for (int index = 0; index < paged.Winds.Length; index++)
+            {
+                paged.Winds[index] = new VgPagedWind
+                {
+                    Key = reader.ReadString(),
+                    Cells = reader.ReadInt32(),
+                    Used = ReadArray<uint>(reader),
+                    Reach = ReadVector(reader)
+                };
+            }
+
+            return paged;
+        }
+
         private static void WriteVector(BinaryWriter writer, Vector4 value)
         {
             writer.Write(value.x);

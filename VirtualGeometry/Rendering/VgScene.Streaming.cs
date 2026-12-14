@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unity.Collections;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -94,10 +95,14 @@ namespace LoogaSoft.VirtualGeometry
         // The feedback words before the used slot bits: the request count and three zero words.
         private const int FeedbackHeaderWords = 4;
 
+        // The main-thread cost of streaming (the player benchmark records them).
+        private static readonly ProfilerMarker StreamStepMarker = new(ProfilerCategory.Render, "Looga VG.StreamStep");
+        private static readonly ProfilerMarker StreamFeedbackMarker = new(ProfilerCategory.Render, "Looga VG.StreamFeedback");
+
         private static readonly int StreamFeedbackId = Shader.PropertyToID("_VgStreamFeedback");
         private static readonly int StreamUsedWordsId = Shader.PropertyToID("_VgStreamUsedWords");
         private static readonly int StreamRequestCapacityId = Shader.PropertyToID("_VgStreamRequestCapacity");
-        private static readonly int StreamStampsId = Shader.PropertyToID("_VgStreamStamps");
+        private static readonly int StreamStampStartId = Shader.PropertyToID("_VgStreamStampStart");
         private static readonly int StreamStepId = Shader.PropertyToID("_VgStreamStep");
         private static readonly int ScatterUploadsId = Shader.PropertyToID("_VgScatterUploads");
         private static readonly int ScatterCountId = Shader.PropertyToID("_VgScatterCount");
@@ -105,10 +110,11 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int ScatterTargetId = Shader.PropertyToID("_VgScatterTarget");
 
         private VgPageStreamer _streamer;
-        // The request stamps (one word for each cluster of the streamed meshes) and their ranges.
-        private GraphicsBuffer _streamStamps;
+        // The ranges of the request stamps (one word for each cluster of the streamed meshes). The stamps are in the
+        // feedback buffer after its feedback words (LoogaVgCull.compute _VgStreamStampStart).
         private readonly VgRangeAllocator _stampAllocator = new(0);
         private GraphicsBuffer _streamFeedback;
+        private int _feedbackWords;
         private GraphicsBuffer _noStreamFeedback;
         private GraphicsBuffer _scatterUploads;
         private uint[] _scatterWords = Array.Empty<uint>();
@@ -127,6 +133,14 @@ namespace LoogaSoft.VirtualGeometry
         private int _streamRequestOverflows;
         private int _streamResidentMeshes;
         private readonly uint[] _pageWords = new uint[VgPageLayout.PageWords];
+        // The asynchronous reads of paged player data (VgPagedPayload), made for the first page read: the slot and the
+        // load id of the read of each staging slot.
+        private VgPageReader _pageReader;
+        private (int Slot, int LoadId)[] _readTargets;
+        private readonly List<(int Slot, VgPageReader.Result Result)> _finishedReads = new();
+        private int _streamLoaded;
+        private int _streamLoadFailures;
+        private bool _loadFailureLogged;
         // The time of each recent step (index step % length), for the protection window of StreamingProtectSeconds.
         private readonly double[] _stepTimes = new double[4096];
         private readonly Queue<int> _feedbackSteps = new();
@@ -171,7 +185,7 @@ namespace LoogaSoft.VirtualGeometry
         public VgStreamingStatistics StreamingStatistics => _streamer == null ?
             new VgStreamingStatistics(0, 0, 0, 0, _streamResidentMeshes, 0, 0, 0, 0, 0, false, 0.0, 0, 0, 0, 0) :
             new VgStreamingStatistics(_streamer.SlotCount, _streamer.ResidentSlots, _streamer.LastUsedSlots,
-                _streamer.MeshCount, _streamResidentMeshes, _streamer.LastInstalls, _streamer.LastEvictions,
+                _streamer.MeshCount, _streamResidentMeshes, _streamer.LastInstalls + _streamLoaded, _streamer.LastEvictions,
                 _streamer.LastRefusals, _streamRequests, _streamer.LastRequestedGroups, _streamer.LastPoolFull,
                 _streamMilliseconds, _streamUploadBytes, _streamer.TotalInstalls, _streamer.TotalEvictions,
                 _streamRequestOverflows);
@@ -181,6 +195,12 @@ namespace LoogaSoft.VirtualGeometry
         /// of one frame, for the pool size). 0 while no mesh streams. Costs O(resident pages): for diagnostics.
         /// </summary>
         public int StreamingNeededSlots => _streamer?.NeededSlots() ?? 0;
+
+        /// <summary>The pages of paged player data that load from their page file now.</summary>
+        public int StreamingLoadingPages => _streamer?.LoadingPages ?? 0;
+
+        /// <summary>The page loads from page files that failed since the streaming started.</summary>
+        public int StreamingFailedLoads => _streamLoadFailures;
 
         /// <summary>The streamer, or null while no mesh streams. For tests.</summary>
         internal VgPageStreamer Streamer => _streamer;
@@ -208,6 +228,12 @@ namespace LoogaSoft.VirtualGeometry
             _scatterCount = 0;
             _streamUploadBytes = 0;
             bool complete = _streamer.InstallAll(++_streamStep, this);
+            while (_streamer.LoadingPages > 0)
+            {
+                _pageReader.WaitAll();
+                FinishReads(_streamStep);
+            }
+            _streamer.Flush(this);
             FlushRowWrites();
             return complete;
         }
@@ -224,8 +250,7 @@ namespace LoogaSoft.VirtualGeometry
                 name = "Looga VG No Stream Feedback"
             };
             cmd.SetComputeBufferParam(shader, kernel, StreamFeedbackId, streaming ? _streamFeedback : _noStreamFeedback);
-            cmd.SetComputeBufferParam(shader, kernel, StreamStampsId, streaming && _streamStamps != null ?
-                _streamStamps : _noStreamFeedback);
+            cmd.SetComputeIntParam(shader, StreamStampStartId, streaming ? _feedbackWords : 0);
             cmd.SetComputeIntParam(shader, StreamUsedWordsId, streaming ? _streamUsedWords : 0);
             cmd.SetComputeIntParam(shader, StreamRequestCapacityId, streaming ? StreamRequestCapacity : 0);
             cmd.SetComputeIntParam(shader, StreamStepId, _streamStep);
@@ -242,24 +267,38 @@ namespace LoogaSoft.VirtualGeometry
 
         #region Streamed Upload
         // True when a new mesh streams: the setting is on, the mesh is not an assembly or a part, and its layout can
-        // stream (VgPageStreamer.CanStream). Decided once, before the first upload.
+        // stream (VgPageStreamer.CanStream). Decided once, before the first upload. Paged player data that does not
+        // stream reads its pages from the page file first (VgPagedPayload.CompleteFromFile).
         private bool DecideStreaming(MeshEntry entry)
         {
             bool streams = StreamsGeometry || ReferenceEquals(this, s_Default) && StreamGeometry;
             if (!streams || !PagedMeshData || _scatterRowsKernel < 0 || entry.Parts != null || entry.IsPart ||
                 entry.Data == null || entry.Data.Clusters.Length == 0)
             {
+                CompletePagedData(entry);
                 return false;
             }
-            entry.Layout ??= VgPageLayout.Build(entry.Data);
+            entry.Layout ??= entry.Data.Paged?.Layout ?? VgPageLayout.Build(entry.Data);
             bool stream = VgPageStreamer.CanStream(entry.Data, entry.Layout);
             if (stream) entry.ResidentPages = VgPageStreamer.ResidentPages(entry.Layout);
             if (!stream)
             {
                 entry.StreamRefused = true;
                 _streamResidentMeshes++;
+                CompletePagedData(entry);
             }
             return stream;
+        }
+
+        // Gives paged player data its payload streams for an upload with all pages resident (a blocking read of its page
+        // file, at the first upload only), and the words of that upload.
+        private static void CompletePagedData(MeshEntry entry)
+        {
+            if (entry.Data?.Paged == null) return;
+
+            VgPagedPayload.CompleteFromFile(entry.Data);
+            entry.Layout = null;
+            entry.Words = MeshWordsOf(entry.Data, entry.Hierarchy);
         }
 
         // The words that a streamed mesh allocates at its upload: the resident range and its resident pages.
@@ -321,6 +360,12 @@ namespace LoogaSoft.VirtualGeometry
             int stateStart = cursor + hierarchyWords;
             VgPageStreamer.Mesh mesh = _streamer.Add(data, layout, resident, entry.Hierarchy, entry.Offset, stateStart,
                 hierarchyBase);
+            // Paged player data reads its streaming pages from its page file.
+            if (data.Paged != null)
+            {
+                mesh.FilePath = data.Paged.FilePath;
+                mesh.FileOffsets = data.Paged.PageFileOffsets(layout);
+            }
             entry.StampOffset = AllocateStamps(data.Clusters.Length);
             if (entry.Hierarchy != null)
             {
@@ -369,14 +414,25 @@ namespace LoogaSoft.VirtualGeometry
             int slotBase = AllocateMeshWords((int)words);
             _streamer = new VgPageStreamer(slots, slotBase);
             _streamUsedWords = (slots + 31) / 32;
-            int feedbackWords = FeedbackHeaderWords + _streamUsedWords + StreamRequestCapacity * 4;
-            _streamFeedback = new GraphicsBuffer(GraphicsBuffer.Target.Raw, feedbackWords, 4)
+            _feedbackWords = FeedbackHeaderWords + _streamUsedWords + StreamRequestCapacity * 4;
+            _feedbackClear = new uint[FeedbackHeaderWords + _streamUsedWords];
+            EnsureFeedbackBuffer();
+            _onFeedback ??= OnFeedback;
+        }
+
+        // The feedback buffer: the feedback words, then the request stamps of the stamp ranges. A larger buffer starts at
+        // zero: an old stamp only stops a request in the frame of its step, and a readback of the old buffer fails.
+        private void EnsureFeedbackBuffer()
+        {
+            int words = _feedbackWords + _stampAllocator.Capacity;
+            if (_streamFeedback != null && _streamFeedback.count >= words) return;
+
+            _streamFeedback?.Release();
+            _streamFeedback = new GraphicsBuffer(GraphicsBuffer.Target.Raw, words, 4)
             {
                 name = "Looga VG Stream Feedback"
             };
-            _feedbackClear = new uint[FeedbackHeaderWords + _streamUsedWords];
-            _streamFeedback.SetData(_feedbackClear);
-            _onFeedback ??= OnFeedback;
+            _streamFeedback.SetData(new uint[words]);
         }
 
         // Request stamps for the clusters of a streamed mesh. A larger stamp buffer starts at zero: an old stamp only
@@ -390,21 +446,19 @@ namespace LoogaSoft.VirtualGeometry
                 _stampAllocator.Grow(capacity);
                 _stampAllocator.TryAllocate(count, out offset);
             }
-            if (_streamStamps == null || _streamStamps.count < _stampAllocator.Capacity)
-            {
-                _streamStamps?.Release();
-                _streamStamps = new GraphicsBuffer(GraphicsBuffer.Target.Raw, _stampAllocator.Capacity, 4)
-                {
-                    name = "Looga VG Stream Request Stamps"
-                };
-                _streamStamps.SetData(new uint[_stampAllocator.Capacity]);
-            }
+            EnsureFeedbackBuffer();
             return offset;
         }
 
         // Frees the page slots and the feedback when the last streamed mesh leaves.
         private void ReleaseStreamed(MeshEntry entry)
         {
+            // A disposed scene has no streamer: content that unloads after the dispose (at a player quit) frees nothing.
+            if (_streamer == null)
+            {
+                entry.Streamed = null;
+                return;
+            }
             _streamer.Remove(entry.Streamed);
             _stampAllocator.Free(entry.StampOffset, Math.Max(1, entry.Streamed.States.Length));
             entry.Streamed = null;
@@ -412,6 +466,10 @@ namespace LoogaSoft.VirtualGeometry
 
             _meshAllocator.Free(_streamer.SlotBase, _streamer.SlotCount * VgPageLayout.PageWords);
             _streamer = null;
+            // A read in flight belongs to the old slots: a new streamer must not get its words.
+            _pageReader?.Dispose();
+            _pageReader = null;
+            _readTargets = null;
             _streamFeedback?.Release();
             _streamFeedback = null;
             _feedbackSteps.Clear();
@@ -422,6 +480,14 @@ namespace LoogaSoft.VirtualGeometry
         // Once per frame (the frame of the upload budget): reads back the feedback of the views since the last step and
         // clears it, then installs and evicts pages from the requests read so far (VgPageStreamer.Update).
         private void StreamStep()
+        {
+            using (StreamStepMarker.Auto())
+            {
+                StepStreaming();
+            }
+        }
+
+        private void StepStreaming()
         {
             if (_streamer == null || _meshData == null) return;
 
@@ -439,21 +505,32 @@ namespace LoogaSoft.VirtualGeometry
             _streamStep++;
             _commands.Clear();
             _feedbackSteps.Enqueue(_streamStep);
-            _commands.RequestAsyncReadback(_streamFeedback, _onFeedback);
+            // The feedback words only (the stamps stay on the GPU).
+            _commands.RequestAsyncReadback(_streamFeedback, _feedbackWords * 4, 0, _onFeedback);
             _commands.SetBufferData(_streamFeedback, _feedbackClear, 0, 0, _feedbackClear.Length);
             Graphics.ExecuteCommandBuffer(_commands);
 
             _scatterCount = 0;
             _streamUploadBytes = 0;
             _stepTimes[_streamStep % _stepTimes.Length] = now;
+            _streamLoaded = FinishReads(_streamStep);
             _streamer.ProtectedFromStep = ProtectedFromStep(now);
-            _streamer.Update(_streamStep, Math.Max(1, MaxPageInstallsPerFrame), this);
+            // A page read needs a free staging slot: the cap follows the free slots (the reads of a step finish in later
+            // steps).
+            int maxInstalls = Math.Max(1, MaxPageInstallsPerFrame);
+            if (_pageReader != null) maxInstalls = Math.Min(maxInstalls, _pageReader.FreeSlots);
+            if (maxInstalls > 0) _streamer.Update(_streamStep, maxInstalls, this);
+            else _streamer.Flush(this);
             FlushRowWrites();
             _streamMilliseconds = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 /
                 System.Diagnostics.Stopwatch.Frequency;
             // A view draws only on demand in the editor: it redraws while requests wait (readbacks are a few frames late,
             // so a step without installs can still have demand), and stops when the demand is met or the pool is full.
-            if (_streamer.LastInstalls > 0 || _streamRequests > 0 && !_streamer.LastPoolFull) GeometryStreamed?.Invoke();
+            if (_streamer.LastInstalls + _streamLoaded > 0 || _streamer.LoadingPages > 0 ||
+                _streamRequests > 0 && !_streamer.LastPoolFull)
+            {
+                GeometryStreamed?.Invoke();
+            }
         }
 
         // The oldest step of the protection window: the first recent step at most StreamingProtectSeconds old.
@@ -470,6 +547,14 @@ namespace LoogaSoft.VirtualGeometry
 
         // The feedback of the frames before a step: the used slots and the requests. Readbacks complete in order.
         private void OnFeedback(AsyncGPUReadbackRequest request)
+        {
+            using (StreamFeedbackMarker.Auto())
+            {
+                ReadFeedback(request);
+            }
+        }
+
+        private void ReadFeedback(AsyncGPUReadbackRequest request)
         {
             int step = _feedbackSteps.Count > 0 ? _feedbackSteps.Dequeue() : 0;
             if (_disposed || _streamer == null || request.hasError) return;
@@ -516,13 +601,83 @@ namespace LoogaSoft.VirtualGeometry
             return count;
         }
 
-        void VgPageStreamer.ISink.WritePage(int slot, VgPageStreamer.Mesh mesh, int page)
+        // A page of paged player data that is not resident reads from its page file (asynchronously; when no staging
+        // slot is free, at once); other pages come from the CPU data.
+        bool VgPageStreamer.ISink.BeginPage(int slot, int loadId, VgPageStreamer.Mesh mesh, int page)
         {
             int words = mesh.Layout.Pages[page].Words;
-            mesh.Layout.WritePage(mesh.Data, page, _pageWords);
+            long offset = mesh.FileOffsets != null ? mesh.FileOffsets[page] : -1;
+            if (offset < 0)
+            {
+                mesh.Layout.WritePage(mesh.Data, page, _pageWords);
+            }
+            else
+            {
+                _pageReader ??= new VgPageReader(Math.Max(1, MaxPageInstallsPerFrame));
+                _readTargets ??= new (int, int)[_pageReader.SlotCount];
+                if (_pageReader.TryRead(mesh.FilePath, offset, words, out int staging))
+                {
+                    _readTargets[staging] = (slot, loadId);
+                    return false;
+                }
+                // The blocking path of InstallAllPages: more pages than staging slots.
+                using var stream = new System.IO.FileStream(mesh.FilePath, System.IO.FileMode.Open,
+                    System.IO.FileAccess.Read, System.IO.FileShare.Read);
+                VgPageFile.ReadPage(stream, offset, _pageWords, words);
+            }
             int rows = RowAligned(words);
             Array.Clear(_pageWords, words, rows - words);
             _meshData.SetData(_pageWords, 0, _streamer.SlotWord(slot), rows);
+            _streamUploadBytes += rows * 4L;
+            return true;
+        }
+
+        // Installs the pages whose reads finished (their words go into their slots; a slot that no longer waits for the
+        // read is skipped) and frees their staging slots. Returns the installed pages.
+        private int FinishReads(int step)
+        {
+            if (_pageReader == null || _pageReader.Reading == 0) return 0;
+
+            _finishedReads.Clear();
+            _pageReader.Poll(_finishedReads);
+            int installed = 0;
+            foreach ((int staging, VgPageReader.Result result) in _finishedReads)
+            {
+                (int slot, int loadId) = _readTargets[staging];
+                if (_streamer.IsLoading(slot, loadId))
+                {
+                    if (result == VgPageReader.Result.Done)
+                    {
+                        WriteLoadedPage(staging, slot);
+                        _streamer.PageLoaded(slot, loadId, step, this);
+                        installed++;
+                    }
+                    else
+                    {
+                        _streamer.PageFailed(slot, loadId);
+                        _streamLoadFailures++;
+                        if (!_loadFailureLogged)
+                        {
+                            _loadFailureLogged = true;
+                            Debug.LogError("Looga virtual geometry: a page read from a page file failed. The meshes draw " +
+                                "a coarser level and read the page again.");
+                        }
+                    }
+                }
+                _pageReader.Release(staging);
+            }
+            return installed;
+        }
+
+        // The words of a finished read into its pool slot, padded with zero words to whole rows.
+        private void WriteLoadedPage(int staging, int slot)
+        {
+            VgPageStreamer.Mesh mesh = _streamer.SlotMesh(slot);
+            int words = mesh.Layout.Pages[_streamer.SlotPage(slot)].Words;
+            int rows = RowAligned(words);
+            NativeArray<uint> page = _pageReader.Words(staging, rows);
+            for (int word = words; word < rows; word++) page[word] = 0u;
+            _meshData.SetData(page, 0, _streamer.SlotWord(slot), rows);
             _streamUploadBytes += rows * 4L;
         }
 
@@ -577,11 +732,13 @@ namespace LoogaSoft.VirtualGeometry
 
         private void ReleaseStreamingBuffers()
         {
+            // The reads in flight write into the staging memory: the reader waits for them.
+            _pageReader?.Dispose();
+            _pageReader = null;
+            _readTargets = null;
             _streamFeedback?.Release();
             _noStreamFeedback?.Release();
             _scatterUploads?.Release();
-            _streamStamps?.Release();
-            _streamStamps = null;
             _streamFeedback = null;
             _noStreamFeedback = null;
             _scatterUploads = null;

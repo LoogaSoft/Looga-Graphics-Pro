@@ -27,12 +27,19 @@ namespace LoogaSoft.VirtualGeometry
     /// The streamer makes no GPU calls. It sends its page writes and its 16-byte row writes (cluster record starts, state
     /// rows, hierarchy rows) to an <see cref="ISink"/>. Each row goes at most once to the sink in one update.
     /// </para>
+    /// <para>
+    /// A page can load asynchronously (a player page file): <see cref="ISink.BeginPage"/> then returns false, and the
+    /// page holds its slot as a loading page until <see cref="PageLoaded"/> or <see cref="PageFailed"/>. A loading page
+    /// counts as missing, cannot leave, and is not in the use readbacks (as the Unreal pending pages).
+    /// </para>
     /// </remarks>
     internal sealed class VgPageStreamer
     {
         internal const uint ResidentBit = 1u;
         internal const uint StreamingLeafBit = 2u;
         internal const int SlotShift = 8;
+        // The category bit of a GPU request for the group of the cluster itself (LoogaVgCull.compute VG_REQUEST_OWN_GROUP).
+        internal const int OwnGroupRequest = 2;
         // The slot of a page that is not resident, and of a root page (resident in its own pool range).
         internal const int NoSlot = -1;
         internal const int RootSlot = -2;
@@ -46,8 +53,12 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The receiver of the GPU writes of the streamer.</summary>
         internal interface ISink
         {
-            /// <summary>Writes the words of a page of a mesh into a slot.</summary>
-            void WritePage(int slot, Mesh mesh, int page);
+            /// <summary>
+            /// Starts the write of the words of a page of a mesh into a slot. True when the words are written now. False
+            /// when they load: then the sink calls <see cref="PageLoaded"/> or <see cref="PageFailed"/> with the slot
+            /// and the load id later.
+            /// </summary>
+            bool BeginPage(int slot, int loadId, Mesh mesh, int page);
 
             /// <summary>Writes one 16-byte row of the mesh pool.</summary>
             void WriteRow(int row, uint x, uint y, uint z, uint w);
@@ -58,6 +69,9 @@ namespace LoogaSoft.VirtualGeometry
         {
             public VgMeshData Data;
             public VgPageLayout Layout;
+            // The page file of paged player data (VgPagedPayload) and the byte offset of each page in it (-1: resident).
+            public string FilePath;
+            public long[] FileOffsets;
             // The state base of the mesh + 1 (mesh table word 31): the GPU requests name the mesh with it.
             public int Key;
             public int RecordStart;
@@ -96,6 +110,9 @@ namespace LoogaSoft.VirtualGeometry
         private readonly Mesh[] _slotMeshes;
         private readonly int[] _slotLastUsed;
         private readonly int[] _slotInstalled;
+        // A loading slot waits for its page words; the load id changes with each install into the slot.
+        private readonly bool[] _slotLoading;
+        private readonly int[] _slotLoadIds;
         private readonly Stack<int> _freeSlots = new();
         private readonly Dictionary<int, Mesh> _meshes = new();
         private readonly List<(Mesh Mesh, int Group)> _requested = new();
@@ -118,6 +135,8 @@ namespace LoogaSoft.VirtualGeometry
             _slotPages = new int[slotCount];
             _slotMeshes = new Mesh[slotCount];
             _slotLastUsed = new int[slotCount];
+            _slotLoading = new bool[slotCount];
+            _slotLoadIds = new int[slotCount];
             _slotInstalled = new int[slotCount];
             _usedInReadback = new int[slotCount];
             for (int slot = slotCount - 1; slot >= 0; slot--)
@@ -152,8 +171,17 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The number of streamed meshes.</summary>
         public int MeshCount => _meshes.Count;
 
-        /// <summary>The pages that the last update installed.</summary>
+        /// <summary>The pages that the last update installed (and the loaded pages that finished since then).</summary>
         public int LastInstalls { get; private set; }
+
+        /// <summary>The pages that the last update started to load.</summary>
+        public int LastLoads { get; private set; }
+
+        /// <summary>The pages that load now (their slots are taken).</summary>
+        public int LoadingPages { get; private set; }
+
+        /// <summary>All page loads that failed since the streamer started.</summary>
+        public long TotalFailedLoads { get; private set; }
 
         /// <summary>The pages that the last update evicted.</summary>
         public int LastEvictions { get; private set; }
@@ -217,6 +245,12 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <inheritdoc cref="TotalInstalls"/>
         public long TotalEvictions { get; private set; }
+
+        /// <summary>The mesh of the page in a slot, or null.</summary>
+        public Mesh SlotMesh(int slot) => _slotMeshes[slot];
+
+        /// <summary>The page of the mesh in a slot.</summary>
+        public int SlotPage(int slot) => _slotPages[slot];
 
         /// <summary>The pool word of the first word of a slot.</summary>
         public int SlotWord(int slot) => SlotBase + slot * VgPageLayout.PageWords;
@@ -341,6 +375,7 @@ namespace LoogaSoft.VirtualGeometry
                 int slot = mesh.PageSlots[page];
                 if (slot < 0) continue;
 
+                EndLoading(slot);
                 _slotMeshes[slot] = null;
                 _freeSlots.Push(slot);
             }
@@ -524,13 +559,17 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// A streaming leaf of a mesh drew above the error limit: its group of finer clusters is requested at the
         /// priority (its projected error / the limit) in a category (1 camera view, 0 shadow view; a camera request ranks
-        /// above every shadow request, as Unreal). Requests collect until the next update.
+        /// above every shadow request, as Unreal). With <see cref="OwnGroupRequest"/> in the category, a cluster of the
+        /// cut that is not resident requests its own group (the update installs its missing parents first). Requests
+        /// collect until the next update.
         /// </summary>
         public void Request(Mesh mesh, int cluster, float priority, int category = 1)
         {
             if (mesh.Removed || cluster < 0 || cluster >= mesh.States.Length) return;
 
-            int group = mesh.Layout.ClusterChildGroups[cluster];
+            bool own = (category & OwnGroupRequest) != 0;
+            category &= 1;
+            int group = own ? mesh.Layout.ClusterGroups[cluster] : mesh.Layout.ClusterChildGroups[cluster];
             if (group < 0 || mesh.GroupResident[group]) return;
 
             if (float.IsNaN(priority)) priority = 0f;
@@ -620,6 +659,7 @@ namespace LoogaSoft.VirtualGeometry
         private void BeginUpdate()
         {
             LastInstalls = 0;
+            LastLoads = 0;
             LastEvictions = 0;
             LastRefusals = 0;
             LastPoolFull = false;
@@ -697,7 +737,7 @@ namespace LoogaSoft.VirtualGeometry
                 // Taken in this update (installed now), drawn in a recent readback, or pinned by this closure.
                 int protectedFrom = _newestReadback - ProtectedSteps;
                 if (ProtectedFromStep > 0) protectedFrom = Math.Min(protectedFrom, ProtectedFromStep);
-                if (mesh == null || _slotLastUsed[slot] >= protectedFrom) continue;
+                if (mesh == null || _slotLoading[slot] || _slotLastUsed[slot] >= protectedFrom) continue;
 
                 int page = _slotPages[slot];
                 if (mesh.PagePinStamp[page] == _updateStamp) continue;
@@ -730,9 +770,73 @@ namespace LoogaSoft.VirtualGeometry
             _slotMeshes[slot] = mesh;
             _slotPages[slot] = page;
             _slotLastUsed[slot] = step;
-            _slotInstalled[slot] = step;
-            sink.WritePage(slot, mesh, page);
+            int loadId = ++_slotLoadIds[slot];
+            if (sink.BeginPage(slot, loadId, mesh, page))
+            {
+                FinishInstall(mesh, page, slot, step, sink);
+                return;
+            }
+            // Not in a use readback until it is installed.
+            _slotInstalled[slot] = int.MaxValue;
+            _slotLoading[slot] = true;
+            LoadingPages++;
+            LastLoads++;
+        }
 
+        /// <summary>True when the slot waits for the page words of this load.</summary>
+        public bool IsLoading(int slot, int loadId)
+        {
+            return slot >= 0 && slot < SlotCount && _slotLoading[slot] && _slotLoadIds[slot] == loadId;
+        }
+
+        /// <summary>
+        /// The words of a loading page are in its slot (the sink wrote them): the page installs in update step. Rows go to
+        /// the sink with the next update. Ignored when the slot no longer waits for this load.
+        /// </summary>
+        public void PageLoaded(int slot, int loadId, int step, ISink sink)
+        {
+            if (!IsLoading(slot, loadId)) return;
+
+            EndLoading(slot);
+            FinishInstall(_slotMeshes[slot], _slotPages[slot], slot, step, sink);
+        }
+
+        /// <summary>
+        /// The load of a page failed: its slot is free and the page is missing again (its group keeps the coarser level;
+        /// a later request loads it again). Ignored when the slot no longer waits for this load.
+        /// </summary>
+        public void PageFailed(int slot, int loadId)
+        {
+            if (!IsLoading(slot, loadId)) return;
+
+            EndLoading(slot);
+            Mesh mesh = _slotMeshes[slot];
+            mesh.PageSlots[_slotPages[slot]] = NoSlot;
+            _slotMeshes[slot] = null;
+            _freeSlots.Push(slot);
+            _evictionReady = false;
+            TotalFailedLoads++;
+        }
+
+        /// <summary>Sends the rows that <see cref="PageLoaded"/> changed (also done by each update).</summary>
+        public void Flush(ISink sink)
+        {
+            FlushRows(sink);
+        }
+
+        private void EndLoading(int slot)
+        {
+            if (!_slotLoading[slot]) return;
+
+            _slotLoading[slot] = false;
+            LoadingPages--;
+        }
+
+        // The rows of an installed page: the record starts of its clusters, their states and the residency of its groups.
+        private void FinishInstall(Mesh mesh, int page, int slot, int step, ISink sink)
+        {
+            _slotLastUsed[slot] = step;
+            _slotInstalled[slot] = step;
             int pageWord = SlotWord(slot);
             VgPageLayout layout = mesh.Layout;
             uint slotBits = (uint)(slot + 1) << SlotShift;
@@ -912,7 +1016,8 @@ namespace LoogaSoft.VirtualGeometry
                 int missing = 0;
                 foreach (int page in layout.GroupPages[group])
                 {
-                    if (mesh.PageSlots[page] == NoSlot) missing++;
+                    int slot = mesh.PageSlots[page];
+                    if (slot == NoSlot || slot >= 0 && _slotLoading[slot]) missing++;
                 }
                 if (missing != mesh.GroupMissing[group]) return $"group {group}: missing pages {mesh.GroupMissing[group]}, " +
                     $"real {missing}";
@@ -944,6 +1049,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (((state & ResidentBit) != 0u) != resident) return $"cluster {cluster}: resident bit";
                 if (((state & StreamingLeafBit) != 0u) != leaf) return $"cluster {cluster}: streaming leaf bit";
                 if (resident && slot >= 0 && state >> SlotShift != (uint)(slot + 1)) return $"cluster {cluster}: slot";
+                if (resident && slot >= 0 && _slotLoading[slot]) return $"cluster {cluster}: resident on a loading page";
                 if (resident && slot == RootSlot && state >> SlotShift != 0u) return $"cluster {cluster}: root slot";
             }
             for (int page = 0; page < mesh.PageSlots.Length; page++)

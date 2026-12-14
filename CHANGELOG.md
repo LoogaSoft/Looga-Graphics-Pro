@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Virtual geometry streams from a page file in a player (stage S4), as Unreal Nanite streams its bulk data. A Windows
+  or Linux player build splits each mesh that can stream (`VgPageFileBuild`, `VgPagedPayload`, data format 8): the
+  scene table keeps the resident data and the resident pages, and the other pages go into one page file per scene in
+  the streaming assets (`VgPageFile`). The player checks the page layout against the build, reads requested pages
+  asynchronously (`VgPageReader`, AsyncReadManager) and installs them when the read finishes (loading pages hold their
+  slot). A paged mesh that does not stream reads all its pages once at load. The build stores the wind data of each
+  paged mesh with its wind material (`VgPagedPayload.Winds`). One cut now requests every level that it needs (a cluster
+  of the cut that is not resident requests its own group), so a camera jump does not wait one readback for each level.
+  Fixes: the request stamps share the feedback buffer (8 UAVs in the cut kernels), and content that unloads after the
+  scene dispose no longer throws. Menu: Verify Player Page File. Kubera World player (512 MB pool): about 0.9 GB less
+  RAM and 0.24 GB less VRAM, the same frame cost, no streaming hitches, build 8.41 -> 7.72 GB. Tests:
+  `VgPagedPayloadTests`, `VgPageFileStreamingTests`.
+- Virtual geometry hardware raster only (`SoftwarePixels` 0) draws masked foliage again. `VgView.HasSoftwareRaster`
+  no longer depends on the software limit, so the raster target clear, the voxel brick raster and the merge still run
+  without software clusters (as Unreal Nanite). Before, the coarse brick levels of all masked meshes did not draw.
+  Shadow views are not affected (`VgShadowCaster` uses its own raster). `ForceHardwareRaster` still has no brick raster.
+  Kubera World: the GPU cost at the default 64 px did not change (9.4-9.5 ms). At 0 px the brick raster adds 0.47 ms.
 - Virtual geometry hardware raster only (`SoftwarePixels` 0) draws masked foliage again. `VgView.HasSoftwareRaster`
   no longer depends on the software limit, so the raster target clear, the voxel brick raster and the merge still run
   without software clusters (as Unreal Nanite). Before, the coarse brick levels of all masked meshes did not draw.

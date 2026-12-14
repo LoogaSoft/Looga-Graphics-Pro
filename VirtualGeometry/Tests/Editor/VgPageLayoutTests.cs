@@ -13,11 +13,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private static VgMeshData s_Crown;
 
         // A rock large enough for several streaming pages.
-        private static VgMeshData Rock => s_Rock ??= VgMeshBuilder.Build(VgMeshTests.MakeRockSource(5, 4f),
+        internal static VgMeshData Rock => s_Rock ??= VgMeshBuilder.Build(VgMeshTests.MakeRockSource(5, 4f),
             VgMeshSettings.Default);
 
         // A crown with voxel clusters.
-        private static VgMeshData Crown
+        internal static VgMeshData Crown
         {
             get
             {

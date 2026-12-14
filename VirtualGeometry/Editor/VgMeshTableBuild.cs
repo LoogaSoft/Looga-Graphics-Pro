@@ -14,6 +14,12 @@ namespace LoogaSoft.VirtualGeometry.Editor
         /// <summary>The meshes with their data, in the order of the first use.</summary>
         public readonly List<VgMeshTable.Entry> Entries = new();
 
+        /// <summary>The full data of each entry, in the order of <see cref="Entries"/>.</summary>
+        public readonly List<VgMeshData> Data = new();
+
+        /// <summary>The materials of the renderer variant of each entry, in the order of <see cref="Entries"/>.</summary>
+        public readonly List<Material[]> Materials = new();
+
         /// <summary>The meshes without data and the reasons (rule, build failure).</summary>
         public readonly List<string> Skipped = new();
 
@@ -22,6 +28,12 @@ namespace LoogaSoft.VirtualGeometry.Editor
 
         /// <summary>The size of the data.</summary>
         public long Bytes;
+
+        /// <summary>The meshes whose streaming pages are in the page file (<see cref="VgPageFileBuild"/>).</summary>
+        public int PagedMeshes;
+
+        /// <summary>The bytes of the page file of the scene.</summary>
+        public long PageFileBytes;
 
         /// <summary>The meshes that were built (not in the cache).</summary>
         public int Built;
@@ -55,12 +67,15 @@ namespace LoogaSoft.VirtualGeometry.Editor
             VgMeshTableContent content = Collect(scene);
             if (content.Entries.Count == 0) return;
 
+            if (VgPageFileBuild.Supports(report.summary.platform)) VgPageFileBuild.Page(content, scene);
+
             var root = new GameObject(TableName);
             SceneManager.MoveGameObjectToScene(root, scene);
             root.AddComponent<VgMeshTable>().SetEntries(content.Entries.ToArray());
             Debug.Log($"Looga Virtual Geometry: {content.Entries.Count} meshes ({content.Triangles} triangles, " +
                 $"{content.Bytes / (1024f * 1024f):F1} MB) in '{scene.name}'. {content.Built} built in " +
-                $"{content.BuildSeconds:F1} s.");
+                $"{content.BuildSeconds:F1} s. {content.PagedMeshes} meshes stream from a page file of " +
+                $"{content.PageFileBytes / (1024f * 1024f):F1} MB.");
         }
 
         #region Collect
@@ -127,6 +142,8 @@ namespace LoogaSoft.VirtualGeometry.Editor
                 }
                 byte[] bytes = VgMeshSerializer.Write(data);
                 content.Entries.Add(new VgMeshTable.Entry { Mesh = mesh, Bytes = bytes });
+                content.Data.Add(data);
+                content.Materials.Add(meshes[mesh]);
                 content.Triangles += VgMeshRule.TriangleCount(mesh);
                 content.Bytes += bytes.Length;
             }

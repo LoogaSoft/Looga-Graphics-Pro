@@ -376,6 +376,47 @@ namespace LoogaSoft.VirtualGeometry.Tests
         #region Range Wind
         // The wind skeleton of the other tests with every wind value set, and a fixed wind time (_WindTime), so the
         // instance palettes and the range slices read the same time.
+        // A paged player mesh (stage S4) has no finest payload in memory: its wind comes from the data that the player build
+        // stored, and equals the wind of the full data. Without stored data the mesh keeps the rest pose.
+        [Test]
+        public void APagedMeshBuildsTheSameWindFromItsStoredData()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material)) Assert.Ignore("no LoogaSoft/Foliage shader");
+            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                "LoogaVgWindPaged_" + System.Guid.NewGuid().ToString("N") + VgPageFile.Extension);
+            try
+            {
+                VgMeshData data = BuildWindMesh();
+                Assert.That(VgWind.Build(data, material, out VgWind.WindMesh full), Is.Null, "wind of the full data");
+                VgPageLayout layout = VgPageLayout.Build(data);
+                VgMeshData paged;
+                using (var writer = new VgPageFile.Writer(path))
+                {
+                    paged = VgPagedPayload.Split(data, layout, VgPageStreamer.ResidentPages(layout), path, writer.Position,
+                        writer.Append);
+                }
+                Assert.That(VgWind.ComputeSource(data, material, out bool[] used, out Vector4 reach), Is.Null);
+                paged.Paged.Winds = new[] { VgPagedWind.Create(VgWind.SourceKey(material), used, reach) };
+                paged = VgMeshSerializer.Read(VgMeshSerializer.Write(paged));
+
+                Assert.That(VgWind.Build(paged, material, out VgWind.WindMesh stored), Is.Null, "wind of the paged data");
+                Assert.That(stored.BoneCount, Is.EqualTo(full.BoneCount), "bones");
+                Assert.That(stored.Prefix, Is.EqualTo(full.Prefix), "prefix");
+                Assert.That(stored.Map, Is.EqualTo(full.Map), "element map");
+                Assert.That(stored.Rest, Is.EqualTo(full.Rest), "rest skeleton");
+                Assert.That(stored.Reach, Is.EqualTo(full.Reach), "reach");
+
+                paged.Paged.Winds = System.Array.Empty<VgPagedWind>();
+                Assert.That(VgWind.Build(paged, material, out _), Does.Contain("no wind data"), "without stored data");
+            }
+            finally
+            {
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+            }
+        }
+
         private static bool CreateWindMaterial(out Texture2D texture, out Material material)
         {
             const int gridWidth = 8;

@@ -165,6 +165,12 @@ namespace LoogaSoft.VirtualGeometry
                 reason = $"The virtual geometry of '{mesh.name}' is damaged: {exception.Message}";
             }
             data = registration.Data;
+            // A paged mesh needs its page file and the layout of the build (VgPagedPayload).
+            if (data?.Paged != null && !data.Paged.TryCheck(data, out string pageReason))
+            {
+                reason = $"The virtual geometry of '{mesh.name}' cannot stream: {pageReason}.";
+                data = null;
+            }
             return data != null;
         }
         #endregion

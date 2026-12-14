@@ -611,13 +611,14 @@ void VgCullInstances(uint3 id : SV_DispatchThreadID)
 // _VgStreamRequestCapacity requests of four words (the state base of the mesh, the cluster, the priority as float bits,
 // the priority category: 1 camera, 0 shadow view). The CPU reads it back and clears it once per frame.
 // _VgStreamUsedWords 0: no streamed mesh (no feedback).
+// From word _VgStreamStampStart: one request stamp for each cluster of the streamed meshes (VgMeshEntry.stampBase), the
+// step and category of its last request, as _VgStreamStep * 2 + category. All views and instances of a frame send a
+// cluster's request once (the camera category once more after a shadow view), so the feedback holds distinct requests.
+// The stamps share the feedback buffer, so a cut kernel binds one buffer for streaming (at most 8 UAVs in a kernel).
 RWByteAddressBuffer _VgStreamFeedback;
 uint _VgStreamUsedWords;
 uint _VgStreamRequestCapacity;
-// One request stamp for each cluster of the streamed meshes (VgMeshEntry.stampBase): the step and category of its last
-// request, as _VgStreamStep * 2 + category. All views and instances of a frame send a cluster's request once (the
-// camera category once more after a shadow view), so the feedback holds distinct requests.
-RWByteAddressBuffer _VgStreamStamps;
+uint _VgStreamStampStart;
 uint _VgStreamStep;
 
 // Marks the page slot of a selected cluster as used this frame (the least recent use of the streamer). A load first: most
@@ -635,18 +636,24 @@ void MarkPageUsed(uint state)
     }
 }
 
-// A streaming leaf that draws above the error limit asks for the group it was made from (its finer clusters): priority =
-// its projected error / the limit, so the clusters that miss the most detail install first. Camera views rank above
-// shadow views (Unreal: primary views priority category 3, virtual shadow maps 0).
-void RequestChildren(VgMeshEntry mesh, uint index, float priority)
+// The category bit of a request for the group of the cluster itself (VgPageStreamer.OwnGroupRequest), not its children.
+#define VG_REQUEST_OWN_GROUP 2u
+
+// A streaming leaf that draws above the error limit asks for the group it was made from (its finer clusters), and a
+// cluster of the cut that is not resident asks for its own group: priority = the projected error that is missing / the
+// limit, so the clusters that miss the most detail install first. The cluster records and the hierarchy are resident, so
+// one cut requests every level that it needs (Unreal requests the pages of all visible nodes in one traversal), and a
+// camera jump does not wait one readback for each level. Camera views rank above shadow views (Unreal: primary views
+// priority category 3, virtual shadow maps 0).
+void RequestGroup(VgMeshEntry mesh, uint index, float priority, bool own)
 {
-    uint category = _VgShadowView == 0u ? 1u : 0u;
+    uint category = (_VgShadowView == 0u ? 1u : 0u) | (own ? VG_REQUEST_OWN_GROUP : 0u);
     [branch]
     if (mesh.stampBase != 0u)
     {
-        uint key = _VgStreamStep * 2u + category;
+        uint key = _VgStreamStep * 2u + (category & 1u);
         uint previous;
-        _VgStreamStamps.InterlockedMax((mesh.stampBase - 1u + index) * 4u, key, previous);
+        _VgStreamFeedback.InterlockedMax((_VgStreamStampStart + mesh.stampBase - 1u + index) * 4u, key, previous);
         if (previous >= key) return;
     }
     uint entry;
@@ -699,12 +706,23 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
     {
         state = VgMeshWord(mesh.stateBase - 1u + index);
     }
-    if ((state & VG_STATE_RESIDENT) == 0u) return VG_SKIP;
+    bool resident = (state & VG_STATE_RESIDENT) != 0u;
+    // A cluster above the limit is a streaming leaf: only a resident one gets here.
+    if (!resident && lodError > limit) return VG_SKIP;
 
     float4 sphere = VgClusterSphere(row);
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
     float radius = (sphere.w + reach) * scale;
     if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return VG_SKIP;
+
+    // A cluster of the cut that is not resident never draws (its parent level draws as a streaming leaf), and it asks
+    // for its own group.
+    [branch]
+    if (!resident)
+    {
+        RequestGroup(mesh, index, parentError / max(limit, 1e-6), true);
+        return VG_SKIP;
+    }
 
     clusterId = VgClusterId(mesh, index);
     cluster = VgLoadCluster(clusterId);
@@ -716,7 +734,7 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
         MarkPageUsed(state);
         if (result == VG_DRAW && lodError > limit)
         {
-            RequestChildren(mesh, index, lodError / max(limit, 1e-6));
+            RequestGroup(mesh, index, lodError / max(limit, 1e-6), false);
         }
     }
     return result;

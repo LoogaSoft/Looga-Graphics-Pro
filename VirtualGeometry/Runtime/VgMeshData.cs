@@ -69,6 +69,12 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public const int OpaqueLeafFormatVersion = 7;
 
+        /// <summary>
+        /// The version of the data format of paged player data (<see cref="Paged"/> not null): the opaque leaf format with
+        /// empty payload streams, then the <see cref="VgPagedPayload"/> block.
+        /// </summary>
+        public const int PagedFormatVersion = 8;
+
         /// <summary>The voxels on each side of a brick (as Unreal Nanite: one 64-bit occupancy mask).</summary>
         public const int BrickSize = 4;
 
@@ -203,6 +209,12 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public VgAssemblyData Assembly;
 
+        /// <summary>
+        /// The resident pages and the page file of player data whose streaming pages are in a file, or null. Paged data
+        /// has empty payload streams (<see cref="Positions"/>, <see cref="Attributes"/>, <see cref="Triangles"/>).
+        /// </summary>
+        [NonSerialized] public VgPagedPayload Paged;
+
         /// <summary>True when a cluster is a voxel brick (<see cref="VgCluster.IsBrick"/>).</summary>
         public bool HasBricks => Clusters != null && Array.Exists(Clusters, cluster => cluster.IsBrick);
 
@@ -282,6 +294,9 @@ namespace LoogaSoft.VirtualGeometry
             int bricks = cluster.BrickCount;
             if (cluster.VertexCount > (long)bricks * BrickVoxels)
                 return $"has {cluster.VertexCount} voxels (at most {bricks * BrickVoxels})";
+            // The voxel words of paged data are in its pages: the build checked them in the full data.
+            if (Paged != null) return null;
+
             long first = cluster.TriangleStart + (long)bricks * BrickHeaderWords;
             if (first + cluster.VertexCount > Triangles.Length) return "is outside the voxel stream";
 
@@ -328,6 +343,12 @@ namespace LoogaSoft.VirtualGeometry
         private static bool IsFinite(Vector3 value)
         {
             return float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
+        }
+
+        /// <summary>A copy that shares the arrays and objects of this data.</summary>
+        public VgMeshData ShallowCopy()
+        {
+            return (VgMeshData)MemberwiseClone();
         }
 
         /// <summary>The words of one cluster in <see cref="AttributeRanges"/> for a component count.</summary>

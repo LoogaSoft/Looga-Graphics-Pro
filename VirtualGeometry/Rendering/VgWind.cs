@@ -483,49 +483,36 @@ namespace LoogaSoft.VirtualGeometry
         #endregion
 
         #region Build
+        // The inputs of a wind mesh build: the skeleton grid, the UV1 field of the skeleton element, and the skeleton
+        // texture pixels.
+        private struct BuildInputs
+        {
+            public int Width;
+            public int Height;
+            public int ElementCount;
+            public int Component;
+            public VgVertexField Uv1;
+            public float Step;
+            public Color[] Pixels;
+            public int TextureWidth;
+        }
+
         // The bones of a mesh: the skeleton elements of its vertices (decoded from the index channel UV1) and their
         // ancestors, in level order; the element map, the rest skeleton and the reach of each level.
         internal static string Build(VgMeshData data, Material material, out WindMesh mesh)
         {
             mesh = null;
-            Vector4 grid = material.GetVector(GridId);
-            int width = Mathf.Max(1, Mathf.RoundToInt(grid.x));
-            int height = Mathf.Max(1, Mathf.RoundToInt(grid.y));
-            int elementCount = Mathf.Min(Mathf.RoundToInt(grid.z), MaximumElements);
-            if (elementCount < 1 || (long)width * height > MaximumElements * 4L) return "the skeleton grid is not valid.";
+            string issue = ReadInputs(data, material, out BuildInputs inputs);
+            if (issue != null) return issue;
 
-            int field = -1;
-            int component = 0;
-            for (int index = 0; index < data.Fields.Length; index++)
-            {
-                if (data.Fields[index].Channel == VgVertexChannel.Uv1)
-                {
-                    field = index;
-                    break;
-                }
-                component += data.Fields[index].CodeCount;
-            }
-            if (field < 0) return "the virtual geometry has no UV channel 1 (the skeleton element).";
+            issue = ReadSource(data, material, inputs, out bool[] used, out Vector4 reach);
+            if (issue != null) return issue;
 
-            VgVertexField uv1 = data.Fields[field];
-            float step = Mathf.Pow(2f, uv1.Precision);
-            if (uv1.Encoding != VgAttributeEncoding.Fixed || step > 0.5f / Mathf.Max(width, height))
-            {
-                return "the virtual geometry was not built with the wind settings (VgMeshRule.GetBuildSettings with " +
-                    "the skeleton grid), so its skeleton elements are not exact.";
-            }
-            if (!TryReadSkeleton((Texture2D)material.GetTexture(SkeletonId), elementCount, out Color[] pixels,
-                out int textureWidth))
-            {
-                return "the skeleton texture cannot be read.";
-            }
-
-            if (!DecodeElements(data, uv1, component, width, height, step, out bool[] used,
-                out List<(int Element, Vector3 Position)> samples))
-            {
-                return "a vertex has no skeleton element in the grid.";
-            }
-
+            int width = inputs.Width;
+            int height = inputs.Height;
+            int elementCount = inputs.ElementCount;
+            Color[] pixels = inputs.Pixels;
+            int textureWidth = inputs.TextureWidth;
             int Parent(int element)
             {
                 int parent = (int)pixels[element].a;
@@ -612,9 +599,97 @@ namespace LoogaSoft.VirtualGeometry
                     root ? bone : boneOf[parent] >= 0 ? boneOf[parent] : NoBone);
                 mesh.Rest[bone * RestRows + 2] = new Vector4(Level(element), info.g, root ? 1f : 0f, 0f);
             }
+            mesh.Reach = reach;
+            return null;
+        }
+
+        /// <summary>
+        /// The skeleton elements that the vertices of the data use with a wind material (one flag for each grid cell) and
+        /// the reach of each level. A player build stores them with paged data (<see cref="VgPagedPayload.Winds"/>),
+        /// because the payload of its finest levels is not in memory. Returns the issue, or null.
+        /// </summary>
+        internal static string ComputeSource(VgMeshData data, Material material, out bool[] used, out Vector4 reach)
+        {
+            used = null;
+            reach = default;
+            string issue = ReadInputs(data, material, out BuildInputs inputs);
+            return issue ?? ReadSource(data, material, inputs, out used, out reach);
+        }
+
+        /// <summary>The key of a wind material in <see cref="VgPagedPayload.Winds"/>: its name and skeleton grid.</summary>
+        internal static string SourceKey(Material material)
+        {
+            Vector4 grid = material.GetVector(GridId);
+            return material.name + "|" + Mathf.RoundToInt(grid.x) + "x" + Mathf.RoundToInt(grid.y) + "x" +
+                Mathf.RoundToInt(grid.z);
+        }
+
+        private static string ReadInputs(VgMeshData data, Material material, out BuildInputs inputs)
+        {
+            inputs = default;
+            Vector4 grid = material.GetVector(GridId);
+            inputs.Width = Mathf.Max(1, Mathf.RoundToInt(grid.x));
+            inputs.Height = Mathf.Max(1, Mathf.RoundToInt(grid.y));
+            inputs.ElementCount = Mathf.Min(Mathf.RoundToInt(grid.z), MaximumElements);
+            if (inputs.ElementCount < 1 || (long)inputs.Width * inputs.Height > MaximumElements * 4L)
+                return "the skeleton grid is not valid.";
+
+            int field = -1;
+            for (int index = 0; index < data.Fields.Length; index++)
+            {
+                if (data.Fields[index].Channel == VgVertexChannel.Uv1)
+                {
+                    field = index;
+                    break;
+                }
+                inputs.Component += data.Fields[index].CodeCount;
+            }
+            if (field < 0) return "the virtual geometry has no UV channel 1 (the skeleton element).";
+
+            inputs.Uv1 = data.Fields[field];
+            inputs.Step = Mathf.Pow(2f, inputs.Uv1.Precision);
+            if (inputs.Uv1.Encoding != VgAttributeEncoding.Fixed || inputs.Step > 0.5f / Mathf.Max(inputs.Width, inputs.Height))
+            {
+                return "the virtual geometry was not built with the wind settings (VgMeshRule.GetBuildSettings with " +
+                    "the skeleton grid), so its skeleton elements are not exact.";
+            }
+            if (!TryReadSkeleton((Texture2D)material.GetTexture(SkeletonId), inputs.ElementCount, out inputs.Pixels,
+                out inputs.TextureWidth))
+            {
+                return "the skeleton texture cannot be read.";
+            }
+            return null;
+        }
+
+        // The used elements and the reach: decoded from the payload, or stored by the player build for paged data.
+        private static string ReadSource(VgMeshData data, Material material, in BuildInputs inputs, out bool[] used,
+            out Vector4 reach)
+        {
+            reach = default;
+            if (data.Paged != null)
+            {
+                return data.Paged.TryGetWind(SourceKey(material), inputs.Width * inputs.Height, out used, out reach) ? null :
+                    "the player build stored no wind data of this material for the paged mesh.";
+            }
+            if (!DecodeElements(data, inputs.Uv1, inputs.Component, inputs.Width, inputs.Height, inputs.Step, out used,
+                out List<(int Element, Vector3 Position)> samples))
+            {
+                return "a vertex has no skeleton element in the grid.";
+            }
+
+            Color[] pixels = inputs.Pixels;
+            int textureWidth = inputs.TextureWidth;
+            int elementCount = inputs.ElementCount;
+            int Parent(int element)
+            {
+                int parent = (int)pixels[element].a;
+                return parent >= 0 && parent < elementCount ? parent : element;
+            }
+            int Level(int element) => Mathf.Clamp((int)pixels[2 * textureWidth + element].r, 0, 3);
+
             // The reach of each level: the largest distance of a vertex from the pivot of a bone of that level that
             // carries it (the vertex's bone and its ancestors).
-            var reach = new float[4];
+            var levels = new float[4];
             foreach ((int element, Vector3 position) in samples)
             {
                 int current = element;
@@ -622,13 +697,13 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     Color pivot = pixels[current];
                     int depth = Level(current);
-                    reach[depth] = Mathf.Max(reach[depth], Vector3.Distance(position, new Vector3(pivot.r, pivot.g, pivot.b)));
+                    levels[depth] = Mathf.Max(levels[depth], Vector3.Distance(position, new Vector3(pivot.r, pivot.g, pivot.b)));
                     int parent = Parent(current);
                     if (parent == current) break;
                     current = parent;
                 }
             }
-            mesh.Reach = new Vector4(reach[0], reach[1], reach[2], reach[3]);
+            reach = new Vector4(levels[0], levels[1], levels[2], levels[3]);
             return null;
         }
 

@@ -12,9 +12,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
     // mesh with all pages installed cuts as a mesh without streaming.
     public sealed class VgStreamingTests
     {
-        private const int Size = 512;
+        internal const int Size = 512;
         // Pool slots of the test scenes (128 KB each): more than the rock needs.
-        private const int TestSlots = 64;
+        internal const int TestSlots = 64;
         private static readonly float[] Distances = { 9f, 30f, 120f };
 
         private static VgMeshData s_Rock;
@@ -140,8 +140,10 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(FeedbackRequests(streamed), Is.GreaterThan(0), "streaming leaves request their children");
 
                 (int clusters, long triangles) actual = first;
+                int steps = 0;
                 for (int step = 0; step < 40 && actual != expected; step++)
                 {
+                    steps++;
                     frame++;
                     streamed.Flush();
                     AsyncGPUReadback.WaitAllRequests();
@@ -150,6 +152,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
                     Assert.That(actual.clusters, Is.GreaterThan(0), $"step {step}: the view draws");
                 }
                 Assert.That(actual, Is.EqualTo(expected), "the cut after the installs");
+                // One cut requests every level it needs (stage S4, as Unreal): no step for each level.
+                Assert.That(steps, Is.LessThanOrEqualTo(2), "streaming steps to the full cut");
                 CheckStreamedWords(streamed, Rock, mesh);
             }
             finally
@@ -164,6 +168,19 @@ namespace LoogaSoft.VirtualGeometry.Tests
         [Test]
         public void ASmallPoolKeepsTheStreamingRules()
         {
+            RunSmallPool(false);
+        }
+
+        // The same with page loads (stage S4, a player page file): every page loads, finishes one or two updates later,
+        // and one load of five fails. Loading pages keep their slots and never leave.
+        [Test]
+        public void ASmallPoolWithPageLoadsKeepsTheStreamingRules()
+        {
+            RunSmallPool(true);
+        }
+
+        private static void RunSmallPool(bool loads)
+        {
             VgPageLayout layout = VgPageLayout.Build(FineRock);
             VgClusterHierarchy hierarchy = VgClusterHierarchy.Build(FineRock.Clusters);
             var streamer = new VgPageStreamer(Math.Max(2, (layout.Pages.Length - layout.RootPageCount) / 2), 1 << 20);
@@ -173,10 +190,38 @@ namespace LoogaSoft.VirtualGeometry.Tests
             // A short protection window, so the random uses leave pages that can leave.
             streamer.ProtectedSteps = 1;
             Assert.That(streamer.SlotCount, Is.GreaterThanOrEqualTo(8), "a pool of several closures");
-            var sink = new RecordingSink();
+            var sink = new RecordingSink { Loads = loads };
             var random = new System.Random(7);
+            int loaded = 0;
+            int failed = 0;
             for (int step = 1; step <= 300; step++)
             {
+                // The loads of earlier updates finish (some stay for one more update).
+                if (loads)
+                {
+                    sink.Rows.Clear();
+                    for (int index = sink.Pending.Count - 1; index >= 0; index--)
+                    {
+                        if (random.Next(3) == 0) continue;
+
+                        (int slot, int loadId) = sink.Pending[index];
+                        sink.Pending.RemoveAt(index);
+                        Assert.That(streamer.IsLoading(slot, loadId), $"step {step}: slot {slot} still loads");
+                        if (random.Next(5) == 0)
+                        {
+                            streamer.PageFailed(slot, loadId);
+                            failed++;
+                        }
+                        else
+                        {
+                            streamer.PageLoaded(slot, loadId, step, sink);
+                            loaded++;
+                        }
+                    }
+                    streamer.Flush(sink);
+                    Assert.That(sink.Duplicate, Is.False, $"step {step}: a load row went twice to the sink");
+                    Assert.That(streamer.FindDamage(mesh), Is.Null, $"step {step} after the loads");
+                }
                 streamer.BeginReadback(step - 1);
                 for (int slot = 0; slot < streamer.SlotCount; slot++)
                 {
@@ -194,6 +239,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
             Assert.That(streamer.TotalInstalls, Is.GreaterThan(10), "installs");
             Assert.That(streamer.TotalEvictions, Is.GreaterThan(0), "evictions");
+            if (loads)
+            {
+                Assert.That(loaded, Is.GreaterThan(10), "finished loads");
+                Assert.That(failed, Is.GreaterThan(0), "failed loads");
+                Assert.That(streamer.LoadingPages, Is.EqualTo(sink.Pending.Count), "loading pages");
+            }
 
             streamer.Remove(mesh);
             Assert.That(streamer.ResidentSlots, Is.Zero, "the removed mesh frees its slots");
@@ -227,10 +278,17 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private sealed class RecordingSink : VgPageStreamer.ISink
         {
             public readonly HashSet<int> Rows = new();
+            public readonly List<(int Slot, int LoadId)> Pending = new();
             public bool Duplicate;
+            // True: every page loads (BeginPage returns false), as from a page file.
+            public bool Loads;
 
-            public void WritePage(int slot, VgPageStreamer.Mesh mesh, int page)
+            public bool BeginPage(int slot, int loadId, VgPageStreamer.Mesh mesh, int page)
             {
+                if (!Loads) return true;
+
+                Pending.Add((slot, loadId));
+                return false;
             }
 
             public void WriteRow(int row, uint x, uint y, uint z, uint w)
@@ -276,7 +334,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
-        private static Camera MakeCamera(GameObject cameraObject)
+        internal static Camera MakeCamera(GameObject cameraObject)
         {
             var camera = cameraObject.AddComponent<Camera>();
             camera.enabled = false;
@@ -288,7 +346,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         // The main selection of a camera on the -z side of the rock: selected clusters and triangles. A view with a list
         // overflow runs again (the lists grow from the readback).
-        private static (int, long) Select(VgCameraRenderer renderer, Camera camera, float distance)
+        internal static (int, long) Select(VgCameraRenderer renderer, Camera camera, float distance)
         {
             camera.transform.SetPositionAndRotation(new Vector3(0f, 0f, -distance), Quaternion.identity);
             for (int attempt = 0; ; attempt++)
@@ -320,7 +378,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         // The GPU words of a streamed mesh follow its streaming state: table word 31, the cluster states, the record
         // starts of resident clusters (their page words equal the mesh streams) and the hierarchy leaf rows.
-        private static void CheckStreamedWords(VgScene scene, VgMeshData data, VgPageStreamer.Mesh mesh)
+        internal static void CheckStreamedWords(VgScene scene, VgMeshData data, VgPageStreamer.Mesh mesh)
         {
             var table = new uint[VgScene.MeshEntryWords];
             scene.MeshTable.GetData(table, 0, scene.GetMeshSlot(data) * VgScene.MeshEntryWords, table.Length);

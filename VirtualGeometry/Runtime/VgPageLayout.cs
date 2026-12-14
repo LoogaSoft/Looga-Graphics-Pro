@@ -53,6 +53,12 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The number of root pages (the first pages).</summary>
         public int RootPageCount { get; private set; }
 
+        /// <summary>
+        /// A hash of the pages, their clusters and their words. Equal layouts have equal signatures: a player checks
+        /// the layout it rebuilds against the build (<see cref="VgPagedPayload"/>).
+        /// </summary>
+        public uint Signature { get; private set; }
+
         /// <summary>The number of cluster groups.</summary>
         public int GroupCount { get; private set; }
 
@@ -201,6 +207,12 @@ namespace LoogaSoft.VirtualGeometry
         {
             VgPage source = Pages[page];
             if (target.Length < source.Words) throw new ArgumentException("The target is smaller than the page.");
+            // Paged player data holds only its resident pages: the other pages come from the page file.
+            if (data.Paged != null)
+            {
+                data.Paged.CopyResidentPage(this, page, target);
+                return;
+            }
             Array.Clear(target, 0, source.Words);
             foreach (int index in source.Clusters)
             {
@@ -429,6 +441,31 @@ namespace LoogaSoft.VirtualGeometry
                 dependencies[page].CopyTo(list);
                 Array.Sort(list);
                 Pages[page].Dependencies = list;
+            }
+            Signature = ComputeSignature();
+        }
+
+        // FNV-1a over the root count, the group count, and the words and clusters of each page.
+        private uint ComputeSignature()
+        {
+            uint hash = 2166136261u;
+            Mix(ref hash, Pages.Length);
+            Mix(ref hash, RootPageCount);
+            Mix(ref hash, GroupCount);
+            foreach (VgPage page in Pages)
+            {
+                Mix(ref hash, page.Words);
+                Mix(ref hash, page.Clusters.Length);
+                foreach (int cluster in page.Clusters) Mix(ref hash, cluster);
+            }
+            return hash;
+        }
+
+        private static void Mix(ref uint hash, int value)
+        {
+            for (int shift = 0; shift < 32; shift += 8)
+            {
+                hash = (hash ^ (uint)(value >> shift & 255)) * 16777619u;
             }
         }
 
