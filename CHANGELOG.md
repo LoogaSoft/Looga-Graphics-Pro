@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Virtual geometry meshes upload as pages (streaming stage S2, all pages resident): the cluster records, attribute
+  ranges, card records and hierarchy in one resident range, each `VgPageLayout` page in its own range of the mesh
+  pool, and the cluster records point into their pages (as the Nanite fix-ups of an installed page). The shaders read
+  the same words, so the image does not change. `VgScene.PagedMeshData` (default on) switches back to one range per
+  mesh for comparisons. Kubera World: look at the noise floor in 4 views, editor frame 22.2 / 21.9 ms paged against
+  21.8 ms in one range. Test: `VgSceneTests` checks the paged layout word by word.
 - Virtual geometry page layout (`VgPageLayout`, streaming stage S1): the cluster payload of a mesh in 128 KB pages as
   Unreal Nanite pages, from existing mesh data (no rebuild). Root pages up to 32 KB hold the root clusters; the other
   groups fill the pages from coarse to fine, in Morton order in a level, and a group can span pages at cluster

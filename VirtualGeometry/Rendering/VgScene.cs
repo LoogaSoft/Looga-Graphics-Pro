@@ -205,6 +205,10 @@ namespace LoogaSoft.VirtualGeometry
             // is deeper than MaximumHierarchyLevels), and its depth (0 without a hierarchy).
             public VgClusterHierarchy Hierarchy;
             public int HierarchyDepth;
+            // With PagedMeshData: the words of the resident range at Offset, and the offset and words of each page.
+            public int ResidentWords;
+            public int[] PageOffsets;
+            public int[] PageWords;
         }
 
         private sealed class MaterialSet
@@ -376,6 +380,14 @@ namespace LoogaSoft.VirtualGeometry
         /// flush that uploads its mesh.
         /// </summary>
         public int MeshUploadBytesPerFrame { get; set; } = 8 << 20;
+
+        /// <summary>
+        /// True (the default): each mesh uploads as <see cref="VgPageLayout"/> pages, the base of geometry streaming
+        /// (stage S2: all pages resident). The cluster records point into their pages, so the shaders read the same
+        /// words. False: each mesh uploads as one range (the layout before stage S2), for comparisons. Applies to the
+        /// meshes that upload after a change.
+        /// </summary>
+        public static bool PagedMeshData { get; set; } = true;
 
         // The frame of the upload budget (Time.renderedFrameCount; tests give their own frames).
         internal Func<int> UploadFrame = () => Time.renderedFrameCount;
@@ -938,7 +950,12 @@ namespace LoogaSoft.VirtualGeometry
             _meshWordsTotal -= entry.Words;
             if (entry.Offset >= 0)
             {
-                _meshAllocator.Free(entry.Offset, Math.Max(1, entry.Words));
+                int resident = entry.PageOffsets != null ? entry.ResidentWords : Math.Max(1, entry.Words);
+                _meshAllocator.Free(entry.Offset, resident);
+                for (int page = 0; entry.PageOffsets != null && page < entry.PageOffsets.Length; page++)
+                {
+                    _meshAllocator.Free(entry.PageOffsets[page], entry.PageWords[page]);
+                }
             }
             _meshSlots[entry.Slot] = null;
             _freeMeshSlots.Push(entry.Slot);
@@ -993,22 +1010,16 @@ namespace LoogaSoft.VirtualGeometry
             {
                 throw new InvalidOperationException("An assembly mesh must upload after its parts.");
             }
-            int words = Math.Max(1, entry.Words);
-            if (!_meshAllocator.TryAllocate(words, out int offset))
+            VgMeshData data = entry.Data;
+            if (PagedMeshData && data.Clusters.Length > 0)
             {
-                // The new space joins the free range at the end, so the allocation fits after the growth.
-                long capacity = Math.Min(Math.Max((long)_meshAllocator.Capacity * 3 / 2,
-                    (long)_meshAllocator.Capacity + words), MaximumMeshWords);
-                if (capacity < (long)_meshAllocator.Capacity + words)
-                {
-                    throw new InvalidOperationException("The virtual geometry mesh pool is full (2 GB).");
-                }
-                GrowMeshData((int)capacity);
-                _meshAllocator.TryAllocate(words, out offset);
+                UploadPagedMesh(entry);
+                return;
             }
+            int words = Math.Max(1, entry.Words);
+            int offset = AllocateMeshWords(words);
             entry.Offset = offset;
 
-            VgMeshData data = entry.Data;
             int clusterWords = data.Clusters.Length * ClusterWords;
             int cursor = offset + clusterWords;
             int positionBase = WriteStream(data.Positions, ref cursor);
@@ -1025,6 +1036,88 @@ namespace LoogaSoft.VirtualGeometry
                     clusterWords);
             }
 
+            WriteMeshTable(entry, data, offset, positionBase, attributeBase, rangeBase, triangleBase, hierarchyBase);
+        }
+
+        // Places a mesh as VgPageLayout pages (streaming stage S2): the cluster records, the attribute ranges, the card
+        // records and the hierarchy in one resident range, each page in its own range, and the cluster records point
+        // into their pages (as the Nanite fix-ups of an installed page). All ranges are allocated before the first
+        // write, so a pool growth never copies a mesh that is written in part.
+        private void UploadPagedMesh(MeshEntry entry)
+        {
+            VgMeshData data = entry.Data;
+            VgPageLayout layout = VgPageLayout.Build(data);
+            int clusterWords = data.Clusters.Length * ClusterWords;
+            int cardWords = data.Assembly != null ? data.Assembly.CardCount * RecordWords(data.Assembly) : 0;
+            int hierarchyWords = entry.Hierarchy != null ? RowAligned(HierarchyWordCount(entry.Hierarchy)) : 0;
+            entry.ResidentWords = ClusterAligned(clusterWords + RowAligned(data.AttributeRanges.Length) + cardWords +
+                hierarchyWords);
+            entry.Offset = AllocateMeshWords(entry.ResidentWords);
+            entry.PageOffsets = new int[layout.Pages.Length];
+            entry.PageWords = new int[layout.Pages.Length];
+            for (int page = 0; page < layout.Pages.Length; page++)
+            {
+                entry.PageWords[page] = ClusterAligned(layout.Pages[page].Words);
+                entry.PageOffsets[page] = AllocateMeshWords(entry.PageWords[page]);
+            }
+
+            int cursor = entry.Offset + clusterWords;
+            int rangeBase = WriteStream(data.AttributeRanges, ref cursor);
+            int cardBase = entry.Parts == null ? 0 : data.Assembly.IsRigid ?
+                WriteRigidRecords(data, entry.Parts, ref cursor) :
+                WriteCardRecords(data.Assembly, entry.Parts, ref cursor);
+            int hierarchyBase = entry.Hierarchy != null ? WriteStream(HierarchyWords(entry.Hierarchy), ref cursor) : 0;
+            for (int page = 0; page < layout.Pages.Length; page++)
+            {
+                int pageCursor = entry.PageOffsets[page];
+                WriteStream(layout.WritePage(data, page), ref pageCursor);
+            }
+            uint[] records = GpuClusterWords(data, 0, 0, 0, cardBase);
+            for (int index = 0; index < data.Clusters.Length; index++)
+            {
+                VgCluster cluster = data.Clusters[index];
+                if (cluster.IsCardReference) continue;
+                int record = index * ClusterWords;
+                int page = entry.PageOffsets[layout.ClusterPages[index]];
+                // A voxel cluster keeps its voxel edge in its position start.
+                if (!cluster.IsBrick)
+                {
+                    records[record + PositionStartWord] = (uint)(page + layout.PositionOffsets[index]);
+                }
+                records[record + AttributeStartWord] = (uint)(page + layout.AttributeOffsets[index]);
+                records[record + TriangleStartWord] = (uint)(page + layout.TriangleOffsets[index]);
+            }
+            _meshData.SetData(records, 0, entry.Offset, clusterWords);
+            // The stream bases of a paged mesh are not used: each cluster record holds its own starts.
+            WriteMeshTable(entry, data, entry.Offset, 0, 0, rangeBase, 0, hierarchyBase);
+        }
+
+        // Allocates a range of the pool, and grows the pool when no free range fits. The new space joins the free range
+        // at the end, so the allocation fits after the growth.
+        private int AllocateMeshWords(int words)
+        {
+            if (_meshAllocator.TryAllocate(words, out int offset)) return offset;
+
+            long capacity = Math.Min(Math.Max((long)_meshAllocator.Capacity * 3 / 2,
+                (long)_meshAllocator.Capacity + words), MaximumMeshWords);
+            if (capacity < (long)_meshAllocator.Capacity + words)
+            {
+                throw new InvalidOperationException("The virtual geometry mesh pool is full (2 GB).");
+            }
+            GrowMeshData((int)capacity);
+            _meshAllocator.TryAllocate(words, out offset);
+            return offset;
+        }
+
+        private static int ClusterAligned(int words)
+        {
+            return Math.Max(ClusterWords, (words + ClusterWords - 1) / ClusterWords * ClusterWords);
+        }
+
+        // Writes the table entry of a mesh.
+        private void WriteMeshTable(MeshEntry entry, VgMeshData data, int offset, int positionBase, int attributeBase,
+            int rangeBase, int triangleBase, int hierarchyBase)
+        {
             if (entry.Slot >= _meshTableSlots)
             {
                 GrowMeshTable(Math.Max(MinimumMeshSlots, Math.Max(_meshTableSlots * 2, entry.Slot + 1)));

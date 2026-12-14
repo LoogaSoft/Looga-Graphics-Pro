@@ -657,6 +657,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
         // the grid step in the group word.
         private static void CheckMeshWords(VgScene scene, VgMeshData mesh)
         {
+            if (VgScene.PagedMeshData)
+            {
+                CheckPagedMeshWords(scene, mesh);
+                return;
+            }
             int clusterWords = VgCluster.Stride / 4;
             var expected = new List<uint>(MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters).ToArray());
 
@@ -714,6 +719,75 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
             Assert.That(BitConverter.Int32BitsToSingle((int)table[28]), Is.EqualTo(brickError), "smallest brick error");
             if (mesh.Assembly == null) CheckHierarchyWords(scene, mesh, table, offset + expected.Count);
+        }
+
+        // A paged mesh (VgScene.PagedMeshData, VgPageLayout): the cluster records, then the attribute ranges and the
+        // hierarchy in the resident range; each record points into its page, where the cluster words are unchanged.
+        private static void CheckPagedMeshWords(VgScene scene, VgMeshData mesh)
+        {
+            int clusterWords = VgCluster.Stride / 4;
+            int offset = scene.GetMeshOffset(mesh);
+            Assert.That(offset % clusterWords, Is.Zero, "the range starts at a whole cluster record");
+            int positionWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.PositionStart)) / 4;
+            int attributeWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.AttributeStart)) / 4;
+            int triangleWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.TriangleStart)) / 4;
+            int groupWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.Group)) / 4;
+            uint[] source = MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters).ToArray();
+            var records = new uint[source.Length];
+            scene.MeshData.GetData(records, 0, offset, records.Length);
+            for (int index = 0; index < mesh.Clusters.Length; index++)
+            {
+                VgCluster cluster = mesh.Clusters[index];
+                int record = index * clusterWords;
+                for (int word = 0; word < clusterWords; word++)
+                {
+                    bool start = word == attributeWord || word == triangleWord ||
+                        word == positionWord && !cluster.IsBrick;
+                    if (start) continue;
+                    uint value = word == groupWord ? (uint)BitConverter.SingleToInt32Bits(mesh.PositionStep) :
+                        source[record + word];
+                    Assert.That(records[record + word], Is.EqualTo(value), $"word {word} of cluster record {index}");
+                }
+                CheckSlice(scene, mesh.Positions, cluster.PositionStart, records[record + positionWord],
+                    VgPageLayout.PositionWords(cluster), $"positions of cluster {index}");
+                CheckSlice(scene, mesh.Attributes, cluster.AttributeStart, records[record + attributeWord],
+                    VgPageLayout.AttributeWords(cluster), $"attributes of cluster {index}");
+                CheckSlice(scene, mesh.Triangles, cluster.TriangleStart, records[record + triangleWord],
+                    VgPageLayout.TriangleWords(cluster), $"triangles of cluster {index}");
+            }
+
+            var table = new uint[VgScene.MeshEntryWords];
+            scene.MeshTable.GetData(table, 0, scene.GetMeshSlot(mesh) * VgScene.MeshEntryWords, table.Length);
+            Assert.That(table[0], Is.EqualTo((uint)offset), "cluster start");
+            Assert.That(table[1], Is.EqualTo((uint)mesh.Clusters.Length), "cluster count");
+            int rangeBase = offset + mesh.Clusters.Length * clusterWords;
+            Assert.That(table[4], Is.EqualTo((uint)rangeBase), "range base after the records");
+            Assert.That(ReadWords(scene, rangeBase, mesh.AttributeRanges.Length), Is.EqualTo(mesh.AttributeRanges),
+                "attribute ranges");
+            Assert.That(BitConverter.Int32BitsToSingle((int)table[11]), Is.EqualTo(mesh.PositionStep), "step");
+            int hierarchy = rangeBase + (mesh.AttributeRanges.Length + 3) / 4 * 4;
+            if (mesh.Assembly == null) CheckHierarchyWords(scene, mesh, table, hierarchy);
+        }
+
+        // The words of a cluster stream at its new start equal the words at its start in the mesh data.
+        private static void CheckSlice(VgScene scene, uint[] stream, uint start, uint gpuStart, int count, string label)
+        {
+            if (count == 0) return;
+            var expected = new uint[count];
+            Array.Copy(stream, start, expected, 0, count);
+            Assert.That(ReadWords(scene, (int)gpuStart, count), Is.EqualTo(expected), label);
+        }
+
+        // Words of the mesh pool. The pool reads whole 16-byte rows.
+        private static uint[] ReadWords(VgScene scene, int start, int count)
+        {
+            int first = start / 4 * 4;
+            int end = (start + count + 3) / 4 * 4;
+            var rows = new uint[end - first];
+            scene.MeshData.GetData(rows, 0, first, rows.Length);
+            var words = new uint[count];
+            Array.Copy(rows, start - first, words, 0, count);
+            return words;
         }
 
         // The cluster hierarchy follows the streams (LoogaVgCull.compute VgSelectNodes): table word 29 is its first word,
