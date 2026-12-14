@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Virtual geometry page layout (`VgPageLayout`, streaming stage S1): the cluster payload of a mesh in 128 KB pages as
+  Unreal Nanite pages, from existing mesh data (no rebuild). Root pages up to 32 KB hold the root clusters; the other
+  groups fill the pages from coarse to fine, in Morton order in a level, and a group can span pages at cluster
+  boundaries. Each page lists the pages of the coarser clusters made from it. The cluster records and attribute ranges
+  stay resident. Kubera World: 1,153 MB of payload in 9,489 pages (97 % full), 83 MB resident. Not used by the
+  renderer yet. Test: `VgPageLayoutTests`.
 - Virtual geometry camera cluster lists keep their largest size, as Unreal's fixed Nanite cluster budgets. They used to
   shrink after 600 quiet frames, so the next denser view dropped clusters (random missing rocks and leaves) until a
   readback grew them again. `MinimumClusterCapacity` is removed (it only bounded that shrink). A camera frame that
