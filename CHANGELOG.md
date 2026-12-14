@@ -19,11 +19,6 @@
   without software clusters (as Unreal Nanite). Before, the coarse brick levels of all masked meshes did not draw.
   Shadow views are not affected (`VgShadowCaster` uses its own raster). `ForceHardwareRaster` still has no brick raster.
   Kubera World: the GPU cost at the default 64 px did not change (9.4-9.5 ms). At 0 px the brick raster adds 0.47 ms.
-- Virtual geometry hardware raster only (`SoftwarePixels` 0) draws masked foliage again. `VgView.HasSoftwareRaster`
-  no longer depends on the software limit, so the raster target clear, the voxel brick raster and the merge still run
-  without software clusters (as Unreal Nanite). Before, the coarse brick levels of all masked meshes did not draw.
-  Shadow views are not affected (`VgShadowCaster` uses its own raster). `ForceHardwareRaster` still has no brick raster.
-  Kubera World: the GPU cost at the default 64 px did not change (9.4-9.5 ms). At 0 px the brick raster adds 0.47 ms.
 - Virtual geometry streams its mesh data, as Unreal Nanite (stage S3). The pages of each streamed mesh install on demand
   into a fixed slot range of the mesh pool (`VgScene.StreamingPoolBytes`, default 512 MB); the cluster records, the
   hierarchy, one state word per cluster and the root pages stay resident. The cut (`SelectCluster`) draws a streaming
