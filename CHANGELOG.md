@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- The compute shading of virtual geometry has the code for assembly parts only while a scene has an assembly mesh (keyword
+  `LOOGA_VG_ASSEMBLIES`, set by `VgComputeShading`). Before, that code made every pixel slower, also in scenes without such meshes. Unreal
+  also compiles separate shaders for the kinds of Nanite pixels. The picture is the same. A shader outside the package with its own compute
+  form keeps the code until it takes the keyword and the define `VG_RESOLVE_ASSEMBLY_VARIANTS` (LoogaVgResolve.hlsl). A build compiles
+  both variants. Kubera World at 4K in the editor (RTX 5080), four views: 0.45 to 0.66 ms less for the shading.
+- The shadows of nearby plants and trees stand still (`VgCameraRenderer.PlantShadowDistance` and `TreeShadowPoseDistance` 1 m, before
+  20 m). The plants sway as before, and each leaf takes the shadow of its rest pose. Tree Shadow Motion is now Still at all quality
+  levels, and the new developer option Small Plant Shadows (Still, Moving) sets grass and small plants. Kubera World at 4K in the
+  editor (RTX 5080), whole frame in four views: 0.44 to 1.66 ms less, of which 0.35 to 1.07 ms are grass and small plants.
+- The subsurface (skin) blur draws only the 16 x 16 pixel screen tiles that have a material with subsurface scattering, as the subsurface
+  tiles of Unreal. Before, its two passes covered the full screen, also without such a material in view. The blur looks the same.
+  Developer option Skin Blur Tiles, `LoogaLightingFeature.SubsurfaceTiles`, on by default. Kubera World at 4K in the editor (RTX 5080),
+  without skin in view: 0.17 to 0.23 ms for the blur before, 0.04 ms now.
+- Voxel bricks of virtual geometry (far grass, plants and trees) cast fewer rays. The camera brick raster now also tests against the depth
+  of the hardware raster of its pass. In the virtual shadow pages, a texel first finds its page and compares the stored caster with the
+  nearest depth that the brick can have; a hidden texel, or one without a page, casts no ray. Unreal Nanite has the same early depth test
+  in both views. The picture is the same. Developer option Brick Depth Test, `VgCameraRenderer.BrickDepthTest`, on by default. Kubera
+  World at 4K in the editor (RTX 5080), four views: 0.19 to 0.24 ms less for the camera brick raster, and 0.17 ms less for the moving
+  shadows in the two views where grass is most of the shadow cost (no change in the other two).
 - New near field (`LoogaNearFieldPass`) in place of the Looga GTAO pass: one half-size pass finds how much light the surfaces within 1 m
   block, the open direction, and the light that these surfaces reflect, from the last picture of Looga Temporal Antialiasing. So grass and
   small plants, which are not in the ray scene, also give bounced light. The measured light replaces the multi-bounce estimate, so nothing

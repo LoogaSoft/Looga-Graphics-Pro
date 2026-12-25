@@ -180,4 +180,43 @@ void LoogaShadowPageWriteEnd(uint2 texel, uint depth)
 #endif
 }
 
+// The page write of a shader that finds its depth with a ray, in parts: Find, then Hidden with the nearest depth that the ray
+// can find, then the ray, then LoogaShadowPageWriteEnd with LoogaShadowPageDepth.
+// The pool texel of a pixel. False when its page takes no writes.
+bool LoogaShadowPageFind(float4 positionCS, out uint2 texel)
+{
+    int2 globalTexel = LoogaPageWriteGlobalTexel(positionCS);
+    uint entry = _LoogaPageWriteLookup[LoogaPageSlot(LoogaPageWriteLevel, globalTexel >> LOOGA_PAGE_TEXEL_SHIFT)];
+    texel = uint2(entry & 0xFFFFu, entry >> 16) + (uint2)(globalTexel & (LOOGA_PAGE_WRITE_PAGE_TEXELS - 1));
+    return entry != LOOGA_PAGE_WRITE_NO_PAGE;
+}
+
+// The constant part of LoogaShadowPageWriteBias, for a depth without a slope.
+float LoogaShadowPageConstantBias(float depth)
+{
+    return _LoogaPageWriteDepthBias.x * asfloat(asuint(depth) & 0x7F800000u) * 1.1920929e-7;
+}
+
+// The stored form of a depth with its bias.
+uint LoogaShadowPageDepth(float depth, float bias)
+{
+#if UNITY_REVERSED_Z
+    return asuint(max(depth - bias, 0.0));
+#else
+    return asuint(min(depth + bias, 1.0));
+#endif
+}
+
+// True when the stored caster of a texel is at least as near as a depth. The bias counts only when it moves the depth nearer,
+// so no visible texel is hidden. The read can be old, but stored depths only come nearer.
+bool LoogaShadowPageHidden(uint2 texel, float nearestDepth, float bias)
+{
+    uint nearest = LoogaShadowPageDepth(nearestDepth, min(bias, 0.0));
+#if UNITY_REVERSED_Z
+    return _LoogaPageWritePool[texel] >= nearest;
+#else
+    return _LoogaPageWritePool[texel] <= nearest;
+#endif
+}
+
 #endif

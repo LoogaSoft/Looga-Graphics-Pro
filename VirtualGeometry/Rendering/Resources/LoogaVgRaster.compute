@@ -494,6 +494,17 @@ bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick
     return true;
 }
 
+// The depth of the hardware raster of the pass (reversed Z), or a black texture without the depth test (a texel outside
+// a texture reads 0, the far plane).
+Texture2D<float> _VgRasterHardwareDepth;
+
+// True when the hardware raster or the software raster already drew a nearer surface at a pixel than a brick (nearDepth:
+// the nearest depth of its box). Unreal Nanite has both rasters in one buffer.
+bool VgBrickPixelHidden(int2 pixel, uint target, float nearDepth)
+{
+    return max(asfloat((uint)(_VgRasterTarget[target] >> 32)), _VgRasterHardwareDepth[(uint2)pixel]) > nearDepth;
+}
+
 // Casts the ray of one pixel (target = its index in the raster target) through a brick (its origin and voxel mask, the
 // world to object rows of its placed instance) and writes the hit.
 void MarchBrickPixel(int2 pixel, uint target, float3x4 worldToObject, float3 origin, uint2 mask, float edge, uint id)
@@ -538,7 +549,7 @@ void RasterBrickPixels(uint entry, uint brickIndex, uint2 visible, VgInstanceRec
     {
         int2 pixel = first + int2(index % extent.x, index / extent.x);
         uint target = (uint)pixel.y * width + (uint)pixel.x;
-        if (asfloat((uint)(_VgRasterTarget[target] >> 32)) > nearDepth) continue;
+        if (VgBrickPixelHidden(pixel, target, nearDepth)) continue;
         if (fade < 1.0 && VgPlantDissolveSkip((uint2)pixel, fade)) continue;
 
         MarchBrickPixel(pixel, target, (float3x4)instance.worldToObject, brick.origin, brick.mask, edge, id);
@@ -668,7 +679,7 @@ void RasterBricksShared(uint entry, uint thread, uint2 visible, VgInstanceRecord
                 uint4 rect = VgBrickRect[owner];
                 int2 pixel = int2(rect.x & 0xFFFFu, rect.x >> 16) + int2(local % rect.y, local / rect.y);
                 uint target = (uint)pixel.y * width + (uint)pixel.x;
-                if (asfloat((uint)(_VgRasterTarget[target] >> 32)) <= VgBrickOrigin[owner].w &&
+                if (!VgBrickPixelHidden(pixel, target, VgBrickOrigin[owner].w) &&
                     !(fade < 1.0 && VgPlantDissolveSkip((uint2)pixel, fade)))
                 {
                     uint slot;

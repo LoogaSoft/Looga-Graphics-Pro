@@ -36,6 +36,8 @@ namespace LoogaSoft.VirtualGeometry
         internal const string ValuesUnsupportedKeywordsTag = "VgShadeMaterialValuesUnsupportedKeywords";
         internal const string CopyPassName = VgMaterials.ShadeCopyPassName;
         internal const string KernelName = "VgShadeTiles";
+        // The keyword of a compute form for a scene with assembly meshes (LoogaVgResolve.hlsl). No material has it.
+        internal const string AssembliesKeyword = "LOOGA_VG_ASSEMBLIES";
         private static readonly ProfilingSampler ShadeSampler = new("Looga VG Compute Shade");
 
         private static readonly int ShadeTargetId = Shader.PropertyToID("_VgShadeTarget");
@@ -74,6 +76,10 @@ namespace LoogaSoft.VirtualGeometry
             public int Kernel;
             // The local keywords of the compute shader: each takes the state of the material keyword of the same name.
             public LocalKeyword[] Keywords;
+            // The keyword for a scene with assembly meshes (AssembliesKeyword). HasAssemblies is false when the compute
+            // shader does not have it: then its code always covers them.
+            public bool HasAssemblies;
+            public LocalKeyword Assemblies;
             // The optional globals of the material shader (OptionalTexturesTag): 2D, 3D and 2D array.
             public int[] Optional2D;
             public int[] Optional3D;
@@ -294,6 +300,7 @@ namespace LoogaSoft.VirtualGeometry
                 ShadeShader shade = GetShader(material);
                 ComputeShader compute = shade.Compute;
                 BindMaterial(cmd, shade, material);
+                if (shade.HasAssemblies) cmd.SetKeyword(compute, shade.Assemblies, scene.AssemblyMeshCount > 0);
                 for (int index = 0; index < probeIds.Length; index++)
                 {
                     cmd.SetComputeVectorParam(compute, probeIds[index], probe[index]);
@@ -495,16 +502,19 @@ namespace LoogaSoft.VirtualGeometry
                 if (compute.IsSupported(kernel))
                 {
                     var keywords = new List<LocalKeyword>();
+                    LocalKeyword assemblies = compute.keywordSpace.FindKeyword(AssembliesKeyword);
                     foreach (LocalKeyword keyword in compute.keywordSpace.keywords)
                     {
                         // A global keyword keeps the global state (a local value would override it).
-                        if (!keyword.isOverridable) keywords.Add(keyword);
+                        if (!keyword.isOverridable && keyword.name != AssembliesKeyword) keywords.Add(keyword);
                     }
                     shade = new ShadeShader
                     {
                         Compute = compute,
                         Kernel = kernel,
                         Keywords = keywords.ToArray(),
+                        HasAssemblies = assemblies.isValid,
+                        Assemblies = assemblies,
                         ResolveKeywords = ReadResolveKeywords(shader,
                             material.GetTag(UnsupportedKeywordsTag, false, string.Empty)),
                         Solid = material.GetTag(ShadeGroupTag, false, string.Empty) == SolidGroup,

@@ -197,13 +197,8 @@ Shader "Hidden/Looga/Virtual Geometry"
             void VgShadowPagesBricksFragment(VgShadowBrickVaryings input)
             {
                 LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
-                float4 positionCS;
                 if (input.fade < 1.0 && VgShadowDissolveSkip(LoogaPageWriteGlobalTexel(input.positionCS), input.fade)) return;
-                if (!VgShadowBrickHit(input, positionCS)) return;
-
-                float depth = positionCS.z / positionCS.w;
-                float bias = _LoogaPageWriteDepthBias.x * asfloat(asuint(depth) & 0x7F800000u) * 1.1920929e-7;
-                LoogaShadowPageWrite(float4(input.positionCS.xy, depth, 1.0), bias);
+                VgShadowBrickWritePage(input);
             }
             ENDHLSL
         }

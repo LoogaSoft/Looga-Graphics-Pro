@@ -95,6 +95,37 @@ Shader "Hidden/LoogaSoft/SSSS"
             }
             return result;
         }
+
+        half4 FragHorizontal(Varyings input) : SV_Target
+        {
+            return PerformBlur(input, float2(1.0, 0.0));
+        }
+
+        half4 FragVertical(Varyings input) : SV_Target
+        {
+            return PerformBlur(input, float2(0.0, 1.0));
+        }
+
+        // The screen tiles with skin (LoogaSubsurfaceTiles.compute): x in bits 0 to 15, y in bits 16 to 31.
+        StructuredBuffer<uint> _SubsurfaceTiles;
+        // xy: the size of the target in pixels. z: the first tile of the list. w: the size of a tile in pixels.
+        float4 _SubsurfaceTileParameters;
+
+        // Two triangles for each tile, one tile for each instance.
+        Varyings VertTile(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
+        {
+            Varyings output = (Varyings)0;
+            uint tile = _SubsurfaceTiles[(uint)_SubsurfaceTileParameters.z + instance];
+            uint2 corner = uint2(vertex == 1u || vertex == 2u || vertex == 4u, vertex == 2u || vertex == 4u || vertex == 5u);
+            float2 pixel = float2(uint2(tile & 0xFFFFu, tile >> 16) + corner) * _SubsurfaceTileParameters.w;
+            float2 uv = min(pixel, _SubsurfaceTileParameters.xy) / _SubsurfaceTileParameters.xy;
+            output.positionCS = float4(uv * 2.0 - 1.0, UNITY_NEAR_CLIP_VALUE, 1.0);
+            #if UNITY_UV_STARTS_AT_TOP
+                output.positionCS.y = -output.positionCS.y;
+            #endif
+            output.texcoord = uv;
+            return output;
+        }
         ENDHLSL
 
         // ====================================================================
@@ -107,11 +138,6 @@ Shader "Hidden/LoogaSoft/SSSS"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment FragHorizontal
-
-            half4 FragHorizontal(Varyings input) : SV_Target
-            {
-                return PerformBlur(input, float2(1.0, 0.0));
-            }
             ENDHLSL
         }
 
@@ -125,11 +151,31 @@ Shader "Hidden/LoogaSoft/SSSS"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment FragVertical
+            ENDHLSL
+        }
 
-            half4 FragVertical(Varyings input) : SV_Target
-            {
-                return PerformBlur(input, float2(0.0, 1.0));
-            }
+        // ====================================================================
+        // PASSES 2 AND 3: THE SAME BLUR, ONLY THE TILES WITH SKIN
+        // ====================================================================
+        Pass
+        {
+            Name "Horizontal SSSS Blur Tiles"
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex VertTile
+            #pragma fragment FragHorizontal
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "Vertical SSSS Blur Tiles"
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex VertTile
+            #pragma fragment FragVertical
             ENDHLSL
         }
     }

@@ -21,6 +21,10 @@
 //   voxel turned to the viewer (a card has an axis, not a side); UV derivatives come from the voxel UV spread. Corner
 //   positions: VgResolvePositionOS (bricks store no positions). VgResolveVoxel gives the coverage, agreement and spread.
 
+// Assembly meshes: the code of their part pixels (VgResolvePixel.card) makes every pixel slower, also when no mesh has parts,
+// because the shader needs more registers. A shader with the define VG_RESOLVE_ASSEMBLY_VARIANTS has that code only in the
+// variant with the keyword LOOGA_VG_ASSEMBLIES (VgComputeShading sets it). Without the define the code is always there.
+
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
 // The visible cluster lists of the camera view (VgEntryAddress: instance slot, VgClusterId, card + 1). VgCameraRenderer binds them
@@ -431,7 +435,9 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
             uint3 visible = _VgVisible.Load3(VgEntryAddress(p.visibleEntry));
             p.instanceSlot = visible.x;
             p.clusterId = visible.y;
+#if !defined(VG_RESOLVE_ASSEMBLY_VARIANTS) || defined(LOOGA_VG_ASSEMBLIES)
             p.card = visible.z;
+#endif
             // A part cluster carries the slot of its part (VgMeshBuilder.BuildAssembly).
             p.materialSlot = VgTriangleMaterialSlot(p.clusterId, p.clusterTriangle);
             // Another bin shades this pixel: skip it before the full record loads.

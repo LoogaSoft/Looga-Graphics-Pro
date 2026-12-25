@@ -51,6 +51,7 @@ namespace LoogaSoft.VirtualGeometry
         private const int ArgumentWords = 8;
 
         private static readonly int ListId = Shader.PropertyToID("_VgList");
+        private static readonly int BrickDepthTestId = Shader.PropertyToID("_VgShadowBrickDepthTest");
         private static readonly int WindShadowFadeId = Shader.PropertyToID("_VgWindShadowFade");
         private static readonly int PlantShadowFadeId = Shader.PropertyToID("_VgPlantShadowFade");
         private static readonly int ShadowSplitId = Shader.PropertyToID("_VgShadowSplit");
@@ -967,6 +968,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 _brickProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
                 _brickProperties.SetInt(PageWriteLevelBitsId, 0);
+                _brickProperties.SetInteger(BrickDepthTestId, VgCameraRenderer.BrickDepthTest ? 1 : 0);
                 if (DrawsBricks(slot, _pagesBricksPass))
                 {
                     using var bricksScope = new ProfilingScope(cmd, PageBricksSampler);

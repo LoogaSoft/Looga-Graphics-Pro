@@ -29,6 +29,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(compute, Is.Not.Null, "compute shader " + path);
                 Assert.That(compute.HasKernel("VgShadeTiles"), Is.True, "kernel");
                 Assert.That(compute.IsSupported(compute.FindKernel("VgShadeTiles")), Is.True, "supported");
+                Assert.That(compute.keywordSpace.FindKeyword(VgComputeShading.AssembliesKeyword).isValid, Is.True,
+                    "variant for assembly meshes");
                 Assert.That(material.FindPass(VgMaterials.ShadeCopyPassName), Is.GreaterThanOrEqualTo(0), "copy pass");
                 VgComputeShading.ReadOptionalTextures(
                     material.GetTag(VgComputeShading.OptionalTexturesTag, false, string.Empty), out int[] flat,

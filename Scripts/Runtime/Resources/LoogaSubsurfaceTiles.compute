@@ -1,0 +1,69 @@
+// Lists the screen tiles with skin for the skin blur (Looga SSSS.shader, LoogaLightingFeature), as the subsurface tiles of
+// Unreal. Without skin the lists are empty and the blur draws nothing.
+#pragma kernel Clear
+#pragma kernel Classify
+#pragma kernel Grow
+#pragma target 4.5
+
+#define TILE_SIZE 16
+// The blur reads at most 70 pixels away (Looga SSSS.shader: maxSpreadPixels times the largest offset): 5 tiles.
+#define GROW_TILES 5
+#define HORIZONTAL_ARGUMENTS 16u
+
+Texture2D<float4> _Profile;
+Texture2D<float4> _ProfileExtra;
+// 1 for each tile with skin.
+RWStructuredBuffer<uint> _TileMask;
+// The tiles with skin, then the tiles of the horizontal pass. x in bits 0 to 15, y in bits 16 to 31.
+RWStructuredBuffer<uint> _Tiles;
+// Two sets of draw arguments: the vertical pass and the horizontal pass.
+RWByteAddressBuffer _Arguments;
+int2 _TileCount;
+
+groupshared uint GroupHasSkin;
+
+[numthreads(1, 1, 1)]
+void Clear()
+{
+    _Arguments.Store4(0u, uint4(6u, 0u, 0u, 0u));
+    _Arguments.Store4(HORIZONTAL_ARGUMENTS, uint4(6u, 0u, 0u, 0u));
+}
+
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void Classify(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    if (index == 0u) GroupHasSkin = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    // The test of PerformBlur. A pixel outside of the texture reads 0.
+    int3 pixel = int3(id.xy, 0);
+    if (_ProfileExtra.Load(pixel).a >= 0.5 && _Profile.Load(pixel).a > 0.001) InterlockedOr(GroupHasSkin, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (index != 0u) return;
+
+    _TileMask[group.y * (uint)_TileCount.x + group.x] = GroupHasSkin;
+    if (GroupHasSkin == 0u) return;
+
+    uint entry;
+    _Arguments.InterlockedAdd(4u, 1u, entry);
+    _Tiles[entry] = group.x | (group.y << 16);
+}
+
+// The vertical pass reads the result of the horizontal pass above and below its tiles.
+[numthreads(8, 8, 1)]
+void Grow(uint3 id : SV_DispatchThreadID)
+{
+    int2 tile = (int2)id.xy;
+    if (any(tile >= _TileCount)) return;
+
+    uint isRead = 0u;
+    for (int offset = -GROW_TILES; offset <= GROW_TILES; offset++)
+    {
+        int row = tile.y + offset;
+        if (row >= 0 && row < _TileCount.y) isRead |= _TileMask[row * _TileCount.x + tile.x];
+    }
+    if (isRead == 0u) return;
+
+    uint entry;
+    _Arguments.InterlockedAdd(HORIZONTAL_ARGUMENTS + 4u, 1u, entry);
+    _Tiles[(uint)(_TileCount.x * _TileCount.y) + entry] = id.x | (id.y << 16);
+}

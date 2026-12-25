@@ -117,13 +117,13 @@ namespace LoogaSoft.VirtualGeometry
         internal static bool WritesShadowPoses { get; set; }
 
         /// <summary>The distance in meters, from the pivot, within which the shadow of a tree follows its leaves with <see cref="RestShadows"/>.</summary>
-        public static float ShadowPoseDistance { get; set; } = VgCameraRenderer.DefaultMovingShadowDistance;
+        public static float ShadowPoseDistance { get; set; } = VgCameraRenderer.StillShadowDistance;
 
         /// <summary>
         /// The distance in meters within which the shadows of grass and small plants (ranges) follow their leaves with
         /// <see cref="RestShadows"/>. Between it and <see cref="PlantDistance"/> the leaves sway and take the shadow of their rest pose.
         /// </summary>
-        public static float PlantShadowDistance { get; set; } = VgCameraRenderer.DefaultMovingShadowDistance;
+        public static float PlantShadowDistance { get; set; } = VgCameraRenderer.StillShadowDistance;
 
         internal static bool UsesRestShadows => MatchShadowDistance && RestShadows && WritesShadowPoses;
 

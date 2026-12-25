@@ -9,6 +9,9 @@
 // No variants for screen irradiance, decals, probe volumes, SH modes, shadow mask or rendering layers: with one of them
 // on, VgComputeShading draws the VgResolve pass instead (VgComputeShading.Supported).
 #pragma multi_compile _ _GBUFFER_NORMALS_OCT
+// Only for a scene with assembly meshes (VgComputeShading): their code makes every pixel slower.
+#pragma multi_compile_local _ LOOGA_VG_ASSEMBLIES
+#define VG_RESOLVE_ASSEMBLY_VARIANTS 1
 #define _MAIN_LIGHT_SHADOWS_CASCADE 1
 #define LOOGA_BARK_GEOMETRY 1
 #define LOOGA_FOLIAGE_GRADE 1

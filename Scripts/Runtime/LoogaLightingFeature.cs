@@ -130,6 +130,13 @@ namespace LoogaSoft.Lighting
         private Material _activeLightingMaterial;
         private int _activeLightingMaterialModel = int.MinValue;
         private Material _ssssMaterial;
+        private ComputeShader _subsurfaceTiles;
+
+        /// <summary>
+        /// The skin blur draws only the screen tiles with skin (default on). Off: two full-screen passes, also without skin
+        /// (for comparisons). The picture is the same.
+        /// </summary>
+        public static bool SubsurfaceTiles { get; set; } = true;
 
         private CustomLightingPass _customLightingPass;
 
@@ -359,6 +366,8 @@ namespace LoogaSoft.Lighting
             {
                 if (ssssShader != null) _ssssMaterial = CoreUtils.CreateEngineMaterial(ssssShader);
             }
+
+            if (!_subsurfaceTiles) _subsurfaceTiles = Resources.Load<ComputeShader>("LoogaSubsurfaceTiles");
 
             if (_activeLightingMaterial != null)
             {
@@ -674,7 +683,126 @@ namespace LoogaSoft.Lighting
                 public bool useAccurateGBufferNormals;
             }
 
-            private class SSSSPassData { public TextureHandle source, depth; public Material material; public int passIndex; }
+            private class SSSSPassData
+            {
+                public TextureHandle source, depth;
+                public Material material;
+                public int passIndex;
+                // The tiles of the blur. Without them the blur covers the screen.
+                public bool hasTiles;
+                public BufferHandle tiles, arguments;
+                public int argumentsOffset;
+                public Vector4 tileParameters;
+            }
+
+            #region Subsurface Tiles
+            // LoogaSubsurfaceTiles.compute TILE_SIZE.
+            private const int SubsurfaceTileSize = 16;
+            // The bytes of the arguments of one draw: 4 words.
+            private const int SubsurfaceArgumentBytes = 16;
+            private static readonly int TileProfileID = Shader.PropertyToID("_Profile");
+            private static readonly int TileProfileExtraID = Shader.PropertyToID("_ProfileExtra");
+            private static readonly int TileMaskID = Shader.PropertyToID("_TileMask");
+            private static readonly int TileListID = Shader.PropertyToID("_Tiles");
+            private static readonly int TileArgumentsID = Shader.PropertyToID("_Arguments");
+            private static readonly int TileCountID = Shader.PropertyToID("_TileCount");
+            private static readonly int SubsurfaceTilesID = Shader.PropertyToID("_SubsurfaceTiles");
+            private static readonly int SubsurfaceTileParametersID = Shader.PropertyToID("_SubsurfaceTileParameters");
+            private static readonly int BlitTextureID = Shader.PropertyToID("_BlitTexture");
+
+            private class SubsurfaceTileData
+            {
+                public ComputeShader shader;
+                public TextureHandle profile, profileExtra;
+                public BufferHandle mask, tiles, arguments;
+                public int width, height;
+            }
+
+            private bool UsesSubsurfaceTiles(in RenderTextureDescriptor target)
+            {
+                // The lists hold pixels of one 2D image in its full size.
+                bool isScaled = target.useDynamicScale &&
+                    (ScalableBufferManager.widthScaleFactor < 1f || ScalableBufferManager.heightScaleFactor < 1f);
+                return SubsurfaceTiles && _feature._subsurfaceTiles && SystemInfo.supportsComputeShaders &&
+                    SystemInfo.supportsIndirectArgumentsBuffer && target.dimension == TextureDimension.Tex2D && !isScaled;
+            }
+
+            // Lists the screen tiles with skin, as the subsurface tiles of Unreal. The first list is for the vertical pass. The
+            // second one is for the horizontal pass and also has the tiles that the vertical pass reads.
+            private SubsurfaceTileData RecordSubsurfaceTiles(RenderGraph renderGraph, TextureHandle profile,
+                TextureHandle profileExtra, int width, int height)
+            {
+                using var builder = renderGraph.AddComputePass("Looga Subsurface Tiles", out SubsurfaceTileData passData);
+                passData.shader = _feature._subsurfaceTiles;
+                passData.profile = profile;
+                passData.profileExtra = profileExtra;
+                passData.width = (width + SubsurfaceTileSize - 1) / SubsurfaceTileSize;
+                passData.height = (height + SubsurfaceTileSize - 1) / SubsurfaceTileSize;
+                int count = passData.width * passData.height;
+                passData.mask = renderGraph.CreateBuffer(new BufferDesc(count, sizeof(uint)) { name = "Looga Subsurface Tile Mask" });
+                passData.tiles = renderGraph.CreateBuffer(new BufferDesc(count * 2, sizeof(uint)) { name = "Looga Subsurface Tiles" });
+                passData.arguments = renderGraph.CreateBuffer(new BufferDesc(SubsurfaceArgumentBytes * 2 / sizeof(uint), sizeof(uint),
+                    GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw) { name = "Looga Subsurface Arguments" });
+                builder.UseTexture(profile, AccessFlags.Read);
+                builder.UseTexture(profileExtra, AccessFlags.Read);
+                builder.UseBuffer(passData.mask, AccessFlags.ReadWrite);
+                builder.UseBuffer(passData.tiles, AccessFlags.Write);
+                builder.UseBuffer(passData.arguments, AccessFlags.ReadWrite);
+                builder.SetRenderFunc(static (SubsurfaceTileData data, ComputeGraphContext context) =>
+                {
+                    ComputeCommandBuffer cmd = context.cmd;
+                    ComputeShader shader = data.shader;
+                    cmd.SetComputeIntParams(shader, TileCountID, data.width, data.height);
+                    int clear = shader.FindKernel("Clear");
+                    cmd.SetComputeBufferParam(shader, clear, TileArgumentsID, data.arguments);
+                    cmd.DispatchCompute(shader, clear, 1, 1, 1);
+                    int classify = shader.FindKernel("Classify");
+                    cmd.SetComputeTextureParam(shader, classify, TileProfileID, data.profile);
+                    cmd.SetComputeTextureParam(shader, classify, TileProfileExtraID, data.profileExtra);
+                    cmd.SetComputeBufferParam(shader, classify, TileMaskID, data.mask);
+                    cmd.SetComputeBufferParam(shader, classify, TileListID, data.tiles);
+                    cmd.SetComputeBufferParam(shader, classify, TileArgumentsID, data.arguments);
+                    cmd.DispatchCompute(shader, classify, data.width, data.height, 1);
+                    int grow = shader.FindKernel("Grow");
+                    cmd.SetComputeBufferParam(shader, grow, TileMaskID, data.mask);
+                    cmd.SetComputeBufferParam(shader, grow, TileListID, data.tiles);
+                    cmd.SetComputeBufferParam(shader, grow, TileArgumentsID, data.arguments);
+                    cmd.DispatchCompute(shader, grow, (data.width + 7) / 8, (data.height + 7) / 8, 1);
+                });
+                return passData;
+            }
+
+            // Gives a blur pass its tiles. grown: the list of the horizontal pass.
+            private static void UseSubsurfaceTiles(IRasterRenderGraphBuilder builder, SSSSPassData passData, SubsurfaceTileData tiles,
+                bool grown, int width, int height)
+            {
+                passData.hasTiles = tiles != null;
+                if (tiles == null) return;
+
+                passData.tiles = tiles.tiles;
+                passData.arguments = tiles.arguments;
+                passData.argumentsOffset = grown ? SubsurfaceArgumentBytes : 0;
+                passData.tileParameters = new Vector4(width, height, grown ? tiles.width * tiles.height : 0, SubsurfaceTileSize);
+                builder.UseBuffer(tiles.tiles, AccessFlags.Read);
+                builder.UseBuffer(tiles.arguments, AccessFlags.Read);
+            }
+
+            private static void DrawSubsurfaceBlur(SSSSPassData data, RasterCommandBuffer cmd)
+            {
+                if (!data.hasTiles)
+                {
+                    Blitter.BlitTexture(cmd, data.source, new Vector4(1, 1, 0, 0), data.material, data.passIndex);
+                    return;
+                }
+                cmd.SetGlobalTexture(BlitTextureID, data.source);
+                cmd.SetGlobalBuffer(SubsurfaceTilesID, data.tiles);
+                cmd.SetGlobalVector(SubsurfaceTileParametersID, data.tileParameters);
+                // The tile passes follow the two full-screen passes.
+                cmd.DrawProceduralIndirect(Matrix4x4.identity, data.material, data.passIndex + 2, MeshTopology.Triangles,
+                    data.arguments, data.argumentsOffset);
+            }
+            #endregion
+
             private class DrawProfileData { public RendererListHandle rendererList; }
             private class BlitPassData
             {
@@ -888,8 +1016,13 @@ namespace LoogaSoft.Lighting
                         name = "SSSS PingPong Target", enableRandomWrite = true
                     });
 
+                    SubsurfaceTileData tiles = UsesSubsurfaceTiles(desc)
+                        ? RecordSubsurfaceTiles(renderGraph, ssssProfileTarget, ssssProfileExtraTarget, desc.width, desc.height)
+                        : null;
+
                     using (var builder = renderGraph.AddRasterRenderPass<SSSSPassData>("Looga SSSS Horizontal", out var passData))
                     {
+                        UseSubsurfaceTiles(builder, passData, tiles, true, desc.width, desc.height);
                         passData.source = tempLightingTarget;
                         passData.depth = hardwareDepth;
                         passData.material = _feature._ssssMaterial;
@@ -907,19 +1040,21 @@ namespace LoogaSoft.Lighting
                             BindLightingDepth(context.cmd, data.depth);
                             context.cmd.SetGlobalTexture(SSSSProfileTextureID, ssssProfileTarget);
                             context.cmd.SetGlobalTexture(SSSSProfileExtraTextureID, ssssProfileExtraTarget);
-                            Blitter.BlitTexture(context.cmd, data.source, new Vector4(1, 1, 0, 0), data.material, data.passIndex);
+                            DrawSubsurfaceBlur(data, context.cmd);
                         });
                     }
 
                     using (var builder = renderGraph.AddRasterRenderPass<SSSSPassData>("Looga SSSS Vertical", out var passData))
                     {
+                        UseSubsurfaceTiles(builder, passData, tiles, false, desc.width, desc.height);
                         passData.source = ssssPingPong;
                         passData.depth = hardwareDepth;
                         passData.material = _feature._ssssMaterial;
                         passData.passIndex = 1;
 
                         builder.UseTexture(passData.source, AccessFlags.Read);
-                        builder.SetRenderAttachment(tempLightingTarget, 0, AccessFlags.Write);
+                        // The tiles leave the other pixels as they are, so the pass keeps the lit image.
+                        builder.SetRenderAttachment(tempLightingTarget, 0, tiles != null ? AccessFlags.ReadWrite : AccessFlags.Write);
                         builder.UseTexture(passData.depth, AccessFlags.Read);
                         builder.UseTexture(ssssProfileTarget, AccessFlags.Read);
                         builder.UseTexture(ssssProfileExtraTarget, AccessFlags.Read);
@@ -930,7 +1065,7 @@ namespace LoogaSoft.Lighting
                             BindLightingDepth(context.cmd, data.depth);
                             context.cmd.SetGlobalTexture(SSSSProfileTextureID, ssssProfileTarget);
                             context.cmd.SetGlobalTexture(SSSSProfileExtraTextureID, ssssProfileExtraTarget);
-                            Blitter.BlitTexture(context.cmd, data.source, new Vector4(1, 1, 0, 0), data.material, data.passIndex);
+                            DrawSubsurfaceBlur(data, context.cmd);
                         });
                     }
                 }

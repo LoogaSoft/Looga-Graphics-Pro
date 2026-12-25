@@ -627,6 +627,9 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public bool ComputeShading { get; set; } = true;
 
+        /// <summary>A material that the last resolve with compute shading shaded in compute, or null (tests).</summary>
+        internal Material ComputeShadedMaterial => _computeShading.CopyMaterial;
+
         /// <summary>
         /// Compute shading takes 64 pixels of a material bin for each group (VgView.RecordPixelLists), as the shade binning
         /// of Unreal. Tiles with several materials then have no idle threads. Off: one group for each tile and bin.
@@ -768,29 +771,36 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        /// <summary>The first value of <see cref="TreeShadowPoseDistance"/> and <see cref="PlantShadowDistance"/>, in meters.</summary>
+        /// <summary>
+        /// The first and smallest value of <see cref="TreeShadowPoseDistance"/> and <see cref="PlantShadowDistance"/>, in meters: the
+        /// shadows of all plants stand still.
+        /// </summary>
+        public const float StillShadowDistance = 1f;
+
+        /// <summary>The distance in meters for shadows that move with the wind near the camera.</summary>
         public const float DefaultMovingShadowDistance = 20f;
 
         /// <summary>
-        /// The distance in meters within which the shadow of a tree moves with <see cref="RestTreeShadows"/>. The smallest value, 1,
-        /// keeps the shadows of all trees still.
+        /// The distance in meters within which the shadow of a tree moves with <see cref="RestTreeShadows"/>. The default,
+        /// <see cref="StillShadowDistance"/>, keeps the shadows of all trees still.
         /// </summary>
         public static float TreeShadowPoseDistance
         {
             get => VgWind.ShadowPoseDistance;
-            set => VgWind.ShadowPoseDistance = Mathf.Max(value, 1f);
+            set => VgWind.ShadowPoseDistance = Mathf.Max(value, StillShadowDistance);
         }
 
         /// <summary>
         /// The distance in meters within which the shadows of grass and small plants move with <see cref="RestTreeShadows"/>. Between
-        /// it and <see cref="PlantWindDistance"/> the plants sway over a shadow that stands still, as the trees do.
+        /// it and <see cref="PlantWindDistance"/> the plants sway over a shadow that stands still, as the trees do. The default,
+        /// <see cref="StillShadowDistance"/>, keeps these shadows still.
         /// </summary>
         public static float PlantShadowDistance
         {
             get => VgWind.PlantShadowDistance;
             set
             {
-                float distance = Mathf.Max(value, 1f);
+                float distance = Mathf.Max(value, StillShadowDistance);
                 if (VgWind.PlantShadowDistance == distance) return;
 
                 VgWind.PlantShadowDistance = distance;
@@ -842,6 +852,12 @@ namespace LoogaSoft.VirtualGeometry
         /// of a vertex moves it with the wind again (comparisons).
         /// </summary>
         public static bool VertexPrepass { get; set; } = true;
+
+        /// <summary>
+        /// True (default): voxel bricks behind the hardware raster of their pass cast no rays (as Unreal Nanite, where both
+        /// rasters write one buffer), and in the shadow pages bricks behind a stored caster cast none. The picture is the same.
+        /// </summary>
+        public static bool BrickDepthTest { get; set; } = true;
 
         /// <summary>
         /// True (default): the camera brick raster keeps the wind placement of each brick, and the classification and the
@@ -2123,7 +2139,14 @@ namespace LoogaSoft.VirtualGeometry
             }
             if ((steps & VgStandaloneSteps.SoftwareRaster) != 0)
             {
-                pass.View.RecordRaster(cmd, scene, pass.Parameters, passIndex);
+                bool depthTest = BrickDepthTest && !buffer;
+                if (depthTest)
+                {
+                    // The raster reads the depth, so the depth must not stay bound as a target.
+                    cmd.SetRenderTarget(visibility);
+                }
+                pass.View.RecordRaster(cmd, scene, pass.Parameters, passIndex,
+                    depthTest ? depth : Texture2D.blackTexture);
             }
             if ((steps & VgStandaloneSteps.Merge) != 0 && pass.View.BindRasterTarget(cmd, pass.Parameters, passIndex))
             {

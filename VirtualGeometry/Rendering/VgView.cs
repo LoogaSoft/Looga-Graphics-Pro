@@ -516,6 +516,7 @@ namespace LoogaSoft.VirtualGeometry
         // The pixel bins of the pixels that shade (LoogaVgClassify.compute VgShareShading), also for the copy pass.
         internal static readonly int ShadeBinsId = Shader.PropertyToID("_VgShadeBins");
         private static readonly int ShareId = Shader.PropertyToID("_VgShare");
+        private static readonly int RasterHardwareDepthId = Shader.PropertyToID("_VgRasterHardwareDepth");
         private static readonly int ShareDepthId = Shader.PropertyToID("_VgShareDepth");
         internal static readonly int PixelListDataId = Shader.PropertyToID("_VgPixelListData");
         internal static readonly int PixelListId = Shader.PropertyToID("_VgPixelList");
@@ -1444,7 +1445,12 @@ namespace LoogaSoft.VirtualGeometry
         /// Records the software raster of the software list of a pass into the raster target. The main pass target must
         /// be clear (<see cref="RecordRasterClear"/>).
         /// </summary>
-        public void RecordRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass)
+        /// <param name="hardwareDepth">
+        /// The depth of the hardware raster of the pass, not bound as a target: bricks behind it cast no rays. A black
+        /// texture turns this test off.
+        /// </param>
+        public void RecordRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass,
+            RenderTargetIdentifier hardwareDepth)
         {
             if (!HasSoftwareRaster(view, pass)) return;
 
@@ -1481,7 +1487,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             if (scene.BrickMeshCount > 0)
             {
-                RecordBrickRaster(cmd, scene, view, pass);
+                RecordBrickRaster(cmd, scene, view, pass, hardwareDepth);
             }
         }
 
@@ -1624,7 +1630,8 @@ namespace LoogaSoft.VirtualGeometry
         // runs one group for each voxel cluster, draws the small bricks with one thread each and lists the large ones;
         // VgRasterLargeBricks draws the large ones with one group each. One raster for every material bin: occupied voxels
         // are solid (as Unreal Nanite voxels, which raster in a fixed-function bin), so bricks have no alpha passes.
-        private void RecordBrickRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass)
+        private void RecordBrickRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass,
+            RenderTargetIdentifier hardwareDepth)
         {
             int capacity = LargeBrickCapacity(BrickCapacity) + 1;
             if (_brickLarge == null || _brickLarge.count != capacity)
@@ -1637,6 +1644,8 @@ namespace LoogaSoft.VirtualGeometry
             BindBrickKernel(cmd, scene, _brickKernel);
             BindBrickKernel(cmd, scene, _largeBrickKernel);
             BindBrickPlaces(cmd, pass);
+            cmd.SetComputeTextureParam(_rasterShader, _brickKernel, RasterHardwareDepthId, hardwareDepth);
+            cmd.SetComputeTextureParam(_rasterShader, _largeBrickKernel, RasterHardwareDepthId, hardwareDepth);
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeId, _brickLarge);
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeArgsId, _brickLargeArgs);
             cmd.SetComputeIntParam(_rasterShader, RasterListId, _frame.BrickList(pass));

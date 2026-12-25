@@ -57,7 +57,84 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // The compute form of a material (VgComputeShading) must shade an assembly like the expanded mesh: the variant with the
+        // keyword LOOGA_VG_ASSEMBLIES for the first, the variant without it for the second.
+        [Test]
+        public void RigidPartsShadeInComputeLikeTheExpandedMesh()
+        {
+            if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
+
+            VgMeshData assembly = VgMeshBuilder.BuildAssembly(VgRigidParts.Find(VgAssemblySelectionTests.RigidSource(),
+                VgRigidAssemblyTests.Tolerance), VgMeshSettings.Default);
+            VgMeshSettings fine = VgMeshSettings.Default;
+            fine.PositionPrecision = 1f / 65536f;
+            VgMeshData expanded = VgMeshBuilder.Build(ExpandRigid(assembly), fine);
+            Compare(assembly, expanded, new Vector3(0.3f, 0.4f, -3f), Quaternion.identity, "LoogaSoft/Lit", true,
+                out Vector4[][] a, out Vector4[][] b, out ulong[] idsA, out ulong[] idsB);
+            int compared = 0;
+            int different = 0;
+            for (int pixel = 0; pixel < idsA.Length; pixel++)
+            {
+                if ((uint)idsA[pixel] == 0u || (uint)idsB[pixel] == 0u) continue;
+
+                float depthA = BitConverter.Int32BitsToSingle((int)(idsA[pixel] >> 32));
+                float depthB = BitConverter.Int32BitsToSingle((int)(idsB[pixel] >> 32));
+                if (Mathf.Abs(depthA - depthB) > 1e-6f) continue;
+
+                compared++;
+                // The normals: the part transform turns them.
+                Vector4 normalA = a[2][pixel];
+                Vector4 normalB = b[2][pixel];
+                Assert.That(((Vector3)normalB).sqrMagnitude, Is.GreaterThan(0f), "the expanded mesh writes the G-buffer");
+                if (((Vector3)(normalA - normalB)).magnitude > 0.03f) different++;
+            }
+            Debug.Log($"VgAssemblyResolveTests: compute shading, {compared} pixels, {different} with another normal");
+            Assert.That(compared, Is.GreaterThan(1000), "pixels");
+            Assert.That(different, Is.LessThanOrEqualTo(compared / 100), "normals");
+        }
+
         #region Harness
+        // The targets and the visibility of two meshes from one camera position, with one material.
+        private static void Compare(VgMeshData a, VgMeshData b, Vector3 position, Quaternion rotation, string shaderName,
+            bool compute, out Vector4[][] valuesA, out Vector4[][] valuesB, out ulong[] idsA, out ulong[] idsB)
+        {
+            var material = new Material(Shader.Find(shaderName));
+            var cameraObject = new GameObject("VgAssemblyResolveTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            var visibility = new RenderTexture(Size, Size, GraphicsFormat.R32G32_UInt, GraphicsFormat.None);
+            var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            var targets = new RenderTexture[Targets];
+            for (int target = 0; target < Targets; target++)
+            {
+                targets[target] = new RenderTexture(Size, Size, GraphicsFormat.R32G32B32A32_SFloat, GraphicsFormat.None);
+            }
+            try
+            {
+                var camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 1000f;
+                camera.transform.SetPositionAndRotation(position, rotation);
+                valuesA = Render(a, material, camera, visibility, depth, targets, Size, out idsA, compute);
+                valuesB = Render(b, material, camera, visibility, depth, targets, Size, out idsB, compute);
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(material);
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+                foreach (RenderTexture target in targets)
+                {
+                    target.Release();
+                    Object.DestroyImmediate(target);
+                }
+            }
+        }
+
         /// <summary>
         /// Renders two meshes (each an instance at the origin, at the finest level of detail) from each camera position
         /// with the test attribute material, and compares the resolved values of the pixels that both cover at the same
@@ -228,9 +305,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         #region Rendering
         // The resolved values of one mesh at the finest level of detail (Targets arrays of one value for each pixel) and
-        // its visibility values (low word id, high word depth bits).
+        // its visibility values (low word id, high word depth bits). compute: with the compute form of the material.
         private static Vector4[][] Render(VgMeshData data, Material material, Camera camera, RenderTexture visibility,
-            RenderTexture depth, RenderTexture[] targets, int size, out ulong[] ids)
+            RenderTexture depth, RenderTexture[] targets, int size, out ulong[] ids, bool compute = false)
         {
             // One flush uploads the whole mesh, also a large one.
             using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
@@ -239,6 +316,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
             renderer.UseVisibilityBuffer = false;
             renderer.Occlusion = false;
+            // Compute shading needs the tiles, which one material alone does not use.
+            if (compute) renderer.Binning = VgResolveBinning.Tiles;
             // Every cluster at level 0, so both meshes draw their source triangles.
             renderer.ErrorPixels = 1e-4f;
             var materials = new Material[Math.Max(1, data.MaterialCount)];
@@ -258,6 +337,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             cmd.SetRenderTarget(gBuffer, depth);
             cmd.ClearRenderTarget(false, true, Color.clear);
             renderer.RecordResolveStandalone(cmd, camera, size, size, visibility, depth, gBuffer);
+            if (compute) Assert.That(renderer.ComputeShadedMaterial, Is.EqualTo(material), "shaded in compute");
             Graphics.ExecuteCommandBuffer(cmd);
 
             var values = new Vector4[Targets][];

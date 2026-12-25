@@ -21,8 +21,9 @@ namespace LoogaSoft.GraphicsOptions
         private static readonly int[] s_rays = { 2, 4, 6, DefaultRays, 16 };
         private static bool s_usesQuickRays = true;
         private static int s_quickRays = DefaultRays;
-        // Two options set the distance of the moving tree shadows: the trees and the distance.
-        private static bool s_stillTreeShadows;
+        // Three options set the distances of the moving plant shadows: the trees, the small plants and the distance.
+        private static bool s_stillTreeShadows = true;
+        private static bool s_stillPlantShadows = true;
         private static float s_movingShadowDistance = VgCameraRenderer.DefaultMovingShadowDistance;
 
 #if UNITY_EDITOR
@@ -228,15 +229,20 @@ namespace LoogaSoft.GraphicsOptions
                 new[] { "Off", "On" }, level => VgCameraRenderer.PlantRangeRefills = level != 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.tree-shadow-motion", LoogaQualityGroup.Shadows,
                 "Tree Shadow Motion",
-                "Which tree shadows move with the wind. The trees sway in all levels, and grass and small plants keep their moving " +
-                "shadows.\nStill: no tree shadow moves (as Rigid in Unreal). Each leaf takes the shadow of its rest pose.\n" +
+                "Which tree shadows move with the wind. The trees sway in all levels. Small Plant Shadows sets " +
+                "grass and small plants.\nStill (default): no tree shadow moves (as Rigid in Unreal). Each leaf takes the shadow of its rest pose.\n" +
                 "Near: the shadows of trees to the Moving Shadow Distance (20 m) move, the others stand still.\nAll: every tree that sways has a moving shadow (slowest).",
-                new[] { "Still", "Near", "All" }, new[] { 0, 0, 1 }, SetTreeShadowMotion));
+                new[] { "Still", "Near", "All" }, new[] { 0, 0, 0 }, SetTreeShadowMotion));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.fast-movement-shadows", LoogaQualityGroup.Shadows,
                 "Fast Movement Shadows",
                 "The shadows of nearby swaying plants while the camera moves fast (10 m/s or more). The plants sway in both levels.\n" +
                 "Still: these shadows stand still, and sway again when the camera slows down (faster).\nSway (default): they sway at any speed.",
                 new[] { "Still", "Sway" }, new[] { 1, 1, 1 }, level => VgCameraRenderer.HoldShadowsWhenFast = level == 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.small-plant-shadows", Developer, "Small Plant Shadows",
+                "The shadows of nearby grass and small plants. The plants sway in both levels.\nStill (default): the shadows stand still, " +
+                "and each leaf takes the shadow of its rest pose (faster).\nMoving: the shadows move with the wind to the Moving Shadow " +
+                "Distance.",
+                new[] { "Still", "Moving" }, SetSmallPlantShadows));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.moving-shadow-distance", Developer, "Moving Shadow Distance",
                 "How far from the camera the shadows of plants and trees move with the wind. Past it the shadow stands still, and the " +
                 "leaves that still sway take the shadow of their rest pose.\n20 m is the default. 40 m costs more GPU time.",
@@ -262,6 +268,15 @@ namespace LoogaSoft.GraphicsOptions
                 "How the plants that the hardware raster draws get their moved vertex positions.\nOn (default): once for each " +
                 "vertex in a pass before the draws.\nOff: again in each of the three draws of a vertex (slower, for comparisons).",
                 new[] { "Off", "On" }, level => VgCameraRenderer.VertexPrepass = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.brick-depth-test", Developer, "Brick Depth Test",
+                "How the voxels of far plants find what is in front of them.\nOn (default): they test against everything that " +
+                "is drawn already, also in the shadow maps.\nOff: only against other voxels and small triangles, and not in the " +
+                "shadow maps (slower, for comparisons). The picture is the same.",
+                new[] { "Off", "On" }, level => VgCameraRenderer.BrickDepthTest = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.subsurface-tiles", Developer, "Skin Blur Tiles",
+                "Where the light blur of skin runs.\nOn (default): only in the parts of the screen with skin.\nOff: on the full " +
+                "screen, also without skin (slower, for comparisons). The picture is the same.",
+                new[] { "Off", "On" }, level => LoogaLightingFeature.SubsurfaceTiles = level != 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.ao-reduced-samples", Developer, "AO Reduced Samples",
                 "How the samples of the ambient occlusion read the depth and normal at half resolution.\nOn (default): one " +
                 "small texture that a prepare pass fills once.\nOff: the full resolution depth and G-buffer normal for each " +
@@ -395,7 +410,13 @@ namespace LoogaSoft.GraphicsOptions
         private static void SetTreeShadowMotion(int level)
         {
             VgCameraRenderer.RestTreeShadows = level != 2;
-            s_stillTreeShadows = level == 0;
+            s_stillTreeShadows = level <= 0;
+            ApplyMovingShadowDistance();
+        }
+
+        private static void SetSmallPlantShadows(int level)
+        {
+            s_stillPlantShadows = level != 1;
             ApplyMovingShadowDistance();
         }
 
@@ -407,8 +428,8 @@ namespace LoogaSoft.GraphicsOptions
 
         private static void ApplyMovingShadowDistance()
         {
-            VgCameraRenderer.TreeShadowPoseDistance = s_stillTreeShadows ? 1f : s_movingShadowDistance;
-            VgCameraRenderer.PlantShadowDistance = s_movingShadowDistance;
+            VgCameraRenderer.TreeShadowPoseDistance = s_stillTreeShadows ? VgCameraRenderer.StillShadowDistance : s_movingShadowDistance;
+            VgCameraRenderer.PlantShadowDistance = s_stillPlantShadows ? VgCameraRenderer.StillShadowDistance : s_movingShadowDistance;
         }
 
         private static void ApplyTreeWindDistance(int level)

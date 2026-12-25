@@ -2,6 +2,7 @@ using System.Linq;
 using LoogaSoft.VirtualGeometry.Editor;
 using NUnit.Framework;
 using UnityEditor.Rendering;
+using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry.Tests.Editor
 {
@@ -24,6 +25,18 @@ namespace LoogaSoft.VirtualGeometry.Tests.Editor
         {
             Assert.That(VgShaderStripping.StripsStage(ShaderType.Fragment), Is.True);
             Assert.That(VgShaderStripping.StripsStage(ShaderType.Vertex), Is.False);
+        }
+
+        [Test]
+        public void BuildKeepsTheVariantsForAssemblyMeshes()
+        {
+            var compute = Resources.Load<ComputeShader>("LoogaLitVgShade");
+            var materials = new VgShadeMaterials();
+            foreach (string[] keywords in new[] { new string[0], new[] { "_USE_MASK_MAP" }, new[] { "_LOOGA_MOSS", "_EMISSION" } })
+            {
+                Assert.That(materials.Uses(compute, keywords.Append(VgComputeShading.AssembliesKeyword).ToList()),
+                    Is.EqualTo(materials.Uses(compute, keywords)), string.Join(" ", keywords));
+            }
         }
 
         [Test]

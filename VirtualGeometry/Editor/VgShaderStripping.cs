@@ -21,7 +21,7 @@ namespace LoogaSoft.VirtualGeometry.Editor
     /// minutes to compile), and the compute shading variants that no material of the project uses.
     /// Increase the callback version with each change of the rules: Unity else reuses the shaders of the last build.
     /// </remarks>
-    [BuildCallbackVersion(2)]
+    [BuildCallbackVersion(3)]
     public sealed class VgShaderStripping : IPreprocessShaders, IPreprocessComputeShaders, IPreprocessBuildWithReport,
         IPostprocessBuildWithReport
     {

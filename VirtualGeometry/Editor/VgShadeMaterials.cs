@@ -55,12 +55,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
 
         /// <summary>
         /// True when a material has the same state of all material keywords of the compute shader as this variant. Global
-        /// keywords and dynamic branch keywords do not count: a dynamic one makes no variant.
+        /// keywords and dynamic branch keywords do not count: a dynamic one makes no variant. The keyword for assembly meshes
+        /// does not count either: the scene sets it, so a build keeps both variants.
         /// </summary>
         public bool Uses(ComputeShader shader, ICollection<string> variant)
         {
-            List<string> local = shader.keywordSpace.keywords.Where(keyword => !keyword.isOverridable && !keyword.isDynamic)
-                .Select(keyword => keyword.name).ToList();
+            List<string> local = shader.keywordSpace.keywords.Where(keyword => !keyword.isOverridable && !keyword.isDynamic &&
+                keyword.name != VgComputeShading.AssembliesKeyword).Select(keyword => keyword.name).ToList();
             List<string> enabled = local.Where(variant.Contains).ToList();
             if (enabled.Count == 0 || !_materials.TryGetValue(shader.name, out List<HashSet<string>> sets)) return true;
 

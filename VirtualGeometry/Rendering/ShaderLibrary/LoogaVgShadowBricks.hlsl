@@ -195,23 +195,60 @@ VgShadowBrickVaryings VgShadowBrickVertex(uint vertexId, uint instanceId)
     return output;
 }
 
+// The clip position of the caster at the distance t on the light ray of a texel, with the caster bias. t is a world distance
+// along the light from the ray start (directionEdge.w ahead of the box point).
+float4 VgShadowBrickClip(VgShadowBrickVaryings input, float t)
+{
+    float3 hitWS = input.positionWS + _LightDirection * (input.directionEdge.w - t);
+    float3 biased = hitWS + _LightDirection * (_ShadowBias.x + 0.5 * _ShadowBias.y);
+    return ApplyShadowClamping(TransformWorldToHClip(biased));
+}
+
 // The clip position of the caster at a texel of a brick face: false when the light ray passes the brick.
 bool VgShadowBrickHit(VgShadowBrickVaryings input, out float4 positionCS)
 {
     positionCS = 0.0;
     VgBrick brick = (VgBrick)0;
     brick.mask = input.mask;
-    float lead = input.directionEdge.w;
-    float3 lightWS = _LightDirection;
     float t;
     uint voxelIndex;
     if (!VgMarchBrick(brick, input.gridStart, input.directionEdge.xyz, t, voxelIndex)) return false;
 
-    // The march parameter is a world distance along the light from the ray start (lead ahead of the box point).
-    float3 hitWS = input.positionWS + lightWS * (lead - t);
-    float3 biased = hitWS + lightWS * (_ShadowBias.x + 0.5 * _ShadowBias.y);
-    positionCS = ApplyShadowClamping(TransformWorldToHClip(biased));
+    positionCS = VgShadowBrickClip(input, t);
     return true;
 }
+
+#if defined(LOOGA_SHADOW_PAGE_WRITE_INCLUDED)
+// 1: a texel whose stored caster is nearer than the box of the brick casts no ray (VgCameraRenderer.BrickDepthTest).
+uint _VgShadowBrickDepthTest;
+
+// Writes the caster at a texel of a brick face into its shadow page. The page comes first: a texel without a page casts no
+// ray. As the early depth test of Unreal Nanite (NaniteWritePixel.ush EarlyDepthTest), a hidden texel casts none: bricks
+// overlap many times.
+void VgShadowBrickWritePage(VgShadowBrickVaryings input)
+{
+    uint2 texel;
+    if (!LoogaShadowPageFind(input.positionCS, texel)) return;
+
+    VgBrick brick = (VgBrick)0;
+    brick.mask = input.mask;
+    VgBrickSpan span;
+    if (!VgEnterBrick(brick, input.gridStart, input.directionEdge.xyz, span)) return;
+
+    if (_VgShadowBrickDepthTest != 0u)
+    {
+        float4 nearest = VgShadowBrickClip(input, span.enter);
+        float nearestDepth = nearest.z / nearest.w;
+        if (LoogaShadowPageHidden(texel, nearestDepth, LoogaShadowPageConstantBias(nearestDepth))) return;
+    }
+    float t;
+    uint voxelIndex;
+    if (!VgMarchSpan(brick, input.gridStart, input.directionEdge.xyz, span, t, voxelIndex)) return;
+
+    float4 positionCS = VgShadowBrickClip(input, t);
+    float depth = positionCS.z / positionCS.w;
+    LoogaShadowPageWriteEnd(texel, LoogaShadowPageDepth(depth, LoogaShadowPageConstantBias(depth)));
+}
+#endif
 
 #endif
