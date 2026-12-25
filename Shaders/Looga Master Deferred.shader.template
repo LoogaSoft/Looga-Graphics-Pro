@@ -51,6 +51,8 @@ Shader "Hidden/LoogaSoft/Lighting/MasterDeferred"
             #endif
             // LOOGA_FIXED_MODEL_END
             #pragma require cubearray
+            // No material has this keyword, so a build leaves the variant out (LoogaExactLightShadows.cs).
+            #pragma shader_feature_fragment _ _LOOGA_EXACT_LIGHT_SHADOWS
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingPass.hlsl"
 
             ENDHLSL

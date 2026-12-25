@@ -20,6 +20,20 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void ListsThatGrowAheadGrowBeforeTheyAreFull()
+        {
+            Assert.That(VgCapacity.Grow(1024, 819, 1 << 22, true), Is.EqualTo(1024), "819 + 204 = 1023 fits");
+            Assert.That(VgCapacity.Grow(1024, 900, 1 << 22, true), Is.EqualTo(1280), "900 + 225 = 1125 -> 5 x 256");
+            Assert.That(VgCapacity.Grow(1280, 900, 1 << 22, true), Is.EqualTo(1280), "the same need does not grow again");
+            Assert.That(VgCapacity.Grow(4096, 4000, 4096, true), Is.EqualTo(4096), "maximum");
+
+            var capacity = new VgCapacity("test lists", 1024, 1 << 22, 1024) { GrowsAhead = true };
+            capacity.Update(900, 100);
+            Assert.That(capacity.List, Is.EqualTo(1280), "a need below the capacity grows the list");
+            Assert.That(capacity.Deferred, Is.EqualTo(1024), "a list with room keeps its size");
+        }
+
+        [Test]
         public void ListsShrinkOnlyAfterLowUseToTwiceTheNeedAndNotBelowTheMinimum()
         {
             Assert.That(VgCapacity.Shrink(1 << 20, 300000, 1 << 14), Is.EqualTo(1 << 20),
@@ -69,12 +83,90 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(b.List, Is.GreaterThanOrEqualTo(900000), "the rest holds the need of b");
             Assert.That(budget.UsedListEntries, Is.EqualTo(1 << 20));
 
-            // c now needs more than the budget allows: it keeps its lists and the budget warns once.
-            UnityEngine.TestTools.LogAssert.Expect(UnityEngine.LogType.Warning,
-                new System.Text.RegularExpressions.Regex("shared budget"));
+            // c now needs more than the budget allows: it keeps its lists and its unmet need.
             c.Update(200000, 0);
             Assert.That(c.List, Is.EqualTo(1 << 12), "no room");
+            Assert.That(c.LastNeedMet, Is.False);
             Assert.That(b.List, Is.EqualTo((1 << 20) - 106304 - (1 << 12)), "b keeps its need");
+            Assert.That(c.TryGrowToUnmetNeed(), Is.False, "a and b still hold the room");
+            Assert.That(c.List, Is.EqualTo(1 << 12), "a failed grow changes nothing");
+        }
+
+        [Test]
+        public void AFillWithoutRoomDrawsAgainWhenTheBudgetHasRoom()
+        {
+            System.Func<double> clock = VgCapacity.Clock;
+            double now = 100.0;
+            VgCapacity.Clock = () => now;
+            try
+            {
+                var budget = new VgCapacityBudget("test fill lists");
+                budget.SetLimits(1 << 20, 1 << 22);
+                var busy = new VgCapacity("busy", 1 << 12, 1 << 22, 1 << 12);
+                var late = new VgCapacity("late", 1 << 12, 1 << 22, 1 << 12);
+                budget.Add(busy);
+                budget.Add(late);
+                var levels = new System.Collections.Generic.List<int>();
+                var retries = new VgFillRetries((int level, bool hasPages, in LoogaSoft.Shadows.LoogaShadowPageMask pages) =>
+                    levels.Add(level));
+
+                // The load spike of one level takes the budget, so the next level does not fit.
+                busy.Update(900000, 0);
+                late.Update(300000, 0);
+                Assert.That(late.LastNeedMet, Is.False);
+                retries.Add(late, 7, false, default);
+                now += 1.0;
+                retries.Update();
+                Assert.That(levels, Is.Empty, "no redraw without room: it would lose the same clusters");
+                Assert.That(retries.Count, Is.EqualTo(1));
+
+                // The spike is old. The idle level gives its room back, and the fill draws again once, with lists that fit.
+                now += VgCapacity.BudgetPeakSeconds;
+                retries.Update();
+                Assert.That(levels, Is.EqualTo(new[] { 7 }));
+                Assert.That(late.List, Is.GreaterThanOrEqualTo(300000), "the lists hold the whole need");
+                Assert.That(budget.UsedListEntries, Is.LessThanOrEqualTo(1 << 20));
+                now += 1.0;
+                retries.Update();
+                Assert.That(levels.Count, Is.EqualTo(1), "one redraw");
+                late.Update(300000, 0);
+                Assert.That(late.LastNeedMet, Is.True);
+            }
+            finally
+            {
+                VgCapacity.Clock = clock;
+            }
+        }
+
+        [Test]
+        public void ALevelThatLosesClustersAgainAndAgainStopsWithAWarning()
+        {
+            System.Func<double> clock = VgCapacity.Clock;
+            double now = 100.0;
+            VgCapacity.Clock = () => now;
+            try
+            {
+                var budget = new VgCapacityBudget("test fill lists");
+                budget.SetLimits(1 << 20, 1 << 22);
+                var capacity = new VgCapacity("fill", 1 << 12, 1 << 22, 1 << 12);
+                budget.Add(capacity);
+                int redraws = 0;
+                var retries = new VgFillRetries((int level, bool hasPages, in LoogaSoft.Shadows.LoogaShadowPageMask pages) =>
+                    redraws++);
+                UnityEngine.TestTools.LogAssert.Expect(UnityEngine.LogType.Warning,
+                    new System.Text.RegularExpressions.Regex("shared budget"));
+                for (int attempt = 0; attempt < VgFillRetries.MaximumAttempts + 3; attempt++)
+                {
+                    retries.Add(capacity, 3, false, default);
+                    now += 1.0;
+                    retries.Update();
+                }
+                Assert.That(redraws, Is.EqualTo(VgFillRetries.MaximumAttempts));
+            }
+            finally
+            {
+                VgCapacity.Clock = clock;
+            }
         }
 
         [Test]

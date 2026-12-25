@@ -38,6 +38,11 @@ namespace LoogaSoft.Atmosphere
         [Range(1, 60)]
         [SerializeField] private int _updateInterval = 1;
 
+        [Tooltip("Frames between two captures while the sun, the atmosphere and the camera height do not change, for " +
+                 "example at a fixed time of day. The clouds still move, so the light follows them at this interval.")]
+        [Range(1, 240)]
+        [SerializeField] private int _steadyInterval = 30;
+
         [Header("Light")]
         [Tooltip("Multiplies the ambient light and the sky reflection. 1 = physically based.")]
         [Min(0f)]
@@ -72,7 +77,8 @@ namespace LoogaSoft.Atmosphere
 
         public bool RealTimeCapture => _realTimeCapture;
         public int UpdateInterval => Mathf.Max(1, _updateInterval);
-        public float Intensity => _intensity;
+        public int SteadyInterval => Mathf.Max(UpdateInterval, _steadyInterval);
+        public float Intensity => LoogaSkyState.Current.Ambient.intensity.Or(_intensity);
         public float VolumetricScatteringIntensity => _volumetricScatteringIntensity;
         public LoogaSkyLightLowerHemisphere LowerHemisphere => _lowerHemisphere;
         public int ReflectionSamples => _reflectionSamples;
@@ -84,7 +90,7 @@ namespace LoogaSoft.Atmosphere
         {
             get
             {
-                Color linear = _groundAlbedo.linear;
+                Color linear = LoogaSkyState.Current.Ambient.groundAlbedo.Or(_groundAlbedo).linear;
                 return new Vector3(linear.r, linear.g, linear.b);
             }
         }
@@ -135,6 +141,13 @@ namespace LoogaSoft.Atmosphere
         }
         #endregion
 
+        /// <summary>Copies the values of this component into profile settings.</summary>
+        internal void CopyTo(LoogaSkyAmbientSettings settings)
+        {
+            settings.intensity.Set(_intensity);
+            settings.groundAlbedo.Set(_groundAlbedo);
+        }
+
         #region Probe
         /// <summary>
         /// Applies a captured probe as the scene ambient light, if this sky light is still the active one.
@@ -145,7 +158,7 @@ namespace LoogaSoft.Atmosphere
 
             // Unity multiplies the stored probe by the scene ambient intensity. The sky light intensity is the only
             // scale of the captured sky, so the stored probe divides that factor out.
-            RenderSettings.ambientProbe = probe * (_intensity / GetAmbientIntensityScale());
+            RenderSettings.ambientProbe = probe * (Intensity / GetAmbientIntensityScale());
         }
 
         /// <summary>

@@ -15,10 +15,13 @@ namespace LoogaSoft.Atmosphere
         public const int CaptureSize = 128;
         private const string ComputeResource = "LoogaSkyLight";
         private const int MipCount = 8;
+        private const int HazeSize = 64;
         // Unity samples reflection mips 0 to 6 by perceptual roughness (UNITY_SPECCUBE_LOD_STEPS).
         internal const float SpecularLodSteps = 6f;
         private const int ShGroups = CaptureSize / 8;
         private const int ShPartialCount = ShGroups * ShGroups * 6;
+        // A camera height change below this (km) keeps the sky steady.
+        private const float SteadyViewHeightKm = 0.05f;
 
         // For each Unity SH coefficient: the cosine lobe convolution of its band divided by pi (1, 2/3, 1/4) times
         // the constant of its basis polynomial. Unity stores the coefficients with the constants already applied.
@@ -36,23 +39,32 @@ namespace LoogaSoft.Atmosphere
         private static readonly int GroundInputId = Shader.PropertyToID("_LoogaSkyLightGroundIrradiance");
         private static readonly int CubeOutputId = Shader.PropertyToID("_LoogaSkyLightCubeOutput");
         private static readonly int CaptureId = Shader.PropertyToID("_LoogaSkyLightCapture");
+        private static readonly int ClearId = Shader.PropertyToID("_LoogaSkyLightClear");
         private static readonly int ShPartialsId = Shader.PropertyToID("_LoogaSkyLightShPartials");
         private static readonly int ShPartialsInputId = Shader.PropertyToID("_LoogaSkyLightShPartialsInput");
         private static readonly int ShOutputId = Shader.PropertyToID("_LoogaSkyLightShOutput");
         private static readonly int ShPartialCountId = Shader.PropertyToID("_LoogaSkyLightShPartialCount");
 
+        private readonly LoogaSkyStarsRenderer _stars;
+        private readonly LoogaSkyBodyRenderer _bodies;
+        private readonly LoogaSkyCloudsRenderer _clouds;
         private ComputeShader _compute;
         private int _groundKernel;
         private int _captureKernel;
         private int _projectKernel;
         private int _reduceKernel;
         private int _prefilterKernel;
+        private int _hazeKernel;
         // Compute kernels cannot write a cube texture. They write 6-slice arrays, and copies fill the cubes that the
         // shaders sample.
         private RenderTexture _captureFaces;
         private RenderTexture _capture;
         private RenderTexture _reflectionFaces;
         private RenderTexture _reflection;
+        // Only with volumetric clouds: the sky without them, and the colour of the height fog.
+        private RenderTexture _clear;
+        private RenderTexture _hazeFaces;
+        private RenderTexture _haze;
         private GraphicsBuffer _groundIrradiance;
         private GraphicsBuffer _shPartials;
         private GraphicsBuffer _shOutput;
@@ -63,6 +75,12 @@ namespace LoogaSoft.Atmosphere
         private bool _immediate;
         private int _lastCaptureFrame = -1;
         private int _lastGameCameraFrame = -100;
+        // The sky of the last capture. While it stays the same, for example at a fixed time of day, the capture uses
+        // the steady interval.
+        private int _capturedVersion = -1;
+        private Vector3 _capturedSun;
+        private Color _capturedSunLight;
+        private float _capturedViewHeight;
         private Action<AsyncGPUReadbackRequest> _onReadback;
         private BaseRenderFunc<PassData, UnsafeGraphContext> _renderFunc;
 
@@ -75,16 +93,29 @@ namespace LoogaSoft.Atmosphere
             public bool prefilter;
         }
 
+        public LoogaSkyLightCapture(LoogaSkyStarsRenderer stars, LoogaSkyBodyRenderer bodies, LoogaSkyCloudsRenderer clouds)
+        {
+            _stars = stars;
+            _bodies = bodies;
+            _clouds = clouds;
+        }
+
         /// <summary>
         /// The prefiltered sky reflection, after the first capture.
         /// </summary>
         public RenderTexture Reflection => _hasReflection && _reflection != null && _reflection.IsCreated() ? _reflection : null;
 
         /// <summary>
+        /// The colour of the height fog by direction, without the shapes of the volumetric clouds. Null without such clouds:
+        /// then the fog uses the reflection.
+        /// </summary>
+        public RenderTexture Haze => _haze != null && _haze.IsCreated() ? _haze : null;
+
+        /// <summary>
         /// Returns true when this camera captures the sky in this frame: the first Game camera of the frame, or a
         /// Scene camera while no Game camera renders. A recapture request captures at once.
         /// </summary>
-        public bool ShouldCapture(LoogaSkyLight light, CameraType cameraType)
+        public bool ShouldCapture(LoogaSkyLight light, CameraType cameraType, float viewHeight)
         {
             int frame = Time.renderedFrameCount;
             if (cameraType == CameraType.Game) _lastGameCameraFrame = frame;
@@ -99,7 +130,8 @@ namespace LoogaSoft.Atmosphere
             if (cameraType == CameraType.SceneView && frame - _lastGameCameraFrame < 3) return false;
             // The second slice runs in the next frame, whatever the update interval is.
             if (_prefilterPending) return true;
-            return _lastCaptureFrame < 0 || frame - _lastCaptureFrame >= light.UpdateInterval;
+            int interval = IsSkySteady(viewHeight) ? light.SteadyInterval : light.UpdateInterval;
+            return _lastCaptureFrame < 0 || frame - _lastCaptureFrame >= interval;
         }
 
         /// <summary>
@@ -114,6 +146,12 @@ namespace LoogaSoft.Atmosphere
             bool prefilter = _immediate || _prefilterPending;
             _prefilterPending = capture && !prefilter;
             _immediate = false;
+            if (capture)
+            {
+                GetSun(out _capturedSun, out _capturedSunLight);
+                _capturedVersion = LoogaSkyAtmosphere.GlobalVersion;
+                _capturedViewHeight = viewHeight;
+            }
 
             using IUnsafeRenderGraphBuilder builder =
                 renderGraph.AddUnsafePass("Looga Sky Light Capture", out PassData passData);
@@ -138,6 +176,7 @@ namespace LoogaSoft.Atmosphere
             ReleaseTexture(ref _capture);
             ReleaseTexture(ref _reflectionFaces);
             ReleaseTexture(ref _reflection);
+            ReleaseHaze();
             _prefilterPending = false;
             _groundIrradiance?.Dispose();
             _shPartials?.Dispose();
@@ -146,6 +185,22 @@ namespace LoogaSoft.Atmosphere
             _shPartials = null;
             _shOutput = null;
             _hasReflection = false;
+        }
+
+        // The sun, the atmosphere and the camera height are the same as at the last capture.
+        private bool IsSkySteady(float viewHeight)
+        {
+            GetSun(out Vector3 direction, out Color light);
+            return _capturedVersion == LoogaSkyAtmosphere.GlobalVersion && direction == _capturedSun &&
+                light == _capturedSunLight && Mathf.Abs(viewHeight - _capturedViewHeight) < SteadyViewHeightKm;
+        }
+
+        private static void GetSun(out Vector3 direction, out Color light)
+        {
+            LoogaDirectionalLight sun = LoogaDirectionalLight.ActiveSun;
+            Light unityLight = sun != null ? sun.Light : null;
+            direction = sun != null ? sun.DirectionToSun : Vector3.zero;
+            light = unityLight != null ? unityLight.color * unityLight.intensity : Color.clear;
         }
 
         #region Execution
@@ -166,12 +221,24 @@ namespace LoogaSoft.Atmosphere
             cmd.SetComputeBufferParam(_compute, _captureKernel, GroundInputId, _groundIrradiance);
             cmd.SetComputeTextureParam(_compute, _captureKernel, CubeOutputId, _captureFaces, 0);
             cmd.DispatchCompute(_compute, _captureKernel, CaptureSize / 8, CaptureSize / 8, 6);
-            for (int face = 0; face < 6; face++)
+            _stars.DrawCapture(cmd, _captureFaces, viewHeight);
+            _bodies.DrawCapture(cmd, _captureFaces, viewHeight);
+            bool clouds = _clouds.HasCapture;
+            if (clouds)
             {
-                cmd.CopyTexture(_captureFaces, face, 0, _capture, face, 0);
+                EnsureHaze();
+                CopyFaces(cmd, _captureFaces, _clear);
+                cmd.GenerateMips(_clear);
+                _clouds.DrawCapture(cmd, _captureFaces);
+            }
+            else
+            {
+                ReleaseHaze();
             }
 
+            CopyFaces(cmd, _captureFaces, _capture);
             cmd.GenerateMips(_capture);
+            if (clouds) DrawHaze(cmd);
 
             // Diffuse: SH projection, then an async readback (no stall) into RenderSettings.ambientProbe.
             cmd.SetComputeTextureParam(_compute, _projectKernel, CaptureId, _capture);
@@ -185,13 +252,30 @@ namespace LoogaSoft.Atmosphere
             cmd.RequestAsyncReadback(_shOutput, _onReadback);
         }
 
+        private void DrawHaze(CommandBuffer cmd)
+        {
+            LoogaHeightFog fog = LoogaHeightFog.Active;
+            float mip = fog != null ? LoogaAtmosphereFogGlobals.GetSkyLightMip(fog) : 0f;
+            cmd.SetComputeVectorParam(_compute, PrefilterParamsId, new Vector4(HazeSize, mip, 0f, MipCount));
+            cmd.SetComputeTextureParam(_compute, _hazeKernel, CaptureId, _capture);
+            cmd.SetComputeTextureParam(_compute, _hazeKernel, ClearId, _clear);
+            cmd.SetComputeTextureParam(_compute, _hazeKernel, CubeOutputId, _hazeFaces);
+            cmd.DispatchCompute(_compute, _hazeKernel, HazeSize / 8, HazeSize / 8, 6);
+            CopyFaces(cmd, _hazeFaces, _haze);
+        }
+
+        private static void CopyFaces(CommandBuffer cmd, RenderTexture source, RenderTexture target)
+        {
+            for (int face = 0; face < 6; face++)
+            {
+                cmd.CopyTexture(source, face, 0, target, face, 0);
+            }
+        }
+
         private void Prefilter(CommandBuffer cmd, LoogaSkyLight light)
         {
             // Specular: mip 0 is the capture, the other mips hold GGX prefilters by Unity's roughness mapping.
-            for (int face = 0; face < 6; face++)
-            {
-                cmd.CopyTexture(_capture, face, 0, _reflection, face, 0);
-            }
+            CopyFaces(cmd, _capture, _reflection);
 
             cmd.SetComputeVectorParam(_compute, ParamsId, new Vector4(CaptureSize, 0f, 0f, 0f));
             cmd.SetComputeTextureParam(_compute, _prefilterKernel, CaptureId, _capture);
@@ -269,6 +353,7 @@ namespace LoogaSoft.Atmosphere
                 _projectKernel = _compute.FindKernel("ProjectSH");
                 _reduceKernel = _compute.FindKernel("ReduceSH");
                 _prefilterKernel = _compute.FindKernel("PrefilterSpecular");
+                _hazeKernel = _compute.FindKernel("Haze");
             }
 
             if (_capture == null || !_capture.IsCreated() || _captureFaces == null || !_captureFaces.IsCreated())
@@ -294,18 +379,35 @@ namespace LoogaSoft.Atmosphere
             return true;
         }
 
-        /// <summary>
-        /// Creates a cube (sampled) or a 6-slice array (written by the kernels) with all mips.
-        /// </summary>
-        internal static RenderTexture CreateTexture(string textureName, TextureDimension dimension)
+        private void EnsureHaze()
         {
-            var descriptor = new RenderTextureDescriptor(CaptureSize, CaptureSize, GraphicsFormat.R16G16B16A16_SFloat, 0,
-                MipCount)
+            if (_clear != null && _clear.IsCreated() && _hazeFaces.IsCreated() && _haze.IsCreated()) return;
+
+            ReleaseHaze();
+            _clear = CreateTexture("Looga Sky Light Clear Sky", TextureDimension.Cube);
+            _hazeFaces = CreateTexture("Looga Sky Light Haze Faces", TextureDimension.Tex2DArray, HazeSize, 1);
+            _haze = CreateTexture("Looga Sky Light Haze", TextureDimension.Cube, HazeSize, 1);
+        }
+
+        private void ReleaseHaze()
+        {
+            ReleaseTexture(ref _clear);
+            ReleaseTexture(ref _hazeFaces);
+            ReleaseTexture(ref _haze);
+        }
+
+        /// <summary>
+        /// Creates a cube (sampled) or a 6-slice array (written by the kernels) with its mips.
+        /// </summary>
+        internal static RenderTexture CreateTexture(string textureName, TextureDimension dimension, int size = CaptureSize,
+            int mipCount = MipCount)
+        {
+            var descriptor = new RenderTextureDescriptor(size, size, GraphicsFormat.R16G16B16A16_SFloat, 0, mipCount)
             {
                 dimension = dimension,
                 volumeDepth = dimension == TextureDimension.Tex2DArray ? 6 : 1,
                 enableRandomWrite = dimension == TextureDimension.Tex2DArray,
-                useMipMap = true,
+                useMipMap = mipCount > 1,
                 autoGenerateMips = false
             };
             var texture = new RenderTexture(descriptor)

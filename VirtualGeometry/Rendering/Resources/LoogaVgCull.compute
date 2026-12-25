@@ -45,6 +45,13 @@
 #pragma kernel VgCullRanges
 #pragma kernel VgPrepareRangeSlots
 #pragma kernel VgCullRangeSlots
+#pragma kernel VgExpandBrickGroups
+#pragma kernel VgCullInstanceList
+#pragma kernel VgPrepareNodesViews
+#pragma kernel VgSelectNodesViews
+#pragma kernel VgPrepareCandidatesViews
+#pragma kernel VgPrepareDeform
+#pragma kernel VgDeformVertices
 // DXC (as LoogaVgRaster.compute): the cluster selection is about 10 % faster than with FXC, with the same code.
 // DXC applies only where Unity supports it (Direct3D 12); Direct3D 11 uses FXC. The kernels use no shader model 6
 // feature, so both compilers accept them.
@@ -58,6 +65,8 @@
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgPlantFade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowPose.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
 #if defined(VG_WAVE_APPEND) && defined(UNITY_DEVICE_SUPPORTS_WAVE_ANY)
@@ -102,7 +111,11 @@ RWByteAddressBuffer _VgVisible;
 // takes the entries of its masked raster bins), 24 the largest node entry count and 25 the largest candidate cluster
 // count of the hierarchy traversal of a pass (VgPrepareCandidates). The counts are not clamped, so the renderer reads the
 // capacity that a view needs (VgCameraRenderer grows each list from an asynchronous readback).
+// From word VG_STATISTICS_PEAKS: the largest value of each word since the renderer last read the view back (VgClear folds the
+// counts of the last frame in). A camera view is read back only every few frames, and its lists must hold the need of each frame.
 RWByteAddressBuffer _VgStatistics;
+// The count words of a frame (VgView.StatisticsPeakWord).
+#define VG_STATISTICS_PEAKS 26u
 
 // The part instances of the current pass, two words each: instance slot, card record word (VgLoadCard).
 RWByteAddressBuffer _VgPartInstances;
@@ -111,8 +124,20 @@ uint _VgMaxPartInstances;
 uint _VgInstanceCount;
 // The range entries to scan (VgScene.RangeHighWater).
 uint _VgRangeCount;
+// The instance chunks to test after the ranges (VgScene.Chunks.cs), 0: none (VgCullInstances tests each instance).
+uint _VgChunkCount;
+// Eight floats for each chunk: the bounds center, the largest scale of its wind instances, the bounds extents, the largest
+// rest radius of its shadow casters (0: it has none).
+ByteAddressBuffer _VgInstanceChunks;
+// VG_CHUNK_SLOTS instance slots for each chunk, 0xFFFFFFFF for an empty place.
+ByteAddressBuffer _VgInstanceChunkSlots;
+// The largest move of a vertex of any wind instance at scale 1 (VgWind.LargestGrowth).
+float _VgChunkWindGrowth;
+#define VG_CHUNK_SLOTS 64u
+// Marks a chunk in the visible ranges.
+#define VG_VISIBLE_CHUNK 0x80000000u
 // The visible ranges of the main pass: words 0 to 2 the dispatch of VgCullRangeSlots, word 3 the count, then one word
-// for each visible range (at most _VgRangeCount).
+// for each visible range or instance chunk (at most _VgRangeCount + _VgChunkCount).
 RWByteAddressBuffer _VgVisibleRanges;
 // The same buffer for VgCullRangeSlots, read-only: it is also the dispatch arguments of that kernel.
 ByteAddressBuffer _VgVisibleRangesRead;
@@ -141,6 +166,9 @@ float _VgErrorPixels;
 // The dynamic wind views (_VgWindCasters = 2): the largest error of their coarser cut (MeshErrorLimit). At most
 // _VgErrorPixels = no coarser cut.
 float _VgWindErrorPixels;
+// The dynamic wind views: the error of the cut of a mesh whose cut is already in its voxel clusters (MeshErrorLimit).
+// At most _VgErrorPixels (also 0, when the renderer does not set it) = no coarser voxel cut.
+float _VgWindBrickErrorPixels;
 // Shadow views of the cached coarse levels: an instance whose estimated footprint (twice its rest bounds radius, in
 // texels) is under this value draws nothing. Unreal keeps such "detail geometry" out of coarse virtual shadow pages
 // (VirtualShadowMapPageOverlap.ush IsDetailGeometry). Instance level only, so no holes. 0 = off (camera views, fine
@@ -173,63 +201,129 @@ uint4 _VgShadowMarkParameters;
 float4 _VgShadowMarkTile;
 
 // Fill views of a GPU-owned shadow page table (LoogaSoft.Shadows.LoogaShadowPageMask): an instance or cluster is
-// selected only when its texel box touches the texels that a page to fill fills. x = 1 when the test is on, y = the first
-// mask word of the level, zw = the global page of the first window page. Tile texel = dot(row.xyz, position) + row.w;
-// window page = floor(texel / 128); the page bits are toroidal (word y + (global page y and 31), bit global page x and
-// 31); the filled texels of a page are its rect in _VgPageRects (LoogaShadowPages.hlsl). _VgPageMaskWindow: x = window
-// pages, y = level.
+// selected only when its texel box touches the texels that a page to fill fills. x = 1 when the test is on (2: whole pages,
+// for a level view with the pages that take dynamic casters; 3: and the selected clusters mark their pages), y = the first mask word of the level, zw = the global page of
+// the first window page. Tile texel = dot(row.xyz, position) + row.w; window page = floor(texel / 128); the page bits are
+// toroidal (LoogaPageRowWord, LoogaPageBit); the filled texels of a page are its rect in _VgPageRects
+// (LoogaShadowPageRects.hlsl). _VgPageMaskWindow: x = window pages, y = level.
 StructuredBuffer<uint> _VgPageMasks;
 StructuredBuffer<uint> _VgPageRects;
 int4 _VgPageMaskParameters;
 uint2 _VgPageMaskWindow;
 float4 _VgPageMaskRowX;
 float4 _VgPageMaskRowY;
+// The marks of the pages under the selected casters of a level view that draws into the pages (VgShadowCaster), in the
+// layout of the page masks. _VgPageMarkMargin: texels around the boxes, for the caster bias and the raster.
+RWStructuredBuffer<uint> _VgPageMarks;
+float _VgPageMarkMargin;
+// The static pages that can hide the casters of a view with marks (_VgPageOcclusion 1, or 2 without reversed Z): per table slot the physical page + 1
+// with complete static depth, or 0, and the depth bounds of the physical pages (LoogaPageBoundIndex). _VgPageMaskRowZ: world
+// position to the stored depth.
+StructuredBuffer<uint> _VgPageOccluders;
+StructuredBuffer<float> _VgPageBounds;
+float4 _VgPageMaskRowZ;
+uint _VgPageOcclusion;
 
 // Texels around the box: the caster bias moves vertices, and a triangle can cover a texel at the bounds (as the
 // Instancing page marks).
 #define VG_PAGE_MARGIN 2.0
 
-bool TouchesFillPage(float3 center, float radius)
+// The growth of the bounds for the wind (VgWindReach). A shadow view draws a plant outside the shadow dynamic set in its rest
+// pose (VgShadowPoseShare), so its bounds do not grow.
+float VgCasterReach(uint flags, uint instanceSlot)
 {
-    if (_VgPageMaskParameters.x == 0) return true;
+    if (_VgShadowView != 0u && _VgWindShadowPose.w > 0.0 && instanceSlot < VG_RANGE_BASE && (flags & VG_WIND_DYNAMIC) == 0u)
+        return 0.0;
+    return VgWindReach(flags, instanceSlot);
+}
 
-    float2 texel = float2(dot(_VgPageMaskRowX.xyz, center) + _VgPageMaskRowX.w,
-        dot(_VgPageMaskRowY.xyz, center) + _VgPageMaskRowY.w);
-    float2 reach = radius * float2(length(_VgPageMaskRowX.xyz), length(_VgPageMaskRowY.xyz)) + VG_PAGE_MARGIN;
+// The view settings of the cut, plane and fill page tests. A dispatch of one view takes them from the globals
+// (VgGlobalView). The joint hierarchy traversal of several shadow views (VgSelectNodesViews) takes each from
+// _VgViewStates (VgLoadViewState).
+struct VgViewState
+{
+    float4 planes[10];
+    uint planeCount;
+    float4 lodCamera;
+    uint orthographic;
+    float errorPixels;
+    float windErrorPixels;
+    float windBrickErrorPixels;
+    uint windCasters;
+    int4 pageMaskParameters;
+    uint2 pageMaskWindow;
+    float4 pageMaskRowX;
+    float4 pageMaskRowY;
+};
+
+VgViewState VgGlobalView()
+{
+    VgViewState view;
+    [unroll]
+    for (uint plane = 0; plane < 10; plane++)
+    {
+        view.planes[plane] = _VgPlanes[plane];
+    }
+    view.planeCount = _VgPlaneCount;
+    view.lodCamera = _VgLodCamera;
+    view.orthographic = _VgOrthographic;
+    view.errorPixels = _VgErrorPixels;
+    view.windErrorPixels = _VgWindErrorPixels;
+    view.windBrickErrorPixels = _VgWindBrickErrorPixels;
+    view.windCasters = _VgWindCasters;
+    view.pageMaskParameters = _VgPageMaskParameters;
+    view.pageMaskWindow = _VgPageMaskWindow;
+    view.pageMaskRowX = _VgPageMaskRowX;
+    view.pageMaskRowY = _VgPageMaskRowY;
+    return view;
+}
+
+bool TouchesFillPage(VgViewState view, float3 center, float radius)
+{
+    if (view.pageMaskParameters.x == 0) return true;
+
+    float2 texel = float2(dot(view.pageMaskRowX.xyz, center) + view.pageMaskRowX.w,
+        dot(view.pageMaskRowY.xyz, center) + view.pageMaskRowY.w);
+    float2 reach = radius * float2(length(view.pageMaskRowX.xyz), length(view.pageMaskRowY.xyz)) + VG_PAGE_MARGIN;
     int2 low = int2(floor(texel - reach));
     int2 high = int2(floor(texel + reach));
     int2 first = low >> LOOGA_PAGE_TEXEL_SHIFT;
     int2 last = high >> LOOGA_PAGE_TEXEL_SHIFT;
-    int window = (int)min(_VgPageMaskWindow.x, 32u);
+    int window = (int)min(view.pageMaskWindow.x, (uint)LOOGA_PAGE_TABLE_SIZE);
     if (last.x < 0 || last.y < 0 || first.x >= window || first.y >= window) return false;
 
     first = max(first, 0);
     last = min(last, window - 1);
-    // At most 32 rows and 32 columns (the window is clamped to 32 pages).
+    uint2 columns = LoogaPageRowMask(view.pageMaskParameters.z + first.x, last.x - first.x + 1);
+    // At most 64 rows and 64 columns (the window is clamped to the table).
     for (int row = first.y; row <= last.y; row++)
     {
-        uint fill = _VgPageMasks[(uint)_VgPageMaskParameters.y + ((uint)(_VgPageMaskParameters.w + row) & 31u)];
-        if (fill == 0u) continue;
+        uint word = (uint)view.pageMaskParameters.y + LoogaPageRowWord(0u, view.pageMaskParameters.w + row);
+        uint2 fill = uint2(_VgPageMasks[word], _VgPageMasks[word + 1u]) & columns;
+        if (all(fill == 0u)) continue;
 
         for (int column = first.x; column <= last.x; column++)
         {
-            int2 page = _VgPageMaskParameters.zw + int2(column, row);
-            if ((fill >> ((uint)page.x & 31u) & 1u) == 0u) continue;
+            int2 page = view.pageMaskParameters.zw + int2(column, row);
+            uint slotColumn = (uint)page.x & LOOGA_PAGE_TABLE_MASK;
+            if (((slotColumn < 32u ? fill.x : fill.y) >> (slotColumn & 31u) & 1u) == 0u) continue;
+
+            if (view.pageMaskParameters.x >= 2) return true;
 
             int2 pageTexel = int2(column, row) * LOOGA_PAGE_TEXELS;
-            uint rect = _VgPageRects[LoogaPageSlot(_VgPageMaskWindow.y, page)];
+            uint rect = _VgPageRects[LoogaPageSlot(view.pageMaskWindow.y, page)];
             if (LoogaPageRectTouches(rect, low - pageTexel, high - pageTexel)) return true;
         }
     }
     return false;
 }
 
-bool SphereVisible(float3 center, float radius)
+bool SphereVisible(VgViewState view, float3 center, float radius)
 {
     [unroll]
     for (uint plane = 0; plane < 10; plane++)
     {
-        if (plane < _VgPlaneCount && dot(_VgPlanes[plane].xyz, center) + _VgPlanes[plane].w < -radius) return false;
+        if (plane < view.planeCount && dot(view.planes[plane].xyz, center) + view.planes[plane].w < -radius) return false;
     }
     return true;
 }
@@ -284,14 +378,14 @@ bool BoxOccluded(float4x4 objectToWorld, float3 center, float3 extent)
 }
 
 // The screen size of an error, as ClusterDagSelection.ProjectedError: the distance to the nearest point of the sphere.
-float ProjectedError(float error, float4 sphere, float4x4 objectToWorld, float scale)
+float ProjectedError(VgViewState view, float error, float4 sphere, float4x4 objectToWorld, float scale)
 {
     if (error <= 0.0) return 0.0;
-    if (_VgOrthographic != 0u) return error * scale * _VgLodCamera.w;
+    if (view.orthographic != 0u) return error * scale * view.lodCamera.w;
 
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
-    float distance = length(center - _VgLodCamera.xyz) - sphere.w * scale;
-    return distance <= 1e-4 ? 3.0e38 : error * scale * _VgLodCamera.w / distance;
+    float distance = length(center - view.lodCamera.xyz) - sphere.w * scale;
+    return distance <= 1e-4 ? 3.0e38 : error * scale * view.lodCamera.w / distance;
 }
 
 // True when the cluster box is small on the screen, its triangles are small and it is fully in front of the near plane
@@ -396,6 +490,86 @@ uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags, ui
     return _VgPhase * VG_PASS_LISTS + (software ? VG_SOFTWARE_LIST : BinOf(cluster.triangleCount));
 }
 
+// Marks the pages under the box of a selected cluster that take dynamic casters: they get dynamic pages, and the cluster
+// draws into them.
+void MarkCasterPages(float4x4 objectToWorld, float3 boxCenter, float3 boxExtent)
+{
+    float3 axisX = mul(_VgPageMaskRowX.xyz, (float3x3)objectToWorld);
+    float3 axisY = mul(_VgPageMaskRowY.xyz, (float3x3)objectToWorld);
+    float3 center = mul(objectToWorld, float4(boxCenter, 1.0)).xyz;
+    float2 texel = float2(dot(_VgPageMaskRowX.xyz, center) + _VgPageMaskRowX.w,
+        dot(_VgPageMaskRowY.xyz, center) + _VgPageMaskRowY.w);
+    float2 reach = float2(dot(abs(axisX), boxExtent), dot(abs(axisY), boxExtent)) + _VgPageMarkMargin;
+    int window = (int)min(_VgPageMaskWindow.x, (uint)LOOGA_PAGE_TABLE_SIZE);
+    int2 first = max((int2)floor(texel - reach) >> LOOGA_PAGE_TEXEL_SHIFT, 0);
+    int2 last = min((int2)floor(texel + reach) >> LOOGA_PAGE_TEXEL_SHIFT, window - 1);
+    if (any(first > last)) return;
+
+    uint2 columns = LoogaPageRowMask(_VgPageMaskParameters.z + first.x, last.x - first.x + 1);
+    for (int row = first.y; row <= last.y; row++)
+    {
+        uint word = (uint)_VgPageMaskParameters.y + LoogaPageRowWord(0u, _VgPageMaskParameters.w + row);
+        uint2 pages = uint2(_VgPageMasks[word], _VgPageMasks[word + 1u]) & columns;
+        // Most clusters touch pages that others marked: a read first. An old value only costs one more atomic.
+        if ((pages.x & ~_VgPageMarks[word]) != 0u) InterlockedOr(_VgPageMarks[word], pages.x);
+        if ((pages.y & ~_VgPageMarks[word + 1u]) != 0u) InterlockedOr(_VgPageMarks[word + 1u], pages.y);
+    }
+}
+
+// True when a box changes no texel of the pages that take dynamic casters: at each tile under it, the static casters nearer to
+// the light cover the whole tile. A page without complete static depth hides nothing. The caster bias moves casters away from
+// the light only, so the box depth is on the safe side.
+bool HiddenByStaticPages(float4x4 objectToWorld, float3 boxCenter, float3 boxExtent)
+{
+    if (_VgPageOcclusion == 0u) return false;
+
+    float3 axisX = mul(_VgPageMaskRowX.xyz, (float3x3)objectToWorld);
+    float3 axisY = mul(_VgPageMaskRowY.xyz, (float3x3)objectToWorld);
+    float3 axisZ = mul(_VgPageMaskRowZ.xyz, (float3x3)objectToWorld);
+    float3 center = mul(objectToWorld, float4(boxCenter, 1.0)).xyz;
+    float2 texel = float2(dot(_VgPageMaskRowX.xyz, center) + _VgPageMaskRowX.w,
+        dot(_VgPageMaskRowY.xyz, center) + _VgPageMaskRowY.w);
+    float2 reach = float2(dot(abs(axisX), boxExtent), dot(abs(axisY), boxExtent)) + _VgPageMarkMargin;
+    float depth = dot(_VgPageMaskRowZ.xyz, center) + _VgPageMaskRowZ.w;
+    float depthReach = dot(abs(axisZ), boxExtent) + 2e-6;
+    // The compute shader has no UNITY_REVERSED_Z. The comparison takes depths where larger is nearer to the light.
+    float towardLight = _VgPageOcclusion == 1u ? 1.0 : -1.0;
+    float nearest = depth * towardLight + depthReach;
+    int window = (int)min(_VgPageMaskWindow.x, (uint)LOOGA_PAGE_TABLE_SIZE) * LOOGA_PAGE_TEXELS;
+    int2 first = max((int2)floor(texel - reach), 0) >> LOOGA_PAGE_BOUND_SHIFT;
+    int2 last = min((int2)floor(texel + reach), window - 1) >> LOOGA_PAGE_BOUND_SHIFT;
+    if (any(first > last)) return false;
+
+    // The step with at most 4 x 4 tiles under the box.
+    uint step = 0u;
+    [unroll]
+    for (uint next = 0u; next < LOOGA_PAGE_BOUND_LAST_STEP; next++)
+    {
+        if (any((last >> step) - (first >> step) > 3)) step++;
+    }
+    first >>= step;
+    last >>= step;
+    if (any(last - first > 3)) return false;
+
+    uint pageShift = LOOGA_PAGE_BOUND_LAST_STEP - step;
+    bool hidden = true;
+    [loop]
+    for (uint index = 0u; index < 16u; index++)
+    {
+        int2 tile = first + int2(index & 3u, index >> 2);
+        if (!hidden || any(tile > last)) continue;
+
+        int2 page = _VgPageMaskParameters.zw + (tile >> pageShift);
+        uint word = (uint)_VgPageMaskParameters.y + LoogaPageWord(0u, page);
+        if ((_VgPageMasks[word] & LoogaPageBit(page)) == 0u) continue;
+
+        uint occluder = _VgPageOccluders[LoogaPageSlot(_VgPageMaskWindow.y, page)];
+        float bound = _VgPageBounds[LoogaPageBoundIndex(max(occluder, 1u) - 1u, step, (uint2)tile & ((1u << pageShift) - 1u))];
+        hidden = occluder != 0u && bound * towardLight > nearest;
+    }
+    return hidden;
+}
+
 // Stores a selected cluster at its list entry and adds it to the statistics. card: the card record word + 1 of an
 // assembly part cluster, 0 for other clusters.
 void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRecord cluster, uint card)
@@ -423,7 +597,14 @@ void StoreCluster(uint list, uint entry, uint slot, uint clusterId, VgClusterRec
 // Appends a selected cluster to the list of its raster path and size in the current pass.
 void AppendCluster(uint slot, uint clusterId, VgClusterRecord cluster, float4x4 objectToWorld, uint flags, uint card)
 {
+    if (_VgPageMaskParameters.x == 3 && HiddenByStaticPages(objectToWorld, cluster.boxCenter, cluster.boxExtent)) return;
+
     uint list = ClusterList(cluster, objectToWorld, flags, slot);
+    [branch]
+    if (_VgPageMaskParameters.x == 3)
+    {
+        MarkCasterPages(objectToWorld, cluster.boxCenter, cluster.boxExtent);
+    }
     uint entry;
     _VgDrawArguments.InterlockedAdd(list * 16u + 4u, 1u, entry);
     StoreCluster(list, entry, slot, clusterId, cluster, card);
@@ -453,9 +634,18 @@ void AppendClusterWave(bool take, uint slot, uint clusterId, VgClusterRecord clu
     uint flags, uint card)
 {
     uint list = 0u;
+    if (take && _VgPageMaskParameters.x == 3)
+    {
+        take = !HiddenByStaticPages(objectToWorld, cluster.boxCenter, cluster.boxExtent);
+    }
     if (take)
     {
         list = ClusterList(cluster, objectToWorld, flags, slot);
+        [branch]
+        if (_VgPageMaskParameters.x == 3)
+        {
+            MarkCasterPages(objectToWorld, cluster.boxCenter, cluster.boxExtent);
+        }
     }
     uint lists = WaveActiveBitOr(take ? 1u << list : 0u);
     uint entry = 0u;
@@ -505,6 +695,13 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     {
         _VgSelectArguments.Store3(dispatch * 12u, uint3(0u, 1u, 1u));
     }
+    // The counts of the last frame go into the peaks before the reset.
+    [loop]
+    for (uint word = 0u; word < VG_STATISTICS_PEAKS; word++)
+    {
+        uint peak = (VG_STATISTICS_PEAKS + word) * 4u;
+        _VgStatistics.Store(peak, max(_VgStatistics.Load(peak), _VgStatistics.Load(word * 4u)));
+    }
     _VgStatistics.Store4(0, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(16, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store4(32, uint4(0u, 0u, 0u, 0u));
@@ -516,34 +713,63 @@ void VgClear(uint3 id : SV_DispatchThreadID)
 }
 
 // The camera view rules of a range slot (VgRangeView, the rules of the Looga Instancing mesh path SelectInstance and
-// its view fade): past the view distance the slot culls; its stable fraction culls it in the fade band and past the
-// thinning start. center, radius: the world sphere of the slot. Camera views only.
+// its view fade, LoogaVgPlantFade.hlsl VgRangeSlotAmount): a slot with a fade amount above 0 draws. center, radius: the
+// world sphere of the slot. Shadow views use the rules from the camera of the views (VgShadowSlotAmount; mode 0 keeps
+// every slot).
+// The shadow split of the grass ranges in a dynamic shadow set (VgScene.UpdateShadowSplits): x the margin in meters (0:
+// off), y the wind shadow distance.
+float4 _VgShadowSplit;
+
+#define VG_SPLIT_NONE 0u
+#define VG_SPLIT_CACHED 1u
+#define VG_SPLIT_DYNAMIC 2u
+// The split center is too far from the camera of the views: the range keeps the rule of the whole dynamic set.
+#define VG_SPLIT_STALE 3u
+
+// The shadow kind of a range slot of a split range. The range row 6 zw holds the split center from the bounds center (three
+// half floats) and the kind (w bits 16 to 31): 1 the plant shadow fade (slots past the band start minus the margin draw each
+// frame), 2 the wind (slots within the wind shadow distance plus the margin draw each frame). A split holds while the
+// camera is within the margin of its center: then a cached slot keeps a fade amount of 1 (fade) or its rest pose (wind).
+uint ShadowSplitPart(uint slot, float3 center, float radius)
+{
+    if (_VgShadowSplit.x <= 0.0) return VG_SPLIT_NONE;
+
+    uint row = VgRangeRow(slot);
+    uint4 rules = _VgRanges[row + 6u];
+    uint kind = rules.w >> 16;
+    if (kind == 0u || kind == VG_SPLIT_KIND_STORED_FADE) return VG_SPLIT_NONE;
+
+    float3 offset = float3(f16tof32(rules.z & 0xFFFFu), f16tof32(rules.z >> 16), f16tof32(rules.w & 0xFFFFu));
+    float3 split = asfloat(_VgRanges[row + 2u].xyz) + offset;
+    float margin = _VgShadowSplit.x;
+    if (distance(_VgPlantShadowFade.xyz, split) > margin) return VG_SPLIT_STALE;
+
+    float range = distance(center, split);
+    if (kind == 1u)
+    {
+        // The start of the fade band, as VgRangeSlotRule (shadow kinds).
+        float4 view = asfloat(_VgRanges[row + 5u]);
+        float shadowDistance = asfloat(rules.y);
+        float end = shadowDistance > 0.0 ? min(shadowDistance, view.x) : view.x;
+        float band = view.y > 0.0 ? min(view.y, end) : 0.25 * end;
+        return range + radius < end - band - margin ? VG_SPLIT_CACHED : VG_SPLIT_DYNAMIC;
+    }
+    return range - radius >= _VgShadowSplit.y + margin ? VG_SPLIT_CACHED : VG_SPLIT_DYNAMIC;
+}
+
 bool RangeSlotViewCulled(uint slot, float3 center, float radius)
 {
-    uint row = VgRangeRow(slot);
-    float4 view = asfloat(_VgRanges[row + 5u]);
-    bool culled = false;
-    [branch]
-    if (view.x > 0.0 && _VgShadowView == 0u)
+    // A split range is in both shadow kinds (VG_SHADOW_BOTH): each slot casts in one. Stale: the cached fills leave the
+    // range out, as without a split.
+    if (_VgShadowView != 0u && _VgWindCasters != 0u)
     {
-        uint4 store = _VgRanges[row + 1u];
-        float fraction = (float)(_VgStoreSlots[store.z + slot - VG_RANGE_BASE - store.w].y & 0x00FFFFFFu) /
-            16777216.0;
-        float density = asfloat(_VgRanges[row + 6u].x);
-        float range = distance(center, _VgLodCamera.xyz);
-        float edge = max(0.0, range - radius);
-        culled = fraction >= density || range - radius > view.x;
-        if (view.z > 0.0)
-        {
-            float falloff = saturate((range - view.z) / max(view.x - view.z, 0.001));
-            culled = culled || fraction >= density * lerp(1.0, view.w, falloff);
-        }
-        if (view.y > 0.0)
-        {
-            culled = culled || fraction / max(density, 0.000001) >= saturate((view.x - edge) / view.y);
-        }
+        uint part = ShadowSplitPart(slot, center, radius);
+        if (_VgWindCasters == 1u && (part == VG_SPLIT_DYNAMIC || part == VG_SPLIT_STALE)) return true;
+        if (_VgWindCasters == 2u && part == VG_SPLIT_CACHED) return true;
     }
-    return culled;
+    if (_VgShadowView != 0u) return VgShadowSlotAmount(slot, center, radius) <= 0.0;
+
+    return VgRangeSlotAmount(slot, center, radius, _VgLodCamera.xyz) <= 0.0;
 }
 
 // True when a caster of this rest bounds radius (world units) is too small for this coarse shadow view. Orthographic
@@ -566,20 +792,23 @@ void CullInstance(uint slot)
     if (_VgShadowView != 0u && (instance.flags & VG_CAST_SHADOWS) == 0u) return;
     // Shadow views of a cached level that must not cache moving casters: the cached fills skip the wind instances of
     // the dynamic set and the level's dynamic view takes only them (VgWindCasters). The CPU keeps the set and reports
-    // each change to the shadow cache (VgWind.UpdateDynamic), so an instance that joins or leaves it is never drawn
-    // both in the cache and each frame, and never missing.
+    // each change to the shadow cache (VgWind.UpdateDynamic). An instance that leaves it stays in the dynamic views for a
+    // few frames (VG_SHADOW_BOTH) until the cache has it, so it is never missing.
     bool dynamicWind = (instance.flags & VG_WIND_DYNAMIC) != 0u;
-    if ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind)) return;
+    if ((instance.flags & VG_SHADOW_BOTH) == 0u &&
+        ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind))) return;
 
     VgMeshEntry mesh = VgLoadMesh(meshSlot);
     float scale = VgMaximumScale(instance.objectToWorld);
     if (CoarseCasterCulled(mesh.sphere.w * scale)) return;
     // A moving wind instance: its bounds grow by the largest move of its vertices this frame.
-    float reach = VgWindReach(instance.flags, slot);
+    float reach = VgCasterReach(instance.flags, slot);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float radius = (mesh.sphere.w + reach) * scale;
-    if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return;
+    VgViewState view = VgGlobalView();
+    if (!SphereVisible(view, center, radius) || !TouchesFillPage(view, center, radius)) return;
     if (slot >= VG_RANGE_BASE && RangeSlotViewCulled(slot, center, radius)) return;
+    if (_VgPageMaskParameters.x == 3 && HiddenByStaticPages(instance.objectToWorld, mesh.boxCenter, mesh.boxExtent + reach)) return;
 
     uint entry;
     // An instance hidden behind last frame's pyramid waits for the post pass.
@@ -686,8 +915,9 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
 {
     clusterId = 0u;
     cluster = (VgClusterRecord)0;
+    VgViewState view = VgGlobalView();
     uint row = VgClusterRow(mesh, index);
-    float lodError = ProjectedError(VgClusterLodError(row), VgClusterLodSphere(row), objectToWorld, scale);
+    float lodError = ProjectedError(view, VgClusterLodError(row), VgClusterLodSphere(row), objectToWorld, scale);
     uint state = VG_STATE_RESIDENT;
     bool streamed = mesh.stateBase != 0u;
     if (lodError > limit)
@@ -698,7 +928,8 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
         if ((state & VG_STATE_STREAMING_LEAF) == 0u) return VG_SKIP;
     }
 
-    float parentError = ProjectedError(VgClusterParentError(row), VgClusterParentSphere(row), objectToWorld, scale);
+    float parentError = ProjectedError(view, VgClusterParentError(row), VgClusterParentSphere(row), objectToWorld,
+        scale);
     if (parentError <= limit) return VG_SKIP;
 
     // A cluster under the limit reads its state only here: most clusters of a scan fail a test before it.
@@ -713,7 +944,7 @@ uint SelectCluster(float4x4 objectToWorld, VgMeshEntry mesh, uint index, float s
     float4 sphere = VgClusterSphere(row);
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
     float radius = (sphere.w + reach) * scale;
-    if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return VG_SKIP;
+    if (!SphereVisible(view, center, radius) || !TouchesFillPage(view, center, radius)) return VG_SKIP;
 
     // A cluster of the cut that is not resident never draws (its parent level draws as a streaming leaf), and it asks
     // for its own group.
@@ -759,14 +990,25 @@ void DeferCluster(uint slot, uint clusterId)
 // pass marches each texel, so a voxel cut near the camera costs more than the triangles it replaces: the limit stays
 // under the smallest voxel error, projected from the farthest point of the mesh sphere (a lower bound for every voxel
 // cluster). Never finer than _VgErrorPixels.
-float MeshErrorLimit(VgMeshEntry mesh, float3 meshCenter, float scale)
+// A mesh whose base cut is already in its voxel clusters (far plants of the plant shadow fade band) cuts at
+// _VgWindBrickErrorPixels: larger, fewer bricks. Its pixels are smaller than the shadow detail that a receiver can show
+// (Kubera World 2026-12-17: x4 = -0.8 ms at 4K, no visible change).
+float MeshErrorLimit(VgViewState view, VgMeshEntry mesh, float3 meshCenter, float scale)
 {
-    float limit = _VgErrorPixels;
-    if (_VgWindCasters == 2u && _VgWindErrorPixels > _VgErrorPixels)
+    float limit = view.errorPixels;
+    if (view.windCasters == 2u && view.windBrickErrorPixels > view.errorPixels && mesh.brickError > 0.0)
     {
-        float farthest = _VgOrthographic != 0u ? 1.0 : length(meshCenter - _VgLodCamera.xyz) + mesh.sphere.w * scale;
-        float brick = mesh.brickError * scale * _VgLodCamera.w / max(farthest, 1e-4) * VG_BRICK_LIMIT_MARGIN;
-        limit = max(_VgErrorPixels, min(_VgWindErrorPixels, brick));
+        float farthestBrick = view.orthographic != 0u ? 1.0 :
+            length(meshCenter - view.lodCamera.xyz) + mesh.sphere.w * scale;
+        float brickError = mesh.brickError * scale * view.lodCamera.w / max(farthestBrick, 1e-4);
+        // The base cut is in the voxel clusters when the projected voxel error is under the base limit.
+        if (brickError <= view.errorPixels) return view.windBrickErrorPixels;
+    }
+    if (view.windCasters == 2u && view.windErrorPixels > view.errorPixels)
+    {
+        float farthest = view.orthographic != 0u ? 1.0 : length(meshCenter - view.lodCamera.xyz) + mesh.sphere.w * scale;
+        float brick = mesh.brickError * scale * view.lodCamera.w / max(farthest, 1e-4) * VG_BRICK_LIMIT_MARGIN;
+        limit = max(view.errorPixels, min(view.windErrorPixels, brick));
     }
     return limit;
 }
@@ -777,7 +1019,7 @@ void MeshScanCut(VgMeshEntry mesh, float4x4 toWorld, float scale, out float near
 {
     float3 meshCenter = mul(toWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     nearest = max(length(meshCenter - _VgLodCamera.xyz) - mesh.sphere.w * scale, 1e-4);
-    limit = MeshErrorLimit(mesh, meshCenter, scale);
+    limit = MeshErrorLimit(VgGlobalView(), mesh, meshCenter, scale);
 }
 
 // True when no cluster from index first on can be in the cut: the clusters are sorted by parent error, largest first,
@@ -826,7 +1068,7 @@ void SelectMeshClusters(uint slot, VgInstanceRecord instance, float4x4 toWorld, 
     MeshScanCut(mesh, toWorld, scale, nearest, limit);
     bool occlusion = card == 0u;
     // Assembly parts keep the rest pose (wind meshes draw as plain meshes).
-    float reach = card == 0u ? VgWindReach(instance.flags, slot) : 0.0;
+    float reach = card == 0u ? VgCasterReach(instance.flags, slot) : 0.0;
     // A count from mesh data: capped, so damaged data cannot run the loop (and wrap first) for billions of steps.
     uint clusterCount = min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS);
     uint end = min(clusterCount, min(chunkEnd, VG_ALL_CHUNKS) * VG_GROUP);
@@ -994,7 +1236,7 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         entry = _VgDeferredClusters.Load2(deferred * 8u);
         instance = VgLoadInstance(entry.x);
         cluster = VgLoadCluster(entry.y);
-        cluster.boxExtent += VgWindReach(instance.flags, entry.x);
+        cluster.boxExtent += VgCasterReach(instance.flags, entry.x);
         visible = !BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent);
     }
     bool reference = visible && VgIsCardReference(cluster);
@@ -1009,7 +1251,7 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint2 entry = _VgDeferredClusters.Load2(deferred * 8u);
     VgInstanceRecord instance = VgLoadInstance(entry.x);
     VgClusterRecord cluster = VgLoadCluster(entry.y);
-    cluster.boxExtent += VgWindReach(instance.flags, entry.x);
+    cluster.boxExtent += VgCasterReach(instance.flags, entry.x);
     if (BoxOccluded(instance.objectToWorld, cluster.boxCenter, cluster.boxExtent)) return;
 
     if (VgIsCardReference(cluster))
@@ -1316,13 +1558,47 @@ void VgBuildHzbMip(uint3 id : SV_DispatchThreadID)
 // (with the wind placement of the brick) runs about once for each corner, not once for each box vertex. Run after
 // VgFinish (the list count is clamped to its capacity there).
 RWByteAddressBuffer _VgBrickIndexedArgs;
+// The brick groups of the grouped brick draw (VgExpandBrickGroups): one word for each group of VG_BRICK_GROUP bricks of a
+// voxel cluster of the main brick list, entry << 4 | group. 0 capacity: the draw of VG_MAX_CLUSTER_BRICKS slots for each
+// voxel cluster. Arguments (words): 0-4 the indexed draw, 5-7 a copy of _VgBrickGroupArgs, 8 the voxel clusters,
+// 9-13 the fallback draw of VG_MAX_CLUSTER_BRICKS slots for each voxel cluster (no instances unless the groups overflow).
+RWByteAddressBuffer _VgBrickGroups;
+uint _VgBrickGroupCapacity;
+// The dispatch of VgExpandBrickGroups, in its own buffer: the kernel adds up the draw in _VgBrickIndexedArgs. With one buffer for
+// the dispatch and the draw, the GPU did not wait for the group count, and a draw right after the kernel had no instances.
+RWByteAddressBuffer _VgBrickGroupArgs;
+#define VG_BRICK_GROUP 8u
+// The brick setups of the grouped brick draw of a dynamic wind view (VgView.BrickSetups, LoogaVgShadowBricks.hlsl
+// VgLoadBrickSetup): VG_BRICK_SETUP_WORDS words for each brick slot of each group (group x VG_BRICK_GROUP + slot), the box
+// of the brick as the wind places it and the ray of the light through it. 0 capacity: no setups (the vertex function
+// places each corner). _VgBrickLight: the world direction toward the light (_LightDirection of the draw).
+RWByteAddressBuffer _VgBrickSetups;
+uint _VgBrickSetupCapacity;
+float4 _VgBrickLight;
+#define VG_BRICK_SETUP_WORDS 16u
+// The ray start distance in grid units (LoogaVgShadowBricks.hlsl VG_BRICK_RAY_LEAD).
+#define VG_BRICK_SETUP_LEAD 8.0
 
 [numthreads(1, 1, 1)]
 void VgBrickIndexedArgs(uint3 id : SV_DispatchThreadID)
 {
     uint bricks = _VgDrawArguments.Load(_VgBrickLists.x * 16u + 4u);
-    _VgBrickIndexedArgs.Store4(0, uint4(36u * VG_MAX_CLUSTER_BRICKS, bricks, 0u, 0u));
+    if (_VgBrickGroupCapacity == 0u)
+    {
+        _VgBrickIndexedArgs.Store4(0, uint4(36u * VG_MAX_CLUSTER_BRICKS, bricks, 0u, 0u));
+        _VgBrickIndexedArgs.Store(16, 0u);
+        return;
+    }
+    // Grouped: the instance count is the group count, which VgExpandBrickGroups adds up.
+    _VgBrickIndexedArgs.Store4(0, uint4(36u * VG_BRICK_GROUP, 0u, 0u, 0u));
     _VgBrickIndexedArgs.Store(16, 0u);
+    // With setups, one group of VgExpandBrickGroups for each voxel cluster, else one thread.
+    uint3 groups = VgDispatchGrid(_VgBrickSetupCapacity != 0u ? bricks : (bricks + 63u) / 64u);
+    _VgBrickGroupArgs.Store3(0, groups);
+    _VgBrickIndexedArgs.Store3(20, groups);
+    _VgBrickIndexedArgs.Store(32, bricks);
+    _VgBrickIndexedArgs.Store4(36, uint4(36u * VG_MAX_CLUSTER_BRICKS, 0u, 0u, 0u));
+    _VgBrickIndexedArgs.Store(52, 0u);
 }
 
 // One thread: the dispatch of the spans of this pass (VgSelectClusters listed them), at most the capacity.
@@ -1369,6 +1645,11 @@ void VgSelectSpans(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 #define VG_HIERARCHY_NODE 0xFFFFFFFFu
 // The bytes before the first entry of the node and candidate lists.
 #define VG_HIERARCHY_HEADER_BYTES 16u
+// The joint candidate list of several views (VgSelectNodesViews): words 0 to 3 the candidates added for each view, word 4
+// the node entries added; the region of view v starts VG_JOINT_CANDIDATE_EXTRA_BYTES + v * capacity * 8 bytes after
+// VG_HIERARCHY_HEADER_BYTES.
+#define VG_JOINT_NODE_COUNT_BYTE 16u
+#define VG_JOINT_CANDIDATE_EXTRA_BYTES 16u
 // The level argument slot bytes: x, y, z groups, the entry count and the first entry of the level (VgView).
 #define VG_LEVEL_SLOT_BYTES 32u
 // The level slots of each level argument buffer (VgScene.MaximumHierarchyLevels + 2: the last level writes one more).
@@ -1381,6 +1662,9 @@ RWByteAddressBuffer _VgNodes;
 // Candidate clusters (instance slot, mesh cluster index), two words each from VG_HIERARCHY_HEADER_BYTES. Word 0 the
 // entries added (not clamped).
 RWByteAddressBuffer _VgCandidates;
+// The same list for VgSelectCandidates, which only reads it: a read-only view keeps that kernel at 8 UAVs (Unity
+// refuses more than 8 for it).
+ByteAddressBuffer _VgCandidatesRead;
 // The level arguments: the even levels in the first buffer, the odd levels in the second. VgSelectNodes reads the slot
 // of its level (_VgLevelArgsRead, also its dispatch arguments) and writes the next one (_VgLevelArgsNext).
 // VgPrepareNodes writes both buffers.
@@ -1402,14 +1686,14 @@ uint2 VgMeshHierarchy(uint meshSlot)
 
 // The screen size of an error at the farthest point of a sphere: a lower bound of ProjectedError for every sphere
 // inside it (VgClusterHierarchy.FarthestProjectedError).
-float FarthestProjectedError(float error, float4 sphere, float4x4 objectToWorld, float scale)
+float FarthestProjectedError(VgViewState view, float error, float4 sphere, float4x4 objectToWorld, float scale)
 {
     if (error <= 0.0) return 0.0;
-    if (_VgOrthographic != 0u) return error * scale * _VgLodCamera.w;
+    if (view.orthographic != 0u) return error * scale * view.lodCamera.w;
 
     float3 center = mul(objectToWorld, float4(sphere.xyz, 1.0)).xyz;
-    float distance = length(center - _VgLodCamera.xyz) + sphere.w * scale;
-    return error * scale * _VgLodCamera.w / max(distance, 1e-4);
+    float distance = length(center - view.lodCamera.xyz) + sphere.w * scale;
+    return error * scale * view.lodCamera.w / max(distance, 1e-4);
 }
 
 // The instances of the current pass (main: visible, post: post instances).
@@ -1482,7 +1766,10 @@ groupshared uint VgGroupCandidateStart;
 // error projects to at most the limit at the farthest point of its LOD sphere. The culling sphere grows by the wind
 // reach, as the cluster spheres in SelectCluster. Cluster occlusion stays in SelectCluster (nodes are not tested
 // against the pyramid).
-bool VisitChild(uint slot, uint node, uint child, out uint childNode, out uint leafWord, out uint leafCount)
+// spans: list the spans of an instance of a mesh without a hierarchy (the joint traversal of several views does not:
+// VgShadowCaster joins views only without such meshes).
+bool VisitChild(VgViewState view, bool spans, uint slot, uint node, uint child, out uint childNode, out uint leafWord,
+    out uint leafCount)
 {
     childNode = 0u;
     leafWord = 0u;
@@ -1493,7 +1780,7 @@ bool VisitChild(uint slot, uint node, uint child, out uint childNode, out uint l
     uint2 hierarchy = VgMeshHierarchy(instance.mesh);
     if (hierarchy.x == 0u)
     {
-        if (_VgHierarchyLevel == 0u && child == 0u)
+        if (spans && _VgHierarchyLevel == 0u && child == 0u)
         {
             ListScanSpans(slot, mesh, instance.objectToWorld, scale);
         }
@@ -1507,22 +1794,23 @@ bool VisitChild(uint slot, uint node, uint child, out uint childNode, out uint l
     if (info.w == 0u) return false;
 
     float3 meshCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-    float limit = MeshErrorLimit(mesh, meshCenter, scale);
-    if (ProjectedError(asfloat(info.y), asfloat(_VgMeshRows[row + 2u]), instance.objectToWorld, scale) <= limit)
+    float limit = MeshErrorLimit(view, mesh, meshCenter, scale);
+    if (ProjectedError(view, asfloat(info.y), asfloat(_VgMeshRows[row + 2u]), instance.objectToWorld, scale) <= limit)
     {
         return false;
     }
     float4 bounds = asfloat(_VgMeshRows[row]);
     float3 center = mul(instance.objectToWorld, float4(bounds.xyz, 1.0)).xyz;
-    float radius = (bounds.w + VgWindReach(instance.flags, slot)) * scale;
-    if (!SphereVisible(center, radius) || !TouchesFillPage(center, radius)) return false;
+    float radius = (bounds.w + VgCasterReach(instance.flags, slot)) * scale;
+    if (!SphereVisible(view, center, radius) || !TouchesFillPage(view, center, radius)) return false;
 
     if (info.w == VG_HIERARCHY_NODE)
     {
         childNode = info.z;
         return true;
     }
-    if (FarthestProjectedError(asfloat(info.x), asfloat(_VgMeshRows[row + 1u]), instance.objectToWorld, scale) > limit)
+    if (FarthestProjectedError(view, asfloat(info.x), asfloat(_VgMeshRows[row + 1u]), instance.objectToWorld, scale) >
+        limit)
     {
         return false;
     }
@@ -1585,7 +1873,7 @@ void VgSelectNodes(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         }
         if (slot != VG_DEAD_MESH)
         {
-            visit = VisitChild(slot, node, child, childNode, leafWord, leafCount);
+            visit = VisitChild(VgGlobalView(), true, slot, node, child, childNode, leafWord, leafCount);
         }
     }
     uint nodeOffset = 0u;
@@ -1653,28 +1941,42 @@ void VgPrepareCandidates(uint3 id : SV_DispatchThreadID)
 
 // One thread for each candidate cluster: the cut, view and occlusion test of the scan (SelectCluster), then the same
 // deferred, part instance or list append as SelectMeshClusters.
+// The candidates of a view of the joint traversal (VgSelectNodesViews): the byte of its count in the joint list header
+// and the bytes from the first entry of a list to the first entry of its region. 0 for a traversal of one view. With
+// _VgCandidateJoint 1 this kernel also writes statistics words 24 and 25 (VgPrepareCandidates for one view).
+uint _VgCandidateCountByte;
+uint _VgCandidateEntryOffset;
+uint _VgCandidateJoint;
+
 [numthreads(VG_GROUP, 1, 1)]
 void VgSelectCandidates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint candidate = (group.y * VG_ROW + group.x) * VG_GROUP + thread;
+    uint candidates = _VgCandidatesRead.Load(_VgCandidateCountByte);
+    if (_VgCandidateJoint != 0u && candidate == 0u)
+    {
+        // The node count of all views of the traversal: the node list is shared.
+        _VgStatistics.Store2(96, max(_VgStatistics.Load2(96),
+            uint2(_VgCandidatesRead.Load(VG_JOINT_NODE_COUNT_BYTE), candidates)));
+    }
     uint slot = 0u;
     uint clusterId = 0u;
     VgClusterRecord cluster = (VgClusterRecord)0;
     VgInstanceRecord instance = (VgInstanceRecord)0;
     uint result = VG_SKIP;
-    if (candidate < min(_VgCandidates.Load(0), _VgCandidateCapacity))
+    if (candidate < min(candidates, _VgCandidateCapacity))
     {
-        uint2 entry = _VgCandidates.Load2(VG_HIERARCHY_HEADER_BYTES + candidate * 8u);
+        uint2 entry = _VgCandidatesRead.Load2(VG_HIERARCHY_HEADER_BYTES + _VgCandidateEntryOffset + candidate * 8u);
         slot = entry.x;
         instance = VgLoadInstance(slot);
         VgMeshEntry mesh = VgLoadMesh(instance.mesh);
         float scale = VgMaximumScale(instance.objectToWorld);
         float3 meshCenter = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
-        float limit = MeshErrorLimit(mesh, meshCenter, scale);
+        float limit = MeshErrorLimit(VgGlobalView(), mesh, meshCenter, scale);
         if (entry.y < min(mesh.clusterCount, VG_MAX_MESH_CLUSTERS))
         {
             result = SelectCluster(instance.objectToWorld, mesh, entry.y, scale, true,
-                VgWindReach(instance.flags, slot), limit, clusterId, cluster);
+                VgCasterReach(instance.flags, slot), limit, clusterId, cluster);
         }
     }
 #if defined(VG_USE_WAVE_APPEND)
@@ -1725,14 +2027,36 @@ bool WorldBoxVisible(float3 center, float3 extent)
     return true;
 }
 
-// One thread for each range entry: a live range whose bounds are in the view (and touch a page to fill in a fill view)
-// goes to the visible ranges. The slot cull tests the occlusion of each instance.
+// A chunk of near instances whose bounds are in the view (and touch a page to fill in a fill view) goes to the visible
+// ranges. Its bounds hold the culling spheres of its instances, so the slot cull finds the same instances as
+// VgCullInstances.
+void CullChunk(uint chunk)
+{
+    float4 centerWind = asfloat(_VgInstanceChunks.Load4(chunk * 32u));
+    float4 extentCaster = asfloat(_VgInstanceChunks.Load4(chunk * 32u + 16u));
+    if (_VgShadowView != 0u && (extentCaster.w <= 0.0 || CoarseCasterCulled(extentCaster.w))) return;
+
+    float3 extent = extentCaster.xyz + centerWind.w * _VgChunkWindGrowth;
+    if (!WorldBoxVisible(centerWind.xyz, extent) ||
+        !TouchesFillPage(VgGlobalView(), centerWind.xyz, length(extent))) return;
+
+    uint entry;
+    _VgVisibleRanges.InterlockedAdd(12, 1u, entry);
+    _VgVisibleRanges.Store(16u + entry * 4u, chunk | VG_VISIBLE_CHUNK);
+}
+
+// One thread for each range entry, then for each instance chunk: a live range whose bounds are in the view (and touch a page
+// to fill in a fill view) goes to the visible ranges. The slot cull tests the occlusion of each instance.
 [numthreads(VG_GROUP, 1, 1)]
 void VgCullRanges(uint3 id : SV_DispatchThreadID)
 {
     uint range = id.x;
-    if (range >= _VgRangeCount) return;
     if (_VgMeshEntryWords != VG_MESH_ENTRY_WORDS) return;
+    if (range >= _VgRangeCount)
+    {
+        if (range - _VgRangeCount < _VgChunkCount) CullChunk(range - _VgRangeCount);
+        return;
+    }
 
     uint row = range * VG_RANGE_ROWS;
     uint4 tail = _VgRanges[row];
@@ -1741,7 +2065,8 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
     // A range of the wind dynamic set (VgWind ranges) is one caster for the cache: the cached fills skip it and the
     // dynamic wind views take it, as CullInstance does for each instance.
     bool dynamicWind = (tail.z & VG_WIND_DYNAMIC) != 0u;
-    if ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind)) return;
+    if ((tail.z & VG_SHADOW_BOTH) == 0u &&
+        ((_VgWindCasters == 1u && dynamicWind) || (_VgWindCasters == 2u && !dynamicWind))) return;
 
     uint4 bounds = _VgRanges[row + 2u];
     if (bounds.w == 0u) return;
@@ -1759,9 +2084,20 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
     }
     // A range past its view distance draws nothing in a camera view (RangeSlotViewCulled).
     float viewDistance = asfloat(_VgRanges[row + 5u].x);
+    // With the plant shadow fade, a range with camera view rules (grass, detail plants) casts only into the finer levels,
+    // which hold the pages that the screen reads: not into the coarse levels, which keep their whole window
+    // (_VgCoarseCasterPixels > 0), so a range that joins or leaves the dynamic set refills only the finer levels.
+    if (viewDistance > 0.0 && _VgCoarseCasterPixels > 0.0 && VgPlantShadowMode() != 0u) return;
+    // Nor past its shadow end in the shadow views when the shadows follow the plant fade (VgPlantShadowMode).
+    if (viewDistance > 0.0 && _VgShadowView != 0u && VgPlantShadowMode() != 0u)
+    {
+        float shadowDistance = asfloat(_VgRanges[row + 6u].y);
+        float limit = shadowDistance > 0.0 ? min(shadowDistance, viewDistance) : viewDistance;
+        if (length(max(abs(VgShadowFadeCamera(row) - center) - extent, 0.0)) > limit) return;
+    }
     if (viewDistance > 0.0 && _VgShadowView == 0u &&
         length(max(abs(_VgLodCamera.xyz - center) - extent, 0.0)) > viewDistance) return;
-    if (!WorldBoxVisible(center, extent) || !TouchesFillPage(center, length(extent))) return;
+    if (!WorldBoxVisible(center, extent) || !TouchesFillPage(VgGlobalView(), center, length(extent))) return;
 
     uint entry;
     _VgVisibleRanges.InterlockedAdd(12, 1u, entry);
@@ -1771,22 +2107,592 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void VgPrepareRangeSlots(uint3 id : SV_DispatchThreadID)
 {
-    uint count = min(_VgVisibleRanges.Load(12), _VgRangeCount);
+    uint count = min(_VgVisibleRanges.Load(12), _VgRangeCount + _VgChunkCount);
     _VgVisibleRanges.Store3(0, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
 }
 
-// One group for each visible range: the threads cull its slots.
+// One group for each visible range or instance chunk: the threads cull its slots.
 [numthreads(VG_GROUP, 1, 1)]
 void VgCullRangeSlots(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint visible = group.y * VG_ROW + group.x;
-    if (visible >= min(_VgVisibleRangesRead.Load(12), _VgRangeCount)) return;
+    if (visible >= min(_VgVisibleRangesRead.Load(12), _VgRangeCount + _VgChunkCount)) return;
 
-    uint row = _VgVisibleRangesRead.Load(16u + visible * 4u) * VG_RANGE_ROWS;
-    uint first = VG_RANGE_BASE + _VgRanges[row + 1u].w;
-    uint count = min(_VgRanges[row + 2u].w, VG_RANGE_MAX_SLOTS);
+    // One CullInstance call for both kinds: the compiler expands each call.
+    uint entry = _VgVisibleRangesRead.Load(16u + visible * 4u);
+    bool chunk = (entry & VG_VISIBLE_CHUNK) != 0u;
+    uint first = 0u;
+    uint count = VG_CHUNK_SLOTS;
+    [branch]
+    if (chunk)
+    {
+        first = _VgInstanceChunkSlots.Load(((entry & ~VG_VISIBLE_CHUNK) * VG_CHUNK_SLOTS + thread) * 4u);
+        if (first >= _VgInstanceCount) return;
+    }
+    else
+    {
+        uint row = entry * VG_RANGE_ROWS;
+        first = VG_RANGE_BASE + _VgRanges[row + 1u].w;
+        count = min(_VgRanges[row + 2u].w, VG_RANGE_MAX_SLOTS);
+    }
     for (uint local = thread; local < count; local += VG_GROUP)
     {
-        CullInstance(first + local);
+        CullInstance(chunk ? first : first + local);
+    }
+}
+
+// One thread for each voxel cluster of the main brick list: its groups of VG_BRICK_GROUP bricks for the grouped brick shadow
+// draw (LoogaVgShadowBricks.hlsl). A cluster drew VG_MAX_CLUSTER_BRICKS brick slots before, and the empty slots still ran
+// their vertices and triangle setup (Kubera World 2026-12-17). Groups past the capacity do not draw: then the fallback draw
+// (words 9-13) draws all voxel clusters as before. A brick drawn twice writes the same depth.
+groupshared uint VgBrickGroupFirst;
+
+// Two halves in one word (x low).
+uint VgPackHalves(float x, float y)
+{
+    return f32tof16(x) | f32tof16(y) << 16;
+}
+
+// The setup of a brick slot (VG_BRICK_SETUP_WORDS words, LoogaVgShadowBricks.hlsl VgLoadBrickSetup): the world box
+// center (floats) and the mask words, then as halves the three world half axes, the fade, the grid start at the box
+// center, the lead distance, the grid half extent and the ray direction in grid units, then the valid flag. The
+// arithmetic is that of VgShadowBrickVertex for each corner; the halves move a corner by less than a thousandth of the
+// brick size.
+void VgStoreBrickSetup(uint record, VgClusterRecord cluster, VgBrick brick, VgInstanceRecord instance, float fade)
+{
+    float3 center;
+    float3 extent;
+    VgBrickBox(cluster, brick, center, extent);
+    float edge = VgVoxelEdge(cluster);
+    float3 centerWS = mul(instance.objectToWorld, float4(center, 1.0)).xyz;
+    float3 axisX = float3(instance.objectToWorld._m00, instance.objectToWorld._m10, instance.objectToWorld._m20) * extent.x;
+    float3 axisY = float3(instance.objectToWorld._m01, instance.objectToWorld._m11, instance.objectToWorld._m21) * extent.y;
+    float3 axisZ = float3(instance.objectToWorld._m02, instance.objectToWorld._m12, instance.objectToWorld._m22) * extent.z;
+    float3 lightOS = mul((float3x3)instance.worldToObject, _VgBrickLight.xyz);
+    float lead = VG_BRICK_SETUP_LEAD / max(length(lightOS), 1e-6);
+    float3 grid = (center - brick.origin) / edge + lightOS * lead;
+    float3 gridExtent = extent / edge;
+    float3 direction = -lightOS / edge;
+    uint address = record * VG_BRICK_SETUP_WORDS * 4u;
+    _VgBrickSetups.Store4(address, uint4(asuint(centerWS), brick.mask.x));
+    _VgBrickSetups.Store4(address + 16u, uint4(VgPackHalves(axisX.x, axisX.y), VgPackHalves(axisX.z, axisY.x),
+        VgPackHalves(axisY.y, axisY.z), VgPackHalves(axisZ.x, axisZ.y)));
+    _VgBrickSetups.Store4(address + 32u, uint4(VgPackHalves(axisZ.z, fade), brick.mask.y, VgPackHalves(grid.x, grid.y),
+        VgPackHalves(grid.z, edge * lead)));
+    _VgBrickSetups.Store4(address + 48u, uint4(VgPackHalves(gridExtent.x, gridExtent.y),
+        VgPackHalves(gridExtent.z, direction.x), VgPackHalves(direction.y, direction.z), 1u));
+}
+
+// One group for each voxel cluster of the main brick list (_VgBrickSetupCapacity > 0): thread 0 adds the groups of the
+// cluster, then each thread writes the group words and places the bricks of its slots with the wind once (the vertex
+// function placed each of the 8 corners of a brick: Kubera World 2026-12-20, 0.18-0.30 ms of 0.95-1.30 ms Page Bricks).
+// A slot past the brick count gets a setup without the valid flag; a slot past the setup capacity gets none (the vertex
+// function places it).
+void VgExpandBrickSetups(uint entry, uint thread)
+{
+    if (entry >= _VgBrickIndexedArgs.Load(32)) return;
+
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgBrickLists.x) + entry));
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    if (!VgIsBrick(cluster)) return;
+
+    uint count = VgBrickCount(cluster);
+    uint groups = (count + VG_BRICK_GROUP - 1u) / VG_BRICK_GROUP;
+    if (thread == 0u)
+    {
+        uint first;
+        _VgBrickIndexedArgs.InterlockedAdd(4, groups, first);
+        if (first + groups > _VgBrickGroupCapacity) _VgBrickIndexedArgs.Store(40, _VgBrickIndexedArgs.Load(32));
+        VgBrickGroupFirst = first;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint firstGroup = VgBrickGroupFirst;
+    uint drawn = min(groups, _VgBrickGroupCapacity - min(firstGroup, _VgBrickGroupCapacity));
+    for (uint index = thread; index < drawn; index += 64u)
+    {
+        _VgBrickGroups.Store((firstGroup + index) * 4u, entry << 4 | index);
+    }
+
+    VgInstanceRecord instance = VgLoadInstance(visible.x);
+    float fade = VgShadowFadeAmount(instance, visible.x);
+    VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, 0u);
+    float poseShare = VgShadowPoseShare(instance, visible.x);
+    if (poseShare <= 0.0) wind.active = false;
+    uint slots = min(drawn * VG_BRICK_GROUP, VG_MAX_CLUSTER_BRICKS);
+    for (uint slot = thread; slot < slots; slot += 64u)
+    {
+        uint record = firstGroup * VG_BRICK_GROUP + slot;
+        if (record >= _VgBrickSetupCapacity) break;
+
+        if (slot >= count)
+        {
+            _VgBrickSetups.Store4(record * VG_BRICK_SETUP_WORDS * 4u + 48u, 0u);
+            continue;
+        }
+        VgBrick brick = VgLoadBrick(cluster, slot);
+        VgInstanceRecord placed = instance;
+        VgShadowPlaceBrick(wind, cluster, brick, poseShare, placed);
+        VgStoreBrickSetup(record, cluster, brick, placed, fade);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void VgExpandBrickGroups(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    [branch]
+    if (_VgBrickSetupCapacity != 0u)
+    {
+        VgExpandBrickSetups(VgDispatchEntry(group.xy, _VgBrickIndexedArgs.Load(20)), thread);
+        return;
+    }
+    uint entry = VgDispatchEntry(group.xy, _VgBrickIndexedArgs.Load(20)) * 64u + thread;
+    if (entry >= _VgBrickIndexedArgs.Load(32)) return;
+
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgBrickLists.x) + entry));
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    if (!VgIsBrick(cluster)) return;
+
+    uint groups = (VgBrickCount(cluster) + VG_BRICK_GROUP - 1u) / VG_BRICK_GROUP;
+    uint first;
+    _VgBrickIndexedArgs.InterlockedAdd(4, groups, first);
+    if (first + groups > _VgBrickGroupCapacity) _VgBrickIndexedArgs.Store(40, _VgBrickIndexedArgs.Load(32));
+    for (uint index = 0u; index < groups && first + index < _VgBrickGroupCapacity; index++)
+    {
+        _VgBrickGroups.Store((first + index) * 4u, entry << 4 | index);
+    }
+}
+
+// The dynamic wind views (_VgWindCasters = 2): the instance slots of the wind dynamic set and of the instances that leave it
+// (VgScene.WindCandidates), so these views do not scan all instances. CullInstance tests the flags again, so an extra slot
+// costs one thread.
+ByteAddressBuffer _VgInstanceList;
+uint _VgInstanceListCount;
+
+[numthreads(VG_GROUP, 1, 1)]
+void VgCullInstanceList(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgInstanceListCount) return;
+
+    uint slot = _VgInstanceList.Load(id.x * 4u);
+    if (slot >= _VgInstanceCount) return;
+
+    CullInstance(slot);
+}
+
+
+// Joint hierarchy traversal of several shadow views (VgShadowCaster: the dynamic wind views of the shadow levels, which
+// take the same casters). Each view culls its instances with its own dispatches. Then one traversal visits the hierarchy
+// of the visible instances of all views: one dispatch for each level, not one for each level of each view (Unreal culls
+// the nodes of all virtual shadow map views in one traversal). A node entry carries its view in the bits from
+// VG_NODE_VIEW_SHIFT of its node word (a mesh has fewer than 2^24 nodes, VgMeshHierarchy). Each view adds its candidate
+// clusters to its own region of the joint candidate list, and its own VgSelectCandidates dispatch reads that region. Each
+// view keeps its own tests (VgViewState), so it selects the same clusters as alone.
+#define VG_JOINT_VIEWS 4u
+// The candidate list region of each view: its first entry and its entries (VgView.Joint.cs JointHierarchy).
+uint4 _VgViewCandidateStarts;
+uint4 _VgViewCandidateCapacities;
+#define VG_VIEW_STATE_VECTORS 17u
+#define VG_NODE_VIEW_SHIFT 24u
+#define VG_NODE_INDEX_MASK 0xFFFFFFu
+
+// VG_VIEW_STATE_VECTORS vectors for each view (VgView.WriteViewState): 0 to 9 the planes, 10 the LOD camera, 11 and 12 the
+// page mask rows, 13 the page mask parameters, 14 x the plane count, y orthographic, z the wind casters, 15 x the error,
+// y the wind error, z the wind brick error pixels, 16 x the page mask window pages, y the page mask level.
+StructuredBuffer<uint4> _VgViewStates;
+uint _VgViewCount;
+// The visible instances of each view, and its statistics (word 0: their count).
+ByteAddressBuffer _VgViewInstances0;
+ByteAddressBuffer _VgViewInstances1;
+ByteAddressBuffer _VgViewInstances2;
+ByteAddressBuffer _VgViewInstances3;
+ByteAddressBuffer _VgViewStatistics0;
+ByteAddressBuffer _VgViewStatistics1;
+ByteAddressBuffer _VgViewStatistics2;
+ByteAddressBuffer _VgViewStatistics3;
+// The candidate dispatch of each view, three words each (VgPrepareCandidatesViews).
+RWByteAddressBuffer _VgViewDispatch;
+
+VgViewState VgLoadViewState(uint view)
+{
+    uint first = min(view, VG_JOINT_VIEWS - 1u) * VG_VIEW_STATE_VECTORS;
+    VgViewState state;
+    [unroll]
+    for (uint plane = 0; plane < 10; plane++)
+    {
+        state.planes[plane] = asfloat(_VgViewStates[first + plane]);
+    }
+    state.lodCamera = asfloat(_VgViewStates[first + 10u]);
+    state.pageMaskRowX = asfloat(_VgViewStates[first + 11u]);
+    state.pageMaskRowY = asfloat(_VgViewStates[first + 12u]);
+    state.pageMaskParameters = asint(_VgViewStates[first + 13u]);
+    uint4 flags = _VgViewStates[first + 14u];
+    state.planeCount = flags.x;
+    state.orthographic = flags.y;
+    state.windCasters = flags.z;
+    float4 errors = asfloat(_VgViewStates[first + 15u]);
+    state.errorPixels = errors.x;
+    state.windErrorPixels = errors.y;
+    state.windBrickErrorPixels = errors.z;
+    state.pageMaskWindow = _VgViewStates[first + 16u].xy;
+    return state;
+}
+
+uint JointViewCount()
+{
+    return min(_VgViewCount, VG_JOINT_VIEWS);
+}
+
+uint JointInstanceCount(uint view)
+{
+    if (view >= JointViewCount()) return 0u;
+
+    switch (view)
+    {
+        case 0u: return _VgViewStatistics0.Load(0);
+        case 1u: return _VgViewStatistics1.Load(0);
+        case 2u: return _VgViewStatistics2.Load(0);
+        default: return _VgViewStatistics3.Load(0);
+    }
+}
+
+uint JointInstance(uint view, uint index)
+{
+    switch (view)
+    {
+        case 0u: return _VgViewInstances0.Load(index * 4u);
+        case 1u: return _VgViewInstances1.Load(index * 4u);
+        case 2u: return _VgViewInstances2.Load(index * 4u);
+        default: return _VgViewInstances3.Load(index * 4u);
+    }
+}
+
+// One thread: starts the joint traversal. As VgPrepareNodes, and level 0 holds the visible instances of all views one
+// view after the other: the first entries of views 1 to 3 are words 5 to 7 of level slot 0.
+[numthreads(1, 1, 1)]
+void VgPrepareNodesViews(uint3 id : SV_DispatchThreadID)
+{
+    _VgNodes.Store(0, 0u);
+    _VgCandidates.Store4(0, uint4(0u, 0u, 0u, 0u));
+    _VgCandidates.Store(VG_JOINT_NODE_COUNT_BYTE, 0u);
+    for (uint slot = 0u; slot < VG_LEVEL_SLOTS; slot++)
+    {
+        _VgLevelArgsEven.Store4(slot * VG_LEVEL_SLOT_BYTES, uint4(0u, 0u, 1u, 0u));
+        _VgLevelArgsEven.Store(slot * VG_LEVEL_SLOT_BYTES + 16u, 0u);
+        _VgLevelArgsOdd.Store4(slot * VG_LEVEL_SLOT_BYTES, uint4(0u, 0u, 1u, 0u));
+        _VgLevelArgsOdd.Store(slot * VG_LEVEL_SLOT_BYTES + 16u, 0u);
+    }
+    uint first1 = JointInstanceCount(0u);
+    uint first2 = first1 + JointInstanceCount(1u);
+    uint first3 = first2 + JointInstanceCount(2u);
+    uint count = first3 + JointInstanceCount(3u);
+    _VgLevelArgsEven.Store4(0, uint4(LevelGroups(count), 1u, count));
+    _VgLevelArgsEven.Store3(20, uint3(first1, first2, first3));
+}
+
+groupshared uint VgGroupViewCandidates[VG_JOINT_VIEWS];
+groupshared uint VgGroupViewCandidateStart[VG_JOINT_VIEWS];
+
+// One thread for each child of each entry of the level, as VgSelectNodes, for the entries of all views.
+[numthreads(VG_GROUP, 1, 1)]
+void VgSelectNodesViews(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint levelSlot = _VgHierarchyLevel * VG_LEVEL_SLOT_BYTES;
+    uint nextSlot = levelSlot + VG_LEVEL_SLOT_BYTES;
+    uint2 level = _VgLevelArgsRead.Load2(levelSlot + 12u);
+    uint item = (group.y * VG_ROW + group.x) * VG_GROUP + thread;
+    uint entry = item / VG_HIERARCHY_FANOUT;
+    uint child = item % VG_HIERARCHY_FANOUT;
+    if (thread < VG_JOINT_VIEWS)
+    {
+        VgGroupViewCandidates[thread] = 0u;
+        VgGroupViewCandidateStart[thread] = 0u;
+    }
+    if (thread == 0u)
+    {
+        VgGroupNodes = 0u;
+        if (group.x == 0u && group.y == 0u)
+        {
+            _VgLevelArgsNext.Store(nextSlot + 16u,
+                _VgHierarchyLevel == 0u ? 0u : min(level.y + level.x, _VgNodeCapacity));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint view = 0u;
+    uint slot = 0u;
+    uint childNode = 0u;
+    uint leafWord = 0u;
+    uint leafCount = 0u;
+    bool visit = false;
+    if (entry < level.x)
+    {
+        uint node = 0u;
+        if (_VgHierarchyLevel == 0u)
+        {
+            uint3 firsts = _VgLevelArgsRead.Load3(20u);
+            view = (entry >= firsts.x ? 1u : 0u) + (entry >= firsts.y ? 1u : 0u) + (entry >= firsts.z ? 1u : 0u);
+            uint first = view == 0u ? 0u : view == 1u ? firsts.x : view == 2u ? firsts.y : firsts.z;
+            slot = JointInstance(view, entry - first);
+        }
+        else if (level.y + entry < _VgNodeCapacity)
+        {
+            uint2 nodeEntry = _VgNodes.Load2(VG_HIERARCHY_HEADER_BYTES + (level.y + entry) * 8u);
+            slot = nodeEntry.x;
+            view = nodeEntry.y >> VG_NODE_VIEW_SHIFT;
+            node = nodeEntry.y & VG_NODE_INDEX_MASK;
+        }
+        else
+        {
+            slot = VG_DEAD_MESH;
+        }
+        if (slot != VG_DEAD_MESH && view < JointViewCount())
+        {
+            visit = VisitChild(VgLoadViewState(view), false, slot, node, child, childNode, leafWord, leafCount);
+        }
+    }
+    uint nodeOffset = 0u;
+    uint candidateOffset = 0u;
+    if (visit && leafCount == 0u)
+    {
+        InterlockedAdd(VgGroupNodes, 1u, nodeOffset);
+    }
+    if (leafCount > 0u)
+    {
+        InterlockedAdd(VgGroupViewCandidates[view], leafCount, candidateOffset);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (thread == 0u)
+    {
+        uint nodes = VgGroupNodes;
+        if (nodes > 0u)
+        {
+            uint start;
+            _VgNodes.InterlockedAdd(0, nodes, start);
+            VgGroupNodeStart = start;
+            uint total;
+            _VgLevelArgsNext.InterlockedAdd(nextSlot + 12u, nodes, total);
+            uint2 groups = LevelGroups(total + nodes);
+            _VgLevelArgsNext.InterlockedMax(nextSlot, groups.x);
+            _VgLevelArgsNext.InterlockedMax(nextSlot + 4u, groups.y);
+        }
+    }
+    if (thread < VG_JOINT_VIEWS && VgGroupViewCandidates[thread] > 0u)
+    {
+        uint start;
+        _VgCandidates.InterlockedAdd(thread * 4u, VgGroupViewCandidates[thread], start);
+        VgGroupViewCandidateStart[thread] = start;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (visit && leafCount == 0u)
+    {
+        uint index = VgGroupNodeStart + nodeOffset;
+        if (index < _VgNodeCapacity)
+        {
+            _VgNodes.Store2(VG_HIERARCHY_HEADER_BYTES + index * 8u, uint2(slot, childNode | view << VG_NODE_VIEW_SHIFT));
+        }
+    }
+    uint start = VgGroupViewCandidateStart[view] + candidateOffset;
+    // A view past the last one has no children to write, but the index stays inside the vector.
+    uint capacity = _VgViewCandidateCapacities[min(view, VG_JOINT_VIEWS - 1u)];
+    uint fit = start < capacity ? min(leafCount, capacity - start) : 0u;
+    uint region = VG_HIERARCHY_HEADER_BYTES + VG_JOINT_CANDIDATE_EXTRA_BYTES +
+        _VgViewCandidateStarts[min(view, VG_JOINT_VIEWS - 1u)] * 8u;
+    for (uint offset = 0u; offset < fit; offset++)
+    {
+        _VgCandidates.Store2(region + (start + offset) * 8u, uint2(slot, VgMeshWord(leafWord + offset)));
+    }
+}
+
+// One thread: the node count for the statistics of each view, and the candidate dispatch of each view. Each dispatch has
+// at least one group: VgSelectCandidates writes the statistics of its view.
+[numthreads(1, 1, 1)]
+void VgPrepareCandidatesViews(uint3 id : SV_DispatchThreadID)
+{
+    _VgCandidates.Store(VG_JOINT_NODE_COUNT_BYTE, _VgNodes.Load(0));
+    [unroll]
+    for (uint view = 0u; view < VG_JOINT_VIEWS; view++)
+    {
+        uint count = min(_VgCandidates.Load(view * 4u), _VgViewCandidateCapacities[view]);
+        uint groups = max((count + VG_GROUP - 1u) / VG_GROUP, 1u);
+        _VgViewDispatch.Store3(view * 12u, uint3(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW, 1u));
+    }
+}
+
+// Vertex pre-pass of a camera pass (VgView.Deform.cs): the hardware raster runs the vertex function three times for each
+// triangle (no vertex reuse), and the resolve moves the three corners of each pixel again: each moved its vertices with the
+// wind. Here each vertex of a wind cluster of the lists of the pass (hardware, software and masked: every list that a resolve
+// pixel can come from) gets its moved object-space position and normal once, as VgVisibilityVertex and VgLoadTrianglePixel
+// moved them (plant Grow and card placement stay with the instance matrix). The vertex function and the resolve then read
+// them (LoogaVgVisibility.hlsl, LoogaVgResolve.hlsl), so both take the same corners. A cluster that the wind does not move,
+// or that is past the capacity, gets VG_NO_DEFORM: its vertices move in the vertex function and the resolve as before.
+#define VG_NO_DEFORM 0xFFFFFFFFu
+#define VG_DEFORM_HEADER_BYTES 16u
+#define VG_DEFORM_VERTEX_BYTES 12u
+// The steps of a position code on each axis (21 bits).
+#define VG_DEFORM_STEPS 2097151.0
+#define VG_DEFORM_GROUP 64u
+// The largest vertex list of a cluster (VgMeshData.MaximumClusterVertices, LoogaVgRasterCommon.hlsl VG_CLUSTER_VERTICES).
+#define VG_DEFORM_VERTICES 256u
+// The lists of a pass that the pre-pass takes: the three hardware bins, the software list and the masked list.
+#define VG_DEFORM_LISTS 5u
+// Word 0: the vertices that the clusters of the frame asked for (not clamped). From VG_DEFORM_HEADER_BYTES, three words for
+// each vertex: the moved object-space position as 21 bits on each axis in the range of its cluster (VgDeformPack), and the
+// moved normal (octahedral, 16 bits for each code).
+RWByteAddressBuffer _VgDeformed;
+// Two words for each visible list entry of the lists of the pass: the first vertex of its cluster in _VgDeformed (or
+// VG_NO_DEFORM), and the range of its positions: the largest distance on one axis from the cluster box center (float bits).
+// A step of a code is then about a millionth of the cluster size.
+RWByteAddressBuffer _VgDeformBase;
+// The dispatch of VgDeformVertices (words 0 to 2) and the entries of the lists of the pass (words 3 to 7).
+RWByteAddressBuffer _VgDeformArgs;
+ByteAddressBuffer _VgDeformArgsRead;
+// x = the vertices that _VgDeformed holds, y = the first list of the pass, z = the masked list of the pass, w = bit 0: the
+// first pass of a frame (the vertex count starts at 0), bit 1: every cluster, also those that the wind does not move, bit 2:
+// not the software list.
+uint4 _VgDeformParameters;
+
+uint DeformList(uint index)
+{
+    return index < 4u ? _VgDeformParameters.y + index : _VgDeformParameters.z;
+}
+
+[numthreads(1, 1, 1)]
+void VgPrepareDeform(uint3 id : SV_DispatchThreadID)
+{
+    if ((_VgDeformParameters.w & 1u) != 0u)
+    {
+        _VgDeformed.Store(0, 0u);
+    }
+    uint groups = 0u;
+    [unroll]
+    for (uint index = 0u; index < VG_DEFORM_LISTS; index++)
+    {
+        uint count = _VgDrawArguments.Load(DeformList(index) * 16u + 4u);
+        _VgDeformArgs.Store(12u + index * 4u, count);
+        groups += count;
+    }
+    _VgDeformArgs.Store3(0, uint3(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW, 1u));
+}
+
+// The octahedral code pair of a unit normal, 16 bits each (the inverse of VgOctahedralDecode with 16 bits).
+uint VgDeformNormalCodes(float3 normal)
+{
+    float3 n = normal / max(abs(normal.x) + abs(normal.y) + abs(normal.z), 1e-20);
+    float2 folded = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    uint2 codes = (uint2)round(saturate(folded * 0.5 + 0.5) * 65535.0);
+    return codes.x | codes.y << 16;
+}
+
+groupshared uint VgDeformGroupBase;
+groupshared uint VgDeformGroupRange;
+
+// The three words of a moved vertex: the position in the cube of half size range around center, and the normal codes. The
+// vertex function and the resolve read it with VgDeformedPosition (LoogaVgVisibility.hlsl).
+uint3 VgDeformPack(float3 position, float3 center, float range, uint normalCodes)
+{
+    float3 unit = saturate((position - center) / (2.0 * range) + 0.5);
+    uint3 codes = (uint3)round(unit * VG_DEFORM_STEPS);
+    return uint3(codes.x | codes.y << 21, codes.y >> 11 | codes.z << 10, normalCodes);
+}
+
+// One group for each cluster of the lists of the pass, one thread for each of up to four vertices.
+[numthreads(VG_DEFORM_GROUP, 1, 1)]
+void VgDeformVertices(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint item = group.y * VG_ROW + group.x;
+    uint list = VG_DEFORM_LISTS;
+    uint local = item;
+    [unroll]
+    for (uint index = 0u; index < VG_DEFORM_LISTS; index++)
+    {
+        uint count = _VgDeformArgsRead.Load(12u + index * 4u);
+        if (list == VG_DEFORM_LISTS)
+        {
+            if (local < count)
+            {
+                list = index;
+            }
+            else
+            {
+                local -= count;
+            }
+        }
+    }
+    if (list == VG_DEFORM_LISTS) return;
+
+    uint entry = VgListStart(DeformList(list)) + local;
+    uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
+    VgClusterRecord cluster = VgLoadCluster(visible.y);
+    uint vertexCount = min(cluster.vertexCount, VG_DEFORM_VERTICES);
+    VgInstanceRecord instance = VgLoadInstance(visible.x);
+    VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, visible.z);
+    if (thread == 0u)
+    {
+        uint base = VG_NO_DEFORM;
+        bool take = (wind.active || (_VgDeformParameters.w & 2u) != 0u) &&
+            (list != VG_SOFTWARE_LIST || (_VgDeformParameters.w & 4u) == 0u);
+        if (take)
+        {
+            uint start;
+            _VgDeformed.InterlockedAdd(0, vertexCount, start);
+            base = start + vertexCount <= _VgDeformParameters.x ? start : VG_NO_DEFORM;
+        }
+        VgDeformGroupBase = base;
+        VgDeformGroupRange = 0u;
+        if (base == VG_NO_DEFORM)
+        {
+            _VgDeformBase.Store2(entry * 8u, uint2(VG_NO_DEFORM, 0u));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint base = VgDeformGroupBase;
+    if (base == VG_NO_DEFORM) return;
+
+    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+    uint clusterIndex = visible.y - mesh.clusterStart / VG_CLUSTER_WORDS;
+    VgAttributeLayout normalLayout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
+    // At most four vertices for each thread (VG_DEFORM_VERTICES = 4 x VG_DEFORM_GROUP), kept until the range of the cluster
+    // is known.
+    float3 positions[4];
+    uint normals[4];
+    float reach = 0.0;
+    [unroll]
+    for (uint step = 0u; step < 4u; step++)
+    {
+        uint vertex = thread + step * VG_DEFORM_GROUP;
+        positions[step] = cluster.boxCenter;
+        normals[step] = 0u;
+        if (vertex < vertexCount)
+        {
+            float3 position = VgClusterPosition(cluster, vertex);
+            float3 normal = VgReadAttribute(cluster, normalLayout, vertex).xyz;
+            VgWindDeform(wind, cluster, vertex, position, normal);
+            positions[step] = position;
+            normals[step] = VgDeformNormalCodes(normal);
+            float3 offset = abs(position - cluster.boxCenter);
+            reach = max(reach, max(offset.x, max(offset.y, offset.z)));
+        }
+    }
+    // Non-negative floats order as their bits.
+    InterlockedMax(VgDeformGroupRange, asuint(reach));
+    GroupMemoryBarrierWithGroupSync();
+
+    float range = max(asfloat(VgDeformGroupRange), 1e-6);
+    if (thread == 0u)
+    {
+        _VgDeformBase.Store2(entry * 8u, uint2(base, asuint(range)));
+    }
+    [unroll]
+    for (uint part = 0u; part < 4u; part++)
+    {
+        uint vertex = thread + part * VG_DEFORM_GROUP;
+        if (vertex < vertexCount)
+        {
+            _VgDeformed.Store3(VG_DEFORM_HEADER_BYTES + (base + vertex) * VG_DEFORM_VERTEX_BYTES,
+                VgDeformPack(positions[part], cluster.boxCenter, range, normals[part]));
+        }
     }
 }

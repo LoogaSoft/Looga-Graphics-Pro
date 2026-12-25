@@ -2,7 +2,47 @@
 #define LOOGA_LIGHTING_PASS_INCLUDED
 
 #define LOOGA_DEFERRED_GBUFFER_INPUT 1
+
+// The reflection of the environment for a full-screen pass. Without reflection probe blending, URP samples unity_SpecCube0, the
+// probe of the drawn object. A full-screen draw has no such probe: Unity leaves there what an earlier draw used, so the reflection
+// was black or an old baked sky. The sky reflection of the camera (_GlossyEnvironmentCubeMap) is always set.
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+#if !defined(_REFLECTION_PROBE_BLENDING)
+half3 LoogaFullScreenEnvironmentReflection(half3 reflectVector, float3 positionWS, half perceptualRoughness, half occlusion,
+    float2 normalizedScreenSpaceUV)
+{
+    half mip = PerceptualRoughnessToMipmapLevel(perceptualRoughness);
+    half4 encoded = half4(SAMPLE_TEXTURECUBE_LOD(_GlossyEnvironmentCubeMap, sampler_GlossyEnvironmentCubeMap, reflectVector, mip));
+    return DecodeHDREnvironment(encoded, _GlossyEnvironmentCubeMap_HDR) * occlusion;
+}
+
+// The lighting models below call the URP name.
+#define GlossyEnvironmentReflection LoogaFullScreenEnvironmentReflection
+#endif
+
+#if defined(_LOOGA_EXACT_LIGHT_SHADOWS)
+// Test pictures only (LoogaExactLightShadows.cs): one bit for each additional light, 32 lights in each slice. 1 = no shadow.
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightAttenuation.hlsl"
+Texture2DArray<uint> _LoogaExactLightShadows;
+
+Light GetLoogaExactAdditionalLight(uint loopIndex, InputData inputData, half4 shadowMask, AmbientOcclusionFactor aoFactor)
+{
+    Light light = GetLoogaAdditionalLight(loopIndex, inputData, shadowMask, aoFactor);
+    uint lightIndex = (uint)GetLoogaAdditionalLightDataIndex(loopIndex);
+    uint2 pixel = uint2(inputData.normalizedScreenSpaceUV * _ScaledScreenParams.xy);
+    uint bits = _LoogaExactLightShadows.Load(int4(pixel, lightIndex / 32u, 0));
+    light.shadowAttenuation *= (bits >> (lightIndex % 32u)) & 1u;
+    return light;
+}
+
+// The lighting loops below call the usual name.
+#define GetLoogaAdditionalLight GetLoogaExactAdditionalLight
+#endif
+
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMasterLighting.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightSwarm.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaCloudShadow.hlsl"
 
 TEXTURE2D_X_FLOAT(_LoogaLightingDepthTexture);
 
@@ -16,6 +56,17 @@ TEXTURE2D_X_HALF(_LoogaShadowMaskTexture);
 int _LoogaHasRenderingLayersTexture;
 int _LoogaHasShadowMaskTexture;
 int _LoogaGBufferNormalsAreOct;
+// The realtime global illumination (LoogaGi). Alpha 0: outside its volume. 1 = on, 2 = show only the light.
+TEXTURE2D_X_HALF(_LoogaGiTexture);
+int _LoogaGiEnabled;
+// The open ambient light (LoogaGi.SetAmbient). A full-screen draw has no unity_SH values.
+float4 _LoogaGiAmbient[7];
+// 1 = the global illumination of a thin leaf holds the light that comes through it.
+int _LoogaGiLeafLight;
+// 1 = the global illumination already has the occlusion and the light of nearby surfaces (LoogaNearFieldPass).
+int _LoogaGiNearLight;
+// The part of the ambient occlusion that a leaf takes with that light. Keep in sync with GI_LEAF_OCCLUSION in LoogaGiLeaf.hlsl.
+#define LOOGA_GI_LEAF_OCCLUSION 0.7h
 
 half3 DecodeLoogaGBufferNormal(half3 packedNormalWS)
 {
@@ -321,6 +372,8 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     lightInput.shadowCoord = shadowCoord;
 
     Light mainLight = GetMainLight(lightInput, shadowMask, aoFactor);
+    // Clouds take sunlight away before it reaches the world, so this also dims the light through leaves.
+    mainLight.color *= GetLoogaCloudShadow(positionWS);
     if (receiveShadowsOff)
         mainLight.shadowAttenuation = 1.0;
     if (gBufferLeafContact && gBufferLeafStrength > 0.004h && _LoogaLeafContactShadows.w > 0.0 &&
@@ -363,8 +416,18 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         finalColor += EvaluateSecondaryGGXLobe(directF0, secondaryRoughness, normalWS, mainLight.direction, viewDirectionWS, NoV, mainRadiance, lobeMix);
     }
 
-    finalColor += EvaluateLoogaAdditionalLights(diffuseColor, directF0, perceptualRoughness, normalWS, directOcclusion, viewDirectionWS, NoV, modelParameters, lightInput, shadowMask, aoFactor, meshRenderingLayers, receiveShadowsOff, isDualLobe, secondaryRoughness, lobeMix);
-    if (hasBacklighting)
+    // LightSwarm already holds the light of all local lights. It has no light through leaves and thin skin yet.
+    bool hasLightSwarm = _LoogaLightSwarm != 0;
+    [branch] if (hasLightSwarm)
+    {
+        finalColor += LoadLoogaLightSwarm(input.positionCS.xy, diffuseColor) * GetLoogaGTBNDirectOcclusion(directOcclusion) *
+            aoFactor.directAmbientOcclusion;
+    }
+    else
+    {
+        finalColor += EvaluateLoogaAdditionalLights(diffuseColor, directF0, perceptualRoughness, normalWS, directOcclusion, viewDirectionWS, NoV, modelParameters, lightInput, shadowMask, aoFactor, meshRenderingLayers, receiveShadowsOff, isDualLobe, secondaryRoughness, lobeMix);
+    }
+    if (hasBacklighting && !hasLightSwarm)
     {
         finalColor += EvaluateLoogaAdditionalBacklights(lightInput, shadowMask, aoFactor,
             meshRenderingLayers, ssssColor, ssssWidth, ambientScatterStrength,
@@ -385,13 +448,57 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         half leafStrength = gBufferLeafStrength > 0.004h
             ? gBufferLeafStrength
             : ssssProfileExtra.r * LOOGA_THIN_LEAF_STRENGTH_RANGE;
-        finalColor += EvaluateLoogaAdditionalLeafTransmissions(lightInput, shadowMask, aoFactor,
-            meshRenderingLayers, albedo * leafStrength, normalWS, viewDirectionWS, receiveShadowsOff);
+        [branch] if (!hasLightSwarm)
+        {
+            finalColor += EvaluateLoogaAdditionalLeafTransmissions(lightInput, shadowMask, aoFactor,
+                meshRenderingLayers, albedo * leafStrength, normalWS, viewDirectionWS, receiveShadowsOff);
+        }
     }
 
     // Sky visibility of the G-buffer baked light (PackLoogaGBufferLighting), once per pixel at the shading normal that
     // the G-buffer used. The sky reflection below reuses the value (GetLoogaPixelSkyVisibility).
     half bakedSkyVisibility = appliesSkyVisibility ? GetLoogaPixelSkyVisibility(positionWS, normalWS) : 1.0h;
+    // The G-buffer light is the open ambient light on the surface. Its ratio to the global illumination replaces the
+    // ambient light and its sky visibility. The sky reflection keeps the sky visibility.
+    half3 bakedLightScale = bakedSkyVisibility;
+    half indirectOcclusionStrength = _GTBNIndirectLightStrength;
+    if (_LoogaGiEnabled != 0)
+    {
+        half4 globalIllumination = LOAD_TEXTURE2D_X(_LoogaGiTexture, input.positionCS.xy);
+        half3 openLight = max(SampleSH9(_LoogaGiAmbient, float3(normalWS)), 1.0e-4);
+        // The G-buffer light of a thin leaf is the light on its front plus the light through it (LoogaFoliageGBuffer.hlsl).
+        if (_LoogaGiLeafLight != 0 && _LoogaBacklightingEnabled != 0 && gBufferLeafStrength > 0.004h)
+        {
+            openLight += gBufferLeafStrength * max(SampleSH9(_LoogaGiAmbient, -float3(normalWS)), 0.0);
+            indirectOcclusionStrength *= lerp(1.0h, LOOGA_GI_LEAF_OCCLUSION, globalIllumination.a);
+        }
+        if (_LoogaGiNearLight != 0 && (appliesSkyVisibility || isLoogaMaterial))
+        {
+            // This light needs no more occlusion, so it does not go through the G-buffer light, which gets the occlusion below. The ratio
+            // of the other branches is also not stable for it: nearby surfaces light directions that have almost no ambient light.
+            half3 surfaceColor = diffuseColor * materialOcclusion * globalIllumination.a;
+            finalColor += surfaceColor * globalIllumination.rgb;
+            if (appliesSkyVisibility)
+                bakedLightScale *= 1.0h - globalIllumination.a;
+            else
+            {
+                half3 ambientLight = openLight * GetLoogaPixelSkyVisibility(positionWS, normalWS);
+                bakedGIAndEmission = max(bakedGIAndEmission - surfaceColor * ambientLight, 0.0h);
+            }
+        }
+        else if (appliesSkyVisibility)
+            bakedLightScale = lerp(bakedLightScale, globalIllumination.rgb / openLight, globalIllumination.a);
+        else if (isLoogaMaterial)
+        {
+            // A surface that glows holds its emission and its ambient light in one value (PackLoogaGBufferLighting).
+            // This takes the ambient light out and adds the global illumination.
+            half3 ambientLight = openLight * GetLoogaPixelSkyVisibility(positionWS, normalWS);
+            half3 change = diffuseColor * materialOcclusion * (globalIllumination.rgb - ambientLight);
+            bakedGIAndEmission = max(bakedGIAndEmission + change * globalIllumination.a, 0.0h);
+        }
+        if (_LoogaGiEnabled == 2)
+            return half4(lerp(openLight * bakedSkyVisibility, globalIllumination.rgb, globalIllumination.a), 1.0h);
+    }
 
     // NEW: Call the master indirect switch function
     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(combinedOcclusion, metallic);
@@ -411,8 +518,8 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     // Multi-bounce: bright surfaces return light that inter-reflects in their creases, so GTAO darkens them
     // less, and tints what remains with their albedo.
     if (_LoogaGTBNEnabled != 0)
-        bakedLightingOcclusion *= lerp(1.0, GTAOMultiBounce(gtbnOcclusion, albedo), _GTBNIndirectLightStrength);
-    finalColor += bakedGIAndEmission * bakedLightingOcclusion * bakedSkyVisibility;
+        bakedLightingOcclusion *= lerp(1.0, GTAOMultiBounce(gtbnOcclusion, albedo), indirectOcclusionStrength);
+    finalColor += bakedGIAndEmission * bakedLightingOcclusion * bakedLightScale;
     // Interior fill: readability light in sky-occluded interiors while the viewer is adapted to daylight.
     finalColor += albedo * (1.0h - metallic) * GetLoogaInteriorFill(positionWS, normalWS);
 

@@ -138,6 +138,14 @@ namespace LoogaSoft.VirtualGeometry
         internal const uint WindDynamicFlag = 256u;
 
         /// <summary>
+        /// Range and instance flag: a caster that moves between the cached and the dynamic shadow casters (the plant shadow
+        /// fade, VgScene.UpdatePlantShadowFade; a wind range or instance that leaves the dynamic set, SetRangeWind and
+        /// SetWindDynamic). Both the cached fills and the dynamic views draw it for a few frames, so it casts while the
+        /// cached pages under it refill (VG_SHADOW_BOTH).
+        /// </summary>
+        internal const uint ShadowBothFlag = 512u;
+
+        /// <summary>
         /// The name and "LightMode" tag of the pass of a masked material in the hardware visibility raster
         /// (<c>VgMaskedVisibilityVertex</c>, LoogaVgVisibility.hlsl). The pass clips the pixels that the material cuts away.
         /// </summary>
@@ -149,11 +157,13 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public const string MaskedShadowPassName = VgMaterials.MaskedShadowPassName;
 
-        // Bits 8 to 12 of the flags hold the layer.
-        private const int LayerShift = 8;
+        // Bits 16 to 20 of the flags hold the layer. The flags above use the bits below 16.
+        private const int LayerShift = 16;
         private const int ClusterWords = VgCluster.Stride / 4;
         // The words of one 16-byte row of the structured buffer views.
         private const int RowWords = 4;
+        // The rows of one instance record.
+        private const int RowsPerInstance = InstanceWords / RowWords;
         // Words of a VgCluster record that the upload changes (VgCluster field order).
         private const int LodErrorWord = 15;
         private const int PositionStartWord = 24;
@@ -161,6 +171,8 @@ namespace LoogaSoft.VirtualGeometry
         private const int TriangleStartWord = 27;
         private const int GroupWord = 31;
         private const int MinimumInstances = 256;
+        // From this capacity on the instance buffer grows by a quarter and not to the double.
+        private const int LargeInstanceCount = 1 << 18;
         private const int MinimumMeshWords = 1 << 16;
         private const int MinimumMeshSlots = 64;
         // A structured buffer view holds at most 2^27 rows (2 GB).
@@ -169,16 +181,16 @@ namespace LoogaSoft.VirtualGeometry
         private const int MaximumReportsPerFlush = 64;
         private const int GroupSize = 64;
         private const int MaximumGroups = 65535;
+        // The record rows of one upload dispatch (a 2 MB buffer). A scene load uploads its instances in many batches, so no
+        // buffer for all of them stays on the GPU.
+        private const int UploadBatchWrites = 65536;
+        // The staging words that stay after an upload (4 MB). A larger array of a scene load goes.
+        private const int KeptUploadWords = 1 << 20;
 
-        private static readonly int CopySourceId = Shader.PropertyToID("_VgCopySource");
-        private static readonly int CopyTargetId = Shader.PropertyToID("_VgCopyTarget");
         private static readonly int CopyStartId = Shader.PropertyToID("_VgCopyStart");
         private static readonly int CopyCountId = Shader.PropertyToID("_VgCopyCount");
         private static readonly int CopySourceRowsId = Shader.PropertyToID("_VgCopySourceRows");
         private static readonly int CopyTargetRowsId = Shader.PropertyToID("_VgCopyTargetRows");
-        private static readonly int UploadsId = Shader.PropertyToID("_VgUploads");
-        private static readonly int UploadCountId = Shader.PropertyToID("_VgUploadCount");
-        private static readonly int InstancesId = Shader.PropertyToID("_VgInstances");
 
         private static VgScene s_Default;
 
@@ -189,7 +201,10 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshData Data;
             public Hash128 Hash;
             public Bounds Bounds;
+            public Vector4 Sphere;
             public int MaterialCount;
+            // Set when the mesh gets its table entry.
+            public int ClusterCount;
             public int Slot;
             public int Offset = -1;
             public int Words;
@@ -198,6 +213,8 @@ namespace LoogaSoft.VirtualGeometry
             public bool HasBricks;
             // VgMeshData.OpaqueLeafSlots, kept apart from Data for the same reason.
             public uint OpaqueLeafSlots;
+            // The boxes of the materials for the nearest search (VgScene.Nearest), or null.
+            public VgPartBoxes Boxes;
             // The part meshes of an assembly mesh (VgMeshData.Assembly), each acquired once by it, else null. A null
             // element is an empty part.
             public MeshEntry[] Parts;
@@ -238,10 +255,8 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         private readonly ComputeShader _shader;
-        private readonly int _copyKernel;
-        private readonly int _scatterKernel;
         private readonly int _copyRowsKernel;
-        // VgScatterRows (geometry streaming), -1 while the shader is older than the scripts.
+        // VgScatterRows: instance uploads and geometry streaming row writes.
         private readonly int _scatterRowsKernel = -1;
         private readonly CommandBuffer _commands = new() { name = "Looga Virtual Geometry Scene" };
         private readonly VgWind _wind = new();
@@ -292,6 +307,9 @@ namespace LoogaSoft.VirtualGeometry
         private readonly List<int> _pendingUploads = new();
         private readonly Stack<int> _freeInstances = new();
         private readonly List<Bounds> _reports = new();
+        // The instances that joined the wind dynamic set: they leave only the levels that draw the moving casters
+        // (MovingCasterTexel).
+        private readonly List<Bounds> _windJoinReports = new();
         private int _instanceCapacity;
 
         private GraphicsBuffer _meshData;
@@ -309,10 +327,8 @@ namespace LoogaSoft.VirtualGeometry
             _shader = Resources.Load<ComputeShader>("LoogaVgScene");
             if (_shader != null)
             {
-                _copyKernel = _shader.FindKernel("VgCopyWords");
-                _scatterKernel = _shader.FindKernel("VgScatterInstances");
                 _copyRowsKernel = _shader.FindKernel("VgCopyRows");
-                _scatterRowsKernel = _shader.HasKernel("VgScatterRows") ? _shader.FindKernel("VgScatterRows") : -1;
+                _scatterRowsKernel = _shader.FindKernel("VgScatterRows");
             }
             ChangeSink = ReportToShadows;
         }
@@ -602,7 +618,9 @@ namespace LoogaSoft.VirtualGeometry
             int handle = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
             if (handle >= _instanceCapacity)
             {
-                GrowInstances(Math.Max(MinimumInstances, _instanceCapacity * 2));
+                // Large scenes grow by a quarter: a doubled buffer can stay half empty (64 MB for 500,000 instances).
+                int growth = _instanceCapacity < LargeInstanceCount ? _instanceCapacity : _instanceCapacity / 4;
+                GrowInstances(Math.Max(MinimumInstances, (_instanceCapacity + growth + 1023) / 1024 * 1024));
             }
             MeshEntry mesh = AcquireMesh(instance.Mesh, hierarchy);
             _instanceMeshes[handle] = mesh;
@@ -633,16 +651,23 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// Gives an instance other materials, one for each material slot of its mesh. The change marks the shadow pages
         /// under the instance only when it changes the masked state: the opaque shadow passes do not read the materials.
+        /// mesh: the mesh of the instance. Only a wind material on a mesh that no wind instance uses needs it, because the
+        /// scene releases the mesh data after the upload. Without it, such an instance keeps the rest pose.
         /// </summary>
-        public void SetMaterials(int handle, Material[] materials)
+        public void SetMaterials(int handle, Material[] materials, VgMeshData mesh = null)
         {
             CheckLive(handle);
-            int slots = _instanceMeshes[handle].MaterialCount;
+            MeshEntry entry = _instanceMeshes[handle];
+            int slots = entry.MaterialCount;
             if (materials == null || materials.Length < slots)
             {
                 throw new ArgumentException("The instance needs one material for each material slot of its mesh.");
             }
-            uint opaqueLeafSlots = _instanceMeshes[handle].OpaqueLeafSlots;
+            if (mesh != null && mesh.SourceHash != entry.Hash)
+            {
+                throw new ArgumentException("The mesh is not the mesh of the instance.", nameof(mesh));
+            }
+            uint opaqueLeafSlots = entry.OpaqueLeafSlots;
             CheckMaterials(materials, slots, opaqueLeafSlots);
 
             int previous = _instanceMaterialSets[handle];
@@ -653,37 +678,139 @@ namespace LoogaSoft.VirtualGeometry
             uint flags = _records[record + 26] &
                 ~(MaskedFlag | TwoSidedFlag | UrpShadowBiasFlag | MaskedSoftwareFlag | WindFlag | WindDynamicFlag);
             flags |= MaterialSetFlags(_instanceMaterialSets[handle]);
-            flags |= _wind.Track(handle, _instanceMeshes[handle].Data, materials) ? WindFlag : 0u;
+            flags |= _wind.Track(handle, entry.Data ?? _wind.FindData(entry.Hash) ?? mesh, materials) ? WindFlag : 0u;
             if (flags != _records[record + 26] && (flags & CastShadowsFlag) != 0)
             {
                 // The shadow shape of the instance changes (clipped or not, one or both faces).
                 _reports.Add(_worldBounds[handle]);
             }
             _records[record + 26] = flags;
+            MarkChunk(_chunkPlaces[handle] / ChunkSlots);
             QueueUpload(handle);
         }
 
         /// <summary>
         /// Moves a wind instance into or out of the dynamic set (<see cref="WindDynamicFlag"/>). A shadow-casting instance
         /// reports its world bounds, grown by growth (world meters), so the cached shadow pages under it refill: with it
-        /// at rest when it leaves the set, without it when it joins (no stale pose and no missing shadow).
+        /// at rest when it leaves the set, without it when it joins (no stale pose and no missing shadow). An instance
+        /// that leaves stays in the dynamic views for <see cref="WindLeaveFrames"/> frames (<see cref="ShadowBothFlag"/>):
+        /// the cached pages take it only in a later frame, and without this overlap it cast no shadow for one frame.
         /// </summary>
-        internal void SetWindDynamic(int handle, bool dynamic, float growth)
+        internal void SetWindDynamic(int handle, bool dynamic, float growth, long frame)
         {
             if (!IsLive(handle)) return;
 
             int record = handle * InstanceWords;
             uint flags = _records[record + 26];
-            uint next = dynamic ? flags | WindDynamicFlag : flags & ~WindDynamicFlag;
+            uint next = dynamic ? (flags | WindDynamicFlag) & ~ShadowBothFlag : flags & ~WindDynamicFlag;
             if (next == flags) return;
 
+            bool casts = (next & CastShadowsFlag) != 0;
+            if (!dynamic && casts)
+            {
+                next |= ShadowBothFlag;
+                _windLeavingInstances[handle] = frame;
+            }
+            if ((next & (WindDynamicFlag | ShadowBothFlag)) != 0) _windCandidates.Add(handle);
+            _windCandidatesDirty = true;
             _records[record + 26] = next;
             QueueUpload(handle);
-            if ((next & CastShadowsFlag) == 0) return;
+            if (!casts) return;
 
             Bounds bounds = _worldBounds[handle];
             bounds.Expand(2f * Mathf.Max(growth, 0f));
-            _reports.Add(bounds);
+            bool limited = dynamic && VgCameraRenderer.ShadowRingRedraws && !float.IsPositiveInfinity(MovingCasterTexel);
+            (limited ? _windJoinReports : _reports).Add(bounds);
+        }
+
+        /// <summary>
+        /// The frames that a wind instance or range that left the dynamic set stays in the dynamic views as well
+        /// (<see cref="ShadowBothFlag"/>). The cached pages under it refill in the next frame; the rest is reserve.
+        /// </summary>
+        internal const int WindLeaveFrames = 8;
+
+        // The wind instances and ranges that left the dynamic set, with the frame they left (SetWindDynamic, SetRangeWind).
+        private readonly Dictionary<int, long> _windLeavingInstances = new();
+        private readonly List<int> _windLeftInstances = new();
+
+        /// <summary>
+        /// Ends the overlap of the wind instances and ranges that left the dynamic set <see cref="WindLeaveFrames"/> or
+        /// more frames ago. VgWind calls it in each update.
+        /// </summary>
+        internal void StepWindLeaves(long frame)
+        {
+            _windLeftInstances.Clear();
+            foreach (KeyValuePair<int, long> pair in _windLeavingInstances)
+            {
+                if (frame - pair.Value >= WindLeaveFrames) _windLeftInstances.Add(pair.Key);
+            }
+            foreach (int handle in _windLeftInstances)
+            {
+                _windLeavingInstances.Remove(handle);
+                if (!IsLive(handle)) continue;
+
+                int record = handle * InstanceWords;
+                uint flags = _records[record + 26];
+                if ((flags & ShadowBothFlag) == 0) continue;
+
+                _records[record + 26] = flags & ~ShadowBothFlag;
+                QueueUpload(handle);
+                _windCandidatesDirty = true;
+            }
+            StepRangeWindLeaves(frame);
+        }
+
+        // The instances that the dynamic wind views can take (WindDynamicFlag or ShadowBothFlag; only SetWindDynamic sets
+        // them), so these views cull a short list instead of all instances (VgView.RecordMain). An instance stays in the
+        // set until its flags are clear: an extra entry costs one thread, the cull tests the flags.
+        private readonly HashSet<int> _windCandidates = new();
+        private readonly List<int> _windCandidatesGone = new();
+        private bool _windCandidatesDirty = true;
+        private int[] _windCandidateArray = Array.Empty<int>();
+        private GraphicsBuffer _windCandidateBuffer;
+
+        /// <summary>The number of instances in <see cref="WindCandidates"/>.</summary>
+        internal int WindCandidateCount { get; private set; }
+
+        /// <summary>
+        /// The instance slots that a dynamic wind view culls (one uint each, <see cref="WindCandidateCount"/> of them),
+        /// uploaded when the set changed.
+        /// </summary>
+        internal GraphicsBuffer WindCandidates
+        {
+            get
+            {
+                if (_windCandidatesDirty) UploadWindCandidates();
+                return _windCandidateBuffer;
+            }
+        }
+
+        private void UploadWindCandidates()
+        {
+            _windCandidatesDirty = false;
+            _windCandidatesGone.Clear();
+            foreach (int handle in _windCandidates)
+            {
+                if (!IsLive(handle) || (_records[handle * InstanceWords + 26] & (WindDynamicFlag | ShadowBothFlag)) == 0)
+                {
+                    _windCandidatesGone.Add(handle);
+                }
+            }
+            foreach (int handle in _windCandidatesGone) _windCandidates.Remove(handle);
+
+            WindCandidateCount = _windCandidates.Count;
+            int capacity = Math.Max(64, Mathf.NextPowerOfTwo(WindCandidateCount));
+            if (_windCandidateArray.Length < capacity) _windCandidateArray = new int[capacity];
+            _windCandidates.CopyTo(_windCandidateArray);
+            if (_windCandidateBuffer == null || _windCandidateBuffer.count < capacity)
+            {
+                _windCandidateBuffer?.Release();
+                _windCandidateBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Raw, capacity, 4)
+                {
+                    name = "Looga VG Wind Candidates"
+                };
+            }
+            _windCandidateBuffer.SetData(_windCandidateArray, 0, 0, WindCandidateCount);
         }
 
         /// <summary>
@@ -722,6 +849,9 @@ namespace LoogaSoft.VirtualGeometry
             if (!IsLive(handle)) return;
 
             _wind.Untrack(handle);
+            if (_windCandidates.Remove(handle)) _windCandidatesDirty = true;
+            RemoveFromChunk(handle);
+            ReleaseInstanceProperties(handle);
             ReleaseMesh(_instanceMeshes[handle]);
             ReleaseMaterialSet(_instanceMaterialSets[handle]);
             _instanceMeshes[handle] = null;
@@ -806,6 +936,7 @@ namespace LoogaSoft.VirtualGeometry
             _records[record + 26] = flags | (localToWorld.determinant < 0f ? MirroredFlag : 0u);
             _worldBounds[handle] = TransformBounds(_instanceMeshes[handle].Bounds, localToWorld);
             _wind.Moved(handle);
+            PlaceInChunk(handle);
             QueueUpload(handle);
         }
 
@@ -827,6 +958,7 @@ namespace LoogaSoft.VirtualGeometry
             Array.Resize(ref _gpuBounds, capacity);
             Array.Resize(ref _gpuCasts, capacity);
             Array.Resize(ref _gpuLive, capacity);
+            GrowChunkPlaces(capacity);
             for (int slot = _instanceCapacity; slot < capacity; slot++)
             {
                 _records[slot * InstanceWords + 24] = DeadMesh;
@@ -913,10 +1045,12 @@ namespace LoogaSoft.VirtualGeometry
                     Data = data,
                     Hash = data.SourceHash,
                     Bounds = data.Bounds,
+                    Sphere = data.Sphere,
                     MaterialCount = data.MaterialCount,
                     Words = MeshWordsOf(data, hierarchy),
                     HasBricks = data.HasBricks,
                     OpaqueLeafSlots = data.OpaqueLeafSlots,
+                    Boxes = VgPartBoxes.Create(data),
                     Parts = parts,
                     Hierarchy = hierarchy,
                     HierarchyDepth = hierarchy?.Depth ?? 0
@@ -940,6 +1074,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     _meshSlots[entry.Slot] = entry;
                 }
+                _nearestLayoutDirty = true;
                 _meshesByHash.Add(data.SourceHash, entry);
                 _pendingMeshes.Add(entry);
                 if (entry.HasBricks) BrickMeshCount++;
@@ -976,6 +1111,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 if (entry.Streamed != null) ReleaseStreamed(entry);
             }
+            _nearestLayoutDirty = true;
             _meshSlots[entry.Slot] = null;
             _freeMeshSlots.Push(entry.Slot);
             if (entry.Parts == null) return;
@@ -1165,6 +1301,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 GrowMeshTable(Math.Max(MinimumMeshSlots, Math.Max(_meshTableSlots * 2, entry.Slot + 1)));
             }
+            entry.ClusterCount = data.Clusters.Length;
             var table = new uint[MeshEntryWords];
             table[0] = (uint)offset;
             table[1] = (uint)data.Clusters.Length;
@@ -1580,7 +1717,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     throw new ArgumentException($"Material slot {slot} of the instance is empty.");
                 }
-                if (material != null && material.FindPass(ResolvePassName) < 0)
+                if (material != null && !VgMaterials.HasResolve(material))
                 {
                     throw new ArgumentException($"Material '{material.name}' (shader '{material.shader.name}') has no " +
                         $"{ResolvePassName} pass. Virtual geometry can draw only materials whose shader has one.");
@@ -1654,7 +1791,7 @@ namespace LoogaSoft.VirtualGeometry
             key.Append(opaqueLeafSlots).Append(':');
             foreach (Material material in materials)
             {
-                key.Append(material != null ? material.GetInstanceID() : 0).Append(',');
+                key.Append(material != null ? material.GetEntityId().ToString() : "0").Append(',');
             }
             return key.ToString();
         }
@@ -1669,12 +1806,17 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (_disposed) throw new ObjectDisposedException(nameof(VgScene));
 
+            if (IsSupported) RequestHeights();
+            if (_propertiesDirty && IsSupported)
+            {
+                UploadInstanceProperties();
+            }
             LastFlushUploads = 0;
             LastFlushMeshes = 0;
             LastFlushReports = 0;
             LastFlushRanges = 0;
             if (_pendingMeshes.Count == 0 && _pendingUploads.Count == 0 && _dirtySets.Count == 0 && !RangesPending &&
-                _reports.Count == 0)
+                _reports.Count == 0 && _plantReports.Count == 0 && _windJoinReports.Count == 0)
             {
                 if (_streamer != null && IsSupported) StreamStep();
                 return;
@@ -1710,10 +1852,12 @@ namespace LoogaSoft.VirtualGeometry
             {
                 UploadInstances();
             }
+            UploadChunks();
             UploadRanges();
             ShrinkMeshData();
             StreamStep();
             ReportChanges();
+            ReportPlantRanges();
         }
 
         private void UploadInstances()
@@ -1741,15 +1885,19 @@ namespace LoogaSoft.VirtualGeometry
             int count = ready + dead;
             if (count == 0) return;
 
-            int words = count * (InstanceWords + 1);
+            // VgScatterRows writes: for each record row the target row, then its four words.
+            int writes = count * RowsPerInstance;
+            int words = writes * 2 * RowWords;
             if (_uploadWords.Length < words)
             {
                 _uploadWords = new uint[Math.Max(words, _uploadWords.Length * 2)];
             }
-            if (_uploads == null || _uploads.count < words)
+            int batchRows = Math.Min(writes, UploadBatchWrites) * 2;
+            if (_uploads == null || _uploads.count < batchRows)
             {
                 _uploads?.Release();
-                _uploads = new GraphicsBuffer(GraphicsBuffer.Target.Raw, _uploadWords.Length, 4)
+                _uploads = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                    Math.Min(Mathf.NextPowerOfTwo(batchRows), UploadBatchWrites * 2), RowWords * 4)
                 {
                     name = "Looga VG Instance Uploads"
                 };
@@ -1766,14 +1914,22 @@ namespace LoogaSoft.VirtualGeometry
                 bool waiting = index >= ready;
                 if (waiting && !_gpuLive[slot]) continue;
 
-                int target = upload * (InstanceWords + 1);
+                int target = upload * RowsPerInstance * 2 * RowWords;
                 upload++;
-                _uploadWords[target] = (uint)slot;
-                Array.Copy(_records, slot * InstanceWords, _uploadWords, target + 1, InstanceWords);
+                for (int row = 0; row < RowsPerInstance; row++)
+                {
+                    int write = target + row * 2 * RowWords;
+                    _uploadWords[write] = (uint)(slot * RowsPerInstance + row);
+                    _uploadWords[write + 1] = 0;
+                    _uploadWords[write + 2] = 0;
+                    _uploadWords[write + 3] = 0;
+                    Array.Copy(_records, slot * InstanceWords + row * RowWords, _uploadWords, write + RowWords, RowWords);
+                }
                 bool live = !waiting && _instanceMeshes[slot] != null;
                 if (waiting)
                 {
-                    _uploadWords[target + 1 + 24] = DeadMesh;
+                    // Word 24 (the mesh) is the first word of row 6.
+                    _uploadWords[target + 24 / RowWords * 2 * RowWords + RowWords + 24 % RowWords] = DeadMesh;
                 }
                 else
                 {
@@ -1794,24 +1950,30 @@ namespace LoogaSoft.VirtualGeometry
                 _gpuBounds[slot] = bounds;
                 _gpuCasts[slot] = casts;
             }
-            _uploads.SetData(_uploadWords, 0, 0, words);
+            _uploads.SetData(_uploadWords, 0, 0, batchRows * RowWords);
 
             _commands.Clear();
-            _commands.SetComputeBufferParam(_shader, _scatterKernel, UploadsId, _uploads);
-            _commands.SetComputeBufferParam(_shader, _scatterKernel, InstancesId, _instances);
-            for (int start = 0; start < count; start += MaximumGroups * GroupSize)
+            _commands.SetComputeBufferParam(_shader, _scatterRowsKernel, ScatterUploadsId, _uploads);
+            _commands.SetComputeBufferParam(_shader, _scatterRowsKernel, ScatterTargetId, _instances);
+            _commands.SetComputeIntParam(_shader, ScatterTargetRowsId, _instances.count);
+            for (int start = 0; start < writes; start += UploadBatchWrites)
             {
-                int batch = Math.Min(count - start, MaximumGroups * GroupSize);
-                // Each dispatch reads its uploads from the start of the buffer: move the batch there first.
+                int batch = Math.Min(writes - start, UploadBatchWrites);
+                // Each dispatch reads its writes from the start of the buffer: move the batch there first.
                 if (start > 0)
                 {
-                    _commands.SetBufferData(_uploads, _uploadWords, start * (InstanceWords + 1), 0,
-                        batch * (InstanceWords + 1));
+                    _commands.SetBufferData(_uploads, _uploadWords, start * 2 * RowWords, 0, batch * 2 * RowWords);
                 }
-                _commands.SetComputeIntParam(_shader, UploadCountId, batch);
-                _commands.DispatchCompute(_shader, _scatterKernel, (batch + GroupSize - 1) / GroupSize, 1, 1);
+                _commands.SetComputeIntParam(_shader, ScatterCountId, batch);
+                _commands.DispatchCompute(_shader, _scatterRowsKernel, (batch + GroupSize - 1) / GroupSize, 1, 1);
             }
             Graphics.ExecuteCommandBuffer(_commands);
+            if (_uploadWords.Length > KeptUploadWords)
+            {
+                _uploadWords = Array.Empty<uint>();
+                // The command buffer keeps a copy of the batches until its next clear.
+                _commands.Clear();
+            }
             LastFlushUploads = count;
             _pendingUploads.RemoveRange(0, ready);
         }
@@ -1819,6 +1981,14 @@ namespace LoogaSoft.VirtualGeometry
         private void ReportChanges()
         {
             Action<Bounds> sink = ChangeSink;
+            if (sink != null)
+            {
+                foreach (Bounds bounds in _windJoinReports)
+                {
+                    InstanceShadowSplits.NotifyStaticCastersChanged(bounds, MovingCasterTexel, float.PositiveInfinity);
+                }
+            }
+            _windJoinReports.Clear();
             if (_reports.Count == 0 || sink == null)
             {
                 _reports.Clear();
@@ -1952,7 +2122,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             GraphicsBuffer source = _meshTable;
             _meshTable = CreateRows(slots * MeshEntryWords, "Looga VG Mesh Table");
-            CopyWords(source, _meshTable, _meshTableSlots * MeshEntryWords);
+            CopyRows(source, _meshTable, _meshTableSlots * MeshEntryWords);
             source.Release();
             _meshTableSlots = slots;
         }
@@ -1965,7 +2135,7 @@ namespace LoogaSoft.VirtualGeometry
             _instances = CreateRows(_instanceCapacity * InstanceWords, "Looga VG Instances");
             if (source != null)
             {
-                CopyWords(source, _instances, WordCount(source));
+                CopyRows(source, _instances, WordCount(source));
                 source.Release();
             }
             var dead = new uint[(_instanceCapacity - firstNew) * InstanceWords];
@@ -1977,22 +2147,6 @@ namespace LoogaSoft.VirtualGeometry
             {
                 _instances.SetData(dead, 0, firstNew * InstanceWords, dead.Length);
             }
-        }
-
-        // Copies words on the GPU now. A later SetData of the target runs after the copy.
-        private void CopyWords(GraphicsBuffer source, GraphicsBuffer target, int words)
-        {
-            _commands.Clear();
-            _commands.SetComputeBufferParam(_shader, _copyKernel, CopySourceId, source);
-            _commands.SetComputeBufferParam(_shader, _copyKernel, CopyTargetId, target);
-            for (int start = 0; start < words; start += MaximumGroups * GroupSize)
-            {
-                int count = Math.Min(words - start, MaximumGroups * GroupSize);
-                _commands.SetComputeIntParam(_shader, CopyStartId, start);
-                _commands.SetComputeIntParam(_shader, CopyCountId, count);
-                _commands.DispatchCompute(_shader, _copyKernel, (count + GroupSize - 1) / GroupSize, 1, 1);
-            }
-            Graphics.ExecuteCommandBuffer(_commands);
         }
 
         // Copies the rows of the words of a pool (CreatePool) on the GPU now. A later SetData of the target runs after the
@@ -2020,11 +2174,12 @@ namespace LoogaSoft.VirtualGeometry
                 RowWords * 4) { name = "Looga VG Mesh Data" };
         }
 
-        // A buffer of 32-bit words with a second view of 16-byte rows (see the class remarks). The word count is a
-        // multiple of 4 (all callers pass whole rows).
+        // A buffer of 32-bit words read as 16-byte rows (see the class remarks). The word count is a multiple of 4 (all
+        // callers pass whole rows). Structured only: Unity 6.7 warns that a buffer with raw and structured targets can be
+        // bound only as a ByteAddressBuffer on Direct3D, and a structured view of such a buffer from 1 GiB is wrong.
         private static GraphicsBuffer CreateRows(int words, string name)
         {
-            return new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.Structured,
+            return new GraphicsBuffer(GraphicsBuffer.Target.Structured,
                 Math.Max(1, RowAligned(words) / RowWords), RowWords * 4) { name = name };
         }
 
@@ -2068,13 +2223,19 @@ namespace LoogaSoft.VirtualGeometry
 
             _disposed = true;
             _wind.Dispose();
+            _windCandidateBuffer?.Release();
+            _windCandidateBuffer = null;
             _meshData?.Release();
             _meshTable?.Release();
             _instances?.Release();
             _materialBins?.Release();
             _uploads?.Release();
             ReleaseRangeBuffers();
+            ReleaseChunkBuffers();
             ReleaseStreamingBuffers();
+            ReleasePropertyBuffers();
+            ReleaseNearest();
+            ReleaseHeights();
             _commands.Release();
             _meshData = null;
             _meshTable = null;

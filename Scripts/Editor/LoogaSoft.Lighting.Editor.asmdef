@@ -2,6 +2,7 @@
     "name": "LoogaSoft.Lighting.Editor",
     "rootNamespace": "",
     "references": [
+        "GUID:f5dfe2d48cf046e58b69f388b7981da3",
         "GUID:088708de4c338e54c8434f2ad09c1a80",
         "GUID:3eae0364be2026648bf74846acb8a731",
         "GUID:df380645f10b7bc4b97d4f5eb6303d95",

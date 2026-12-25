@@ -33,6 +33,8 @@ float4 _LoogaHeightFogCubemapParams;
 float4 _LoogaHeightFogCubemapParams2;
 // rgb = multiplier of the sky light reflection (the sky light intensity).
 float4 _LoogaHeightFogSkyLightColor;
+// x = 1 / distance in m at which the sky light capture gives the full sky colour, y = mip of the near colour.
+float4 _LoogaHeightFogNearParams;
 // x = slice count, y = slice length in km, z = start depth in km, w = 1 when the aerial perspective is on.
 float4 _LoogaAtmosphereAerialPerspectiveParams;
 // View-projection of the aerial perspective volume, without the GPU flip and without jitter.
@@ -60,6 +62,8 @@ TEXTURE3D(_LoogaAtmosphereAerialPerspective);
 TEXTURE3D(_LoogaVolumetricFog);
 // The inscattering cubemap or the sky light reflection. The mip levels are whole: the shared sampler has no mip blend.
 TEXTURECUBE(_LoogaHeightFogCubemap);
+// The sky light reflection. Its blurred mips colour the fog near the camera.
+TEXTURECUBE(_LoogaHeightFogNearCubemap);
 // [0].rgb = mean sky luminance at the distant sky light altitude, in Unity light units.
 StructuredBuffer<float4> _LoogaAtmosphereDistantSkyLight;
 
@@ -148,8 +152,18 @@ float4 GetLoogaHeightFog(float3 cameraToReceiver)
     float skyLightStrength = _LoogaHeightFogCubemapParams2.x;
     if (skyLightStrength > 0.0)
     {
-        float3 skyLight = _LoogaHeightFogSkyLightColor.rgb * SAMPLE_TEXTURECUBE_LOD(_LoogaHeightFogCubemap,
+        float3 skyLight = SAMPLE_TEXTURECUBE_LOD(_LoogaHeightFogCubemap,
             sampler_LinearClamp, cameraToReceiver, _LoogaHeightFogCubemapParams2.y).rgb;
+        // The horizon gets its colour from many km of air. The light of near fog comes from all sides. Without this, the
+        // horizon shows in the fog in front of a wall.
+        float far = saturate(rayLength * _LoogaHeightFogNearParams.x);
+        if (far < 1.0)
+        {
+            float3 nearLight = SAMPLE_TEXTURECUBE_LOD(_LoogaHeightFogNearCubemap,
+                sampler_LinearClamp, cameraToReceiver, _LoogaHeightFogNearParams.y).rgb;
+            skyLight = lerp(nearLight, skyLight, far);
+        }
+        skyLight *= _LoogaHeightFogSkyLightColor.rgb;
         directional = lerp(directional, 0.0, skyLightStrength);
         inscattering = lerp(inscattering, skyLight, skyLightStrength);
     }

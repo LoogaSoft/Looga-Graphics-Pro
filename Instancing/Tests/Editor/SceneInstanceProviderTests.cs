@@ -54,6 +54,18 @@ namespace LoogaSoft.Terrain.Instances.Tests
         }
 
         [Test]
+        public void GeneratedHiddenObjectsOutsideOfAnySceneAreOwned()
+        {
+            _source.hideFlags = HideFlags.HideAndDontSave;
+            Assert.IsFalse(_source.scene.IsValid());
+            _provider.Configure(new[] { _source });
+            Assert.AreEqual(1, _provider.ActiveSourceCount, _provider.Diagnostic);
+            Assert.IsTrue(_source.GetComponent<Renderer>().forceRenderingOff);
+            _provider.enabled = false;
+            Assert.IsFalse(_source.GetComponent<Renderer>().forceRenderingOff);
+        }
+
+        [Test]
         public void IdenticalSceneRootsShareOneDrawPrototype()
         {
             var second = Object.Instantiate(_source);

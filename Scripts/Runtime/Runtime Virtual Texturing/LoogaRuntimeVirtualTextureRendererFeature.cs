@@ -265,8 +265,8 @@ namespace LoogaSoft.Rendering.VirtualTexturing
             private readonly Vector4[] _atlasRects = new Vector4[LoogaRuntimeVirtualTextureMath.MaximumClipmapCount];
             private readonly Matrix4x4[] _viewMatrices = new Matrix4x4[LoogaRuntimeVirtualTextureMath.MaximumClipmapCount];
             private readonly Matrix4x4[] _projectionMatrices = new Matrix4x4[LoogaRuntimeVirtualTextureMath.MaximumClipmapCount];
-            private readonly Dictionary<int, CameraResources> _cameraResources = new();
-            private readonly List<int> _expiredCameras = new();
+            private readonly Dictionary<EntityId, CameraResources> _cameraResources = new();
+            private readonly List<EntityId> _expiredCameras = new();
 
             private LoogaRuntimeVirtualTextureRendererFeature _settings;
             private readonly LoogaRuntimeVirtualTextureTerrainCapture _terrainCapture = new();
@@ -754,7 +754,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
             {
                 captures = 0;
                 cullMilliseconds = 0;
-                if (!camera || !_cameraResources.TryGetValue(camera.GetInstanceID(), out CameraResources resources))
+                if (!camera || !_cameraResources.TryGetValue(camera.GetEntityId(), out CameraResources resources))
                     return false;
                 captures = resources.CaptureCount;
                 cullMilliseconds = resources.LastCullMilliseconds;
@@ -767,7 +767,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
                 discoveries = _meshCapture.DiscoveryCount;
                 candidates = _meshCapture.CandidateCount;
                 updatedTexels = copiedTexels = 0;
-                if (!camera || !_cameraResources.TryGetValue(camera.GetInstanceID(), out CameraResources resources)) return false;
+                if (!camera || !_cameraResources.TryGetValue(camera.GetEntityId(), out CameraResources resources)) return false;
                 updatedTexels = resources.UpdatedTexels;
                 copiedTexels = resources.CopiedTexels;
                 return true;
@@ -783,12 +783,12 @@ namespace LoogaSoft.Rendering.VirtualTexturing
                         _expiredCameras.Add(entry.Key);
                     }
                 }
-                foreach (int expired in _expiredCameras)
+                foreach (EntityId expired in _expiredCameras)
                 {
                     _cameraResources[expired].Release();
                     _cameraResources.Remove(expired);
                 }
-                int cameraId = camera.GetInstanceID();
+                EntityId cameraId = camera.GetEntityId();
                 if (_cameraResources.TryGetValue(cameraId, out CameraResources resources))
                     return resources;
 
@@ -814,7 +814,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
                     hash = hash * 31 + (_settings.includeAlphaTestedGeometry ? 1 : 0);
                     foreach (Material writer in _settings.terrainWriters ?? System.Array.Empty<Material>())
                     {
-                        hash = hash * 31 + (writer ? writer.GetInstanceID() : 0);
+                        hash = hash * 31 + (writer ? writer.GetEntityId().GetHashCode() : 0);
                     }
                     return hash;
                 }

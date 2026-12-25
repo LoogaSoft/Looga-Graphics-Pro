@@ -206,21 +206,62 @@ namespace LoogaSoft.Shadows
             int count = 0;
             foreach (Entry entry in _entries)
             {
-                if (entry.Live || !entry.WasDrawn || entry.Mode == ShadowCastingMode.Off || entry.Renderer == null ||
-                    entry.Mesh == null || entry.Mesh.vertexCount == 0)
+                if (IsEngineCaster(entry))
+                    count++;
+            }
+
+            return count;
+        }
+
+        /// <summary>
+        /// Adds the renderers of <see cref="CountEngineCasters"/> to <paramref name="renderers"/>. For diagnostics only.
+        /// </summary>
+        public void GetEngineCasters(List<MeshRenderer> renderers)
+        {
+            foreach (Entry entry in _entries)
+            {
+                if (IsEngineCaster(entry))
+                    renderers.Add(entry.Renderer);
+            }
+        }
+
+        private static bool IsEngineCaster(Entry entry)
+        {
+            if (entry.Live || !entry.WasDrawn || entry.Mode == ShadowCastingMode.Off || entry.Renderer == null ||
+                entry.Mesh == null || entry.Mesh.vertexCount == 0)
+                return false;
+
+            foreach (Material material in entry.Materials)
+            {
+                if (material != null && CastsShadows(material))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// True when every tracked static shadow caster that the engine would draw has a copy in the scene (Edit mode). Its
+        /// shadow then comes from the scene alone. Unity has no list of the untracked renderers.
+        /// </summary>
+        public bool CopiesEveryStaticCaster()
+        {
+            foreach (Entry entry in _entries)
+            {
+                if (entry.Live || !entry.WasDrawn || !entry.StaticFlag && !entry.StaticMarked ||
+                    entry.Mode == ShadowCastingMode.Off || entry.Mesh == null || entry.Mesh.vertexCount == 0)
+                {
                     continue;
+                }
 
                 foreach (Material material in entry.Materials)
                 {
                     if (material != null && CastsShadows(material))
-                    {
-                        count++;
-                        break;
-                    }
+                        return false;
                 }
             }
 
-            return count;
+            return true;
         }
 
         /// <summary>True when the source tracks the renderer.</summary>
@@ -305,8 +346,8 @@ namespace LoogaSoft.Shadows
         /// </param>
         public void TrackScenes(bool includeInactive = false)
         {
-            foreach (MeshRenderer renderer in UnityEngine.Object.FindObjectsByType<MeshRenderer>(
-                includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            foreach (MeshRenderer renderer in LoogaSoft.Instancing.UnityObjects.FindAll<MeshRenderer>(
+                includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude))
             {
                 if (!renderer.forceRenderingOff && renderer.shadowCastingMode != ShadowCastingMode.Off)
                 {

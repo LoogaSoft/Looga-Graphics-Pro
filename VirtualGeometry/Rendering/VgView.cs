@@ -32,6 +32,9 @@ namespace LoogaSoft.VirtualGeometry
         // Dynamic wind views (VgWindCasters.Only): the largest error of their coarser cut, which stays above the voxel
         // clusters of each mesh (LoogaVgCull.compute, MeshErrorLimit). At most ErrorPixels = no coarser cut.
         public float WindErrorPixels;
+        // Dynamic wind views: the error of the cut of a mesh whose cut is already in its voxel clusters (fewer, larger
+        // bricks, LoogaVgCull.compute MeshErrorLimit). At most ErrorPixels = no coarser voxel cut.
+        public float WindBrickErrorPixels;
         // Shadow views of coarse levels: an instance whose estimated footprint (twice its bounds radius in texels) is
         // under this many texels draws nothing (Unreal IsDetailGeometry, VgShadowCaster.GetCoarseCasterPixels). 0 = off.
         public float CoarseCasterPixels;
@@ -81,11 +84,22 @@ namespace LoogaSoft.VirtualGeometry
         public GraphicsBuffer PageMasks;
         public GraphicsBuffer PageRects;
         public int PageMaskLevel;
+        // True: the test takes whole pages, not their rects.
+        public bool PageMaskWholePages;
         public int PageMaskWord;
         public Vector2Int PageMaskFirst;
         public int PageMaskWindow;
         public Vector4 PageMaskRowX;
         public Vector4 PageMaskRowY;
+        // Null, or the marks of the pages under the selected clusters, and the texels around the cluster boxes
+        // (LoogaShadowCasterViews.DynamicPageMarks). With marks, the test takes whole pages.
+        public GraphicsBuffer PageMarks;
+        public float PageMarkMargin;
+        // Null, or the static pages that can hide the clusters of a view with marks (LoogaShadowCasterViews.PageOccluders,
+        // PageBounds), and the row from the world position to their depth.
+        public GraphicsBuffer PageOccluders;
+        public GraphicsBuffer PageBounds;
+        public Vector4 PageMaskRowZ;
     }
 
     /// <summary>
@@ -96,7 +110,7 @@ namespace LoogaSoft.VirtualGeometry
     /// (pass 0), <see cref="RecordHzb"/>,
     /// <see cref="RecordPost"/>, the post lists, <see cref="RecordRaster"/> (pass 1).
     /// </summary>
-    internal sealed class VgView : IDisposable
+    internal sealed partial class VgView : IDisposable
     {
         /// <summary>Lists of one pass: three hardware size bins and the software raster list.</summary>
         public const int PassLists = 4;
@@ -137,9 +151,15 @@ namespace LoogaSoft.VirtualGeometry
         /// Words of the statistics buffer (word 8: the largest brick list count; 9 and 10: the part instances of the main
         /// and the post pass; 11: the dropped part instances; from <see cref="StatisticsListWord"/>: the count of each
         /// list; <see cref="HierarchyNodesWord"/> and the next word: the largest node entry and candidate cluster counts of
-        /// the hierarchy traversal).
+        /// the hierarchy traversal). From <see cref="StatisticsPeakWord"/>: the largest value of each word since the last
+        /// camera readback (LoogaVgCull.compute VgClear).
         /// </summary>
-        public const int StatisticsWords = HierarchyNodesWord + 2;
+        public const int StatisticsWords = 2 * StatisticsPeakWord;
+
+        /// <summary>
+        /// The count words of one frame, and the first peak word (LoogaVgCull.compute VG_STATISTICS_PEAKS).
+        /// </summary>
+        public const int StatisticsPeakWord = HierarchyNodesWord + 2;
 
         /// <summary>
         /// The statistics word of the largest node entry count of a hierarchy traversal pass; the next word holds the
@@ -185,8 +205,12 @@ namespace LoogaSoft.VirtualGeometry
         private const int InitialNodeCapacity = 16384;
         private const int InitialCandidateCapacity = 65536;
         private const int MaximumHierarchyEntries = 1 << 24;
+        // Fewer than VgCapacity.ShrinkFrames: a cached shadow level fills rarely, and one full fill of a world load can need
+        // 100 MB of candidates.
+        private const int HierarchyShrinkReadbacks = 60;
         private static readonly int NodesId = Shader.PropertyToID("_VgNodes");
         private static readonly int CandidatesId = Shader.PropertyToID("_VgCandidates");
+        private static readonly int CandidatesReadId = Shader.PropertyToID("_VgCandidatesRead");
         private static readonly int NodeCapacityId = Shader.PropertyToID("_VgNodeCapacity");
         private static readonly int CandidateCapacityId = Shader.PropertyToID("_VgCandidateCapacity");
         private static readonly int HierarchyLevelId = Shader.PropertyToID("_VgHierarchyLevel");
@@ -227,6 +251,10 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int StatisticsId = Shader.PropertyToID("_VgStatistics");
         private static readonly int InstanceCountId = Shader.PropertyToID("_VgInstanceCount");
         private static readonly int RangeCountId = Shader.PropertyToID("_VgRangeCount");
+        private static readonly int ChunkCountId = Shader.PropertyToID("_VgChunkCount");
+        private static readonly int ChunksId = Shader.PropertyToID("_VgInstanceChunks");
+        private static readonly int ChunkSlotsId = Shader.PropertyToID("_VgInstanceChunkSlots");
+        private static readonly int ChunkGrowthId = Shader.PropertyToID("_VgChunkWindGrowth");
         private static readonly int VisibleRangesId = Shader.PropertyToID("_VgVisibleRanges");
         private static readonly int VisibleRangesReadId = Shader.PropertyToID("_VgVisibleRangesRead");
         private static readonly int PhaseId = Shader.PropertyToID("_VgPhase");
@@ -245,6 +273,8 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int PlaneCountId = Shader.PropertyToID("_VgPlaneCount");
         private static readonly int ShadowViewId = Shader.PropertyToID("_VgShadowView");
         private static readonly int WindCastersId = Shader.PropertyToID("_VgWindCasters");
+        private static readonly int InstanceListId = Shader.PropertyToID("_VgInstanceList");
+        private static readonly int InstanceListCountId = Shader.PropertyToID("_VgInstanceListCount");
         private static readonly int ShadowMaskId = Shader.PropertyToID("_VgShadowMask");
         private static readonly int ShadowMarkParametersId = Shader.PropertyToID("_VgShadowMarkParameters");
         private static readonly int ShadowMarkTileId = Shader.PropertyToID("_VgShadowMarkTile");
@@ -254,10 +284,17 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int PageMaskWindowId = Shader.PropertyToID("_VgPageMaskWindow");
         private static readonly int PageMaskRowXId = Shader.PropertyToID("_VgPageMaskRowX");
         private static readonly int PageMaskRowYId = Shader.PropertyToID("_VgPageMaskRowY");
+        private static readonly int PageMarksId = Shader.PropertyToID("_VgPageMarks");
+        private static readonly int PageOccludersId = Shader.PropertyToID("_VgPageOccluders");
+        private static readonly int PageBoundsId = Shader.PropertyToID("_VgPageBounds");
+        private static readonly int PageMaskRowZId = Shader.PropertyToID("_VgPageMaskRowZ");
+        private static readonly int PageOcclusionId = Shader.PropertyToID("_VgPageOcclusion");
+        private static readonly int PageMarkMarginId = Shader.PropertyToID("_VgPageMarkMargin");
         private static readonly int LodCameraId = Shader.PropertyToID("_VgLodCamera");
         private static readonly int OrthographicId = Shader.PropertyToID("_VgOrthographic");
         private static readonly int ErrorPixelsId = Shader.PropertyToID("_VgErrorPixels");
         private static readonly int WindErrorPixelsId = Shader.PropertyToID("_VgWindErrorPixels");
+        private static readonly int WindBrickErrorPixelsId = Shader.PropertyToID("_VgWindBrickErrorPixels");
         private static readonly int CoarseCasterPixelsId = Shader.PropertyToID("_VgCoarseCasterPixels");
         private static readonly int MeshEntryWordsId = Shader.PropertyToID("_VgMeshEntryWords");
         private static readonly int SoftwarePixelsId = Shader.PropertyToID("_VgSoftwarePixels");
@@ -323,6 +360,8 @@ namespace LoogaSoft.VirtualGeometry
         private readonly ComputeShader _shader;
         private readonly int _clearKernel;
         private readonly int _cullKernel;
+        // Missing while a shader import and the script reload disagree: the dynamic wind views then scan all instances.
+        private readonly int _cullListKernel;
         // The range cull kernels, or -1 while a shader import and the script reload disagree (no range draws then).
         private readonly int _rangeCullKernel;
         private readonly int _prepareRangeSlotsKernel;
@@ -346,6 +385,10 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer[] _levelArguments;
         private int _nodeCapacity = InitialNodeCapacity;
         private int _candidateCapacity = InitialCandidateCapacity;
+        // The largest hierarchy needs since the last shrink check (ShrinkHierarchyLists).
+        private int _peakNodes;
+        private int _peakCandidates;
+        private int _hierarchyReadbacks;
         private readonly int _finishKernel;
         // LoogaVgCull.compute: wave appends for the hardware-only raster (see the shader).
         private readonly LocalKeyword _waveAppend;
@@ -353,13 +396,38 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _hzbFromDepthKernel;
         private readonly int _hzbMipKernel;
         private readonly int _brickIndexedArgsKernel;
+        private readonly int _expandBrickGroupsKernel;
         private GraphicsBuffer _brickIndexedArguments;
+        // The brick groups of the grouped brick shadow draw (VgExpandBrickGroups), and whether the last arguments are grouped.
+        private GraphicsBuffer _brickGroups;
+        // The dispatch of VgExpandBrickGroups. Not in _brickIndexedArguments, which the kernel writes: Unity then left out the
+        // wait between the kernel and the draw.
+        private GraphicsBuffer _brickGroupDispatch;
+        private bool _brickGroupsDrawn;
+        // The brick setups of a dynamic wind view (VgExpandBrickSetups): their capacity in brick slots, the slots that the
+        // last read frame asked for, the readbacks in a row that needed less than BrickSetupShrinkShare of the capacity,
+        // and whether the last arguments wrote setups.
+        private GraphicsBuffer _brickSetups;
+        private int _brickSetupCapacity;
+        private int _brickSetupNeed;
+        private int _brickSetupLowReadbacks;
+        private bool _brickSetupPending;
+        private bool _brickSetupsDrawn;
         private RenderTexture _pixelBins;
+        private RenderTexture _shadeBins;
+        private RenderTexture _shadowPoses;
+        private int _shareKernel;
         /// <summary>The pixel bins of the resolve (LoogaVgResolve.hlsl, LoogaVgClassify.compute).</summary>
         internal static readonly int PixelBinsId = Shader.PropertyToID("_VgPixelBins");
         /// <summary>1 while _VgPixelBins holds this frame's classification, 0 with the placeholder.</summary>
         internal static readonly int PixelBinsValidId = Shader.PropertyToID("_VgPixelBinsValid");
         private static readonly int BrickIndexedArgsId = Shader.PropertyToID("_VgBrickIndexedArgs");
+        private static readonly int BrickGroupArgsId = Shader.PropertyToID("_VgBrickGroupArgs");
+        private static readonly int BrickGroupsId = Shader.PropertyToID("_VgBrickGroups");
+        private static readonly int BrickGroupCapacityId = Shader.PropertyToID("_VgBrickGroupCapacity");
+        private static readonly int BrickSetupsId = Shader.PropertyToID("_VgBrickSetups");
+        private static readonly int BrickSetupCapacityId = Shader.PropertyToID("_VgBrickSetupCapacity");
+        private static readonly int BrickLightId = Shader.PropertyToID("_VgBrickLight");
         private readonly ComputeShader _rasterShader;
         private readonly int _rasterClearKernel;
         private readonly int _rasterKernel;
@@ -440,11 +508,27 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _classifyTilesKernel;
         private readonly int _classifyPrefixKernel;
         private readonly int _classifyScatterKernel;
+        private readonly int _pixelListClearKernel;
+        private readonly int _pixelListCountKernel;
+        private readonly int _pixelListPrefixKernel;
+        private readonly int _pixelListScatterKernel;
+        private static readonly int PixelBinsReadId = Shader.PropertyToID("_VgPixelBinsRead");
+        // The pixel bins of the pixels that shade (LoogaVgClassify.compute VgShareShading), also for the copy pass.
+        internal static readonly int ShadeBinsId = Shader.PropertyToID("_VgShadeBins");
+        private static readonly int ShareId = Shader.PropertyToID("_VgShare");
+        private static readonly int ShareDepthId = Shader.PropertyToID("_VgShareDepth");
+        internal static readonly int PixelListDataId = Shader.PropertyToID("_VgPixelListData");
+        internal static readonly int PixelListId = Shader.PropertyToID("_VgPixelList");
+        private GraphicsBuffer _pixelListData;
         private readonly Plane[] _planes = new Plane[6];
         // The bin mask of the selection kernels when the view marks no bins (one word, never written).
         private readonly GraphicsBuffer _noMask;
         private readonly GraphicsBuffer _noPageMasks;
+        private readonly GraphicsBuffer _noPageMarks;
+        private GraphicsBuffer _pageMarks;
         private GraphicsBuffer _pageMasks;
+        private GraphicsBuffer _pageOccluders;
+        private GraphicsBuffer _pageBounds;
         private GraphicsBuffer _pageRects;
         // Bound in place of the tile list and the material bins before they exist. The draw shaders declare both, so a
         // missing binding would keep the global of an earlier renderer, possibly a released buffer.
@@ -465,6 +549,7 @@ namespace LoogaSoft.VirtualGeometry
             _shader = shader;
             _clearKernel = shader.FindKernel("VgClear");
             _cullKernel = shader.FindKernel("VgCullInstances");
+            _cullListKernel = shader.HasKernel("VgCullInstanceList") ? shader.FindKernel("VgCullInstanceList") : -1;
             bool ranges = shader.HasKernel("VgCullRangeSlots");
             _rangeCullKernel = ranges ? shader.FindKernel("VgCullRanges") : -1;
             _prepareRangeSlotsKernel = ranges ? shader.FindKernel("VgPrepareRangeSlots") : -1;
@@ -482,6 +567,10 @@ namespace LoogaSoft.VirtualGeometry
             _nodesKernel = hierarchy ? shader.FindKernel("VgSelectNodes") : -1;
             _prepareCandidatesKernel = hierarchy ? shader.FindKernel("VgPrepareCandidates") : -1;
             _candidatesKernel = hierarchy ? shader.FindKernel("VgSelectCandidates") : -1;
+            bool joint = hierarchy && shader.HasKernel("VgPrepareCandidatesViews");
+            _prepareNodesViewsKernel = joint ? shader.FindKernel("VgPrepareNodesViews") : -1;
+            _nodesViewsKernel = joint ? shader.FindKernel("VgSelectNodesViews") : -1;
+            _prepareCandidatesViewsKernel = joint ? shader.FindKernel("VgPrepareCandidatesViews") : -1;
             _finishKernel = shader.FindKernel("VgFinish");
             _maskedBinStartKernel = shader.FindKernel("VgMaskedBinStart");
             _maskedBinCountKernel = shader.FindKernel("VgMaskedBinCount");
@@ -492,6 +581,7 @@ namespace LoogaSoft.VirtualGeometry
             _hzbMipKernel = shader.FindKernel("VgBuildHzbMip");
             // Missing while a shader import and the script reload disagree: the brick shadow casters then draw unindexed.
             _brickIndexedArgsKernel = shader.HasKernel("VgBrickIndexedArgs") ? shader.FindKernel("VgBrickIndexedArgs") : -1;
+            _expandBrickGroupsKernel = shader.HasKernel("VgExpandBrickGroups") ? shader.FindKernel("VgExpandBrickGroups") : -1;
             _rasterShader = rasterShader;
             if (rasterShader != null)
             {
@@ -520,6 +610,11 @@ namespace LoogaSoft.VirtualGeometry
                 _classifyTilesKernel = classifyShader.FindKernel("VgClassifyTiles");
                 _classifyPrefixKernel = classifyShader.FindKernel("VgClassifyPrefix");
                 _classifyScatterKernel = classifyShader.FindKernel("VgClassifyScatter");
+                _pixelListClearKernel = classifyShader.FindKernel("VgPixelListClear");
+                _pixelListCountKernel = classifyShader.FindKernel("VgPixelListCount");
+                _pixelListPrefixKernel = classifyShader.FindKernel("VgPixelListPrefix");
+                _pixelListScatterKernel = classifyShader.FindKernel("VgPixelListScatter");
+                _shareKernel = classifyShader.FindKernel("VgShareShading");
             }
             BinData = new GraphicsBuffer(GraphicsBuffer.Target.Raw, BinDataWords, 4) { name = "Looga VG Bin Data" };
             BinArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
@@ -530,6 +625,7 @@ namespace LoogaSoft.VirtualGeometry
             BinDispatch.SetData(new uint[BinDispatch.count]);
             _noMask = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, 4) { name = "Looga VG No Shadow Mask" };
             _noPageMasks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4) { name = "Looga VG No Page Masks" };
+            _noPageMarks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4) { name = "Looga VG No Page Marks" };
             _noBinTiles = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, 4) { name = "Looga VG No Bin Tiles" };
             _noMaterialBins = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4)
             {
@@ -632,22 +728,39 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The last render (Time.renderedFrameCount) of the view, for the release of unused views.</summary>
         public int LastFrame { get; set; }
 
+        /// <summary>The Time.renderedFrameCount of the render of this view before the one of <see cref="LastFrame"/>.</summary>
+        public int PreviousFrame { get; set; }
+
         /// <summary>True after <see cref="Dispose"/>. A readback that completes later must not use the view.</summary>
         public bool IsDisposed { get; private set; }
 
-        // The asynchronous readbacks of the statistics and of the tile list words (VgCameraRenderer). One request of
-        // each kind waits at most. The capacities are those of the frame that the request reads.
-        public bool StatisticsPending;
+        /// <summary>
+        /// One asynchronous readback of the statistics (VgCameraRenderer.RequestStatistics): the capacities and the fill of
+        /// the frame that it reads.
+        /// </summary>
+        public sealed class StatisticsRequest
+        {
+            public readonly int[] ListCapacities = new int[VgFrameBuffers.MaximumLists];
+            public int DeferredCapacity;
+            public int BrickCapacity;
+            public int PartInstanceCapacity;
+            public int HierarchyNodeCapacity;
+            public int HierarchyCandidateCapacity;
+            public bool RedrawOnOverflow;
+            // A camera view: the readback also holds the peaks of the frames since the last readback, and the capacity grows to them.
+            public bool UsesPeaks;
+            public int ShadowLevel;
+            public bool HasShadowPages;
+            public LoogaSoft.Shadows.LoogaShadowPageMask ShadowPages;
+            public Action<AsyncGPUReadbackRequest> OnComplete;
+        }
+
+        // A camera view has one statistics request at a time. Each fill of a cached shadow level has its own: the result of a
+        // fill stays, so a fill that nobody checks could lose casters until the next redraw.
+        public int StatisticsRequests;
+        public bool StatisticsPending => StatisticsRequests > 0;
+        public readonly System.Collections.Generic.Stack<StatisticsRequest> FreeRequests = new();
         public bool TilesPending;
-        public int RequestListCapacity;
-        public readonly int[] RequestListCapacities = new int[VgFrameBuffers.MaximumLists];
-        public int RequestDeferredCapacity;
-        public int RequestBrickCapacity;
-        public int RequestPartInstanceCapacity;
-        public bool RequestRedrawOnOverflow;
-        public int RequestShadowLevel;
-        public bool RequestHasShadowPages;
-        public LoogaSoft.Shadows.LoogaShadowPageMask RequestShadowPages;
 
         /// <summary>
         /// True when the view's draws stay after its frame (a fill view of a cached shadow level). When such a frame
@@ -666,7 +779,6 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The pages to fill of the view's frame (with <see cref="HasShadowPages"/>).</summary>
         public LoogaSoft.Shadows.LoogaShadowPageMask ShadowPages;
-        public Action<AsyncGPUReadbackRequest> OnStatistics;
         public Action<AsyncGPUReadbackRequest> OnTiles;
 
         /// <summary>The statistics of the last completed readback.</summary>
@@ -699,9 +811,55 @@ namespace LoogaSoft.VirtualGeometry
         public void RecordMain(CommandBuffer cmd, VgScene scene, in VgViewParameters view,
             VgStandaloneSteps steps = VgStandaloneSteps.MainSelection)
         {
+            bool select = RecordMainStart(cmd, scene, view, steps);
+            if (select && (steps & VgStandaloneSteps.ClusterSelect) != 0)
+            {
+                RecordSelect(cmd, scene, 0);
+                RecordParts(cmd, scene);
+            }
+            RecordMainEnd(cmd, scene, steps);
+        }
+
+        // The main pass up to the cluster selection: the list capacities, the view parameters, the clear and the instance
+        // cull. True when the pass has instances or ranges to select from.
+        private bool RecordMainStart(CommandBuffer cmd, VgScene scene, in VgViewParameters view, VgStandaloneSteps steps)
+        {
+            PrepareMain(cmd, scene, view);
+            if ((steps & VgStandaloneSteps.SelectionClear) != 0)
+            {
+                Dispatch(cmd, _clearKernel, scene, 1);
+            }
+            if (!HasInstances(scene)) return false;
+
+            if ((steps & VgStandaloneSteps.InstanceCull) != 0)
+            {
+                for (int step = 0; step < CullSteps; step++) RecordCullStep(cmd, scene, view, step);
+            }
+            if ((steps & VgStandaloneSteps.SelectPrepare) != 0)
+            {
+                Dispatch(cmd, _prepareKernel, scene, 1);
+            }
+            return true;
+        }
+
+        private bool UsesRanges(VgScene scene)
+        {
+            return _rangeSlotsKernel >= 0 && scene.RangeHighWater > 0;
+        }
+
+        // True when a pass has instances or ranges to select from.
+        private bool HasInstances(VgScene scene)
+        {
+            return scene.InstanceHighWater > 0 || UsesRanges(scene);
+        }
+
+        // The list capacities and the view parameters of the main pass.
+        private void PrepareMain(CommandBuffer cmd, VgScene scene, in VgViewParameters view)
+        {
             // Set again by the selection finish: a selection without it draws its masked list whole.
             MaskedBinPass = false;
-            _frame.EnsureInstances(scene.VisibleInstanceCapacity, scene.RangeHighWater);
+            _frame.EnsureInstances(scene.VisibleInstanceCapacity, scene.RangeHighWater + scene.ChunkHighWater,
+                view.Occlusion || !view.ShadowView);
             if (view.ListCapacities != null && VgFrameBuffers.PerListCapacities)
             {
                 _frame.EnsureLists(view.ListCapacities.Lists, view.DeferredCapacity, view.BrickCapacity,
@@ -724,6 +882,66 @@ namespace LoogaSoft.VirtualGeometry
             _frame.EnsurePartInstances(scene.AssemblyMeshCount > 0 ?
                 Math.Max(view.PartInstanceCapacity, _frame.ListCapacity) : 1);
             PartInstanceCapacity = _frame.PartInstanceCapacity;
+            SetViewParameters(cmd, scene, view);
+        }
+
+        // The steps of the instance cull: the instances, the ranges and chunks, their dispatch, their slots.
+        private const int CullSteps = 4;
+
+        private void RecordCullStep(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int step)
+        {
+            // A dynamic wind view takes only the wind instances of the dynamic set and those leaving it: it culls their short
+            // list (VgScene.WindCandidates), not all instances.
+            GraphicsBuffer candidates = view.ShadowView && view.WindCasters == VgWindCasters.Only && _cullListKernel >= 0 &&
+                VgCameraRenderer.WindInstanceList ? scene.WindCandidates : null;
+            // The range cull takes the chunks of near instances too (VgScene.Chunks.cs).
+            bool chunked = candidates == null && VgCameraRenderer.InstanceChunks && _rangeSlotsKernel >= 0 &&
+                scene.ChunkRecords != null;
+            if (step == 0)
+            {
+                if (scene.InstanceHighWater <= 0 || chunked) return;
+
+                if (candidates == null)
+                {
+                    Dispatch(cmd, _cullKernel, scene, (scene.InstanceHighWater + 63) / 64);
+                    return;
+                }
+                int count = scene.WindCandidateCount;
+                if (count <= 0) return;
+
+                BindKernel(cmd, _cullListKernel, scene);
+                cmd.SetComputeBufferParam(_shader, _cullListKernel, InstanceListId, candidates);
+                cmd.SetComputeIntParam(_shader, InstanceListCountId, count);
+                cmd.DispatchCompute(_shader, _cullListKernel, (count + 63) / 64, 1, 1);
+                return;
+            }
+            int chunks = chunked && scene.InstanceHighWater > 0 ? scene.ChunkHighWater : 0;
+            if (UsesRanges(scene) || chunks > 0)
+            {
+                RecordRangeCullStep(cmd, scene, chunks, step - 1);
+            }
+        }
+
+        // The end of the main pass after the cluster selection: the finish and the masked raster bins.
+        private void RecordMainEnd(CommandBuffer cmd, VgScene scene, VgStandaloneSteps steps)
+        {
+            if ((steps & VgStandaloneSteps.SelectionFinish) == 0) return;
+
+            Dispatch(cmd, _finishKernel, scene, 1);
+            FindMaskedBinPass(scene);
+            RecordMaskedBins(cmd, scene, 0);
+        }
+
+        private void FindMaskedBinPass(VgScene scene)
+        {
+            MaskedBinPass = scene.MaskedBinCount > 0;
+            _materialBinned = MaskedBinPass && UseMaskedRasterBins && FindMaskedBins(scene);
+        }
+
+        // The compute parameters of a view for the selection kernels. The kernels share one compute shader, so a view sets
+        // them again before its dispatches when another view recorded dispatches in between (VgView.Joint.cs).
+        private void SetViewParameters(CommandBuffer cmd, VgScene scene, in VgViewParameters view)
+        {
             _rasterInverseViewProjection = view.RasterViewProjection.inverse;
             _rasterSize = new Vector4(view.Width, view.Height, 0f, 0f);
             SetInts(cmd, _shader, MaskedListsId, _frame.MaskedList(0), _frame.MaskedList(1));
@@ -749,17 +967,24 @@ namespace LoogaSoft.VirtualGeometry
             bool pages = view.PageMasks != null && view.PageRects != null;
             _pageMasks = pages ? view.PageMasks : null;
             _pageRects = pages ? view.PageRects : null;
-            SetInts(cmd, _shader, PageMaskParametersId, pages ? 1 : 0, view.PageMaskWord,
-                view.PageMaskFirst.x, view.PageMaskFirst.y);
-            SetInts(cmd, _shader, PageMaskWindowId, Mathf.Clamp(view.PageMaskWindow, 1, 32),
-                Mathf.Max(view.PageMaskLevel, 0));
+            SetInts(cmd, _shader, PageMaskParametersId, PageMaskMode(view), view.PageMaskWord, view.PageMaskFirst.x,
+                view.PageMaskFirst.y);
+            SetInts(cmd, _shader, PageMaskWindowId, PageMaskWindowPages(view), Mathf.Max(view.PageMaskLevel, 0));
             cmd.SetComputeVectorParam(_shader, PageMaskRowXId, view.PageMaskRowX);
             cmd.SetComputeVectorParam(_shader, PageMaskRowYId, view.PageMaskRowY);
+            _pageMarks = pages ? view.PageMarks : null;
+            bool occluders = _pageMarks != null && view.PageOccluders != null && view.PageBounds != null;
+            _pageOccluders = occluders ? view.PageOccluders : null;
+            _pageBounds = occluders ? view.PageBounds : null;
+            cmd.SetComputeIntParam(_shader, PageOcclusionId, !occluders ? 0 : SystemInfo.usesReversedZBuffer ? 1 : 2);
+            cmd.SetComputeVectorParam(_shader, PageMaskRowZId, view.PageMaskRowZ);
+            cmd.SetComputeFloatParam(_shader, PageMarkMarginId, view.PageMarkMargin);
             cmd.SetComputeVectorParam(_shader, LodCameraId, new Vector4(view.LodPosition.x, view.LodPosition.y,
                 view.LodPosition.z, view.PixelsPerUnit));
             cmd.SetComputeIntParam(_shader, OrthographicId, view.Orthographic ? 1 : 0);
             cmd.SetComputeFloatParam(_shader, ErrorPixelsId, view.ErrorPixels);
             cmd.SetComputeFloatParam(_shader, WindErrorPixelsId, view.WindErrorPixels);
+            cmd.SetComputeFloatParam(_shader, WindBrickErrorPixelsId, view.WindBrickErrorPixels);
             cmd.SetComputeFloatParam(_shader, CoarseCasterPixelsId, view.ShadowView ? view.CoarseCasterPixels : 0f);
             cmd.SetComputeFloatParam(_shader, SoftwarePixelsId, view.SoftwarePixels);
             _waveAppendEnabled = view.SoftwarePixels <= 0f;
@@ -768,41 +993,6 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeMatrixParam(_shader, CameraViewProjId, view.CameraViewProjection);
             cmd.SetComputeVectorParam(_shader, ScreenSizeId, new Vector4(view.Width, view.Height, 0f, 0f));
             SetPhase(cmd, 0, view.Occlusion && _hzbValid);
-
-            if ((steps & VgStandaloneSteps.SelectionClear) != 0)
-            {
-                Dispatch(cmd, _clearKernel, scene, 1);
-            }
-            if (scene.InstanceHighWater > 0 || ranges)
-            {
-                if ((steps & VgStandaloneSteps.InstanceCull) != 0)
-                {
-                    if (scene.InstanceHighWater > 0)
-                    {
-                        Dispatch(cmd, _cullKernel, scene, (scene.InstanceHighWater + 63) / 64);
-                    }
-                    if (ranges)
-                    {
-                        RecordRangeCull(cmd, scene);
-                    }
-                }
-                if ((steps & VgStandaloneSteps.SelectPrepare) != 0)
-                {
-                    Dispatch(cmd, _prepareKernel, scene, 1);
-                }
-                if ((steps & VgStandaloneSteps.ClusterSelect) != 0)
-                {
-                    RecordSelect(cmd, scene, 0);
-                    RecordParts(cmd, scene);
-                }
-            }
-            if ((steps & VgStandaloneSteps.SelectionFinish) != 0)
-            {
-                Dispatch(cmd, _finishKernel, scene, 1);
-                MaskedBinPass = scene.MaskedBinCount > 0;
-                _materialBinned = MaskedBinPass && UseMaskedRasterBins && FindMaskedBins(scene);
-                RecordMaskedBins(cmd, scene, 0);
-            }
         }
 
         /// <summary>
@@ -906,19 +1096,30 @@ namespace LoogaSoft.VirtualGeometry
         // post pass takes the bins of the main pass.
         private void RecordMaskedBins(CommandBuffer cmd, VgScene scene, int phase)
         {
+            for (int step = 0; step < MaskedBinSteps; step++) RecordMaskedBinStep(cmd, scene, step);
+        }
+
+        // The steps of the masked bins: start, count, prefix sum, scatter.
+        private const int MaskedBinSteps = 4;
+
+        private void RecordMaskedBinStep(CommandBuffer cmd, VgScene scene, int step)
+        {
             if (!MaskedBinPass) return;
 
             _frame.EnsureMaskedBinEntries();
             cmd.SetComputeIntParam(_shader, MaskedBinCountId, _materialBinned ? _maskedBinCount : 0);
             cmd.SetComputeIntParam(_shader, MaskedBinCapacityId, _frame.MaskedBinCapacity);
-            BindMaskedBinKernel(cmd, _maskedBinStartKernel, scene);
-            cmd.DispatchCompute(_shader, _maskedBinStartKernel, 1, 1, 1);
-            BindMaskedBinKernel(cmd, _maskedBinCountKernel, scene);
-            cmd.DispatchCompute(_shader, _maskedBinCountKernel, _maskedBinDispatch, 0);
-            BindMaskedBinKernel(cmd, _maskedBinPrefixKernel, scene);
-            cmd.DispatchCompute(_shader, _maskedBinPrefixKernel, 1, 1, 1);
-            BindMaskedBinKernel(cmd, _maskedBinScatterKernel, scene);
-            cmd.DispatchCompute(_shader, _maskedBinScatterKernel, _maskedBinDispatch, 0);
+            int kernel = step switch
+            {
+                0 => _maskedBinStartKernel,
+                1 => _maskedBinCountKernel,
+                2 => _maskedBinPrefixKernel,
+                _ => _maskedBinScatterKernel
+            };
+            BindMaskedBinKernel(cmd, kernel, scene);
+            // The count and the scatter have one group for each 64 clusters of the masked list.
+            if ((step & 1) != 0) cmd.DispatchCompute(_shader, kernel, _maskedBinDispatch, 0);
+            else cmd.DispatchCompute(_shader, kernel, 1, 1, 1);
         }
 
         // The selection buffers and the masked bin buffers of a masked bin kernel. The count and scatter kernels read
@@ -1034,6 +1235,8 @@ namespace LoogaSoft.VirtualGeometry
             BindHierarchyKernel(cmd, _prepareCandidatesKernel, scene);
             cmd.DispatchCompute(_shader, _prepareCandidatesKernel, 1, 1, 1);
             BindHierarchyKernel(cmd, _candidatesKernel, scene);
+            SetCandidateRegion(cmd, 0, 0, false);
+            cmd.SetComputeBufferParam(_shader, _candidatesKernel, CandidatesReadId, _candidates);
             cmd.DispatchCompute(_shader, _candidatesKernel, SelectArguments, (uint)CandidateDispatchOffset);
         }
 
@@ -1081,21 +1284,53 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// Grows the node and candidate lists of the hierarchy traversal to the needs of a frame (statistics words from
-        /// <see cref="HierarchyNodesWord"/>). The lists only grow. True when a list grew: that frame dropped entries, so
-        /// some of its clusters did not draw.
+        /// <see cref="HierarchyNodesWord"/>). The lists only grow. ahead: before they are full (<see cref="VgCapacity.GrowsAhead"/>).
+        /// True when a list grew.
         /// </summary>
-        internal bool GrowHierarchyLists(ReadOnlySpan<uint> words)
+        internal bool GrowHierarchyLists(ReadOnlySpan<uint> words, bool ahead)
         {
             if (words.Length < HierarchyNodesWord + 2) return false;
 
             int nodes = VgCapacity.Grow(_nodeCapacity, (int)Math.Min(words[HierarchyNodesWord], int.MaxValue),
-                MaximumHierarchyEntries);
+                MaximumHierarchyEntries, ahead);
             int candidates = VgCapacity.Grow(_candidateCapacity,
-                (int)Math.Min(words[HierarchyNodesWord + 1], int.MaxValue), MaximumHierarchyEntries);
+                (int)Math.Min(words[HierarchyNodesWord + 1], int.MaxValue), MaximumHierarchyEntries, ahead);
             bool grew = nodes != _nodeCapacity || candidates != _candidateCapacity;
             _nodeCapacity = nodes;
             _candidateCapacity = candidates;
             return grew;
+        }
+
+        /// <summary>
+        /// Makes the hierarchy lists smaller after <see cref="HierarchyShrinkReadbacks"/> readbacks whose largest need was at
+        /// most a quarter of them (a spike of a world load). Call after <see cref="GrowHierarchyLists"/> with the same words,
+        /// only for shadow views: their fills draw again after an overflow, a camera view would lose clusters.
+        /// </summary>
+        internal void ShrinkHierarchyLists(ReadOnlySpan<uint> words)
+        {
+            if (words.Length < HierarchyNodesWord + 2) return;
+
+            _peakNodes = Math.Max(_peakNodes, (int)Math.Min(words[HierarchyNodesWord], MaximumHierarchyEntries));
+            _peakCandidates = Math.Max(_peakCandidates,
+                (int)Math.Min(words[HierarchyNodesWord + 1], MaximumHierarchyEntries));
+            if (++_hierarchyReadbacks < HierarchyShrinkReadbacks) return;
+
+            _nodeCapacity = VgCapacity.Shrink(_nodeCapacity, _peakNodes, InitialNodeCapacity);
+            _candidateCapacity = VgCapacity.Shrink(_candidateCapacity, _peakCandidates, InitialCandidateCapacity);
+            _hierarchyReadbacks = _peakNodes = _peakCandidates = 0;
+        }
+
+        /// <summary>
+        /// True when the frame of a request needed more hierarchy entries than its lists had, and the lists hold them now.
+        /// </summary>
+        internal bool HierarchyOverflowed(ReadOnlySpan<uint> words, StatisticsRequest request)
+        {
+            if (words.Length < HierarchyNodesWord + 2) return false;
+
+            uint nodes = words[HierarchyNodesWord];
+            uint candidates = words[HierarchyNodesWord + 1];
+            return (nodes > request.HierarchyNodeCapacity || candidates > request.HierarchyCandidateCapacity) &&
+                nodes <= _nodeCapacity && candidates <= _candidateCapacity;
         }
 
         /// <summary>The entries of the hierarchy node list.</summary>
@@ -1116,9 +1351,20 @@ namespace LoogaSoft.VirtualGeometry
 
         private void RecordParts(CommandBuffer cmd, VgScene scene)
         {
+            RecordPartStep(cmd, scene, 0);
+            RecordPartStep(cmd, scene, 1);
+        }
+
+        // Step 0: the dispatch of the parts, step 1: the parts.
+        private void RecordPartStep(CommandBuffer cmd, VgScene scene, int step)
+        {
             if (scene.AssemblyMeshCount == 0) return;
 
-            Dispatch(cmd, _preparePartsKernel, scene, 1);
+            if (step == 0)
+            {
+                Dispatch(cmd, _preparePartsKernel, scene, 1);
+                return;
+            }
             BindKernel(cmd, _partsKernel, scene);
             cmd.DispatchCompute(_shader, _partsKernel, SelectArguments, PartDispatchOffset);
         }
@@ -1390,6 +1636,7 @@ namespace LoogaSoft.VirtualGeometry
                 4) { name = "Looga VG Large Brick Dispatch" };
             BindBrickKernel(cmd, scene, _brickKernel);
             BindBrickKernel(cmd, scene, _largeBrickKernel);
+            BindBrickPlaces(cmd, pass);
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeId, _brickLarge);
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeArgsId, _brickLargeArgs);
             cmd.SetComputeIntParam(_rasterShader, RasterListId, _frame.BrickList(pass));
@@ -1447,28 +1694,65 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         internal RenderTexture PixelBins => _pixelBins;
 
-        private void EnsurePixelBins(int width, int height)
-        {
-            if (_pixelBins != null && _pixelBins.width == width && _pixelBins.height == height) return;
+        /// <summary>The pixel bins of the pixels that shade (<see cref="RecordSharing"/>), or null.</summary>
+        internal RenderTexture ShadeBins => _shadeBins;
 
-            ReleasePixelBins();
-            _pixelBins = new RenderTexture(new RenderTextureDescriptor(width, height, GraphicsFormat.R16_UInt, 0)
+        /// <summary>The target of <see cref="RecordSharing"/> for a view of this size.</summary>
+        internal RenderTexture GetShadeBins(int width, int height)
+        {
+            EnsureBins(ref _shadeBins, width, height, "Looga VG Shade Bins");
+            return _shadeBins;
+        }
+
+        // The way of each pixel to its place in the shadow pose (LoogaVgShadowPose.hlsl), 32 bits for each pixel.
+        internal RenderTexture GetShadowPoses(int width, int height)
+        {
+            if (_shadowPoses != null && _shadowPoses.width == width && _shadowPoses.height == height) return _shadowPoses;
+
+            ReleaseBins(ref _shadowPoses);
+            _shadowPoses = new RenderTexture(new RenderTextureDescriptor(width, height, GraphicsFormat.R32_UInt, 0)
             {
                 enableRandomWrite = true
             })
             {
-                name = "Looga VG Pixel Bins"
+                name = "Looga VG Shadow Poses"
             };
-            _pixelBins.Create();
+            _shadowPoses.Create();
+            return _shadowPoses;
         }
 
-        private void ReleasePixelBins()
+        internal void ReleaseShadowPoses()
         {
-            if (_pixelBins == null) return;
+            ReleaseBins(ref _shadowPoses);
+        }
 
-            _pixelBins.Release();
-            UnityEngine.Object.DestroyImmediate(_pixelBins);
-            _pixelBins = null;
+        private void EnsurePixelBins(int width, int height)
+        {
+            EnsureBins(ref _pixelBins, width, height, "Looga VG Pixel Bins");
+        }
+
+        private static void EnsureBins(ref RenderTexture bins, int width, int height, string name)
+        {
+            if (bins != null && bins.width == width && bins.height == height) return;
+
+            ReleaseBins(ref bins);
+            bins = new RenderTexture(new RenderTextureDescriptor(width, height, GraphicsFormat.R16_UInt, 0)
+            {
+                enableRandomWrite = true
+            })
+            {
+                name = name
+            };
+            bins.Create();
+        }
+
+        private static void ReleaseBins(ref RenderTexture bins)
+        {
+            if (bins == null) return;
+
+            bins.Release();
+            UnityEngine.Object.DestroyImmediate(bins);
+            bins = null;
         }
 
         /// <summary>
@@ -1476,18 +1760,174 @@ namespace LoogaSoft.VirtualGeometry
         /// VgBrickIndexedArgs of LoogaVgCull.compute) from the main brick list. Call after the main pass recorded its
         /// lists. False (and no arguments) while the compute shader has no such kernel.
         /// </summary>
-        internal bool RecordBrickIndexedArguments(CommandBuffer cmd)
+        internal bool RecordBrickIndexedArguments(CommandBuffer cmd, VgScene scene)
+        {
+            return RecordBrickIndexedArguments(cmd, scene, false, Vector3.zero);
+        }
+
+        /// <summary>
+        /// <see cref="RecordBrickIndexedArguments(CommandBuffer, VgScene)"/>. setups: the grouped draw also gets the brick
+        /// setups (<see cref="BrickSetups"/>) for the light direction toward the light (the dynamic wind views, which draw
+        /// each frame; a fill view draws seldom and has too many bricks for a buffer of this size).
+        /// </summary>
+        internal bool RecordBrickIndexedArguments(CommandBuffer cmd, VgScene scene, bool setups, Vector3 light)
+        {
+            if (!PrepareBrickArguments(cmd, scene, setups)) return false;
+
+            RecordBrickArgumentStep(cmd, scene, light, 0);
+            RecordBrickArgumentStep(cmd, scene, light, 1);
+            return true;
+        }
+
+        // The buffers of the indexed brick arguments, before their two steps.
+        private bool PrepareBrickArguments(CommandBuffer cmd, VgScene scene, bool setups)
         {
             if (_brickIndexedArgsKernel < 0) return false;
 
-            _brickIndexedArguments ??= new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
-                5, 4) { name = "Looga VG Brick Shadow Arguments" };
-            cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, DrawArgumentsId, DrawArguments);
-            cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, BrickIndexedArgsId, _brickIndexedArguments);
-            SetInts(cmd, _shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
-            cmd.DispatchCompute(_shader, _brickIndexedArgsKernel, 1, 1, 1);
+            if (_brickIndexedArguments == null)
+            {
+                _brickIndexedArguments = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+                    BrickArgumentWords, 4) { name = "Looga VG Brick Shadow Arguments" };
+                // A new Direct3D 12 buffer is not zero.
+                _brickIndexedArguments.SetData(new uint[BrickArgumentWords]);
+                _brickGroupDispatch = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+                    3, 4) { name = "Looga VG Brick Group Dispatch" };
+                _brickGroupDispatch.SetData(new uint[3]);
+            }
+            // Grouped (VgExpandBrickGroups): one instance for each group of 8 bricks, not 128 brick slots for each voxel
+            // cluster. The group buffer follows the largest brick list of the statistics (all 16 groups of each voxel
+            // cluster, 25 % more), never shrinks, and has at most the groups of the brick list capacity. A frame with
+            // more groups draws the overflow fallback (BrickFallbackOffset).
+            bool grouped = VgCameraRenderer.GroupedShadowBricks && _expandBrickGroupsKernel >= 0 && scene != null;
+            if (grouped)
+            {
+                const int groupsPerCluster = VgMeshData.MaximumClusterBricks / 8;
+                long clusters = HasLastStatistics ? LastStatistics.LargestBrickList : 0;
+                long wanted = Math.Max(groupsPerCluster * (clusters + clusters / 4), MinimumBrickGroups);
+                int capacity = (int)Math.Min(wanted, Math.Max((long)groupsPerCluster * BrickCapacity, MinimumBrickGroups));
+                if (_brickGroups == null || _brickGroups.count < capacity)
+                {
+                    _brickGroups?.Release();
+                    _brickGroups = new GraphicsBuffer(GraphicsBuffer.Target.Raw, capacity, 4)
+                    {
+                        name = "Looga VG Brick Shadow Groups"
+                    };
+                }
+            }
+            setups &= grouped && VgCameraRenderer.BrickShadowSetups;
+            // The group count of the last frame with setups, read before this frame clears it: a readback right after
+            // VgExpandBrickGroups read the count before its writes (Kubera World 2026-12-20: always 0).
+            if (setups && _brickSetupsDrawn && !_brickSetupPending && SystemInfo.supportsAsyncGPUReadback)
+            {
+                _brickSetupPending = true;
+                cmd.RequestAsyncReadback(_brickIndexedArguments, 4, 4, OnBrickSetupReadback);
+            }
+            if (setups) EnsureBrickSetups();
+            _brickGroupsDrawn = grouped;
+            _brickSetupsDrawn = setups;
             return true;
         }
+
+        // Step 0: the draw arguments from the main brick list, step 1: the brick groups (PrepareBrickArguments first).
+        private void RecordBrickArgumentStep(CommandBuffer cmd, VgScene scene, Vector3 light, int step)
+        {
+            bool setups = _brickSetupsDrawn;
+            cmd.SetComputeIntParam(_shader, BrickGroupCapacityId, _brickGroupsDrawn ? _brickGroups.count : 0);
+            cmd.SetComputeIntParam(_shader, BrickSetupCapacityId, setups ? _brickSetupCapacity : 0);
+            if (step == 0)
+            {
+                cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, DrawArgumentsId, DrawArguments);
+                cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, BrickIndexedArgsId, _brickIndexedArguments);
+                cmd.SetComputeBufferParam(_shader, _brickIndexedArgsKernel, BrickGroupArgsId, _brickGroupDispatch);
+                SetInts(cmd, _shader, BrickListsId, _frame.BrickList(0), _frame.BrickList(1));
+                cmd.DispatchCompute(_shader, _brickIndexedArgsKernel, 1, 1, 1);
+            }
+            else if (_brickGroupsDrawn)
+            {
+                BindKernel(cmd, _expandBrickGroupsKernel, scene);
+                cmd.SetComputeBufferParam(_shader, _expandBrickGroupsKernel, BrickIndexedArgsId, _brickIndexedArguments);
+                cmd.SetComputeBufferParam(_shader, _expandBrickGroupsKernel, BrickGroupsId, _brickGroups);
+                s_NoBrickSetups ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, BrickSetupWords, 4)
+                {
+                    name = "Looga VG No Brick Setups"
+                };
+                cmd.SetComputeBufferParam(_shader, _expandBrickGroupsKernel, BrickSetupsId,
+                    setups ? _brickSetups : s_NoBrickSetups);
+                cmd.SetComputeVectorParam(_shader, BrickLightId, light);
+                cmd.DispatchCompute(_shader, _expandBrickGroupsKernel, _brickGroupDispatch, 0);
+            }
+        }
+
+        // The words of one brick setup (LoogaVgCull.compute VG_BRICK_SETUP_WORDS), the first capacity in brick slots, and
+        // the shrink rule of the vertex pre-pass (VgView.Deform.cs).
+        private const int BrickSetupWords = 16;
+        private const int InitialBrickSetups = 16384;
+        private const int MaximumBrickSetups = 1 << 20;
+        private const int BrickSetupShrinkReadbacks = 120;
+        private const float BrickSetupShrinkShare = 0.6f;
+        private static GraphicsBuffer s_NoBrickSetups;
+
+        // The setup buffer at the brick slots that the last read frame asked for (a tenth more), smaller again after a long
+        // run of smaller needs. The slots past the capacity place their corners in the vertex function.
+        private void EnsureBrickSetups()
+        {
+            int capacity = Math.Max(_brickSetupCapacity, InitialBrickSetups);
+            if (_brickSetupNeed > capacity || _brickSetupLowReadbacks >= BrickSetupShrinkReadbacks)
+            {
+                capacity = Math.Clamp(_brickSetupNeed + _brickSetupNeed / 10, InitialBrickSetups, MaximumBrickSetups);
+                _brickSetupLowReadbacks = 0;
+            }
+            if (_brickSetups != null && capacity == _brickSetupCapacity) return;
+
+            _brickSetups?.Release();
+            _brickSetupCapacity = capacity;
+            _brickSetups = new GraphicsBuffer(GraphicsBuffer.Target.Raw, capacity * BrickSetupWords, 4)
+            {
+                name = "Looga VG Brick Shadow Setups"
+            };
+        }
+
+        // The group count of the frame: 8 brick slots for each group.
+        private void OnBrickSetupReadback(AsyncGPUReadbackRequest request)
+        {
+            _brickSetupPending = false;
+            if (IsDisposed || request.hasError) return;
+
+            _brickSetupNeed = (int)Math.Min((long)request.GetData<uint>()[0] * 8, int.MaxValue);
+            _brickSetupLowReadbacks = _brickSetupNeed < _brickSetupCapacity * BrickSetupShrinkShare
+                ? _brickSetupLowReadbacks + 1
+                : 0;
+        }
+
+        // The first group buffer: 4,096 groups (16 KB).
+        private const int MinimumBrickGroups = 4096;
+        // Words of the brick shadow arguments: the indexed draw (5), a copy of the dispatch of VgExpandBrickGroups (3), the voxel
+        // clusters (1), the overflow fallback draw (5).
+        private const int BrickArgumentWords = 14;
+
+        /// <summary>
+        /// The byte offset in <see cref="BrickIndexedArguments"/> of the overflow fallback draw of a grouped draw: 128 brick
+        /// slots for each voxel cluster, no instances unless the groups of the frame overflow the group buffer.
+        /// </summary>
+        internal const int BrickFallbackOffset = 36;
+
+        /// <summary>
+        /// The brick groups of the last <see cref="RecordBrickIndexedArguments"/> (grouped draw), or null for the draw of 128
+        /// brick slots for each voxel cluster.
+        /// </summary>
+        internal GraphicsBuffer BrickGroups => _brickGroupsDrawn ? _brickGroups : null;
+
+        /// <summary>
+        /// The brick setups of the last <see cref="RecordBrickIndexedArguments(CommandBuffer, VgScene, bool, Vector3)"/> of
+        /// a grouped draw, or null without setups. <see cref="BrickSetupCapacity"/> brick slots.
+        /// </summary>
+        internal GraphicsBuffer BrickSetups => _brickGroupsDrawn && _brickSetupsDrawn ? _brickSetups : null;
+
+        /// <summary>The brick slots that <see cref="BrickSetups"/> holds.</summary>
+        internal int BrickSetupCapacity => _brickSetupCapacity;
+
+        /// <summary>The brick slots that the last read frame asked for.</summary>
+        internal int BrickSetupNeed => _brickSetupNeed;
 
         /// <summary>
         /// The indexed draw arguments of the brick shadow casters (index count, voxel cluster count, 0, 0, 0). Null before
@@ -1628,6 +2068,97 @@ namespace LoogaSoft.VirtualGeometry
             cmd.DispatchCompute(_classifyShader, _classifyScatterKernel, (tiles + 63) / 64, 1, 1);
         }
 
+        /// <summary>The pixel count, first pixel and cursor of each bin (<see cref="RecordPixelLists"/>), or null.</summary>
+        internal GraphicsBuffer PixelListData => _pixelListData;
+
+        /// <summary>Bound in place of the pixel lists when the shading takes tiles.</summary>
+        internal GraphicsBuffer NoPixelList => _noBinTiles;
+
+        /// <summary>The pixels of all bins (<see cref="RecordPixelLists"/>), or null.</summary>
+        internal GraphicsBuffer PixelList => _frame.PixelList;
+
+        /// <summary>
+        /// Records the pixel list of each material bin from the pixel bins of <see cref="RecordClassify"/>, and the
+        /// compute shading dispatches for these lists (<see cref="BinDispatch"/>). Call it after RecordClassify. shared: the
+        /// lists hold only the pixels that shade (<see cref="RecordSharing"/>).
+        /// </summary>
+        public void RecordPixelLists(CommandBuffer cmd, int width, int height, bool shared)
+        {
+            int tilesAcross = (width + TileSize - 1) / TileSize;
+            int tilesDown = (height + TileSize - 1) / TileSize;
+            _pixelListData ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, VgScene.MaximumMaterialBins * 3, 4)
+            {
+                name = "Looga VG Pixel List Data"
+            };
+            _frame.EnsurePixelList(width * height);
+            RenderTexture bins = shared ? _shadeBins : _pixelBins;
+            PixelListsSampler.Begin(cmd);
+            cmd.SetComputeBufferParam(_classifyShader, _pixelListClearKernel, PixelListDataId, _pixelListData);
+            cmd.DispatchCompute(_classifyShader, _pixelListClearKernel, VgScene.MaximumMaterialBins / 64, 1, 1);
+
+            cmd.SetComputeTextureParam(_classifyShader, _pixelListCountKernel, PixelBinsReadId, bins);
+            cmd.SetComputeBufferParam(_classifyShader, _pixelListCountKernel, PixelListDataId, _pixelListData);
+            cmd.DispatchCompute(_classifyShader, _pixelListCountKernel, tilesAcross, tilesDown, 1);
+
+            cmd.SetComputeBufferParam(_classifyShader, _pixelListPrefixKernel, PixelListDataId, _pixelListData);
+            cmd.SetComputeBufferParam(_classifyShader, _pixelListPrefixKernel, BinDispatchId, BinDispatch);
+            cmd.DispatchCompute(_classifyShader, _pixelListPrefixKernel, 1, 1, 1);
+
+            cmd.SetComputeTextureParam(_classifyShader, _pixelListScatterKernel, PixelBinsReadId, bins);
+            cmd.SetComputeBufferParam(_classifyShader, _pixelListScatterKernel, PixelListDataId, _pixelListData);
+            cmd.SetComputeBufferParam(_classifyShader, _pixelListScatterKernel, PixelListId, _frame.PixelList);
+            cmd.DispatchCompute(_classifyShader, _pixelListScatterKernel, tilesAcross, tilesDown, 1);
+            PixelListsSampler.End(cmd);
+        }
+
+        /// <summary>
+        /// Records which pixels shade and which take the values of a neighbor (<see cref="ShadeBins"/>). Call it after
+        /// RecordClassify and before RecordPixelLists. pixelsPerShade: 2 or 4 pixels of a 2 x 2 block. depth: the largest
+        /// difference of the depth in one surface, relative to the depth.
+        /// </summary>
+        public void RecordSharing(CommandBuffer cmd, RenderTargetIdentifier visibility, GraphicsBuffer placeholderBuffer,
+            int width, int height, int pixelsPerShade, int frame, float depth, float contrast = 0f, Camera camera = null,
+            Matrix4x4 inverseViewProjection = default)
+        {
+            EnsureBins(ref _shadeBins, width, height, "Looga VG Shade Bins");
+            SharingSampler.Begin(cmd);
+            // The contrast rule: the finished picture of the last render of this view (LoogaPreviousPicture). Without it (the
+            // temporal pass did not run then), no pixel shares (y = 0), so a missing picture never joins pixels of different color.
+            bool picture = LoogaSoft.Instancing.LoogaPreviousPicture.TryGet(camera, out RTHandle color,
+                out Matrix4x4 previousViewProjection, out GraphicsBuffer exposure, out int pictureFrame) &&
+                pictureFrame >= PreviousFrame;
+            bool contrastOn = contrast > 0f;
+            cmd.SetComputeVectorParam(_classifyShader, ShareContrastId, new Vector4(contrastOn ? contrast / 255f : 0f,
+                picture ? 1f : 0f, width, height));
+            cmd.SetComputeMatrixParam(_classifyShader, ShareInverseViewProjId, inverseViewProjection);
+            cmd.SetComputeMatrixParam(_classifyShader, SharePreviousViewProjId, previousViewProjection);
+            cmd.SetComputeTextureParam(_classifyShader, _shareKernel, PreviousPictureId,
+                contrastOn && picture ? color : (RenderTargetIdentifier)Texture2D.blackTexture);
+            s_NoExposure ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16) { name = "Looga VG No Exposure" };
+            cmd.SetComputeBufferParam(_classifyShader, _shareKernel, PreviousExposureId,
+                contrastOn && picture ? exposure : s_NoExposure);
+            SetInts(cmd, _classifyShader, ShareId, pixelsPerShade, frame, SystemInfo.usesReversedZBuffer ? 1 : 0, 0);
+            cmd.SetComputeFloatParam(_classifyShader, ShareDepthId, depth);
+            SetListLayout(cmd, _classifyShader);
+            cmd.SetComputeBufferParam(_classifyShader, _shareKernel, VisibleId, _frame.Visible);
+            cmd.SetComputeTextureParam(_classifyShader, _shareKernel, VisibilityTextureId, visibility);
+            cmd.SetComputeBufferParam(_classifyShader, _shareKernel, VisibilityBufferId, VisibilityBuffer ?? placeholderBuffer);
+            cmd.SetComputeTextureParam(_classifyShader, _shareKernel, PixelBinsReadId, _pixelBins);
+            cmd.SetComputeTextureParam(_classifyShader, _shareKernel, ShadeBinsId, _shadeBins);
+            cmd.DispatchCompute(_classifyShader, _shareKernel, (width + 15) / 16, (height + 15) / 16, 1);
+            SharingSampler.End(cmd);
+        }
+
+        private static readonly ProfilingSampler SharingSampler = new("Looga VG Shared Shading");
+        private static readonly int ShareContrastId = Shader.PropertyToID("_VgShareContrast");
+        private static readonly int ShareInverseViewProjId = Shader.PropertyToID("_VgShareInverseViewProj");
+        private static readonly int SharePreviousViewProjId = Shader.PropertyToID("_VgSharePreviousViewProj");
+        private static readonly int PreviousPictureId = Shader.PropertyToID("_VgPreviousPicture");
+        private static readonly int PreviousExposureId = Shader.PropertyToID("_VgPreviousExposure");
+        // The exposure buffer of sharing without the contrast rule (the kernel declares it).
+        private static GraphicsBuffer s_NoExposure;
+        private static readonly ProfilingSampler PixelListsSampler = new("Looga VG Pixel Binning");
+
         /// <summary>True when the view can classify tiles (the classification shader exists).</summary>
         public bool CanClassify => _classifyShader != null;
 
@@ -1683,11 +2214,34 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalBuffer(BinTilesId, _frame.BinTiles ?? _noBinTiles);
         }
 
+        private float _windTime;
+        private int _windFrame = -1;
+
+        /// <summary>The still shadows of the camera while it moves fast (VgCameraRenderer.HoldShadowsWhenFast).</summary>
+        public VgShadowHold ShadowHold { get; } = new();
+
+        /// <summary>
+        /// Moves the wind clock of the camera to the time of this frame and returns the time of its last frame. A camera that
+        /// renders again in the same frame, and the first frame, get the given time (no motion), as URP does.
+        /// </summary>
+        public float AdvanceWind(float time)
+        {
+            if (_windFrame == Time.frameCount) return time;
+
+            float previous = _windFrame < 0 ? time : _windTime;
+            _windTime = time;
+            _windFrame = Time.frameCount;
+            return previous;
+        }
+
         public void Dispose()
         {
             IsDisposed = true;
+            ReleaseDeform();
+            ReleaseBrickPlaces();
             _noMask.Release();
             _noPageMasks.Release();
+            _noPageMarks.Release();
             _noBinTiles.Release();
             _noMaterialBins.Release();
             DrawArguments.Release();
@@ -1716,7 +2270,27 @@ namespace LoogaSoft.VirtualGeometry
             _brickLargeArgs = null;
             _brickIndexedArguments?.Release();
             _brickIndexedArguments = null;
-            ReleasePixelBins();
+            _brickGroupDispatch?.Release();
+            _brickGroupDispatch = null;
+            _brickGroups?.Release();
+            _brickGroups = null;
+            _brickSetups?.Release();
+            _brickSetups = null;
+            _brickSetupCapacity = 0;
+            s_NoBrickSetups?.Release();
+            s_NoBrickSetups = null;
+            // A later view creates the shared placeholders again when it needs them.
+            s_NoExposure?.Release();
+            s_NoExposure = null;
+            s_NoBrickPlaces?.Release();
+            s_NoBrickPlaces = null;
+            s_NoDeform?.Release();
+            s_NoDeform = null;
+            ReleaseBins(ref _pixelBins);
+            ReleaseBins(ref _shadeBins);
+            ReleaseBins(ref _shadowPoses);
+            _pixelListData?.Release();
+            _pixelListData = null;
             _rasterBins?.Release();
             _rasterBins = null;
             _rasterBinArgs?.Release();
@@ -1839,12 +2413,25 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParams(shader, id, Ints4);
         }
 
-        // The range cull: the visible ranges, then one group for each visible range culls its slots into the same
-        // instance lists as the instance cull.
-        private void RecordRangeCull(CommandBuffer cmd, VgScene scene)
+        // The range cull: the visible ranges and the visible instance chunks (the first chunks of the scene, 0 for none), then
+        // one group for each of them culls its slots into the same instance lists as the instance cull.
+        // step: 0 = the ranges and chunks, 1 = the dispatch of their slots, 2 = the slots.
+        private void RecordRangeCullStep(CommandBuffer cmd, VgScene scene, int chunks, int step)
         {
-            Dispatch(cmd, _rangeCullKernel, scene, (scene.RangeHighWater + 63) / 64);
-            Dispatch(cmd, _prepareRangeSlotsKernel, scene, 1);
+            cmd.SetComputeIntParam(_shader, ChunkCountId, chunks);
+            if (step == 0)
+            {
+                cmd.SetComputeFloatParam(_shader, ChunkGrowthId, scene.Wind.LargestGrowth);
+                cmd.SetComputeBufferParam(_shader, _rangeCullKernel, ChunksId, scene.ChunkRecords ?? _noMask);
+                Dispatch(cmd, _rangeCullKernel, scene, (scene.RangeHighWater + chunks + 63) / 64);
+                return;
+            }
+            if (step == 1)
+            {
+                Dispatch(cmd, _prepareRangeSlotsKernel, scene, 1);
+                return;
+            }
+            cmd.SetComputeBufferParam(_shader, _rangeSlotsKernel, ChunkSlotsId, scene.ChunkSlotBuffer ?? _noMask);
             // The slot cull reads its dispatch arguments through a read-only binding.
             BindKernel(cmd, _rangeSlotsKernel, scene);
             cmd.SetComputeBufferParam(_shader, _rangeSlotsKernel, VisibleRangesReadId, _frame.VisibleRanges);
@@ -1878,6 +2465,9 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_shader, SpanCapacityId, SpanCapacity);
             cmd.SetComputeBufferParam(_shader, kernel, PageMasksId, _pageMasks ?? _noPageMasks);
             cmd.SetComputeBufferParam(_shader, kernel, PageRectsId, _pageRects ?? _noPageMasks);
+            cmd.SetComputeBufferParam(_shader, kernel, PageMarksId, _pageMarks ?? _noPageMarks);
+            cmd.SetComputeBufferParam(_shader, kernel, PageOccludersId, _pageOccluders ?? _noPageMasks);
+            cmd.SetComputeBufferParam(_shader, kernel, PageBoundsId, _pageBounds ?? _noPageMasks);
             cmd.SetComputeTextureParam(_shader, kernel, HzbId, _hzb);
             // The wind state of each instance: the culling grows the bounds of moving wind instances (VgWindReach).
             scene.Wind.Bind(cmd, _shader, kernel);

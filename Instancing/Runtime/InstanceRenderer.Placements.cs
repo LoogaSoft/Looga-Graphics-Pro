@@ -39,6 +39,20 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        /// <summary>
+        /// Gives the placement storage of one prototype without a copy, for jobs that end in the same call. Returns the
+        /// number of slots. Only the active slots hold a placement.
+        /// </summary>
+        internal int GetPlacementStorage(int prototype, out Matrix4x4[] transforms, out bool[] active)
+        {
+            CheckDisposed();
+            CheckCpuStorage();
+            Population population = _populations[prototype];
+            transforms = population.Transforms;
+            active = population.Active;
+            return population.HighWater;
+        }
+
         internal bool IsDisposed => _disposed;
 
         /// <summary>World bounds of all placements of one prototype. False when the population has none.</summary>

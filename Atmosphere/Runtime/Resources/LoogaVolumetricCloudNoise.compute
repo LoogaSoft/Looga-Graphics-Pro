@@ -1,0 +1,178 @@
+// Tileable noise of the volumetric clouds: shape volume, detail volume, weather map and high cloud map.
+// LoogaSkyCloudsRenderer builds each texture once.
+#pragma kernel Shape
+#pragma kernel Detail
+#pragma kernel Weather
+#pragma kernel High
+
+RWTexture3D<float> _VolumeOutput;
+RWTexture2D<float4> _MapOutput;
+// x = size in texels, y = seed.
+float4 _NoiseParams;
+
+// Lowest and highest values of the raw noise (2 % and 98 % of the texels, measured). The noise uses its full range.
+#define SHAPE_RANGE float2(0.412, 0.902)
+#define DETAIL_RANGE float2(0.224, 0.718)
+#define COVERAGE_RANGE float2(0.294, 0.659)
+
+float Stretch(float value, float2 range)
+{
+    return saturate((value - range.x) / (range.y - range.x));
+}
+
+uint3 Hash(uint3 v)
+{
+    // PCG3D, Jarzynski and Olano 2020.
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v;
+}
+
+float3 CellRandom(int3 cell, int period, uint salt)
+{
+    // A cell is never below -1 (uv is in 0..1), so cell + period is not negative: an unsigned modulus is exact and fast.
+    uint3 wrapped = uint3(cell + period) % (uint)period;
+    return float3(Hash(wrapped + uint3(salt, salt * 7u, (uint)_NoiseParams.y * 131u + salt))) / 4294967295.0;
+}
+
+// 1 in the middle of a cell, 0 far from all cell points.
+float Worley(float3 uv, int period, uint salt)
+{
+    float3 position = uv * period;
+    int3 cell = int3(floor(position));
+    float nearest = 1.0;
+    for (int z = -1; z <= 1; z++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                int3 neighbour = cell + int3(x, y, z);
+                float3 offset = float3(neighbour) + CellRandom(neighbour, period, salt) - position;
+                nearest = min(nearest, dot(offset, offset));
+            }
+        }
+    }
+    return 1.0 - sqrt(nearest);
+}
+
+float Gradient(int3 cell, float3 offset, int period, uint salt)
+{
+    return dot(normalize(CellRandom(cell, period, salt) * 2.0 - 1.0 + 1e-4), offset);
+}
+
+float Perlin(float3 uv, int period, uint salt)
+{
+    float3 position = uv * period;
+    int3 cell = int3(floor(position));
+    float3 f = position - float3(cell);
+    float3 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float4 low;
+    float4 high;
+    low.x = Gradient(cell, f, period, salt);
+    low.y = Gradient(cell + int3(1, 0, 0), f - float3(1, 0, 0), period, salt);
+    low.z = Gradient(cell + int3(0, 1, 0), f - float3(0, 1, 0), period, salt);
+    low.w = Gradient(cell + int3(1, 1, 0), f - float3(1, 1, 0), period, salt);
+    high.x = Gradient(cell + int3(0, 0, 1), f - float3(0, 0, 1), period, salt);
+    high.y = Gradient(cell + int3(1, 0, 1), f - float3(1, 0, 1), period, salt);
+    high.z = Gradient(cell + int3(0, 1, 1), f - float3(0, 1, 1), period, salt);
+    high.w = Gradient(cell + int3(1, 1, 1), f - float3(1, 1, 1), period, salt);
+    float4 alongZ = lerp(low, high, w.z);
+    float2 alongY = lerp(alongZ.xy, alongZ.zw, w.y);
+    return lerp(alongY.x, alongY.y, w.x);
+}
+
+float PerlinFbm(float3 uv, int period, uint octaves, uint salt)
+{
+    float sum = 0.0;
+    float weight = 0.5;
+    for (uint octave = 0u; octave < min(octaves, 8u); octave++)
+    {
+        sum += weight * Perlin(uv, period, salt + octave);
+        weight *= 0.5;
+        period *= 2;
+    }
+    return saturate(sum * 1.4 + 0.5);
+}
+
+float WorleyFbm(float3 uv, int period, uint salt)
+{
+    return Worley(uv, period, salt) * 0.625 + Worley(uv, period * 2, salt + 1u) * 0.25 +
+        Worley(uv, period * 4, salt + 2u) * 0.125;
+}
+
+float Remap(float value, float low, float high, float newLow, float newHigh)
+{
+    return newLow + (value - low) / max(high - low, 1e-4) * (newHigh - newLow);
+}
+
+// Perlin-Worley: round billows that hang together (Schneider 2015).
+[numthreads(4, 4, 4)]
+void Shape(uint3 id : SV_DispatchThreadID)
+{
+    float3 uv = (float3(id) + 0.5) / _NoiseParams.x;
+    float perlin = PerlinFbm(uv, 4, 5u, 11u);
+    float billows = WorleyFbm(uv, 4, 31u);
+    float connected = Remap(perlin, 0.0, 1.0, billows, 1.0);
+    float fine = WorleyFbm(uv, 8, 41u);
+    _VolumeOutput[id] = Stretch(Remap(connected, (1.0 - fine) * 0.35, 1.0, 0.0, 1.0), SHAPE_RANGE);
+}
+
+[numthreads(4, 4, 4)]
+void Detail(uint3 id : SV_DispatchThreadID)
+{
+    float3 uv = (float3(id) + 0.5) / _NoiseParams.x;
+    _VolumeOutput[id] = Stretch(WorleyFbm(uv, 4, 71u), DETAIL_RANGE);
+}
+
+// x = where clouds are, y = cloud kind (0 flat, 1 high), z = height of the cloud base.
+[numthreads(8, 8, 1)]
+void Weather(uint3 id : SV_DispatchThreadID)
+{
+    float3 uv = float3((float2(id.xy) + 0.5) / _NoiseParams.x, 0.37);
+    float groups = PerlinFbm(uv, 3, 4u, 101u);
+    float cells = WorleyFbm(uv, 10, 121u);
+    float coverage = groups * 0.5 + cells * 0.5;
+    float kind = saturate((PerlinFbm(uv + 0.31, 4, 3u, 141u) - 0.5) * 2.2 + 0.5);
+    float level = PerlinFbm(uv + 0.67, 7, 2u, 161u);
+    _MapOutput[id.xy] = float4(Stretch(coverage, COVERAGE_RANGE), kind, smoothstep(0.2, 0.8, level), 1.0);
+}
+
+// High clouds. x = long streaks along u, y = small dots.
+[numthreads(8, 8, 1)]
+void High(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (float2(id.xy) + 0.5) / _NoiseParams.x;
+    float2 bend = float2(PerlinFbm(float3(uv, 0.1), 3, 3u, 201u), PerlinFbm(float3(uv, 0.6), 3, 3u, 211u)) - 0.5;
+    // Little bend: strong waves look like wood grain, not like wind.
+    float2 bent = uv + bend * float2(0.08, 0.06);
+    float patches = smoothstep(0.52, 0.85, PerlinFbm(float3(bent, 0.2), 4, 3u, 221u));
+    // Long soft gaps along the streaks, so no line goes across the whole sky. They are 4 times as long as wide.
+    float pieces = smoothstep(0.36, 0.72, PerlinFbm(float3(bent.x, frac(bent.y * 4.0), 0.45), 4, 3u, 225u));
+    // The fibres: noise with much more detail across than along.
+    float fibres = 0.0;
+    float weight = 0.5;
+    int period = 2;
+    for (uint octave = 0u; octave < 5u; octave++)
+    {
+        fibres += weight * Perlin(float3(bent.x, frac(bent.y * 12.0), 0.5), period, 231u + octave);
+        weight *= 0.55;
+        period *= 2;
+    }
+    fibres = saturate(fibres * 1.8 + 0.55);
+    float streaks = patches * pieces * smoothstep(0.35, 1.0, fibres);
+
+    // Small ripples in patches: cells that the bend pulls out of their round shape, with gaps between the rows.
+    float area = smoothstep(0.5, 0.75, PerlinFbm(float3(uv + bend * 0.08, 0.8), 4, 3u, 251u));
+    float2 torn = uv + bend * 0.03 + 0.004 * float2(Perlin(float3(uv, 0.3), 48, 271u), Perlin(float3(uv, 0.7), 48, 272u));
+    float cells = Worley(float3(torn, 0.5), 160, 261u);
+    float rows = 0.5 + 0.5 * sin(2.0 * 3.14159265 * (torn.x * 64.0 + torn.y * 24.0));
+    float dots = smoothstep(0.4, 0.95, cells * (0.6 + 0.6 * rows));
+    _MapOutput[id.xy] = float4(saturate(streaks), saturate(dots * area), 0.0, 1.0);
+}

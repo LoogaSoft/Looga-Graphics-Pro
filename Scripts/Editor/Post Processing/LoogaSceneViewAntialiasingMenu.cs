@@ -21,20 +21,20 @@ namespace LoogaSoft.PostProcessing.Editor
         private static readonly GUIContent MsaaLabel = new("MSAA (Experimental)",
             "Multisample anti-aliasing of the Scene view. Only Forward and Forward+ renderers support MSAA.");
 
-        private static readonly GUIContent[] ModeOptions = { new("Off"), new("FXAA"), new("SMAA") };
+        private static readonly GUIContent[] ModeOptions = { new("Off"), new("FXAA"), new("SMAA"), new("TAA") };
         private static readonly int[] ModeValues =
         {
             (int)AntialiasingMode.None,
             (int)AntialiasingMode.FastApproximateAntialiasing,
-            (int)AntialiasingMode.SubpixelMorphologicalAntiAliasing
+            (int)AntialiasingMode.SubpixelMorphologicalAntiAliasing,
+            (int)AntialiasingMode.TemporalAntiAliasing
         };
         private static readonly GUIContent[] MsaaOptions = { new("Off"), new("2x"), new("4x"), new("8x") };
         private static readonly int[] MsaaValues = { 1, 2, 4, 8 };
 
         static LoogaSceneViewAntialiasingMenu()
         {
-            SceneViewCameraWindow.additionalSettingsGui -= DrawSettings;
-            SceneViewCameraWindow.additionalSettingsGui += DrawSettings;
+            LoogaSoft.Instancing.LoogaSceneViewSettings.Add(DrawSettings);
         }
 
         private static void DrawSettings(SceneView sceneView)
@@ -91,7 +91,12 @@ namespace LoogaSoft.PostProcessing.Editor
             }
             if (mode != AntialiasingMode.None && !sceneView.sceneViewState.showImageEffects)
             {
-                DrawNote("SMAA and FXAA run in post-processing. Turn on Post Processing in the Scene view effects menu.");
+                DrawNote("Anti-aliasing runs in post-processing. Turn on Post Processing in the Scene view effects menu.");
+            }
+            if (mode == AntialiasingMode.TemporalAntiAliasing)
+            {
+                DrawNote("TAA is the Looga temporal pass, as in the Game view. Objects that you move have no motion, so they can " +
+                         "smear for a moment.");
             }
         }
 

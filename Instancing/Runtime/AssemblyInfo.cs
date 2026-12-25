@@ -10,3 +10,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("LoogaSoft.VirtualGeometry.Rendering")]
 // The virtual geometry tests check the resolve pass name and the prototype parts.
 [assembly: InternalsVisibleTo("LoogaSoft.VirtualGeometry.Tests.Editor")]
+[assembly: InternalsVisibleTo("LoogaSoft.GlobalIllumination.Runtime")]

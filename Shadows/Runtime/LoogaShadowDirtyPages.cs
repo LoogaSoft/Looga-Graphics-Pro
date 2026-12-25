@@ -21,7 +21,7 @@ namespace LoogaSoft.Shadows
 
         // The dirty bits use a ring of RingSize x RingSize pages per level, indexed by global page modulo RingSize.
         // A level window holds at most RingSize pages per axis, so no two window pages share a bit.
-        private const int RingSize = 32;
+        private const int RingSize = LoogaShadowPageStatistics.TableSize;
         private const int LevelVectors = 3;
 
         private struct LevelState
@@ -38,14 +38,14 @@ namespace LoogaSoft.Shadows
 
         private readonly LoogaShadowCasterScene _scene;
         private readonly LevelState[] _levels = new LevelState[LevelCount];
-        private NativeArray<uint> _ring;
+        private NativeArray<ulong> _ring;
         private NativeArray<float4> _levelData;
 
         /// <summary>Creates a tracker for a scene. All pages start dirty.</summary>
         public LoogaShadowDirtyPages(LoogaShadowCasterScene scene)
         {
             _scene = scene ?? throw new ArgumentNullException(nameof(scene));
-            _ring = new NativeArray<uint>(LevelCount * RingSize, Allocator.Persistent);
+            _ring = new NativeArray<ulong>(LevelCount * RingSize, Allocator.Persistent);
             _levelData = new NativeArray<float4>(LevelCount * LevelVectors, Allocator.Persistent);
             Sequence = scene.ChangeSequence;
             scene.Register(this);
@@ -65,7 +65,7 @@ namespace LoogaSoft.Shadows
         /// <param name="worldToTexelX">World position to global level texel x.</param>
         /// <param name="worldToTexelY">World position to global level texel y.</param>
         /// <param name="firstPage">The first page of the window, in global page coordinates.</param>
-        /// <param name="windowPages">The window size in pages, up to 32.</param>
+        /// <param name="windowPages">The window size in pages, up to 64.</param>
         public void SetLevel(int level, float texelSize, Quaternion lightRotation, Vector4 depthRow, Vector4 worldToTexelX,
             Vector4 worldToTexelY, Vector2Int firstPage, int windowPages)
         {
@@ -157,7 +157,7 @@ namespace LoogaSoft.Shadows
             {
                 for (int pageX = state.FirstPage.x; pageX < state.FirstPage.x + state.WindowPages; pageX++)
                 {
-                    _ring[level * RingSize + (pageY & (RingSize - 1))] &= ~(1u << (pageX & (RingSize - 1)));
+                    _ring[level * RingSize + (pageY & (RingSize - 1))] &= ~(1ul << (pageX & (RingSize - 1)));
                 }
             }
         }
@@ -166,7 +166,7 @@ namespace LoogaSoft.Shadows
         /// Writes the dirty pages of a level window: one row per window page row, bit = window page column. Returns
         /// the number of dirty pages.
         /// </summary>
-        public int GetWindowRows(int level, Span<uint> rows)
+        public int GetWindowRows(int level, Span<ulong> rows)
         {
             rows.Clear();
             LevelState state = _levels[level];
@@ -174,12 +174,11 @@ namespace LoogaSoft.Shadows
                 return 0;
 
             int dirty = 0;
-            int shift = state.FirstPage.x & (RingSize - 1);
-            uint windowMask = state.WindowPages >= 32 ? uint.MaxValue : (1u << state.WindowPages) - 1u;
+            ulong windowMask = LoogaShadowPageRows.LowBits(state.WindowPages);
             for (int row = 0; row < state.WindowPages && row < rows.Length; row++)
             {
-                uint ring = _ring[level * RingSize + ((state.FirstPage.y + row) & (RingSize - 1))];
-                uint local = (shift == 0 ? ring : (ring >> shift) | (ring << (RingSize - shift))) & windowMask;
+                ulong ring = _ring[level * RingSize + ((state.FirstPage.y + row) & (RingSize - 1))];
+                ulong local = LoogaShadowPageRows.RotateRight(ring, state.FirstPage.x) & windowMask;
                 rows[row] = local;
                 dirty += math.countbits(local);
             }
@@ -190,7 +189,7 @@ namespace LoogaSoft.Shadows
         /// <summary>True when the global page of a level is dirty.</summary>
         public bool IsDirty(int level, Vector2Int page)
         {
-            return (_ring[level * RingSize + (page.y & (RingSize - 1))] >> (page.x & (RingSize - 1)) & 1u) != 0;
+            return (_ring[level * RingSize + (page.y & (RingSize - 1))] >> (page.x & (RingSize - 1)) & 1ul) != 0;
         }
 
         /// <summary>Unregisters the tracker from its scene and releases its memory.</summary>
@@ -209,7 +208,7 @@ namespace LoogaSoft.Shadows
 
         private void SetBit(int level, int pageX, int pageY)
         {
-            _ring[level * RingSize + (pageY & (RingSize - 1))] |= 1u << (pageX & (RingSize - 1));
+            _ring[level * RingSize + (pageY & (RingSize - 1))] |= 1ul << (pageX & (RingSize - 1));
         }
 
         [BurstCompile]
@@ -217,7 +216,7 @@ namespace LoogaSoft.Shadows
         {
             [ReadOnly] public NativeArray<float4> Changes;
             [ReadOnly] public NativeArray<float4> Levels;
-            public NativeArray<uint> Ring;
+            public NativeArray<ulong> Ring;
 
             public void Execute()
             {
@@ -255,7 +254,7 @@ namespace LoogaSoft.Shadows
                 {
                     for (int pageX = first.x; pageX <= last.x; pageX++)
                     {
-                        Ring[level * RingSize + (pageY & (RingSize - 1))] |= 1u << (pageX & (RingSize - 1));
+                        Ring[level * RingSize + (pageY & (RingSize - 1))] |= 1ul << (pageX & (RingSize - 1));
                     }
                 }
             }

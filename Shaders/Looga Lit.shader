@@ -94,59 +94,18 @@ Shader "LoogaSoft/Lit"
 
     SubShader
     {
-        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "Queue" = "Geometry" "VgMaskedProperty" = "_AlphaClip" "VgUnsupportedKeywords" = "_LOOGA_IMPASTO _USE_SSSS" "VgShadowBias" = "Urp" }
+        // Virtual geometry compute shading (VgComputeShading): VgShadeCompute names the compute form of the material
+        // (Resources) and VgShadeComputeGroup its switch (VgCameraRenderer.SolidComputeShading). A material with a
+        // keyword of VgShadeUnsupportedKeywords on draws the VgResolve pass. VgShadeOptionalTextures lists the globals
+        // that the compute form reads and that a feature sets only while it is on (a dispatch binds black for an unset
+        // one). Keep both lists in step with the kernel.
+        Tags { "RenderType" = "Opaque" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "Queue" = "Geometry" "VgMaskedProperty" = "_AlphaClip" "VgUnsupportedKeywords" = "_LOOGA_IMPASTO _USE_SSSS" "VgShadowBias" = "Urp" "VgShadeCompute" = "LoogaLitVgShade" "VgShadeComputeGroup" = "Solid" "VgShadeUnsupportedKeywords" = "_USE_BACKLIGHTING _LOOGA_VERTEX_CAVITY" "VgShadeOptionalTextures" = "_LoogaGradeRegion:2D _LoogaCanopyGround0:2D _LoogaCanopyGround1:2D _LoogaRadianceLobe0:3D _LoogaRadianceDirection0:3D _LoogaRadianceLobe1:3D _LoogaRadianceDirection1:3D _LoogaSkyVisibilityVolume:3D _LoogaCanopyVisibility0:3D _LoogaCanopyVisibility1:3D" }
 
         // =========================================================
         // 1. GBUFFER PASS
         // =========================================================
         HLSLINCLUDE
-        #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-        #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaModelParameters.hlsl"
-        #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaImpastoCommon.hlsl"
-        CBUFFER_START(UnityPerMaterial)
-            float4 _BaseColor;
-            float _AlphaClip;
-            float _Cutoff;
-            float _BumpScale;
-            float _BackfaceNormalMode;
-            float4 _SpecColor;
-            float _Metallic;
-            float _OcclusionStrength;
-            float _SmoothnessTextureChannel;
-            float _BaseSmoothnessScale;
-            float4 _EmissionColor;
-            float4 _SubsurfaceColor;
-            float _AmbientScatterStrength;
-            float _ScatterWidth;
-            float _TransmissionStrength;
-            float _TransmissionShadowSoftness;
-            float _BacklightRimPower;
-            float _BacklightDistortion;
-            LOOGA_MODEL_PARAMETER_CBUFFER_FIELDS;
-            LOOGA_IMPASTO_CBUFFER_FIELDS;
-            float _VertexCavityStrength;
-            float4 _MossTint;
-            float _MossAmount;
-            float _MossStart;
-            float _MossScale;
-            float _MossTiling;
-            float _MossHeightBlend;
-            float _MossEdge;
-            float _MossNormalStrength;
-            float _MossSunAvoid;
-            float4 _BaseMap_ST;
-            float4 _BaseMap_TexelSize;
-            float4 _BumpMap_TexelSize;
-            float _RegionGrade;
-            float4 _LoogaInstanceData;
-        CBUFFER_END
-        // Looga Instancing writes the placement data of each instance (region grade).
-        #if defined(UNITY_DOTS_INSTANCING_ENABLED)
-        UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
-            UNITY_DOTS_INSTANCED_PROP(float4, _LoogaInstanceData)
-        UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
-        #define _LoogaInstanceData UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _LoogaInstanceData)
-        #endif
+        #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitInput.hlsl"
         ENDHLSL
 
         Pass
@@ -179,7 +138,6 @@ Shader "LoogaSoft/Lit"
             #pragma shader_feature_local _LOOGA_VERTEX_CAVITY
             #pragma shader_feature_local_fragment _LOOGA_MOSS
             #pragma shader_feature_local_fragment _LOOGA_REGION_GRADE
-            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
             #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
             #pragma multi_compile _ LIGHTMAP_SHADOW_MIXING
@@ -240,6 +198,8 @@ Shader "LoogaSoft/Lit"
             }
 
             HLSLPROGRAM
+            // DXC: FXC needs one to three minutes for a variant.
+            #pragma use_dxc
             #pragma target 4.5
             #pragma vertex VgResolveVertex
             #pragma fragment LitVgResolveFragment
@@ -252,7 +212,6 @@ Shader "LoogaSoft/Lit"
             #pragma shader_feature_local_fragment _LOOGA_VERTEX_CAVITY
             #pragma shader_feature_local_fragment _LOOGA_MOSS
             #pragma shader_feature_local_fragment _LOOGA_REGION_GRADE
-            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
             #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
             #pragma multi_compile_fragment _ SHADOWS_SHADOWMASK
@@ -267,6 +226,28 @@ Shader "LoogaSoft/Lit"
             #define LOOGA_DYNAMIC_MATERIAL_OPTIONS 1
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingHelpers.hlsl"
             #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitVgResolve.hlsl"
+            ENDHLSL
+        }
+
+        // VgShadeCopy writes the compute shading of a virtual geometry bin into the G-buffer
+        // (LoogaFoliageVgShadeCopyPass.hlsl, VgComputeShading): the render state of VgResolve, no material work.
+        Pass
+        {
+            Name "VgShadeCopy"
+            Tags { "LightMode" = "VgShadeCopy" }
+            ZWrite Off
+            ZTest Equal
+            Cull Off
+            Stencil
+            {
+                Ref 96
+                Comp Always
+                Pass Replace
+                WriteMask 96
+            }
+
+            HLSLPROGRAM
+            #include_with_pragmas "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShadeCopyPass.hlsl"
             ENDHLSL
         }
 

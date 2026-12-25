@@ -35,20 +35,22 @@ Shader "Hidden/Looga/VG Test Attributes"
 
             TestAttributesOutput TestAttributesFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth)
             {
+                VgResolveChannels = VG_CHANNEL_BIT(VG_CHANNEL_NORMAL) | VG_CHANNEL_BIT(VG_CHANNEL_COLOR) |
+                    VG_CHANNEL_BIT(VG_CHANNEL_UV0) | VG_CHANNEL_BIT(VG_CHANNEL_UV1) | VG_CHANNEL_BIT(VG_CHANNEL_UV3);
                 VgResolvePixel p;
                 if (!VgLoadResolvePixel(pixel.xy, p)) discard;
 
                 depth = p.depth;
                 float3 normal = SafeNormalize(VgResolveNormalWS(p));
-                VgAttribute uv0 = VgResolveAttribute(p, VG_CHANNEL_UV0);
-                float4 uv1 = VgResolveAttribute(p, VG_CHANNEL_UV1).value;
-                float4 uv3 = VgResolveAttribute(p, VG_CHANNEL_UV3).value;
+                VgAttribute uv0 = VgResolveInput(p, VG_CHANNEL_UV0);
+                float4 uv1 = VgResolveInput(p, VG_CHANNEL_UV1).value;
+                float4 uv3 = VgResolveInput(p, VG_CHANNEL_UV3).value;
                 TestAttributesOutput output;
                 output.normal = float4(normal, VgResolveHasAttribute(p, VG_CHANNEL_COLOR) ? 1.0 : 0.0);
                 output.uv = float4(uv0.value.xy, uv1.xy);
-                output.color = VgResolveAttribute(p, VG_CHANNEL_COLOR).value;
+                output.color = VgResolveInput(p, VG_CHANNEL_COLOR).value;
                 output.extra = float4(uv1.w, uv3.xy, uv0.dx.x);
-                output.tangent = VgResolveTriangleTangent(p, VG_CHANNEL_UV0, normal);
+                output.tangent = VgResolveTriangleTangent(p, normal);
                 return output;
             }
             ENDHLSL

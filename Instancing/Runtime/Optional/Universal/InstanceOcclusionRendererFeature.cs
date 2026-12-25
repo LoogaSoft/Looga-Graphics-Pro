@@ -288,8 +288,8 @@ namespace LoogaSoft.Instancing.Universal
 
         private static class SharedResources
         {
-            private static readonly Dictionary<int, CameraHistory> Histories = new();
-            private static readonly List<int> Stale = new();
+            private static readonly Dictionary<EntityId, CameraHistory> Histories = new();
+            private static readonly List<EntityId> Stale = new();
             private static int _leases;
             private static int _nextCleanupFrame;
 
@@ -302,7 +302,7 @@ namespace LoogaSoft.Instancing.Universal
             internal static CameraHistory GetHistory(Camera camera,
                 RenderTextureDescriptor cameraDescriptor, int width, int height)
             {
-                int cameraId = camera.GetInstanceID();
+                EntityId cameraId = camera.GetEntityId();
                 if (!Histories.TryGetValue(cameraId, out CameraHistory history))
                 {
                     history = new CameraHistory { Camera = camera };
@@ -336,14 +336,14 @@ namespace LoogaSoft.Instancing.Universal
                 }
                 _nextCleanupFrame = frame + 120;
                 Stale.Clear();
-                foreach (KeyValuePair<int, CameraHistory> pair in Histories)
+                foreach (KeyValuePair<EntityId, CameraHistory> pair in Histories)
                 {
                     if (!pair.Value.Camera || frame - pair.Value.LastFrame > 600)
                     {
                         Stale.Add(pair.Key);
                     }
                 }
-                foreach (int cameraId in Stale)
+                foreach (EntityId cameraId in Stale)
                 {
                     CameraHistory history = Histories[cameraId];
                     InstanceOcclusion.Invalidate(cameraId);

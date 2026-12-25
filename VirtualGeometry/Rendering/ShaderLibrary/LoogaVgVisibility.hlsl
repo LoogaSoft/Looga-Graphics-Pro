@@ -5,6 +5,8 @@
 // cluster of the list _VgList. The pixel id is ((list entry + 1) << 7 | triangle). Include the URP Core.hlsl and
 // LoogaVgData.hlsl first, and declare ByteAddressBuffer _VgVisible.
 
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgPlantFade.hlsl"
+
 uint _VgList;
 
 // The viewer of the camera view for VgFacesAway: the eye position, or the view direction of an orthographic camera.
@@ -13,19 +15,66 @@ float4 VgCameraViewer()
     return unity_OrthoParams.w > 0.5 ? float4(UNITY_MATRIX_V[2].xyz, 0.0) : float4(_WorldSpaceCameraPos, 1.0);
 }
 
+// A shader with a conservative depth output (SV_DepthLessEqual) sets it to "noperspective centroid": DXC needs that.
+#ifndef VG_POSITION_INTERPOLATION
+#define VG_POSITION_INTERPOLATION
+#endif
+
 struct VgVisibilityVaryings
 {
-    float4 positionCS : SV_POSITION;
+    VG_POSITION_INTERPOLATION float4 positionCS : SV_POSITION;
     nointerpolation uint id : TEXCOORD0;
+#if defined(VG_PLANT_DISSOLVE)
+    // The plant fade amount of the instance (LoogaVgPlantFade.hlsl), from the first vertex of the triangle.
+    nointerpolation float fade : TEXCOORD1;
+#endif
 };
+
+// The vertex pre-pass (LoogaVgCull.compute VgDeformVertices, VgView.Deform.cs): the moved object-space position and normal of
+// each vertex of the wind clusters of the lists of a camera pass are in _VgDeformed from the first vertex in _VgDeformBase
+// (one word for each visible list entry; VG_NO_DEFORM: none). With _VgDeformEnabled 1 the hardware bins read them, so the
+// three draws of a vertex do not each move it with the wind again; the resolve reads them with _VgDeformResolve 1.
+ByteAddressBuffer _VgDeformed;
+ByteAddressBuffer _VgDeformBase;
+uint _VgDeformEnabled;
+uint _VgDeformResolve;
+#define VG_NO_DEFORM 0xFFFFFFFFu
+#define VG_DEFORM_HEADER_BYTES 16u
+#define VG_DEFORM_VERTEX_BYTES 12u
+#define VG_DEFORM_STEPS 2097151.0
+
+// The pre-pass entry of a visible list entry: x = the first vertex of its cluster (VG_NO_DEFORM: none), y = the range of its
+// positions (float bits).
+uint2 VgDeformEntry(uint entry)
+{
+    return _VgDeformBase.Load2(entry * 8u);
+}
+
+// The moved object-space position of a vertex: 21 bits on each axis in the cube of half size range around the cluster box
+// center (LoogaVgCull.compute VgDeformPack).
+float3 VgDeformedPosition(uint2 deform, float3 center, uint local)
+{
+    uint2 words = _VgDeformed.Load2(VG_DEFORM_HEADER_BYTES + (deform.x + local) * VG_DEFORM_VERTEX_BYTES);
+    uint3 codes = uint3(words.x & 0x1FFFFFu, words.x >> 21 | (words.y & 0x3FFu) << 11, words.y >> 10);
+    return center + ((float3)codes / VG_DEFORM_STEPS - 0.5) * (2.0 * asfloat(deform.y));
+}
+
+// The moved object-space normal of a vertex (unit length).
+float3 VgDeformedNormal(uint2 deform, uint local)
+{
+    uint codes = _VgDeformed.Load(VG_DEFORM_HEADER_BYTES + (deform.x + local) * VG_DEFORM_VERTEX_BYTES + 8u);
+    return VgOctahedralDecode(uint2(codes & 0xFFFFu, codes >> 16), 16);
+}
 
 VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
     uint entry = VgListStart(_VgList) + instanceId;
     uint3 visible = _VgVisible.Load3(VgEntryAddress(entry));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
+    VgApplyPlantGrow(instance, visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     VgApplyCard(instance, visible.z);
+    uint2 deform = _VgDeformEnabled != 0u ? VgDeformEntry(entry) : uint2(VG_NO_DEFORM, 0u);
     uint clusterTriangle = vertexId / 3u;
     uint corner = vertexId % 3u;
     // A mirrored instance turns its triangles over: swap two corners to keep the front faces.
@@ -40,14 +89,46 @@ VgVisibilityVaryings VgVisibilityVertex(uint vertexId : SV_VertexID, uint instan
         corner = 0u;
     }
     uint3 locals = VgClusterTriangle(cluster, clusterTriangle);
-    corner = VgTwoSidedCorner(instance, cluster, locals, corner, VgCameraViewer());
-    uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-    float3 positionOS = VgWindPosition(VgWindLoadCluster(instance, visible.x, visible.y, visible.z), cluster, local,
-        VgClusterPosition(cluster, local));
+    float3 positionWS;
+    [branch]
+    if (deform.x != VG_NO_DEFORM)
+    {
+        // The two-sided test takes the corners as the raster draws them (moved by the wind), so a triangle that the wind
+        // turns over still draws.
+        [branch]
+        if ((instance.flags & VG_TWO_SIDED) != 0u && corner != 0u)
+        {
+            float3 corner0 = mul(instance.objectToWorld, float4(VgDeformedPosition(deform, cluster.boxCenter, locals.x), 1.0)).xyz;
+            float3 corner1 = mul(instance.objectToWorld, float4(VgDeformedPosition(deform, cluster.boxCenter, locals.y), 1.0)).xyz;
+            float3 corner2 = mul(instance.objectToWorld, float4(VgDeformedPosition(deform, cluster.boxCenter, locals.z), 1.0)).xyz;
+            if (VgFacesAwayWS(corner0, corner1, corner2, instance.flags, VgCameraViewer()))
+            {
+                corner = 3u - corner;
+            }
+            positionWS = corner == 1u ? corner1 : corner2;
+        }
+        else
+        {
+            uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+            positionWS = mul(instance.objectToWorld, float4(VgDeformedPosition(deform, cluster.boxCenter, local), 1.0)).xyz;
+        }
+    }
+    else
+    {
+        corner = VgTwoSidedCorner(instance, cluster, locals, corner, VgCameraViewer());
+        uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+        float3 positionOS = VgWindPosition(VgWindLoadCluster(instance, visible.x, visible.y, visible.z), cluster, local,
+            VgClusterPosition(cluster, local));
+        positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
+    }
 
     VgVisibilityVaryings output;
-    output.positionCS = TransformWorldToHClip(mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz);
+    output.positionCS = TransformWorldToHClip(positionWS);
     output.id = ((entry + 1u) << 7) | clusterTriangle;
+#if defined(VG_PLANT_DISSOLVE)
+    // The first vertex of a triangle gives the value (no interpolation): the others skip the work.
+    output.fade = vertexId % 3u == 0u ? VgPlantFadeAmount(instance, visible.x) : 1.0;
+#endif
     return output;
 }
 

@@ -69,9 +69,27 @@ namespace LoogaSoft.VirtualGeometry
         /// its triangles, whichever has the smaller error, and bricks merge up to a root (<see cref="ClusterBrickInput"/>).
         /// The bricks hold geometry only (coverage, material slot, mean vertex values). Off by default; the project rule
         /// turns it on for meshes with masked materials (<see cref="VgMeshRule.GetBuildSettings(bool)"/>). Keep this
-        /// field last: while it is off, the hash covers only the fields before it.
+        /// field last before <see cref="SolidSlots"/>: while it is off, the hash covers only the fields before it.
         /// </summary>
         public bool VoxelBricks;
+
+        /// <summary>
+        /// With <see cref="VoxelBricks"/>: the material slots (one bit each) of closed solid surfaces, for example
+        /// bark (<see cref="VgMaterials.SolidSlots"/>). Their triangles never become voxels: a group that holds one of
+        /// them keeps simplified triangles, and the coverage rays of the voxels do not hit them. Bricks of a solid
+        /// shell leave gaps where the far side shows through (dark speckle on trunks), and triangles simplify a solid
+        /// shell well. 0: every slot can become voxels. The hash covers this field only when it is not 0, so data without
+        /// solid slots keeps its key.
+        /// </summary>
+        public uint SolidSlots;
+
+        /// <summary>
+        /// With <see cref="VoxelBricks"/>: a mesh that ends in one voxel cluster gets coarser levels, each with about half
+        /// of the bricks, until the root has at most this many bricks. For small plants that a view shows at a few pixels or
+        /// a few shadow texels (<see cref="VgMeshRule.CoarsePlantShapes"/>). 0: the last level has at most 32 bricks, as
+        /// Unreal Nanite. The hash covers this field only when it is not 0.
+        /// </summary>
+        public int RootBricks;
 
         /// <summary>The default settings.</summary>
         public static VgMeshSettings Default => new()
@@ -1387,6 +1405,11 @@ namespace LoogaSoft.VirtualGeometry
                 }
             }
             ClusterBrickInput bricks = settings.VoxelBricks ? BrickInput(source, step) : null;
+            if (bricks != null)
+            {
+                bricks.SolidSlots = settings.SolidSlots;
+                bricks.RootBricks = settings.RootBricks;
+            }
             ClusterDag dag = ClusterDagBuilder.Build(source.Positions, normals, colors, source.Indices,
                 source.TriangleMaterials, settings.Clusters, cards, bricks, assembly, preserveArea, SimplifierUvs(source, settings));
             builtDag = dag;
@@ -1822,15 +1845,30 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int SettingsBytesBeforeBricks =
             UnsafeUtility.GetFieldOffset(typeof(VgMeshSettings).GetField(nameof(VgMeshSettings.VoxelBricks)));
 
+        // The bytes of the settings before SolidSlots: the whole struct before the field existed.
+        private static readonly int SettingsBytesBeforeSolidSlots =
+            UnsafeUtility.GetFieldOffset(typeof(VgMeshSettings).GetField(nameof(VgMeshSettings.SolidSlots)));
+
         /// <summary>
         /// Appends the settings to a hash. Without <see cref="VgMeshSettings.VoxelBricks"/> only the bytes before that
-        /// field count, so data of builds before the field keeps its hash and its Library cache entries.
+        /// field count, so data of builds before the field keeps its hash and its Library cache entries. The same holds
+        /// for <see cref="VgMeshSettings.SolidSlots"/> and <see cref="VgMeshSettings.RootBricks"/> while they are 0.
         /// </summary>
         internal static unsafe void AppendSettings(ref Hash128 hash, VgMeshSettings settings)
         {
             if (settings.VoxelBricks)
             {
-                hash.Append(ref settings);
+                hash.Append(&settings, (ulong)SettingsBytesBeforeSolidSlots);
+                if (settings.SolidSlots != 0u)
+                {
+                    hash.Append(nameof(VgMeshSettings.SolidSlots));
+                    hash.Append((int)settings.SolidSlots);
+                }
+                if (settings.RootBricks != 0)
+                {
+                    hash.Append(nameof(VgMeshSettings.RootBricks));
+                    hash.Append(settings.RootBricks);
+                }
                 // The brick format: data with bricks of another brick size builds again.
                 hash.Append(VgMeshData.BrickFormatVersion);
                 return;

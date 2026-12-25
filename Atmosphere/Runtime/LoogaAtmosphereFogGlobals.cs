@@ -35,6 +35,10 @@ namespace LoogaSoft.Atmosphere
         public static readonly int HeightFogCubemapParams2Id = Shader.PropertyToID("_LoogaHeightFogCubemapParams2");
         public static readonly int HeightFogSkyLightColorId = Shader.PropertyToID("_LoogaHeightFogSkyLightColor");
         public static readonly int HeightFogCubemapId = Shader.PropertyToID("_LoogaHeightFogCubemap");
+        public static readonly int HeightFogNearCubemapId = Shader.PropertyToID("_LoogaHeightFogNearCubemap");
+        public static readonly int HeightFogNearParamsId = Shader.PropertyToID("_LoogaHeightFogNearParams");
+        // A wide blur: no horizon line and no cloud shapes, but still brighter toward the sun.
+        private const float NearMip = 5f;
         public static readonly int AerialPerspectiveParamsId = Shader.PropertyToID("_LoogaAtmosphereAerialPerspectiveParams");
         public static readonly int AerialPerspectiveId = Shader.PropertyToID("_LoogaAtmosphereAerialPerspective");
         public static readonly int ViewProjectionId = Shader.PropertyToID("_LoogaAtmosphereViewProjection");
@@ -76,14 +80,16 @@ namespace LoogaSoft.Atmosphere
         /// <param name="sun">The atmosphere sun, or null.</param>
         /// <param name="skyLight">The active sky light, or null.</param>
         /// <param name="skyLightReflection">The captured sky light reflection, or null.</param>
+        /// <param name="haze">The fog colour without the shapes of volumetric clouds, or null without such clouds.</param>
         /// <param name="cameraHeight">World height of the camera, in m.</param>
         public static void SetHeightFog(LoogaHeightFog fog, float heightFogContribution, LoogaDirectionalLight sun,
-            LoogaSkyLight skyLight, Texture skyLightReflection, float cameraHeight)
+            LoogaSkyLight skyLight, Texture skyLightReflection, Texture haze, float cameraHeight)
         {
             if (fog == null)
             {
                 Shader.SetGlobalVector(HeightFogParamsId, Vector4.zero);
                 Shader.SetGlobalTexture(HeightFogCubemapId, ReflectionProbe.defaultTexture);
+                Shader.SetGlobalTexture(HeightFogNearCubemapId, ReflectionProbe.defaultTexture);
                 return;
             }
 
@@ -143,7 +149,7 @@ namespace LoogaSoft.Atmosphere
             Shader.SetGlobalVector(HeightFogDirectionalStartId,
                 new Vector4(Mathf.Max(0f, fog.DirectionalInscatteringStartDistance), glowOn ? 1f : 0f, 0f, 0f));
 
-            SetCubemap(fog, skyLight, skyLightReflection);
+            SetCubemap(fog, skyLight, skyLightReflection, haze);
         }
 
         /// <summary>
@@ -227,17 +233,31 @@ namespace LoogaSoft.Atmosphere
             Shader.SetGlobalMatrix(ViewProjectionId, viewProjection);
         }
 
+        /// <summary>
+        /// The mip of the sky light capture that gives the fog colour.
+        /// </summary>
+        internal static float GetSkyLightMip(LoogaHeightFog fog)
+        {
+            float roughness = fog.SkyLightCaptureInscatteringRoughness;
+            // The fog shader reads whole mips.
+            return Mathf.Round(roughness * (1.7f - 0.7f * roughness) * LoogaSkyLightCapture.SpecularLodSteps);
+        }
+
         // Unreal: the sky light capture mode replaces the authored cubemap. The sky light mip uses the Unity mapping of
         // the sky light reflection, the authored cubemap fades to its last mip near the camera.
-        private static void SetCubemap(LoogaHeightFog fog, LoogaSkyLight skyLight, Texture skyLightReflection)
+        private static void SetCubemap(LoogaHeightFog fog, LoogaSkyLight skyLight, Texture skyLightReflection, Texture haze)
         {
             float skyLightStrength = skyLight != null && skyLightReflection != null ?
                 fog.SkyLightCaptureInscatteringStrength : 0f;
             Cubemap cubemap = skyLightStrength > 0f ? null : fog.InscatteringColorCubemap;
 
-            Texture texture = skyLightStrength > 0f ? skyLightReflection :
+            Texture texture = skyLightStrength > 0f ? haze != null ? haze : skyLightReflection :
                 cubemap != null ? cubemap : ReflectionProbe.defaultTexture;
             Shader.SetGlobalTexture(HeightFogCubemapId, texture);
+            Shader.SetGlobalTexture(HeightFogNearCubemapId,
+                skyLightStrength > 0f ? skyLightReflection : ReflectionProbe.defaultTexture);
+            Shader.SetGlobalVector(HeightFogNearParamsId,
+                new Vector4(1f / Mathf.Max(fog.SkyLightCaptureFullDistance, 1e-3f), NearMip, 0f, 0f));
 
             float range = Mathf.Max(fog.FullyDirectionalInscatteringColorDistance -
                 fog.NonDirectionalInscatteringColorDistance, 1e-5f);
@@ -246,8 +266,8 @@ namespace LoogaSoft.Atmosphere
             Shader.SetGlobalVector(HeightFogCubemapParamsId, new Vector4(cubemap != null ? 1f : 0f, fadeScale,
                 -fog.NonDirectionalInscatteringColorDistance * fadeScale, lastMip));
 
-            float roughness = fog.SkyLightCaptureInscatteringRoughness;
-            float skyLightMip = roughness * (1.7f - 0.7f * roughness) * LoogaSkyLightCapture.SpecularLodSteps;
+            // The haze cube already holds the right blur.
+            float skyLightMip = haze != null ? 0f : GetSkyLightMip(fog);
             float angle = fog.InscatteringColorCubemapAngle * Mathf.Deg2Rad;
             Shader.SetGlobalVector(HeightFogCubemapParams2Id,
                 new Vector4(skyLightStrength, skyLightMip, Mathf.Sin(angle), Mathf.Cos(angle)));

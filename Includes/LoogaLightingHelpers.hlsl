@@ -637,11 +637,15 @@ float GetLoogaMetalIndirectOcclusion(float occlusion, float metallic)
 // the unoccluded value so open surfaces keep their reflections. Reflections that normal maps send below the
 // geometric surface fade out (horizon occlusion), and light that inter-reflects in bright cavities returns
 // (multi-bounce). Pass the shading normal as the geometric normal when it is unknown.
+// The nearby surfaces leave a cone around the bent normal open. The bent normal knows nothing about the sky visibility of the larger
+// scene (caves, tree crowns), so that has its own cone around the normal. One narrow cone around the bent normal gave bright spots on
+// dense grass in a dark forest.
 float GetLoogaSpecularOcclusion(float3 viewDirWS, float3 normalWS, float3 bentNormalWS, float3 geometricNormalWS,
-    float occlusion, float perceptualRoughness, float3 f0)
+    float occlusion, float skyVisibility, float perceptualRoughness, float3 f0)
 {
     float roughness = max(perceptualRoughness, 0.01);
-    float occluded = GetSpecularOcclusionFromBentAO(viewDirWS, bentNormalWS, normalWS, saturate(occlusion), roughness);
+    float occluded = min(GetSpecularOcclusionFromBentAO(viewDirWS, bentNormalWS, normalWS, saturate(occlusion), roughness),
+        GetSpecularOcclusionFromBentAO(viewDirWS, normalWS, normalWS, saturate(skyVisibility), roughness));
     float open = GetSpecularOcclusionFromBentAO(viewDirWS, normalWS, normalWS, 1.0, roughness);
     float visibility = saturate(occluded / max(open, 0.0001));
     visibility = Luminance(GTAOMultiBounce(visibility, f0));

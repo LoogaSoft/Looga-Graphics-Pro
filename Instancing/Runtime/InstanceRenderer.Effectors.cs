@@ -24,6 +24,7 @@ namespace LoogaSoft.Instancing
 
             population.ValidateEffector(values);
             population.SetEffector(handle.Slot, values);
+            SetVirtualGeometryEffectors(population, handle.Slot);
             return true;
         }
 
@@ -44,6 +45,34 @@ namespace LoogaSoft.Instancing
             if (prototype < 0 || prototype >= _populations.Count) return false;
 
             return _populations[prototype].TryGetEffectorLayout(part, propertyId, out offset);
+        }
+
+        // Reused by SetVirtualGeometryEffectors for the values of one instance.
+        private readonly List<Vector4> _virtualGeometryEffectors = new();
+        // The property IDs and types of the tag VgInstanceProperties of each shader.
+        private static readonly Dictionary<Shader, (int[] Ids, ShaderPropertyType[] Types)> s_InstanceProperties = new();
+        private const string InstancePropertiesTag = "VgInstanceProperties";
+
+        // The per-instance properties of a shader (the tag VgInstanceProperties), with the type of each. A name that the
+        // shader does not have keeps the type Float and reads 0.
+        private static (int[] Ids, ShaderPropertyType[] Types) InstanceProperties(Material material)
+        {
+            Shader shader = material.shader;
+            if (s_InstanceProperties.TryGetValue(shader, out (int[] Ids, ShaderPropertyType[] Types) cached)) return cached;
+
+            string[] names = material.GetTag(InstancePropertiesTag, false)
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var ids = new int[names.Length];
+            var types = new ShaderPropertyType[names.Length];
+            for (int index = 0; index < names.Length; index++)
+            {
+                ids[index] = Shader.PropertyToID(names[index]);
+                int property = shader.FindPropertyIndex(names[index]);
+                types[index] = property >= 0 ? shader.GetPropertyType(property) : ShaderPropertyType.Float;
+            }
+            cached = (ids, types);
+            s_InstanceProperties[shader] = cached;
+            return cached;
         }
 
         private sealed partial class Population
@@ -159,6 +188,84 @@ namespace LoogaSoft.Instancing
 
                 offset = EffectorBlockOffset(_effectorBlockOf[part], channel);
                 return true;
+            }
+
+            // The per-instance values of one slot for the virtual geometry instance of a part: for each material, the
+            // properties of its tag VgInstanceProperties, as the effector value of the slot or the material value, colors
+            // in linear space. Returns the float4s for each material (0 when the slot has no effector value or no
+            // material has the tag).
+            internal int FillVirtualGeometryEffectors(Material[] materials, int slot, List<Vector4> values)
+            {
+                values.Clear();
+                int channels = EffectorChannels;
+                if (channels == 0 || !HasEffectorValue(slot)) return 0;
+
+                int perSlot = 0;
+                foreach (Material material in materials)
+                {
+                    if (material)
+                    {
+                        perSlot = Math.Max(perSlot, InstanceProperties(material).Ids.Length);
+                    }
+                }
+                if (perSlot == 0) return 0;
+
+                bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+                foreach (Material material in materials)
+                {
+                    (int[] ids, ShaderPropertyType[] types) = material ? InstanceProperties(material) :
+                        (Array.Empty<int>(), Array.Empty<ShaderPropertyType>());
+                    for (int index = 0; index < perSlot; index++)
+                    {
+                        if (index >= ids.Length)
+                        {
+                            values.Add(Vector4.zero);
+                            continue;
+                        }
+                        Vector4 value = MaterialVector(material, ids[index], types[index]);
+                        int channel = EffectorChannelOf(ids[index]);
+                        if (channel >= 0)
+                        {
+                            int entry = slot * channels + channel;
+                            value = InstanceEffectorTargets.Resolve(_effectorOperations[entry], _effectorValues[entry],
+                                value);
+                        }
+                        if (linear && types[index] == ShaderPropertyType.Color)
+                        {
+                            value = ((Color)value).linear;
+                        }
+                        values.Add(value);
+                    }
+                }
+                return perSlot;
+            }
+
+            private bool HasEffectorValue(int slot)
+            {
+                int channels = EffectorChannels;
+                for (int channel = 0; channel < channels; channel++)
+                {
+                    if (_effectorOperations[slot * channels + channel] != InstanceEffectorOperation.None) return true;
+                }
+                return false;
+            }
+
+            private static Vector4 MaterialVector(Material material, int id, ShaderPropertyType type)
+            {
+                if (!material.HasProperty(id)) return Vector4.zero;
+
+                switch (type)
+                {
+                    case ShaderPropertyType.Float:
+                    case ShaderPropertyType.Range:
+                        return new Vector4(material.GetFloat(id), 0f, 0f, 0f);
+                    case ShaderPropertyType.Color:
+                        return material.GetColor(id);
+                    case ShaderPropertyType.Vector:
+                        return material.GetVector(id);
+                    default:
+                        return Vector4.zero;
+                }
             }
 
             // A new channel changes the buffer layout and the batch metadata, so the next upload rebuilds the storage.

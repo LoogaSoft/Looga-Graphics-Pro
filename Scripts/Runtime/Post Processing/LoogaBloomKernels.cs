@@ -10,19 +10,19 @@ namespace LoogaSoft.PostProcessing
         public readonly float Threshold;
         public readonly float Knee;
         public readonly float Scatter;
-        public readonly bool PlainAverage;
+        public readonly bool Standard;
 
         /// <param name="threshold">Brightness where the bloom starts, after the exposure. 0 = no threshold.</param>
         /// <param name="knee">Soft transition width as a part of the threshold.</param>
         /// <param name="scatter">Blend toward the wider levels during the upsample.</param>
-        /// <param name="plainAverage">True: the prefilter uses the plain 13-tap average, without the Karis average
-        /// (Standard mode, as Unreal).</param>
-        public LoogaBloomSettings(float threshold, float knee, float scatter, bool plainAverage = false)
+        /// <param name="standard">True: the levels use the plain bilinear downsample of Unreal (Standard mode). False: the 13-tap
+        /// filter with a Karis average.</param>
+        public LoogaBloomSettings(float threshold, float knee, float scatter, bool standard = false)
         {
             Threshold = threshold;
             Knee = knee;
             Scatter = scatter;
-            PlainAverage = plainAverage;
+            Standard = standard;
         }
     }
 
@@ -44,6 +44,8 @@ namespace LoogaSoft.PostProcessing
         private const float StandardSizeScale = 4f;
         // Unreal MAX_FILTER_COMPILE_TIME_SAMPLES (32): the largest tap radius is 31 texels.
         private const int MaxGaussianRadius = 31;
+        // MAX_GAUSSIAN_TAPS of LoogaBloom.compute: two texels for each tap.
+        internal const int MaxGaussianTaps = (MaxGaussianRadius + 1) / 2;
         // The smallest level must keep at least this many texels on its short side.
         private const int MinLevelSize = 2;
         private const int GroupSize = 8;
@@ -57,9 +59,9 @@ namespace LoogaSoft.PostProcessing
         private static readonly int LowerSizeId = Shader.PropertyToID("_LowerSize");
         private static readonly int ThresholdId = Shader.PropertyToID("_Threshold");
         private static readonly int ScatterId = Shader.PropertyToID("_Scatter");
-        private static readonly int PlainAverageId = Shader.PropertyToID("_PrefilterPlainAverage");
+        private static readonly int FirstLevelId = Shader.PropertyToID("_FirstLevel");
         private static readonly int GaussianId = Shader.PropertyToID("_Gaussian");
-        private static readonly int GaussianTintId = Shader.PropertyToID("_GaussianTint");
+        private static readonly int GaussianTapsId = Shader.PropertyToID("_GaussianTaps");
         public static readonly int ExposureId = Shader.PropertyToID("_LoogaExposure");
 
         private readonly ComputeShader _shader;
@@ -67,6 +69,8 @@ namespace LoogaSoft.PostProcessing
         private readonly int _downsampleKernel;
         private readonly int _upsampleKernel;
         private readonly int _gaussianKernel;
+        private readonly int _standardDownsampleKernel;
+        private readonly Vector4[] _taps = new Vector4[MaxGaussianTaps];
         private GraphicsBuffer _neutralExposure;
 
         public LoogaBloomKernels(ComputeShader shader)
@@ -76,6 +80,7 @@ namespace LoogaSoft.PostProcessing
             _downsampleKernel = shader.FindKernel("Downsample");
             _upsampleKernel = shader.FindKernel("Upsample");
             _gaussianKernel = shader.FindKernel("GaussianBlur");
+            _standardDownsampleKernel = shader.FindKernel("DownsampleStandard");
         }
 
         public ComputeShader Compute => _shader;
@@ -145,24 +150,27 @@ namespace LoogaSoft.PostProcessing
             IReadOnlyList<RenderTargetIdentifier> down, int levelCount, in LoogaBloomSettings settings,
             GraphicsBuffer exposure = null)
         {
-            commandBuffer.SetComputeBufferParam(_shader, _prefilterKernel, ExposureId, exposure ?? NeutralExposure);
+            int prefilter = settings.Standard ? _standardDownsampleKernel : _prefilterKernel;
+            int downsample = settings.Standard ? _standardDownsampleKernel : _downsampleKernel;
+            commandBuffer.SetComputeBufferParam(_shader, prefilter, ExposureId, exposure ?? NeutralExposure);
             commandBuffer.SetComputeVectorParam(_shader, ThresholdId, ThresholdVector(settings));
-            commandBuffer.SetComputeFloatParam(_shader, PlainAverageId, settings.PlainAverage ? 1f : 0f);
+            commandBuffer.SetComputeFloatParam(_shader, FirstLevelId, 1f);
 
             Vector2Int level0 = GetLevelSize(sourceSize.x, sourceSize.y, 0);
             SetSizes(commandBuffer, sourceSize, level0);
-            commandBuffer.SetComputeTextureParam(_shader, _prefilterKernel, SourceId, source);
-            commandBuffer.SetComputeTextureParam(_shader, _prefilterKernel, DestinationId, down[0]);
-            DispatchFor(commandBuffer, _prefilterKernel, level0);
+            commandBuffer.SetComputeTextureParam(_shader, prefilter, SourceId, source);
+            commandBuffer.SetComputeTextureParam(_shader, prefilter, DestinationId, down[0]);
+            DispatchFor(commandBuffer, prefilter, level0);
+            commandBuffer.SetComputeFloatParam(_shader, FirstLevelId, 0f);
 
             for (int level = 1; level < levelCount; level++)
             {
                 Vector2Int higher = GetLevelSize(sourceSize.x, sourceSize.y, level - 1);
                 Vector2Int size = GetLevelSize(sourceSize.x, sourceSize.y, level);
                 SetSizes(commandBuffer, higher, size);
-                commandBuffer.SetComputeTextureParam(_shader, _downsampleKernel, SourceId, down[level - 1]);
-                commandBuffer.SetComputeTextureParam(_shader, _downsampleKernel, DestinationId, down[level]);
-                DispatchFor(commandBuffer, _downsampleKernel, size);
+                commandBuffer.SetComputeTextureParam(_shader, downsample, SourceId, down[level - 1]);
+                commandBuffer.SetComputeTextureParam(_shader, downsample, DestinationId, down[level]);
+                DispatchFor(commandBuffer, downsample, size);
             }
         }
 
@@ -191,7 +199,7 @@ namespace LoogaSoft.PostProcessing
         /// a vertical Gaussian with the Unreal size and tint. The vertical pass adds the result of the smaller level.
         /// The result is in output[0], at level 0 size, with the bloom intensity already applied.
         /// </summary>
-        /// <param name="down">Downsampled levels (the prefilter uses the plain average).</param>
+        /// <param name="down">Downsampled levels (with <see cref="LoogaBloomSettings.Standard"/>).</param>
         /// <param name="blur">Horizontal pass targets, one for each level.</param>
         /// <param name="output">Result targets, one for each level.</param>
         /// <param name="levelCount">Levels to use, at most <see cref="StandardLevelCount"/>.</param>
@@ -210,17 +218,18 @@ namespace LoogaSoft.PostProcessing
                 float tint = StandardTints[level] * intensity / StandardLevelCount;
                 SetSizes(commandBuffer, size, size);
 
-                commandBuffer.SetComputeVectorParam(_shader, GaussianId, new Vector4(radius.x, radius.y, 1f, 0f));
-                commandBuffer.SetComputeVectorParam(_shader, GaussianTintId, Vector4.one);
+                Vector2 taps = GetGaussianTaps(radius, 1f, _taps);
+                commandBuffer.SetComputeVectorParam(_shader, GaussianId, new Vector4(taps.x, taps.y, 1f, 0f));
+                commandBuffer.SetComputeVectorArrayParam(_shader, GaussianTapsId, _taps);
                 commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, SourceId, down[level]);
                 commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, LowerId, down[level]);
                 commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, DestinationId, blur[level]);
                 DispatchFor(commandBuffer, _gaussianKernel, size);
 
                 bool addSmaller = level < levelCount - 1;
-                commandBuffer.SetComputeVectorParam(_shader, GaussianId,
-                    new Vector4(radius.x, radius.y, 0f, addSmaller ? 1f : 0f));
-                commandBuffer.SetComputeVectorParam(_shader, GaussianTintId, new Vector4(tint, tint, tint, 1f));
+                taps = GetGaussianTaps(radius, tint, _taps);
+                commandBuffer.SetComputeVectorParam(_shader, GaussianId, new Vector4(taps.x, taps.y, 0f, addSmaller ? 1f : 0f));
+                commandBuffer.SetComputeVectorArrayParam(_shader, GaussianTapsId, _taps);
                 commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, SourceId, blur[level]);
                 commandBuffer.SetComputeTextureParam(_shader, _gaussianKernel, LowerId,
                     addSmaller ? output[level + 1] : blur[level]);
@@ -238,6 +247,29 @@ namespace LoogaSoft.PostProcessing
             float radius = levelWidth * StandardSizes[level] * StandardSizeScale * sizeScale * 0.01f * 0.5f;
             float clamped = Mathf.Clamp(radius, 1e-4f, MaxGaussianRadius);
             return new Vector2(clamped, Mathf.Min(Mathf.CeilToInt(clamped), MaxGaussianRadius));
+        }
+
+        // The taps of the Unreal curve exp(-16.7 (distance / radius)^2). Each tap lies between two texels, so that one bilinear sample
+        // gives both their weights. radius: GetStandardRadius. The sum of all weights is the scale. Returns x = the number of taps on
+        // each side, y = the weight of the center texel.
+        internal static Vector2 GetGaussianTaps(Vector2 radius, float scale, Vector4[] taps)
+        {
+            float Weight(int offset) => Mathf.Exp(-16.7f * offset * offset / (radius.x * radius.x));
+
+            int texels = (int)radius.y;
+            float sum = 1f;
+            for (int offset = 1; offset <= texels; offset++) sum += 2f * Weight(offset);
+            scale /= sum;
+            int count = (texels + 1) / 2;
+            for (int tap = 0; tap < count; tap++)
+            {
+                int near = 2 * tap + 1;
+                float nearWeight = Weight(near);
+                float farWeight = near < texels ? Weight(near + 1) : 0f;
+                float weight = nearWeight + farWeight;
+                taps[tap] = new Vector4(near + (weight > 0f ? farWeight / weight : 0f), weight * scale, 0f, 0f);
+            }
+            return new Vector2(count, scale);
         }
 
         /// <summary>Sum of the Standard tints of the levels, times intensity / 6: the share of the light in the bloom.</summary>

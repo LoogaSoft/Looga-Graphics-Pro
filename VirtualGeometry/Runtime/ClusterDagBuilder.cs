@@ -175,7 +175,7 @@ namespace LoogaSoft.VirtualGeometry
             BrickData brickData = bricks != null ? new BrickData(bricks, positions.Length + extraVertices) : null;
             // The coverage rays of the voxels hit the source triangles (as the Nanite ray tracing scene of the leaves).
             Phase("ray scene");
-            brickData?.BuildScene(source.Positions, source.Indices, normals);
+            brickData?.BuildScene(source.Positions, source.Indices, source.Materials, source.HasMaterials, normals);
             Phase("level 0");
             Cancellation.ThrowIfCancellationRequested();
             try
@@ -352,8 +352,9 @@ namespace LoogaSoft.VirtualGeometry
                 int rootTriangles = assembly?.RootTriangles ?? 0;
                 // Extra root voxel levels (quadric builds, not assembly parts): see RootClusterBricks.
                 bool extraRootLevels = settings.Simplifier == ClusterSimplifierKind.Quadric && assembly == null;
+                int rootBricks = bricks?.RootBricks ?? 0;
                 while ((current.Count > 1 || rootTriangles > 0 && clusters[current[0]].TriangleCount > rootTriangles &&
-                    !clusters[current[0]].IsBrick || extraRootLevels && RootClusterBricks(clusters, current) > 0) &&
+                    !clusters[current[0]].IsBrick || extraRootLevels && RootClusterBricks(clusters, current, rootBricks) > 0) &&
                     level + 1 < settings.MaximumLevels)
                 {
                     // Root levels replace the cluster levels: one error measure for all levels above level 0.
@@ -366,7 +367,7 @@ namespace LoogaSoft.VirtualGeometry
                     var next = new List<int>();
                     if (!BuildLevel(current, level, weld, source, cards, settings, bricks, locked, groupOfClass,
                         dagIndices, dagMaterials, clusters, groups, next, simplifyMeshBorders, fixedClasses, openClasses,
-                        area, extraRootLevels ? RootClusterBricks(clusters, current) : 0))
+                        area, extraRootLevels ? RootClusterBricks(clusters, current, rootBricks) : 0))
                     {
                         // No group made a parent. With bricks, clusters that failed for the first time try once more: in
                         // the next level a group of clusters that failed before takes voxels (FailedBefore), as Unreal
@@ -613,15 +614,25 @@ namespace LoogaSoft.VirtualGeometry
         // simplify go to the next level unchanged. False when no group made a parent.
         // The extra root voxel levels of Unreal Nanite (UE 5.8 FClusterDAG::ReduceMesh with ExtraVoxelLevels 2, the
         // setting of meshes that are not assembly parts): a level of one voxel cluster with more than 64 bricks reduces
-        // it again into clusters of at most 64 bricks, then one with more than 32 bricks into clusters of at most 32. The
-        // most bricks of each new cluster, or 0 when the level is not such a root.
-        private static int RootClusterBricks(List<Cluster> clusters, List<int> current)
+        // it again into clusters of at most 64 bricks, then one with more than 32 bricks into clusters of at most 32. With
+        // rootBricks (VgMeshSettings.RootBricks), the halving goes on to that count: 16, 8, 4, ... Nanite has no such levels.
+        // The most bricks of each new cluster, or 0 when the level is not such a root.
+        private static int RootClusterBricks(List<Cluster> clusters, List<int> current, int rootBricks)
         {
             if (current.Count != 1 || !clusters[current[0]].IsBrick) return 0;
 
             int bricks = clusters[current[0]].BrickCount;
-            return bricks > 64 ? 64 : bricks > 32 ? 32 : 0;
+            int smallest = rootBricks > 0 ? Math.Min(rootBricks, NaniteRootBricks) : NaniteRootBricks;
+            int most = 2 * NaniteRootBricks;
+            while (most >= bricks)
+            {
+                most /= 2;
+            }
+            return most >= smallest ? most : 0;
         }
+
+        // The bricks of the last extra root voxel level of Unreal Nanite.
+        private const int NaniteRootBricks = 32;
 
         private static bool BuildLevel(List<int> current, int level, in ClusterWeld weld, in SourceData source,
             in CardData cards, in ClusterDagSettings settings, BrickData bricks, NativeArray<byte> locked,
@@ -643,7 +654,36 @@ namespace LoogaSoft.VirtualGeometry
             // them together (AddMixedGroup); with voxel clusters only, it is one voxel group (GroupBricks). A level of
             // triangle clusters only is one group already (the partition keeps NaniteMaxGroup clusters together).
             bool wholeLevel = quadric && bricks != null && current.Count >= 2 && current.Count <= NaniteMaxGroup;
-            if (wholeLevel && triangleClusters.Count > 0 && brickClusters.Count > 0)
+            // Triangle clusters with solid slots (BrickData.SolidSlots) never become voxels: they simplify in triangle
+            // groups of their own, and the other clusters of the level make the mixed group without them.
+            var solidClusters = new List<int>();
+            if (wholeLevel && bricks.SolidSlots != 0u && brickClusters.Count > 0)
+            {
+                for (int index = triangleClusters.Count - 1; index >= 0; index--)
+                {
+                    if (!HasSolidTriangle(clusters[triangleClusters[index]], dagMaterials, bricks.SolidSlots)) continue;
+
+                    solidClusters.Add(triangleClusters[index]);
+                    triangleClusters.RemoveAt(index);
+                }
+                solidClusters.Reverse();
+            }
+            if (solidClusters.Count > 0)
+            {
+                if (triangleClusters.Count > 0)
+                {
+                    AddMixedGroup(triangleClusters, brickClusters, clusters, dagIndices, source, bricks, pending);
+                }
+                else
+                {
+                    GroupBricks(brickClusters, clusters, groups, bricks, next, pending, quadric, rootClusterBricks,
+                        true);
+                }
+                progress = BuildTriangleGroups(solidClusters, level, weld, source, cards, settings, bricks, locked,
+                    groupOfClass, dagIndices, dagMaterials, clusters, groups, next, pending, simplifyMeshBorders,
+                    fixedClasses, openClasses, area);
+            }
+            else if (wholeLevel && triangleClusters.Count > 0 && brickClusters.Count > 0)
             {
                 AddMixedGroup(triangleClusters, brickClusters, clusters, dagIndices, source, bricks, pending);
             }
@@ -702,6 +742,14 @@ namespace LoogaSoft.VirtualGeometry
             var groupMembers = new NativeList<int>(current.Count, Allocator.Persistent);
             var groupStart = new NativeList<int>(current.Count / math.max(1, settings.GroupClusters) + 2,
                 Allocator.Persistent);
+            // With solid slots, solid clusters and the others form separate groups (GroupJob.ClusterClass).
+            bool classes = bricks != null && bricks.SolidSlots != 0u;
+            var clusterClass = new NativeArray<int>(classes ? current.Count : 0, Allocator.Persistent);
+            for (int member = 0; classes && member < current.Count; member++)
+            {
+                bool solid = HasSolidTriangle(clusters[current[member]], dagMaterials, bricks.SolidSlots);
+                clusterClass[member] = solid ? 1 : 0;
+            }
             new GroupJob
             {
                 Indices = dagIndices.AsArray(),
@@ -715,9 +763,11 @@ namespace LoogaSoft.VirtualGeometry
                 GroupMembers = groupMembers,
                 GroupStart = groupStart,
                 Strict = settings.Simplifier == ClusterSimplifierKind.Quadric,
-                GeneratingGroup = generatingGroup
+                GeneratingGroup = generatingGroup,
+                ClusterClass = clusterClass
             }.Run();
             generatingGroup.Dispose();
+            clusterClass.Dispose();
             if (cards.LevelGeometry)
             {
                 KeepCardsTogether(cards, dagIndices, clusterIndexStart, clusterTriangleCount, groupMembers, groupStart,
@@ -938,7 +988,10 @@ namespace LoogaSoft.VirtualGeometry
                         groupTriangles > 0 ? firstMaterial / (float)groupTriangles : 0f
                     });
                 }
-                if (bricks != null && groupVoxelSize[group] < triangleError)
+                // A group with a triangle of a solid slot keeps triangles (BrickData.SolidSlots).
+                bool solidGroup = bricks != null && bricks.SolidSlots != 0u && GroupHasSolidTriangle(clusters, current,
+                    groupMembers, groupStart[group], groupStart[group + 1], dagMaterials, bricks.SolidSlots);
+                if (bricks != null && !solidGroup && groupVoxelSize[group] < triangleError)
                 {
                     var members = new List<int>(groupStart[group + 1] - groupStart[group]);
                     for (int member = groupStart[group]; member < groupStart[group + 1]; member++)
@@ -1113,6 +1166,36 @@ namespace LoogaSoft.VirtualGeometry
             foreach (int cluster in list)
             {
                 if (clusters[cluster].FailedLevels == 1) return true;
+            }
+            return false;
+        }
+
+        // True when a material slot is solid (BrickData.SolidSlots: one bit for each slot).
+        private static bool IsSolid(uint solidSlots, int material)
+        {
+            return material >= 0 && material < 32 && (solidSlots >> material & 1u) != 0u;
+        }
+
+        // True when a triangle cluster has a triangle of a solid slot.
+        private static bool HasSolidTriangle(in Cluster cluster, NativeList<int> dagMaterials, uint solidSlots)
+        {
+            if (cluster.IsBrick || dagMaterials.Length == 0) return false;
+
+            for (int triangle = cluster.IndexStart / 3; triangle < cluster.IndexStart / 3 + cluster.TriangleCount;
+                triangle++)
+            {
+                if (IsSolid(solidSlots, dagMaterials[triangle])) return true;
+            }
+            return false;
+        }
+
+        // True when a member of a group has a triangle of a solid slot.
+        private static bool GroupHasSolidTriangle(List<Cluster> clusters, List<int> current,
+            NativeList<int> groupMembers, int start, int end, NativeList<int> dagMaterials, uint solidSlots)
+        {
+            for (int member = start; member < end; member++)
+            {
+                if (HasSolidTriangle(clusters[current[groupMembers[member]]], dagMaterials, solidSlots)) return true;
             }
             return false;
         }
@@ -2438,6 +2521,10 @@ namespace LoogaSoft.VirtualGeometry
             public readonly float MinimumEdge;
             public readonly int Channels;
             public readonly int MaterialCount;
+            // The material slots whose triangles never become voxels (ClusterBrickInput.SolidSlots).
+            public readonly uint SolidSlots;
+            // The most bricks of a root voxel cluster, 0: as Nanite (ClusterBrickInput.RootBricks).
+            public readonly int RootBricks;
             public NativeArray<float4> VertexValues;
             public NativeList<BrickVoxel> Voxels;
             public NativeList<float4> VoxelValues;
@@ -2454,18 +2541,34 @@ namespace LoogaSoft.VirtualGeometry
             public NativeList<float4> ExtraCenters = new(1024, Allocator.Persistent);
             public readonly Dictionary<int, int2> ClusterExtras = new();
 
-            public void BuildScene(NativeArray<float3> positions, NativeArray<int> indices, Vector3[] normals)
+            // The triangles of solid slots (SolidSlots) become degenerate in the scene, so no ray hits them and the
+            // scene keeps the triangle numbers of the source.
+            public void BuildScene(NativeArray<float3> positions, NativeArray<int> indices, NativeArray<int> materials,
+                bool hasMaterials, Vector3[] normals)
             {
                 var normalArray = normals != null
                     ? new NativeArray<Vector3>(normals, Allocator.Persistent).Reinterpret<float3>()
                     : default;
+                NativeArray<int> sceneIndices = indices;
+                if (SolidSlots != 0u && hasMaterials)
+                {
+                    sceneIndices = new NativeArray<int>(indices, Allocator.Persistent);
+                    for (int triangle = 0; triangle < indices.Length / 3; triangle++)
+                    {
+                        if (!IsSolid(SolidSlots, materials[triangle])) continue;
+
+                        sceneIndices[triangle * 3 + 1] = sceneIndices[triangle * 3];
+                        sceneIndices[triangle * 3 + 2] = sceneIndices[triangle * 3];
+                    }
+                }
                 try
                 {
-                    Scene = ClusterRayScene.Build(positions, indices, normalArray, Allocator.Persistent);
+                    Scene = ClusterRayScene.Build(positions, sceneIndices, normalArray, Allocator.Persistent);
                 }
                 finally
                 {
                     if (normalArray.IsCreated) normalArray.Dispose();
+                    if (sceneIndices != indices) sceneIndices.Dispose();
                 }
                 Rays = ClusterCoverageRays.Create(Allocator.Persistent);
             }
@@ -2476,6 +2579,8 @@ namespace LoogaSoft.VirtualGeometry
                 MinimumEdge = input.MinimumEdge;
                 Channels = input.Channels;
                 MaterialCount = input.MaterialCount;
+                SolidSlots = input.SolidSlots;
+                RootBricks = input.RootBricks;
                 VertexValues = new NativeArray<float4>(input.Channels > 0 ? vertexCapacity * input.Channels : 0,
                     Allocator.Persistent);
                 if (input.Channels > 0)
@@ -2990,6 +3095,9 @@ namespace LoogaSoft.VirtualGeometry
             // Nanite, 8 to 32 clusters), with the generating group of each cluster (-1 on level 0).
             public bool Strict;
             [ReadOnly] public NativeArray<int> GeneratingGroup;
+            // The class of each cluster (1 with a triangle of a solid slot, else 0), or empty: with classes, strict
+            // groups hold clusters of one class (each class is partitioned alone; VgMeshSettings.SolidSlots).
+            [ReadOnly] public NativeArray<int> ClusterClass;
 
             public void Execute()
             {
@@ -2997,7 +3105,15 @@ namespace LoogaSoft.VirtualGeometry
                 var members = new UnsafeList<int>(ClusterIndexStart.Length + 1, Allocator.Persistent);
                 var starts = new UnsafeList<int>(ClusterIndexStart.Length / math.max(1, GroupSize) + 8,
                     Allocator.Persistent);
-                if (Strict)
+                if (Strict && ClusterClass.Length == ClusterIndexStart.Length)
+                {
+                    for (int cls = 0; cls < 2; cls++)
+                    {
+                        AddClassGroups(cls, weld, ref members, ref starts);
+                    }
+                    starts.Add(members.Length);
+                }
+                else if (Strict)
                 {
                     ClusterPartitioner.StrictGroups(Indices, ClusterIndexStart, ClusterTriangleCount, weld,
                         GeneratingGroup, NaniteMinGroup, NaniteMaxGroup, ref members, ref starts);
@@ -3017,6 +3133,54 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 starts.Dispose();
                 members.Dispose();
+            }
+
+            // The strict groups of the clusters of one class, appended (group starts without the final total).
+            private void AddClassGroups(int cls, in ClusterWeldView weld, ref UnsafeList<int> members,
+                ref UnsafeList<int> starts)
+            {
+                int count = 0;
+                for (int cluster = 0; cluster < ClusterClass.Length; cluster++)
+                {
+                    if (ClusterClass[cluster] == cls) count++;
+                }
+                if (count == 0) return;
+
+                var map = new NativeArray<int>(count, Allocator.Temp);
+                var indexStart = new NativeArray<int>(count, Allocator.Temp);
+                var triangleCount = new NativeArray<int>(count, Allocator.Temp);
+                var generating = new NativeArray<int>(count, Allocator.Temp);
+                int next = 0;
+                for (int cluster = 0; cluster < ClusterClass.Length; cluster++)
+                {
+                    if (ClusterClass[cluster] != cls) continue;
+
+                    map[next] = cluster;
+                    indexStart[next] = ClusterIndexStart[cluster];
+                    triangleCount[next] = ClusterTriangleCount[cluster];
+                    generating[next] = GeneratingGroup[cluster];
+                    next++;
+                }
+                var classMembers = new UnsafeList<int>(count + 1, Allocator.Temp);
+                var classStarts = new UnsafeList<int>(count / NaniteMinGroup + 8, Allocator.Temp);
+                ClusterPartitioner.StrictGroups(Indices, indexStart, triangleCount, weld, generating, NaniteMinGroup,
+                    NaniteMaxGroup, ref classMembers, ref classStarts);
+                int offset = members.Length;
+                for (int index = 0; index < classMembers.Length; index++)
+                {
+                    members.Add(map[classMembers[index]]);
+                }
+                // The last entry of the class starts is its total, not a group.
+                for (int index = 0; index < classStarts.Length - 1; index++)
+                {
+                    starts.Add(offset + classStarts[index]);
+                }
+                classStarts.Dispose();
+                classMembers.Dispose();
+                generating.Dispose();
+                triangleCount.Dispose();
+                indexStart.Dispose();
+                map.Dispose();
             }
         }
 

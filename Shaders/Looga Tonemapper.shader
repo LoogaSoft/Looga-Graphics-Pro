@@ -18,12 +18,15 @@ Shader "Hidden/LoogaSoft/Tonemapper"
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile_local_fragment _ _LOOGA_LOCAL_EXPOSURE
+            // The combined pass (LoogaCombinedPost) adds the Standard bloom here.
+            #pragma multi_compile_local_fragment _ _LOOGA_BLOOM
             // The exposure is a structured buffer.
             #pragma target 4.5
             
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
             #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Random.hlsl"
 
             int _TonemapMode;
             // [0].x = exposure multiplier, manual or auto (LoogaExposurePass).
@@ -43,7 +46,54 @@ Shader "Hidden/LoogaSoft/Tonemapper"
             // 0: AgX Base, 1: AgX Punchy.
             float _AgXLook;
 
+            // The vignette of the URP volume: rgb = color, w = x scale for a round shape.
+            float4 _LoogaVignetteColor;
+            // xy = center, z = intensity, w = smoothness. All 0 = no vignette.
+            float4 _LoogaVignette;
+            // The number of the noise pattern of the frame, 0 = no dithering.
+            float _LoogaDither;
+
             static const float LOOGA_MIDDLE_GRAY = 0.18;
+
+            #if defined(_LOOGA_BLOOM)
+            // The bloom at half size with its intensity, before the exposure.
+            TEXTURE2D(_LoogaBloomTexture);
+            TEXTURE2D(_LoogaLensDirtTexture);
+            SAMPLER(sampler_LoogaLensDirtTexture);
+            // rgb = color of the bloom, a = lens dirt intensity.
+            float4 _LoogaBloomTint;
+            // Lens dirt UV scale and offset for a cover fit.
+            float4 _LoogaLensDirtScaleOffset;
+
+            float3 SampleBloom(float2 uv)
+            {
+                float3 bloom = SAMPLE_TEXTURE2D_LOD(_LoogaBloomTexture, sampler_LinearClamp, uv, 0).rgb * _LoogaBloomTint.rgb;
+                UNITY_BRANCH
+                if (_LoogaBloomTint.a > 0.0)
+                {
+                    float2 dirtUV = uv * _LoogaLensDirtScaleOffset.xy + _LoogaLensDirtScaleOffset.zw;
+                    bloom *= 1.0 + SAMPLE_TEXTURE2D_LOD(_LoogaLensDirtTexture, sampler_LoogaLensDirtTexture, dirtUV, 0).rgb * _LoogaBloomTint.a;
+                }
+                return bloom;
+            }
+            #endif
+
+            // ApplyVignette of URP.
+            float3 LoogaVignette(float3 color, float2 uv)
+            {
+                float2 offset = abs(uv - _LoogaVignette.xy) * _LoogaVignette.z;
+                offset.x *= _LoogaVignetteColor.w;
+                float light = pow(saturate(1.0 - dot(offset, offset)), _LoogaVignette.w);
+                return color * lerp(_LoogaVignetteColor.rgb, 1.0, light);
+            }
+
+            // Noise of one step of an 8-bit target with a triangular distribution, as ApplyDithering of URP, after the curve.
+            float3 LoogaDither(float3 color, float2 pixel)
+            {
+                float noise = InterleavedGradientNoise(pixel, (int)_LoogaDither) * 2.0 - 1.0;
+                noise = (noise < 0.0 ? -1.0 : 1.0) * (1.0 - sqrt(1.0 - abs(noise)));
+                return SRGBToLinear(max(LinearToSRGB(color) + noise / 255.0, 0.0));
+            }
 
             #if defined(_LOOGA_LOCAL_EXPOSURE)
             // Bilateral grid of normalized log luminance (sum, weight) per tile and bin, from LoogaLocalExposure.compute.
@@ -266,13 +316,18 @@ Shader "Hidden/LoogaSoft/Tonemapper"
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
                 
                 float4 source = SAMPLE_TEXTURE2D_X(_BlitTexture, sampler_LinearClamp, input.texcoord);
-                float3 color = source.rgb;
-                
+                // Without invalid values: max gives 0 for a value that is not a number.
+                float3 color = min(max(source.rgb, 0.0), 65504.0);
+                #if defined(_LOOGA_BLOOM)
+                    color += SampleBloom(input.texcoord);
+                #endif
+
                 // 1. Exposure (when still pending), local exposure, and mode-neutral middle-gray calibration.
                 color *= _LoogaExposurePending > 0.5 ? _LoogaExposure[0].x : 1.0;
                 #if defined(_LOOGA_LOCAL_EXPOSURE)
                     color = ApplyLocalExposure(color, input.texcoord);
                 #endif
+                color = LoogaVignette(color, input.texcoord);
                 color *= GetTonemapExposureCompensation();
 
                 // 2. Tonemap curve.
@@ -298,6 +353,11 @@ Shader "Hidden/LoogaSoft/Tonemapper"
 
                 // 4. Post-exposure
                 color *= _PostExposure;
+
+                // 5. Dithering, last: the target of the final blit has 8 bits.
+                UNITY_BRANCH
+                if (_LoogaDither > 0.0)
+                    color = LoogaDither(color, input.positionCS.xy);
 
                 return half4(color, source.a);
             }

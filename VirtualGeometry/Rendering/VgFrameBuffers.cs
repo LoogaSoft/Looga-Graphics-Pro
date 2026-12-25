@@ -69,6 +69,7 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _rasterTarget;
         private GraphicsBuffer _tileMasks;
         private GraphicsBuffer _binTiles;
+        private GraphicsBuffer _pixelList;
         private GraphicsBuffer _maskedBinEntries;
 
         /// <summary>
@@ -111,11 +112,29 @@ namespace LoogaSoft.VirtualGeometry
         public GraphicsBuffer TileMasks => _tileMasks;
         public GraphicsBuffer BinTiles => _binTiles;
 
+        /// <summary>
+        /// The pixels of all material bins for the packed compute shading, one word each (LoogaVgClassify.compute
+        /// VgPixelListScatter). Null until a view packs its shading pixels.
+        /// </summary>
+        public GraphicsBuffer PixelList => _pixelList;
+
+        /// <summary>Makes room for a pixel list of the given number of pixels.</summary>
+        public void EnsurePixelList(int pixels)
+        {
+            if (_pixelList != null && _pixelList.count >= pixels) return;
+
+            _pixelList?.Release();
+            _pixelList = new GraphicsBuffer(GraphicsBuffer.Target.Raw, pixels, 4) { name = "Looga VG Pixel List" };
+        }
+
         /// <summary>The largest capacity of the visible cluster lists (the triangle lists).</summary>
         public int ListCapacity { get; private set; }
 
         /// <summary>The entries of all triangle lists (the brick lists follow them).</summary>
         public int TriangleEntries { get; private set; }
+
+        /// <summary>The entries of all lists.</summary>
+        public int Entries => TriangleEntries + Math.Max(0, _listCount - FirstBrickList) * BrickCapacity;
 
         /// <summary>The entries of each pass in the masked raster bin entries: the largest masked list capacity.</summary>
         public int MaskedBinCapacity { get; private set; }
@@ -151,7 +170,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The bytes of all buffers.</summary>
         public long GpuBytes => Bytes(_visible) + Bytes(_partInstances) + Bytes(_deferredClusters) +
             Bytes(_visibleInstances) + Bytes(_postInstances) + Bytes(_visibleRanges) + Bytes(_rasterTarget) +
-            Bytes(_tileMasks) + Bytes(_binTiles) + Bytes(_maskedBinEntries);
+            Bytes(_tileMasks) + Bytes(_binTiles) + Bytes(_pixelList) + Bytes(_maskedBinEntries);
 
         /// <summary>Creates the buffers of views with the given number of opaque visible lists.</summary>
         public VgFrameBuffers(int listCount = VgView.ListCount)
@@ -290,9 +309,10 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// Makes the visible and post instance lists for the given instance count (instance and range slots), and the
-        /// visible range list for the given range count, or larger.
+        /// visible range list for the given range count, or larger. Only a view with occlusion writes the post list
+        /// (<paramref name="post"/>).
         /// </summary>
-        public void EnsureInstances(int instanceCount, int rangeCount)
+        public void EnsureInstances(int instanceCount, int rangeCount, bool post = true)
         {
             int ranges = 4 + Math.Max(64, rangeCount);
             if (_visibleRanges == null || _visibleRanges.count < ranges)
@@ -304,15 +324,19 @@ namespace LoogaSoft.VirtualGeometry
                 _visibleRanges.SetData(new uint[] { 0u, 1u, 1u, 0u });
             }
             int instances = Math.Max(1024, instanceCount);
-            if (_visibleInstances != null && _visibleInstances.count >= instances) return;
-
-            _visibleInstances?.Release();
-            _postInstances?.Release();
-            _visibleInstances = new GraphicsBuffer(GraphicsBuffer.Target.Raw, instances, 4)
+            if (_visibleInstances == null || _visibleInstances.count < instances)
             {
-                name = "Looga VG Visible Instances"
-            };
-            _postInstances = new GraphicsBuffer(GraphicsBuffer.Target.Raw, instances, 4)
+                _visibleInstances?.Release();
+                _visibleInstances = new GraphicsBuffer(GraphicsBuffer.Target.Raw, instances, 4)
+                {
+                    name = "Looga VG Visible Instances"
+                };
+            }
+            int postInstances = post ? instances : 1;
+            if (_postInstances != null && _postInstances.count >= postInstances) return;
+
+            _postInstances?.Release();
+            _postInstances = new GraphicsBuffer(GraphicsBuffer.Target.Raw, postInstances, 4)
             {
                 name = "Looga VG Post Instances"
             };
@@ -371,6 +395,7 @@ namespace LoogaSoft.VirtualGeometry
             _rasterTarget?.Release();
             _tileMasks?.Release();
             _binTiles?.Release();
+            _pixelList?.Release();
             _maskedBinEntries?.Release();
             _visible = null;
             _partInstances = null;
@@ -382,6 +407,7 @@ namespace LoogaSoft.VirtualGeometry
             _rasterTarget = null;
             _tileMasks = null;
             _binTiles = null;
+            _pixelList = null;
             _maskedBinEntries = null;
             ListCapacity = 0;
             TriangleEntries = 0;

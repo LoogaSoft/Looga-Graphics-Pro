@@ -1,0 +1,360 @@
+// The near field of the ambient light (LoogaNearFieldPass): how much of the light nearby surfaces block, the open direction, and the
+// light that these surfaces reflect, from the picture of the last frame.
+//
+// The slices and the horizon angles are the ones of the short range occlusion of Unreal Lumen ("Practical Real-Time Strategies for
+// Accurate Indirect Occlusion"), with the visibility bitmask of "Screen Space Indirect Lighting with Visibility Bitmask". Differences
+// to Unreal: each bit of the mask holds the same part of the cosine weighted light (in Unreal the same angle), the mask also gives the
+// open direction, and the light has no extra cosine at the surface that reflects it.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal glcore ps5 switch2
+
+#pragma kernel Prepare
+#pragma kernel Search
+#pragma kernel BlurHorizontal
+#pragma kernel BlurVertical
+#pragma kernel Upsample
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
+
+#define SECTORS 32.0
+#define BLUR_RADIUS 2
+
+// The full resolution depth and G-buffer normal.
+Texture2D<float> _NearDepth;
+Texture2D<float4> _NearNormals;
+int _NearNormalsAreOct;
+// x, y = the full size, z, w = one over it.
+float4 _NearFullSize;
+// x, y = the size of the work textures, z = the full pixels of one work texel on each axis.
+int4 _NearWorkSize;
+float4x4 _NearView;
+float4x4 _NearInverseView;
+float4 _NearBottomLeft;
+float4 _NearExtentX;
+float4 _NearExtentY;
+// x = the radius in meters, y = pixels for one meter at one meter, z = the smallest and w = the largest radius in pixels.
+float4 _NearRadius;
+// x = slices, y = steps on each side, z = the thickness of a surface relative to the radius, w = the largest light of a sample after
+// the exposure.
+float4 _NearQuality;
+
+// The last picture (LoogaPreviousPicture). x of _NearLight = 1 when there is one.
+Texture2D<float4> _NearPicture;
+StructuredBuffer<float4> _NearExposure;
+float4x4 _NearPreviousViewProjection;
+int _NearLight;
+
+// One work texel: the raw depth, and the view-space normal (octahedral, 16 bits for each axis).
+Texture2D<uint2> _NearSurfaces;
+RWTexture2D<uint2> _NearSurfacesOut;
+// The light that the surface of the texel reflected in the last picture.
+Texture2D<float3> _NearColors;
+RWTexture2D<float3> _NearColorsOut;
+
+// The open direction in world space in rgb (0.5 = zero), the visibility in a.
+Texture2D<float4> _NearOcclusion;
+RWTexture2D<float4> _NearOcclusionOut;
+// The light of the nearby surfaces, already multiplied with the part of the light that they block.
+Texture2D<float3> _NearBounce;
+RWTexture2D<float3> _NearBounceOut;
+
+bool IsFar(float depth)
+{
+#if UNITY_REVERSED_Z
+    return depth == 0.0;
+#else
+    return depth == 1.0;
+#endif
+}
+
+float3 DecodeNormal(float3 packedNormal)
+{
+    float3 normal = packedNormal;
+    if (_NearNormalsAreOct != 0)
+        normal = UnpackNormalOctQuadEncode(Unpack888ToFloat2(packedNormal) * 2.0 - 1.0);
+    return SafeNormalize(normal);
+}
+
+float3 UnpackSurfaceNormal(uint packedNormal)
+{
+    return UnpackNormalOctQuadEncode(float2(packedNormal & 0xFFFFu, packedNormal >> 16) / 65535.0 * 2.0 - 1.0);
+}
+
+float3 ViewPosition(float2 uv, float depth)
+{
+    return (_NearBottomLeft.xyz + _NearExtentX.xyz * uv.x + _NearExtentY.xyz * uv.y) * LinearEyeDepth(depth, _ZBufferParams);
+}
+
+// A work texel stands for the first full pixel of its block.
+float2 WorkUv(int2 texel)
+{
+    return (float2(min(texel * _NearWorkSize.z, (int2)_NearFullSize.xy - 1)) + 0.5) * _NearFullSize.zw;
+}
+
+float3 PreviousLight(float3 viewPosition)
+{
+    float4 clip = mul(_NearPreviousViewProjection, float4(mul(_NearInverseView, float4(viewPosition, 1.0)).xyz, 1.0));
+    float2 position = clip.xy / max(clip.w, 1.0e-4);
+#if UNITY_UV_STARTS_AT_TOP
+    position.y = -position.y;
+#endif
+    // A surface that was not in the last picture takes the light at the border of that picture.
+    float3 light = max(_NearPicture.SampleLevel(sampler_LinearClamp, saturate(position * 0.5 + 0.5), 0.0).rgb, 0.0);
+    float largest = max(light.r, max(light.g, light.b)) * max(_NearExposure[0].x, 1.0e-6);
+    return light * min(1.0, _NearQuality.w / max(largest, 1.0e-6));
+}
+
+[numthreads(8, 8, 1)]
+void Prepare(uint3 id : SV_DispatchThreadID)
+{
+    int2 texel = id.xy;
+    if (any(texel >= _NearWorkSize.xy)) return;
+
+    float2 uv = WorkUv(texel);
+    int2 pixel = min(texel * _NearWorkSize.z, (int2)_NearFullSize.xy - 1);
+    float depth = _NearDepth.Load(int3(pixel, 0));
+    if (IsFar(depth))
+    {
+        _NearSurfacesOut[texel] = uint2(asuint(depth), 0u);
+        _NearColorsOut[texel] = 0.0;
+        return;
+    }
+
+    float3 normal = SafeNormalize(mul((float3x3)_NearView, DecodeNormal(_NearNormals.Load(int3(pixel, 0)).rgb)));
+    uint2 packedNormal = (uint2)round(saturate(PackNormalOctQuadEncode(normal) * 0.5 + 0.5) * 65535.0);
+    _NearSurfacesOut[texel] = uint2(asuint(depth), packedNormal.x | (packedNormal.y << 16));
+    _NearColorsOut[texel] = _NearLight != 0 ? PreviousLight(ViewPosition(uv, depth)) : 0.0;
+}
+
+float Noise(int2 texel, float seed)
+{
+    float3 p = frac(float3(texel, seed) * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+float FastAcos(float value)
+{
+    float x = abs(value);
+    float angle = (-0.156583 * x + HALF_PI) * sqrt(1.0 - min(x, 1.0));
+    return value >= 0.0 ? angle : PI - angle;
+}
+
+// The cosine weighted light of a slice between the view direction and an angle, with the sign of the angle.
+float SliceArc(float angle, float normalAngle, float cosNormal, float sinNormal)
+{
+    float arc = 0.25 * (cosNormal + 2.0 * angle * sinNormal - cos(2.0 * angle - normalAngle));
+    return angle >= 0.0 ? arc : -arc;
+}
+
+uint SectorMask(float first, float last)
+{
+    uint start = (uint)first;
+    uint count = (uint)last - start;
+    uint mask = 0u;
+    if (last > first && count > 0u && start < 32u)
+        mask = (count >= 32u ? 0xFFFFFFFFu : (1u << count) - 1u) << start;
+    return mask;
+}
+
+[numthreads(8, 8, 1)]
+void Search(uint3 id : SV_DispatchThreadID)
+{
+    int2 texel = id.xy;
+    if (any(texel >= _NearWorkSize.xy)) return;
+
+    uint2 surface = _NearSurfaces.Load(int3(texel, 0));
+    float depth = asfloat(surface.x);
+    if (IsFar(depth))
+    {
+        _NearOcclusionOut[texel] = float4(0.5, 0.5, 0.5, 1.0);
+        _NearBounceOut[texel] = 0.0;
+        return;
+    }
+
+    float2 uv = WorkUv(texel);
+    float3 position = ViewPosition(uv, depth);
+    float3 normal = UnpackSurfaceNormal(surface.y);
+    float3 view = -normalize(position);
+    float3 ownLight = _NearColors.Load(int3(texel, 0));
+
+    float pixelsPerMeter = _NearRadius.y / max(-position.z, 0.001);
+    float radiusPixels = clamp(_NearRadius.x * pixelsPerMeter, _NearRadius.z, _NearRadius.w);
+    float radius = radiusPixels / pixelsPerMeter;
+    float thickness = radius * _NearQuality.z;
+    float2 workPerPixel = 1.0 / _NearWorkSize.z;
+
+    float turn = Noise(texel, 0.0);
+    int slices = (int)_NearQuality.x;
+    int steps = (int)_NearQuality.y;
+    float blocked = 0.0;
+    float total = 0.0;
+    float3 closedDirection = 0.0;
+    float3 bounce = 0.0;
+
+    for (int slice = 0; slice < slices; slice++)
+    {
+        float phi = (slice + turn) * PI / slices;
+        float2 direction;
+        sincos(phi, direction.y, direction.x);
+
+        // The normal in the plane of the slice, as an angle from the view direction.
+        float3 tangent = normalize(float3(direction, 0.0) - dot(float3(direction, 0.0), view) * view);
+        float2 projected = float2(dot(normal, tangent), dot(normal, view));
+        float projectedLength = max(length(projected), 1.0e-4);
+        float cosNormal = saturate(projected.y / projectedLength);
+        float normalAngle = (projected.x >= 0.0 ? 1.0 : -1.0) * FastAcos(cosNormal);
+        float sinNormal = sin(normalAngle);
+        float lowest = SliceArc(normalAngle - HALF_PI, normalAngle, cosNormal, sinNormal);
+        float whole = max(cosNormal + normalAngle * sinNormal, 1.0e-4);
+        float sliceWeight = projectedLength * whole;
+        total += sliceWeight;
+
+        uint mask = 0u;
+        float stepNoise = Noise(texel, 7.31 + slice * 19.19);
+        // The same offset for each edge rounds without an error in the mean.
+        float rounding = Noise(texel, 3.77 + slice * 11.13);
+
+        for (int index = 0; index < steps * 2; index++)
+        {
+            float side = (index & 1) != 0 ? -1.0 : 1.0;
+            float part = ((index >> 1) + stepNoise) / steps;
+            float2 offset = direction * side * (part * part * radiusPixels + _NearWorkSize.z);
+            int2 sampleTexel = (int2)floor((float2)texel + 0.5 + offset * workPerPixel);
+            if (any(sampleTexel < 0) || any(sampleTexel >= _NearWorkSize.xy)) continue;
+
+            uint2 sampleSurface = _NearSurfaces.Load(int3(sampleTexel, 0));
+            float sampleDepth = asfloat(sampleSurface.x);
+            if (IsFar(sampleDepth)) continue;
+
+            float3 delta = ViewPosition(WorkUv(sampleTexel), sampleDepth) - position;
+            float distanceSquared = dot(delta, delta);
+            // Full strength to 0.6 of the radius, then a fade.
+            float strength = saturate((1.0 - sqrt(distanceSquared) / radius) * 2.5);
+            if (strength <= 0.0 || distanceSquared < 1.0e-8) continue;
+
+            float3 toSample = delta * rsqrt(distanceSquared);
+            float3 toBack = SafeNormalize(delta - view * thickness);
+            float2 angles = side * float2(FastAcos(clamp(dot(toSample, view), -1.0, 1.0)),
+                FastAcos(clamp(dot(toBack, view), -1.0, 1.0)));
+            angles = clamp(angles, normalAngle - HALF_PI, normalAngle + HALF_PI);
+            float2 sectors = saturate((float2(SliceArc(angles.x, normalAngle, cosNormal, sinNormal),
+                SliceArc(angles.y, normalAngle, cosNormal, sinNormal)) - lowest) / whole) * SECTORS + rounding;
+            uint sampleMask = SectorMask(min(sectors.x, sectors.y), max(sectors.x, sectors.y));
+            uint newSectors = countbits(sampleMask & ~mask);
+            if (newSectors == 0u) continue;
+
+            mask |= sampleMask;
+            float weight = newSectors / SECTORS * sliceWeight * strength;
+            blocked += weight;
+            closedDirection += toSample * weight;
+            if (_NearLight != 0)
+            {
+                // The picture has only the side that the camera sees. The other side takes the darker of the two surfaces.
+                float3 sampleLight = _NearColors.Load(int3(sampleTexel, 0));
+                float facing = saturate(dot(UnpackSurfaceNormal(sampleSurface.y), -toSample) * 4.0 + 0.5);
+                bounce += lerp(min(sampleLight, ownLight), sampleLight, facing) * weight;
+            }
+        }
+    }
+
+    float scale = 1.0 / max(total, 1.0e-4);
+    float visibility = saturate(1.0 - blocked * scale);
+    // Without a surface nearby, the mean direction of the cosine weighted light is 2/3 of the normal.
+    float3 open = SafeNormalize(normal * (2.0 / 3.0) - closedDirection * scale);
+    open = dot(open, normal) > 0.0 ? open : normal;
+    _NearOcclusionOut[texel] = float4(mul((float3x3)_NearInverseView, open) * 0.5 + 0.5, visibility);
+    _NearBounceOut[texel] = bounce * scale;
+}
+
+void Blur(int2 texel, int2 axis)
+{
+    if (any(texel >= _NearWorkSize.xy)) return;
+
+    uint2 surface = _NearSurfaces.Load(int3(texel, 0));
+    float depth = LinearEyeDepth(asfloat(surface.x), _ZBufferParams);
+    float3 normal = UnpackSurfaceNormal(surface.y);
+    float4 occlusion = _NearOcclusion.Load(int3(texel, 0));
+    float3 bounce = _NearBounce.Load(int3(texel, 0));
+    float total = 1.0;
+    float tolerance = rcp(max(depth * 0.005, 0.01));
+
+    for (int offset = -BLUR_RADIUS; offset <= BLUR_RADIUS; offset++)
+    {
+        int2 tap = texel + axis * offset;
+        if (offset == 0 || any(tap < 0) || any(tap >= _NearWorkSize.xy)) continue;
+
+        uint2 tapSurface = _NearSurfaces.Load(int3(tap, 0));
+        float difference = (LinearEyeDepth(asfloat(tapSurface.x), _ZBufferParams) - depth) * tolerance;
+        float weight = exp(-0.5 * (offset * offset / (float)(BLUR_RADIUS * BLUR_RADIUS) + difference * difference)) *
+            smoothstep(0.7, 0.97, dot(normal, UnpackSurfaceNormal(tapSurface.y)));
+        occlusion += _NearOcclusion.Load(int3(tap, 0)) * weight;
+        bounce += _NearBounce.Load(int3(tap, 0)) * weight;
+        total += weight;
+    }
+    _NearOcclusionOut[texel] = occlusion / total;
+    _NearBounceOut[texel] = bounce / total;
+}
+
+[numthreads(8, 8, 1)]
+void BlurHorizontal(uint3 id : SV_DispatchThreadID)
+{
+    Blur(id.xy, int2(1, 0));
+}
+
+[numthreads(8, 8, 1)]
+void BlurVertical(uint3 id : SV_DispatchThreadID)
+{
+    Blur(id.xy, int2(0, 1));
+}
+
+// Each full pixel takes the four nearest work texels, weighted by depth and normal. Without a similar one it takes the most similar.
+[numthreads(8, 8, 1)]
+void Upsample(uint3 id : SV_DispatchThreadID)
+{
+    int2 pixel = id.xy;
+    if (any(pixel >= (int2)_NearFullSize.xy)) return;
+
+    float rawDepth = _NearDepth.Load(int3(pixel, 0));
+    if (IsFar(rawDepth))
+    {
+        _NearOcclusionOut[pixel] = float4(0.5, 0.5, 0.5, 1.0);
+        _NearBounceOut[pixel] = 0.0;
+        return;
+    }
+
+    float depth = LinearEyeDepth(rawDepth, _ZBufferParams);
+    float3 normal = SafeNormalize(mul((float3x3)_NearView, DecodeNormal(_NearNormals.Load(int3(pixel, 0)).rgb)));
+    float tolerance = rcp(max(depth * 0.01, 0.02));
+    int2 base = (int2)(id.xy / (uint)_NearWorkSize.z);
+    float2 fraction = (float2)pixel / _NearWorkSize.z - base;
+
+    float4 occlusion = 0.0;
+    float3 bounce = 0.0;
+    float total = 0.0;
+    int2 best = base;
+    float bestSimilarity = -1.0;
+    [unroll]
+    for (int index = 0; index < 4; index++)
+    {
+        int2 corner = int2(index & 1, index >> 1);
+        int2 tap = min(base + corner, _NearWorkSize.xy - 1);
+        uint2 surface = _NearSurfaces.Load(int3(tap, 0));
+        float difference = (LinearEyeDepth(asfloat(surface.x), _ZBufferParams) - depth) * tolerance;
+        float similarity = exp(-0.5 * difference * difference) * smoothstep(0.5, 0.95, dot(normal, UnpackSurfaceNormal(surface.y)));
+        if (similarity > bestSimilarity)
+        {
+            bestSimilarity = similarity;
+            best = tap;
+        }
+        float2 bilinear = lerp(1.0 - fraction, fraction, corner);
+        float weight = bilinear.x * bilinear.y * similarity;
+        occlusion += _NearOcclusion.Load(int3(tap, 0)) * weight;
+        bounce += _NearBounce.Load(int3(tap, 0)) * weight;
+        total += weight;
+    }
+
+    bool found = total > 0.001;
+    _NearOcclusionOut[pixel] = found ? occlusion / total : _NearOcclusion.Load(int3(best, 0));
+    _NearBounceOut[pixel] = found ? bounce / total : _NearBounce.Load(int3(best, 0));
+}

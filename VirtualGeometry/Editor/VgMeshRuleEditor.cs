@@ -53,10 +53,14 @@ namespace LoogaSoft.VirtualGeometry.Editor
             int minimum = EditorGUILayout.DelayedIntField(new GUIContent("Minimum Triangles", "Meshes with fewer " +
                 "triangles keep the mesh path. The override Always and foliage (leaf cards with opaque leaf geometry, " +
                 "meshes with a wind skeleton) ignore this value."), rule.MinimumTriangles);
+            bool coarse = EditorGUILayout.Toggle(new GUIContent("Coarse Plant Shapes", "Small plants with leaf cards (at " +
+                "most 2 m) get simpler far versions. Distant grass then draws faster into the shadows. Loaded plants " +
+                "change at once. The first change builds these meshes in the background."), rule.CoarsePlantShapes);
             if (EditorGUI.EndChangeCheck())
             {
                 rule.Enabled = enabled;
                 rule.MinimumTriangles = minimum;
+                rule.CoarsePlantShapes = coarse;
                 rule.SaveSettings();
             }
 

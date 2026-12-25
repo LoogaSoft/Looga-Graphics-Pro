@@ -1,0 +1,101 @@
+// The exact shadows of the local lights for test pictures (LoogaExactLightShadows.cs). Slow, editor only.
+#pragma only_renderers d3d11 xboxseries vulkan ps5
+#pragma extended_structured_buffer_bindings
+
+#define UNIFIED_RT_GROUP_SIZE_X 8
+#define UNIFIED_RT_GROUP_SIZE_Y 8
+#define UNIFIED_RT_GROUP_SIZE_Z 1
+
+#pragma kernel TraceShadows UNIFIED_RT_BACKEND_HARDWARE
+#pragma kernel MeasureRayScene UNIFIED_RT_BACKEND_HARDWARE
+#pragma require inlineraytracing
+
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiCommon.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/Bindings.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/TraceRayInline.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiRayScene.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiLightRay.hlsl"
+
+// One bit for each light. Keep in sync with LoogaExactLightShadows.LightsPerSlice.
+#define LIGHTS_PER_SLICE 32u
+// The error of a pixel without a surface in the ray scene.
+#define NO_SURFACE 1000.0
+
+Texture2D<float> _ScreenDepths;
+RWTexture2DArray<uint> _ShadowBits;
+RWTexture2D<float> _RaySceneError;
+// The position, and the range in w. A range of 0 is a light without a position: it gets no shadow.
+StructuredBuffer<float4> _ExactLights;
+UNIFIED_RT_DECLARE_ACCEL_STRUCT(_GiAccel);
+
+float4x4 _ClipToWorldTransforms;
+float3 _CameraWorldPos;
+uint2 _ScreenSize;
+uint _ExactLightCount;
+uint _ExactSlice;
+float _GiProxyError;
+
+float3 PositionAt(int2 pixel)
+{
+    pixel = clamp(pixel, 0, int2(_ScreenSize) - 1);
+    return ComputeWorldSpacePosition(PixelPosToUvPos(pixel, rcp(float2(_ScreenSize))), LoadNdcDepth(_ScreenDepths, pixel),
+        _ClipToWorldTransforms);
+}
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, UNIFIED_RT_GROUP_SIZE_Y, UNIFIED_RT_GROUP_SIZE_Z)]
+void TraceShadows(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= _ScreenSize))
+        return;
+
+    uint bits = 0xFFFFFFFFu;
+    if (LoadNdcDepth(_ScreenDepths, pixel) != invalidNdcDepth)
+    {
+        const float3 position = PositionAt(pixel);
+        const int2 center = int2(pixel);
+        const float3 normal = GiNormalFromNeighbours(position, PositionAt(center + int2(1, 0)),
+            PositionAt(center - int2(1, 0)), PositionAt(center + int2(0, 1)), PositionAt(center - int2(0, 1)),
+            _CameraWorldPos);
+        const uint first = _ExactSlice * LIGHTS_PER_SLICE;
+        for (uint index = 0u; index < LIGHTS_PER_SLICE; index++)
+        {
+            if (first + index >= _ExactLightCount)
+                break;
+
+            const float4 light = _ExactLights[first + index];
+            const float3 offset = light.xyz - position;
+            if (dot(offset, offset) >= light.w * light.w)
+                continue;
+
+            if (!GiLightReaches(UNIFIED_RT_GET_ACCEL_STRUCT(_GiAccel), position, normal, light.xyz, _CameraWorldPos,
+                _GiProxyError))
+                bits &= ~(1u << index);
+        }
+    }
+    _ShadowBits[uint3(pixel, _ExactSlice)] = bits;
+}
+
+// The distance from the visible surface to the surface of the ray scene, along the view. Positive: the ray scene is
+// farther away. The sky is 0.
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, UNIFIED_RT_GROUP_SIZE_Y, UNIFIED_RT_GROUP_SIZE_Z)]
+void MeasureRayScene(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= _ScreenSize))
+        return;
+
+    float error = 0.0;
+    if (LoadNdcDepth(_ScreenDepths, pixel) != invalidNdcDepth)
+    {
+        const float3 offset = PositionAt(pixel) - _CameraWorldPos;
+        const float distance = length(offset);
+        UnifiedRT::Ray ray;
+        ray.origin = _CameraWorldPos;
+        ray.direction = offset / max(distance, 0.001);
+        ray.tMin = 0.0;
+        ray.tMax = distance + 50.0;
+        const UnifiedRT::Hit hit = GiTraceInline(UNIFIED_RT_GET_ACCEL_STRUCT(_GiAccel), ray,
+            UnifiedRT::kRayFlagNone);
+        error = hit.IsValid() ? hit.hitDistance - distance : NO_SURFACE;
+    }
+    _RaySceneError[pixel] = error;
+}

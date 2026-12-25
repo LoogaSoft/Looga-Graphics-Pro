@@ -7,6 +7,8 @@
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgWindShadowFade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowPose.hlsl"
 
 float3 _LightDirection;
 
@@ -17,8 +19,9 @@ float3 _LightDirection;
 // through its transform), else 0. positionOS: the rest position of the corner; wind: VgWindLoadCluster of the cluster
 // (the bone palette moves the position and the normal).
 float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, uint clusterId, uint local,
-    float3 positionOS, uint card, VgWindCluster wind)
+    float3 positionOS, uint card, VgWindCluster wind, float poseShare)
 {
+    float3 restOS = positionOS;
     float3 lightDirectionWS = _LightDirection;
     float3 biased;
     bool alongLight = (instance.flags & VG_SHADOW_ALONG_LIGHT) != 0u;
@@ -37,7 +40,13 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
         VgAttributeLayout layout = VgFindAttribute(instance.mesh, mesh, clusterIndex, VG_CHANNEL_NORMAL);
         normalOS = VgReadAttribute(cluster, layout, local).xyz;
     }
-    VgWindDeform(wind, cluster, local, positionOS, normalOS);
+    [branch]
+    if (poseShare > 0.0)
+    {
+        VgWindDeform(wind, cluster, local, positionOS, normalOS);
+        // As VgShadowPoseOffset: a share of the way.
+        if (poseShare < 1.0) positionOS = lerp(restOS, positionOS, poseShare);
+    }
     float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
     if (alongLight)
     {
@@ -53,11 +62,13 @@ float4 VgShadowCasterClip(VgInstanceRecord instance, VgClusterRecord cluster, ui
 }
 
 // The clip position of a corner of a shadow caster draw: one draw instance for each cluster of the list _VgList, three
-// vertices for each cluster triangle.
-float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
+// vertices for each cluster triangle. fade: the shadow dissolve amount of the instance (VgShadowFadeAmount), set on the
+// first corner of each triangle (the provoking vertex of a nointerpolation value), 1 on the others.
+float4 VgShadowCasterCorner(uint vertexId, uint instanceId, out float fade)
 {
     uint3 visible = _VgVisible.Load3(VgEntryAddress(VgListStart(_VgList) + instanceId));
     VgInstanceRecord instance = VgLoadInstance(visible.x);
+    fade = vertexId % 3u == 0u ? VgShadowFadeAmount(instance, visible.x) : 1.0;
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     VgApplyCard(instance, visible.z);
     uint clusterTriangle = vertexId / 3u;
@@ -77,8 +88,16 @@ float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
     // A two-sided caster casts with both faces (as a mesh shadow caster pass with Cull Off).
     corner = VgTwoSidedCorner(instance, cluster, locals, corner, float4(_LightDirection, 0.0));
     uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-    return VgShadowCasterClip(instance, cluster, visible.y, local, VgClusterPosition(cluster, local), visible.z,
-        VgWindLoadCluster(instance, visible.x, visible.y, visible.z));
+    VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, visible.z);
+    VgWindShadowFade(wind, instance, visible.x);
+    return VgShadowCasterClip(instance, cluster, visible.y, local, VgClusterPosition(cluster, local), visible.z, wind,
+        VgShadowPoseShare(instance, visible.x));
+}
+
+float4 VgShadowCasterCorner(uint vertexId, uint instanceId)
+{
+    float fade;
+    return VgShadowCasterCorner(vertexId, instanceId, fade);
 }
 
 // The corner of a masked shadow caster draw (pass "VgShadowCasterMasked", rules in LoogaVgVisibility.hlsl).
@@ -86,7 +105,8 @@ VgMaskedCorner VgLoadMaskedShadowCorner(uint vertexId, uint instanceId)
 {
     VgMaskedCorner c = VgLoadMaskedCornerWS(vertexId, instanceId, float4(_LightDirection, 0.0));
     // Masked lists hold rigid assembly parts (their normals come through the record), no card parts.
-    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.restOS, c.card, c.wind);
+    c.positionCS = VgShadowCasterClip(c.instance, c.cluster, c.clusterId, c.local, c.restOS, c.card, c.wind,
+        VgShadowPoseShare(c.instance, c.instanceSlot));
     return c;
 }
 

@@ -51,14 +51,19 @@ namespace LoogaSoft.Shadows
     public sealed class LoogaShadowPageStatistics
     {
         public const int PageTexels = 128;
-        public const int TableSize = 32;
+        /// <summary>
+        /// The pages on each axis of a level's table (LOOGA_PAGE_TABLE_SIZE), so a level has at most 64 x 128 = 8,192
+        /// texels on each axis.
+        /// </summary>
+        public const int TableSize = 64;
         /// <summary>
         /// The most clipmap levels (capacity). The arrays of the statistics, the marks, the page table and the shader
         /// arrays (LOOGA_SHADOW_LEVEL_CAPACITY) have this length; a frame uses its clipmap count of them.
         /// </summary>
         public const int LevelCount = 10;
 
-        internal const int LevelWords = TableSize;
+        // A page mask has one bit for each page of the table: rows of two words (LoogaShadowPageRows).
+        internal const int LevelWords = TableSize * 2;
         internal const int MinimumMarksOffset = LevelCount * LevelWords;
         internal const int MarkWords = 2 * MinimumMarksOffset;
         // After the marks: changed pixels, pixels changed by more than 1/255, largest visibility change and largest
@@ -84,7 +89,7 @@ namespace LoogaSoft.Shadows
         /// </summary>
         public int[] MinimumPages { get; } = new int[LevelCount];
 
-        /// <summary>Pages that touch the level window (up to 17 x 17 for a 2,048 texel level).</summary>
+        /// <summary>Pages that touch the level window (16 x 16 for a doubling level of 2,048 texels).</summary>
         public int[] WindowPages { get; } = new int[LevelCount];
 
         /// <summary>Global page coordinates of the first page of each level window.</summary>
@@ -124,8 +129,10 @@ namespace LoogaSoft.Shadows
             if (level < 0 || level >= ClipmapCount)
                 return false;
 
-            int word = (minimum ? MinimumMarksOffset : 0) + level * LevelWords + (globalPage.y & (TableSize - 1));
-            return (Marks[word] & (1u << (globalPage.x & (TableSize - 1)))) != 0u;
+            int column = globalPage.x & (TableSize - 1);
+            int word = (minimum ? MinimumMarksOffset : 0) + level * LevelWords + (globalPage.y & (TableSize - 1)) * 2 +
+                (column >> 5);
+            return (Marks[word] & (1u << (column & 31))) != 0u;
         }
 
         private static int Sum(int[] values)
@@ -158,8 +165,23 @@ namespace LoogaSoft.Shadows
         // Texels around each tap: bilinear footprint and the 3 x 3 texel tent of the resolve.
         private const float TapMarginTexels = 2f;
 
+        /// <summary>
+        /// True (default): each pixel marks the pages of its own sample reach (exact marks). False: one rectangle for the 2 x 2
+        /// pixels of a thread, which in foliage spans the pages between pixels of very different depth (comparisons).
+        /// </summary>
+        internal static bool ExactMarks { get; set; } = true;
+
+        /// <summary>
+        /// True (default): one pixel of each 2 x 2 block marks its pages, as in Unreal. False: all pixels mark.
+        /// </summary>
+        internal static bool SparseMarks { get; set; } = true;
+
         // The resolve's sample reach as a part of the level radius (LoogaFindAverageBlockerDistance).
         private const float BlockerSearchRadiusScale = 0.45f;
+
+        // The widest filter of a level before the last, in parts of its kernel radius: the end of LoogaClipmapFootprintBlend, for
+        // a quarter of the radius (LoogaFilterRadius, levels with more than 2,048 texels).
+        private const float FilterRadiusScale = 0.2f * 0.25f;
 
         private static readonly int DepthTextureId = Shader.PropertyToID("_LoogaPageMarkDepth");
         private static readonly int MarksOutputId = Shader.PropertyToID("_LoogaPageMarksOutput");
@@ -207,6 +229,7 @@ namespace LoogaSoft.Shadows
             public int ClearKernel;
             public int MarkKernel;
             public TextureHandle Depth;
+            public Camera Camera;
             public GraphicsBuffer Buffer;
             public Matrix4x4 InverseViewProjection;
             public Vector4 Screen;
@@ -314,6 +337,7 @@ namespace LoogaSoft.Shadows
             passData.ClearKernel = _clearKernel;
             passData.MarkKernel = _markKernel;
             passData.Depth = cameraDepth;
+            passData.Camera = camera;
             passData.InverseViewProjection = inverseViewProjection;
             passData.Screen = new Vector4(
                 descriptor.width,
@@ -334,18 +358,26 @@ namespace LoogaSoft.Shadows
                 settings.MaximumPenumbra,
                 settings.ClipmapBlend);
             // The marks follow the resolve's kernel level (stage C2 step 6d2, _LoogaShadowLevelOptions).
-            passData.LevelOptions = new Vector4(kernelTexelLevels ? 1f : 0f, 0f, 0f, 0f);
+            passData.LevelOptions = new Vector4(kernelTexelLevels ? 1f : 0f, 0f, 0f, settings.KernelRadiusScale);
             passData.ClipmapCount = settings.ClipmapCount;
-            passData.Options = new Vector4(check != LoogaShadowPageCheck.Off ? 1f : 0f, 0f, 0f, 0f);
+            // A level of 2,048 texels holds its own blocker search: one reach marks both.
+            bool separateSearch = settings.KernelRadiusScale < 1f;
+            passData.Options = new Vector4(check != LoogaShadowPageCheck.Off ? 1f : 0f, separateSearch ? 1f : 0f,
+                ExactMarks ? 1f : 0f, SparseMarks && check == LoogaShadowPageCheck.Off ? 1f : 0f);
             for (int level = 0; level < LoogaShadowPageStatistics.LevelCount; level++)
             {
                 float texelSize = Mathf.Max(clipmapRadii[level].y, 0.00001f);
                 // A level before the last hands any penumbra above 20 % of its radius to the next level, and its
                 // blocker search stops at 45 % of its radius. The last level filters the full maximum penumbra.
-                float reachWorld = level + 1 < settings.ClipmapCount
-                    ? Mathf.Min(settings.MaximumPenumbra, clipmapRadii[level].x * BlockerSearchRadiusScale)
-                    : settings.MaximumPenumbra;
-                passData.Reach[level] = new Vector4(reachWorld / texelSize + TapMarginTexels, 0f, 0f, 0f);
+                float kernelRadius = level + 1 < settings.ClipmapCount
+                    ? clipmapRadii[level].x * settings.KernelRadiusScale
+                    : float.MaxValue;
+                float searchWorld = Mathf.Min(settings.MaximumPenumbra, kernelRadius * BlockerSearchRadiusScale);
+                float filterWorld = separateSearch
+                    ? Mathf.Min(settings.MaximumPenumbra, kernelRadius * FilterRadiusScale)
+                    : searchWorld;
+                passData.Reach[level] = new Vector4(filterWorld / texelSize + TapMarginTexels,
+                    searchWorld / texelSize + TapMarginTexels, 0f, 0f);
             }
 
             state.Sequence++;
@@ -379,6 +411,7 @@ namespace LoogaSoft.Shadows
                     (LoogaShadowPageStatistics.BufferWords + ClearGroupSize - 1) / ClearGroupSize,
                     1,
                     1);
+                LoogaShadowReceiverOffsets.Bind(cmd, data.Camera);
                 cmd.SetComputeTextureParam(data.Shader, data.MarkKernel, DepthTextureId, data.Depth);
                 cmd.SetComputeBufferParam(data.Shader, data.MarkKernel, MarksOutputId, data.Buffer);
                 cmd.SetComputeMatrixParam(data.Shader, InverseViewProjectionId, data.InverseViewProjection);

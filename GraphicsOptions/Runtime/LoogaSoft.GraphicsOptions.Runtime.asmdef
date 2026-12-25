@@ -1,0 +1,24 @@
+{
+  "name": "LoogaSoft.GraphicsOptions.Runtime",
+  "rootNamespace": "LoogaSoft.GraphicsOptions",
+  "references": [
+    "LoogaSoft.Atmosphere.Runtime",
+    "LoogaSoft.GlobalIllumination.Runtime",
+    "LoogaSoft.Instancing.Runtime",
+    "LoogaSoft.Lighting.Runtime",
+    "LoogaSoft.LightSwarm.Runtime",
+    "LoogaSoft.Shadows.Runtime",
+    "LoogaSoft.VirtualGeometry.Rendering",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

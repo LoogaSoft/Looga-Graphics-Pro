@@ -136,7 +136,6 @@ Shader "LoogaSoft/Foliage Voxel"
             #pragma multi_compile _ LOD_FADE_CROSSFADE
             #pragma vertex LoogaVoxelVertex
             #pragma fragment LoogaVoxelGBufferFragment
-            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
             #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
             #pragma multi_compile_fragment _ SHADOWS_SHADOWMASK

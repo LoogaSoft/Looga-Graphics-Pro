@@ -1,0 +1,26 @@
+// The compute denoise of the shadow resolve with samples one pixel apart (LoogaShadowDenoise.hlsl, LoogaShadowDenoise.cs).
+#pragma kernel LoogaDenoiseFineShadows
+#pragma kernel LoogaDenoiseBlockers
+
+#define LOOGA_DENOISE_MAX_BORDER 2
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowDenoise.hlsl"
+
+// The filter result at full resolution: tile mean weights.
+[numthreads(LOOGA_DENOISE_TILE, LOOGA_DENOISE_TILE, 1)]
+void LoogaDenoiseFineShadows(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint2 pixel;
+    float2 shadow;
+    if (LoogaDenoiseTile(group.xy, thread, 1u, true, pixel, shadow))
+        _LoogaDenoiseFineTarget[pixel] = shadow;
+}
+
+// The first step of the half resolution blocker search: bell weights. B keeps the eye depth of the pixel.
+[numthreads(LOOGA_DENOISE_TILE, LOOGA_DENOISE_TILE, 1)]
+void LoogaDenoiseBlockers(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint2 pixel;
+    float2 shadow;
+    if (LoogaDenoiseTile(group.xy, thread, 1u, false, pixel, shadow))
+        _LoogaDenoiseBlockerTarget[pixel] = float4(shadow, _LoogaDenoiseSource.Load(int3(pixel, 0)).b, 1.0);
+}

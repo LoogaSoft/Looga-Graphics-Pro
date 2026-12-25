@@ -111,6 +111,43 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(second.VoxelValues, Is.EqualTo(first.VoxelValues), "values");
             Assert.That(second.Indices, Is.EqualTo(first.Indices), "indices");
         }
+
+        [Test]
+        public void RootBricksAddsCoarserLevelsOnly()
+        {
+            ClusterDag usual = BuildCrown(out Vector3[] positions, out _);
+            ClusterDag coarse = BuildCrown(out _, out _, 2);
+            Cluster usualRoot = Array.Find(usual.Clusters, cluster => cluster.Group < 0);
+            Assert.That(usualRoot.BrickCount, Is.GreaterThan(2).And.LessThanOrEqualTo(32), "the root as Nanite");
+            Assert.That(coarse.LevelCount, Is.GreaterThan(usual.LevelCount), "more levels");
+            for (int index = 0; index < usual.Clusters.Length; index++)
+            {
+                Assert.That(coarse.Clusters[index].LodError, Is.EqualTo(usual.Clusters[index].LodError), "error " + index);
+                Assert.That(coarse.Clusters[index].BrickCount, Is.EqualTo(usual.Clusters[index].BrickCount), "bricks " + index);
+            }
+
+            double area = 0.0;
+            for (int corner = 0; corner < usual.SourceTriangles * 3; corner += 3)
+            {
+                Vector3 a = positions[usual.Indices[corner]];
+                area += 0.5 * Vector3.Cross(positions[usual.Indices[corner + 1]] - a,
+                    positions[usual.Indices[corner + 2]] - a).magnitude;
+            }
+            int bricks = usualRoot.BrickCount;
+            float error = usualRoot.LodError;
+            for (int index = usual.Clusters.Length; index < coarse.Clusters.Length; index++)
+            {
+                Cluster cluster = coarse.Clusters[index];
+                Assert.That(cluster.IsBrick, Is.True, "a voxel level");
+                Assert.That(cluster.BrickCount, Is.LessThan(bricks), "fewer bricks");
+                Assert.That(cluster.LodError, Is.GreaterThan(error), "a larger error");
+                Assert.That(BrickArea(coarse, cluster), Is.EqualTo(area).Within(area * 1e-2), "the area stays");
+                bricks = cluster.BrickCount;
+                error = cluster.LodError;
+            }
+            Assert.That(bricks, Is.LessThanOrEqualTo(2), "the last level");
+            Assert.That(Array.FindAll(coarse.Clusters, cluster => cluster.Group < 0).Length, Is.EqualTo(1), "one root");
+        }
         #endregion
 
         #region Helpers
@@ -148,7 +185,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
-        private static ClusterDag BuildCrown(out Vector3[] positions, out Vector4[] uvs)
+        private static ClusterDag BuildCrown(out Vector3[] positions, out Vector4[] uvs, int rootBricks = 0)
         {
             MakeCrown(out positions, out _, out uvs, out int[] indices);
             var bricks = new ClusterBrickInput
@@ -156,7 +193,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 MinimumEdge = MinimumEdge,
                 VertexValues = uvs,
                 Channels = 1,
-                MaterialCount = 1
+                MaterialCount = 1,
+                RootBricks = rootBricks
             };
             return ClusterDagBuilder.Build(positions, null, null, indices, null, ClusterDagSettings.Default, null, bricks);
         }

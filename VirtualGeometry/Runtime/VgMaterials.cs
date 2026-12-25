@@ -13,7 +13,7 @@ namespace LoogaSoft.VirtualGeometry
     {
         // The tags that GetShaderTag read, by shader instance and tag name (the value, or null when the shader lacks the
         // tag). The editor clears it when assets change, so an edited shader reads its tags again.
-        private static readonly Dictionary<(int shader, string tag), string> ShaderTags = new();
+        private static readonly Dictionary<(EntityId shader, string tag), string> ShaderTags = new();
         // The default of a tag read: no shader tag has this value.
         private const string MissingTag = "<VgMissingTag>";
 
@@ -34,7 +34,7 @@ namespace LoogaSoft.VirtualGeometry
             Shader shader = material.shader;
             if (shader == null) return material.GetTag(tag, false, defaultValue);
 
-            var key = (shader.GetInstanceID(), tag);
+            var key = (shader.GetEntityId(), tag);
             if (!ShaderTags.TryGetValue(key, out string value))
             {
                 value = material.GetTag(tag, false, MissingTag);
@@ -165,6 +165,33 @@ namespace LoogaSoft.VirtualGeometry
             return false;
         }
 
+        /// <summary>
+        /// True for the material of a closed solid surface, for example bark: not masked (<see cref="IsMasked"/>) and
+        /// one-sided (its "_Cull" is not <see cref="CullMode.Off"/>). Leaf cards are masked or two-sided.
+        /// </summary>
+        public static bool IsSolid(Material material)
+        {
+            return material != null && !IsMasked(material) &&
+                !(material.HasFloat("_Cull") && Mathf.RoundToInt(material.GetFloat("_Cull")) == (int)CullMode.Off);
+        }
+
+        /// <summary>
+        /// The slots (one bit for each of the first 32) of the solid materials (<see cref="IsSolid"/>) of a set with a
+        /// masked material, for <see cref="VgMeshSettings.SolidSlots"/>: their triangles do not become voxel bricks. 0
+        /// for a set without a masked material (such a mesh builds without bricks).
+        /// </summary>
+        public static uint SolidSlots(Material[] materials)
+        {
+            if (!AnyMasked(materials)) return 0u;
+
+            uint slots = 0u;
+            for (int slot = 0; slot < Mathf.Min(materials.Length, 32); slot++)
+            {
+                if (IsSolid(materials[slot])) slots |= 1u << slot;
+            }
+            return slots;
+        }
+
         /// <summary>True when a material of the set is masked (<see cref="IsMasked"/>).</summary>
         public static bool AnyMasked(Material[] materials)
         {
@@ -185,6 +212,15 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
+        /// True when virtual geometry can shade the material: it has the <see cref="ResolvePassName"/> pass or a compute
+        /// form (<see cref="ShadeCopyPassName"/>). A player build leaves the pixel pass out when the compute form covers it.
+        /// </summary>
+        public static bool HasResolve(Material material)
+        {
+            return material.FindPass(ResolvePassName) >= 0 || material.FindPass(ShadeCopyPassName) >= 0;
+        }
+
+        /// <summary>
         /// The reason why virtual geometry cannot draw a material, or null. Virtual geometry draws opaque and masked
         /// materials with a <see cref="ResolvePassName"/> pass, with one or both faces; not transparent materials, not
         /// materials that cull front faces, and not materials with a keyword of <see cref="UnsupportedKeywordsTag"/>.
@@ -193,7 +229,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (material == null) return "A material slot has no material.";
 
-            if (material.FindPass(ResolvePassName) < 0)
+            if (!HasResolve(material))
             {
                 return $"Material '{material.name}' has no {ResolvePassName} pass.";
             }

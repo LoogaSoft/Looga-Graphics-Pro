@@ -1,0 +1,584 @@
+// LightSwarm: calms the noise with the last frames and with near pixels, and notes which lights reached which part of the
+// screen (LightSwarmPass.cs). The steps and the numbers follow the denoiser of MegaLights in Unreal Engine 5.8.
+#pragma only_renderers d3d11 xboxseries vulkan ps5
+
+#pragma kernel MarkSeen
+#pragma kernel SpreadSeen
+#pragma kernel Accumulate
+#pragma kernel FilterPixels
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmHistory.hlsl"
+
+// Keep in sync with LightSwarmPass.
+#define GROUP 8u
+#define BORDER 2u
+#define SIDE (GROUP + 2u * BORDER)
+// Half resolution pixels of one tile of seen lights on one side.
+#define SEEN_PIXELS (SWARM_SEEN_TILE / 2u)
+// Below this part of the four history pixels, their values say too little.
+#define MINIMUM_HISTORY 0.05
+// Unreal: r.MegaLights.Temporal.MinFramesAccumulatedForHistoryMiss.
+#define CHANGED_FRAMES 4.0
+// Unreal: r.MegaLights.Spatial.*
+#define FILTER_RADIUS 8.0
+#define FILTER_SAMPLES 4.0
+#define FILTER_PLANE_SHARPNESS 10000.0
+#define FILTER_NEW_FRAMES 2.0
+#define FILTER_CERTAINTY_CHANGE 0.15
+#define MAXIMUM_FILTER_SAMPLES 8u
+
+Texture2D<uint4> _SwarmSamples;
+Texture2D<uint> _SwarmVisibility;
+StructuredBuffer<uint4> _SwarmSeen;
+RWStructuredBuffer<uint4> _SwarmSeenOut;
+
+// The light of one frame, and how complete it is (LoogaLightSwarm.compute).
+Texture2D<float3> _SwarmDiffuse;
+Texture2D<float3> _SwarmSpecular;
+Texture2D<float> _SwarmCertainty;
+// [0].x = the exposure of the last frame (LoogaExposurePass).
+StructuredBuffer<float4> _SwarmExposure;
+float _SwarmLongestHistory;
+
+Texture2D<float3> _SwarmLastDiffuse;
+Texture2D<float3> _SwarmLastSpecular;
+// The brightness and its square: diffuse in xy, specular in zw.
+Texture2D<float4> _SwarmLastMoments;
+RWTexture2D<float3> _SwarmNewDiffuseOut;
+RWTexture2D<float3> _SwarmNewSpecularOut;
+RWTexture2D<float4> _SwarmNewMomentsOut;
+RWTexture2D<float2> _SwarmNewSurfaceOut;
+// How well the history fits the light of this frame: diffuse in x, specular in y.
+RWTexture2D<float2> _SwarmTrustOut;
+// 0 = no pixel filter, so nothing reads the moments and the trust, and their textures have one pixel.
+uint _SwarmFiltersPixels;
+
+Texture2D<float3> _SwarmNewDiffuse;
+Texture2D<float3> _SwarmNewSpecular;
+Texture2D<float4> _SwarmNewMoments;
+Texture2D<float2> _SwarmNewSurface;
+Texture2D<float2> _SwarmTrust;
+RWTexture2D<float3> _SwarmDiffuseOut;
+RWTexture2D<float3> _SwarmSpecularOut;
+
+float Exposure()
+{
+    return max(_SwarmExposure[0].x, 1e-6);
+}
+
+// The longest useful history. A pixel that knows its whole light needs no filter.
+float FramesOf(float certainty)
+{
+    return min(certainty > 0.0 ? 2.0 / certainty : _SwarmLongestHistory, _SwarmLongestHistory);
+}
+
+#pragma region Seen lights
+// One thread for each tile.
+[numthreads(GROUP, GROUP, 1)]
+void MarkSeen(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= _SwarmSeenTiles))
+        return;
+
+    const uint2 halfSize = SwarmHalfSize();
+    uint4 seen = 0u;
+    for (uint place = 0u; place < SEEN_PIXELS * SEEN_PIXELS; place++)
+    {
+        const uint2 halfPixel = tile * SEEN_PIXELS + uint2(place % SEEN_PIXELS, place / SEEN_PIXELS);
+        if (any(halfPixel >= halfSize))
+            continue;
+
+        const uint visible = _SwarmVisibility[halfPixel];
+        if (visible == 0u)
+            continue;
+
+        const uint4 packed = _SwarmSamples[halfPixel];
+        for (uint index = 0u; index < SWARM_MAX_SAMPLES; index++)
+        {
+            if (((visible >> index) & 1u) != 0u)
+                seen |= SwarmSeenBits(_SwarmLights[SwarmUnpack(packed[index]).light].id);
+        }
+    }
+    _SwarmSeenOut[tile.y * _SwarmSeenTiles.x + tile.x] = seen;
+}
+
+uint4 SeenAt(int2 tile)
+{
+    if (any(tile < 0) || any(tile >= int2(_SwarmSeenTiles)))
+        return 0u;
+
+    return _SwarmSeen[uint(tile.y) * _SwarmSeenTiles.x + uint(tile.x)];
+}
+
+// A tile also gets the lights of the four tiles beside it.
+[numthreads(GROUP, GROUP, 1)]
+void SpreadSeen(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= _SwarmSeenTiles))
+        return;
+
+    const int2 center = int2(tile);
+    _SwarmSeenOut[tile.y * _SwarmSeenTiles.x + tile.x] = SeenAt(center) | SeenAt(center + int2(1, 0)) |
+        SeenAt(center - int2(1, 0)) | SeenAt(center + int2(0, 1)) | SeenAt(center - int2(0, 1));
+}
+#pragma endregion
+
+#pragma region Last frames
+// YCoCg colors on the screen brightness, about 1 for white. A negative x = the pixel has no fitting samples.
+groupshared float3 g_Diffuse[SIDE * SIDE];
+groupshared float3 g_Specular[SIDE * SIDE];
+// Not 0 when a light reaches a pixel of the group.
+groupshared uint g_HasLight;
+
+float3 ToYCoCg(float3 color)
+{
+    return float3(dot(color, float3(0.25, 0.5, 0.25)), dot(color, float3(0.5, 0.0, -0.5)),
+        dot(color, float3(-0.25, 0.5, -0.25)));
+}
+
+float3 FromYCoCg(float3 color)
+{
+    const float side = color.x - color.z;
+    return max(float3(side + color.y, color.x + color.z, side - color.y), 0.0);
+}
+
+float3 RemoveInvalid(float3 color)
+{
+    return AnyIsNaN(color) || AnyIsInf(color) ? 0.0 : color;
+}
+
+struct Neighbours
+{
+    float3 lowest;
+    float3 highest;
+    float3 extent;
+};
+
+Neighbours BuildNeighbours(float3 sum, float3 squares, float weight, float3 center, float scale)
+{
+    const float3 mean = sum / weight;
+    Neighbours result;
+    result.extent = sqrt(max(squares / weight - mean * mean, 0.0)) * scale;
+    result.lowest = min(mean - result.extent, center);
+    result.highest = max(mean + result.extent, center);
+    return result;
+}
+
+// Pulls the history to the light of the near pixels. A history far from it loses its trust and most of its frames.
+float3 LimitHistory(float3 history, Neighbours neighbours, out float trust)
+{
+    const float3 color = ToYCoCg(history * Exposure());
+    const float3 limited = clamp(color, neighbours.lowest, neighbours.highest);
+    trust = saturate(1.0 - length(abs(limited - color) / max(neighbours.extent, 0.1)));
+    return FromYCoCg(lerp(limited, color, trust)) / Exposure();
+}
+
+struct History
+{
+    float3 diffuse;
+    float3 specular;
+    float4 moments;
+    float frames;
+};
+
+// Catmull-Rom with five bilinear reads. It keeps more detail than one bilinear read.
+float3 LoadSharp(Texture2D<float3> source, float2 place)
+{
+    const float2 pixelSize = 1.0 / float2(_SwarmScreenSize);
+    const float2 center = floor(place - 0.5) + 0.5;
+    const float2 part = place - center;
+    const float2 first = part * (-0.5 + part * (1.0 - 0.5 * part));
+    const float2 second = 1.0 + part * part * (-2.5 + 1.5 * part);
+    const float2 third = part * (0.5 + part * (2.0 - 1.5 * part));
+    const float2 last = part * part * (-0.5 + 0.5 * part);
+    const float2 middle = second + third;
+    const float2 low = (center - 1.0) * pixelSize;
+    const float2 mid = (center + third / middle) * pixelSize;
+    const float2 high = (center + 2.0) * pixelSize;
+    const float up = middle.x * first.y;
+    const float left = first.x * middle.y;
+    const float core = middle.x * middle.y;
+    const float right = last.x * middle.y;
+    const float down = middle.x * last.y;
+    const float3 sum = source.SampleLevel(sampler_LinearClamp, float2(mid.x, low.y), 0) * up +
+        source.SampleLevel(sampler_LinearClamp, float2(low.x, mid.y), 0) * left +
+        source.SampleLevel(sampler_LinearClamp, mid, 0) * core +
+        source.SampleLevel(sampler_LinearClamp, float2(high.x, mid.y), 0) * right +
+        source.SampleLevel(sampler_LinearClamp, float2(mid.x, high.y), 0) * down;
+    return max(sum / (up + left + core + right + down), 0.0);
+}
+
+float3 LoadWeighted(Texture2D<float3> source, int2 first, float4 weights)
+{
+    return source[first] * weights.x + source[first + int2(1, 0)] * weights.y + source[first + int2(0, 1)] * weights.z +
+        source[first + int2(1, 1)] * weights.w;
+}
+
+float4 DepthsAt(float2 place)
+{
+    return _SwarmLastSurface.GatherRed(sampler_PointClamp, place / float2(_SwarmScreenSize)).wzxy;
+}
+
+bool4 Fits(float4 depths, float lastDepth, float range)
+{
+    return depths > 0.0 && abs(depths - lastDepth) < range;
+}
+
+// The history of the same surface. False when the surface was not on the screen or something was in front of it.
+bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History history)
+{
+    history = (History)0;
+    if (_SwarmHasHistory == 0u)
+        return false;
+
+    const float2 place = SwarmLastPlace(pixel, position);
+    if (!SwarmIsOnScreen(place))
+        return false;
+
+    const float lastDepth = SwarmLastDepth(position);
+    const float range = SwarmDepthRange(lastDepth, position, normal);
+    // Without motion, the same pixel is exact and needs few reads.
+    const float2 moved = abs(place - (float2(pixel) + 0.5));
+    if (max(moved.x, moved.y) < 1.0 / 64.0)
+    {
+        const float2 surface = _SwarmLastSurface[pixel];
+        if (!Fits(surface.xxxx, lastDepth, range).x)
+            return false;
+
+        history.diffuse = _SwarmLastDiffuse[pixel];
+        history.specular = _SwarmLastSpecular[pixel];
+        if (_SwarmFiltersPixels != 0u)
+            history.moments = _SwarmLastMoments[pixel];
+        history.frames = surface.y;
+        return true;
+    }
+
+    const float2 first = floor(place - 0.5);
+    const float2 blend = place - 0.5 - first;
+    // The 4 x 4 pixels around the place. The four in the middle have the weights.
+    const bool4 upperLeft = Fits(DepthsAt(first), lastDepth, range);
+    const bool4 upperRight = Fits(DepthsAt(first + float2(2.0, 0.0)), lastDepth, range);
+    const bool4 lowerLeft = Fits(DepthsAt(first + float2(0.0, 2.0)), lastDepth, range);
+    const bool4 lowerRight = Fits(DepthsAt(first + float2(2.0, 2.0)), lastDepth, range);
+    float4 weights = float4((1.0 - blend.x) * (1.0 - blend.y), blend.x * (1.0 - blend.y), (1.0 - blend.x) * blend.y,
+        blend.x * blend.y);
+    weights *= float4(upperLeft.w, upperRight.z, lowerLeft.y, lowerRight.x);
+    const float sum = dot(weights, 1.0);
+    if (sum < MINIMUM_HISTORY)
+        return false;
+
+    weights /= sum;
+    const int2 corner = clamp(int2(first), 0, int2(_SwarmScreenSize) - 2);
+    if (all(upperLeft.yzw) && all(upperRight.xzw) && all(lowerLeft.xyw) && all(lowerRight.xyz))
+    {
+        history.diffuse = LoadSharp(_SwarmLastDiffuse, place);
+        history.specular = LoadSharp(_SwarmLastSpecular, place);
+    }
+    else
+    {
+        history.diffuse = LoadWeighted(_SwarmLastDiffuse, corner, weights);
+        history.specular = LoadWeighted(_SwarmLastSpecular, corner, weights);
+    }
+    if (_SwarmFiltersPixels != 0u)
+    {
+        history.moments = _SwarmLastMoments[corner] * weights.x + _SwarmLastMoments[corner + int2(1, 0)] * weights.y +
+            _SwarmLastMoments[corner + int2(0, 1)] * weights.z + _SwarmLastMoments[corner + int2(1, 1)] * weights.w;
+    }
+    history.frames = dot(weights, float4(_SwarmLastSurface[corner].y, _SwarmLastSurface[corner + int2(1, 0)].y,
+        _SwarmLastSurface[corner + int2(0, 1)].y, _SwarmLastSurface[corner + int2(1, 1)].y));
+    return true;
+}
+
+void KeepNeighbour(uint2 group, uint2 place)
+{
+    const int2 pixel = clamp(int2(group * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1);
+    const uint index = place.y * SIDE + place.x;
+    const bool fits = _SwarmCertainty[pixel] > 0.0;
+    g_Diffuse[index] = fits ? ToYCoCg(_SwarmDiffuse[pixel] * Exposure()) : float3(-1.0, 0.0, 0.0);
+    g_Specular[index] = fits ? ToYCoCg(_SwarmSpecular[pixel] * Exposure()) : float3(-1.0, 0.0, 0.0);
+}
+
+// Blends the light of this frame into the history of the same surface.
+[numthreads(GROUP, GROUP, 1)]
+void Accumulate(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 pixel : SV_DispatchThreadID)
+{
+    if (all(thread == 0u))
+        g_HasLight = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    const bool isOnScreen = all(pixel < _SwarmScreenSize);
+    const float depth = isOnScreen ? _SwarmDepth[pixel] : 0.0;
+    const bool hasSurface = isOnScreen && SwarmHasSurface(depth);
+    if (hasSurface && _SwarmCertainty[pixel] < SWARM_NO_LIGHT_LIMIT)
+        InterlockedOr(g_HasLight, 1u);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Most of a large scene has no local light.
+    const bool hasLight = g_HasLight != 0u;
+    if (hasLight)
+    {
+        KeepNeighbour(group, thread);
+        if (thread.x + GROUP < SIDE)
+            KeepNeighbour(group, thread + uint2(GROUP, 0u));
+        if (thread.y + GROUP < SIDE)
+            KeepNeighbour(group, thread + uint2(0u, GROUP));
+        if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE)
+            KeepNeighbour(group, thread + GROUP);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!isOnScreen)
+        return;
+
+    if (!hasLight)
+    {
+        _SwarmNewDiffuseOut[pixel] = 0.0;
+        _SwarmNewSpecularOut[pixel] = 0.0;
+        _SwarmNewSurfaceOut[pixel] = hasSurface ? float2(SwarmViewDepth(SwarmPosition(pixel, depth)), 1.0) : 0.0;
+        if (_SwarmFiltersPixels != 0u)
+        {
+            _SwarmNewMomentsOut[pixel] = 0.0;
+            _SwarmTrustOut[pixel] = 1.0;
+        }
+        return;
+    }
+
+    float3 diffuse = 0.0;
+    float3 specular = 0.0;
+    float4 moments = 0.0;
+    float2 surface = 0.0;
+    float2 trust = 1.0;
+    if (hasSurface)
+    {
+        const float3 position = SwarmPosition(pixel, depth);
+        const float certainty = _SwarmCertainty[pixel];
+        const float2 brightness = float2(Luminance(_SwarmDiffuse[pixel]), Luminance(_SwarmSpecular[pixel])) * Exposure();
+        diffuse = _SwarmDiffuse[pixel];
+        specular = _SwarmSpecular[pixel];
+        moments = min(float4(brightness.x, brightness.x * brightness.x, brightness.y, brightness.y * brightness.y), 65504.0);
+        surface = float2(SwarmViewDepth(position), 1.0);
+
+        History history;
+        if (LoadHistory(pixel, position, SwarmNormal(pixel), history))
+        {
+            if (certainty <= 0.0)
+            {
+                // No fitting samples in this frame: the history stays as it is.
+                diffuse = history.diffuse;
+                specular = history.specular;
+                moments = history.moments;
+                surface.y = history.frames;
+            }
+            else
+            {
+                float3 diffuseSum = 0.0;
+                float3 diffuseSquares = 0.0;
+                float3 specularSum = 0.0;
+                float3 specularSquares = 0.0;
+                float weight = 0.0;
+                for (uint y = 0u; y < 2u * BORDER + 1u; y++)
+                {
+                    for (uint x = 0u; x < 2u * BORDER + 1u; x++)
+                    {
+                        // Without the four corners.
+                        if ((x == 0u || x == 2u * BORDER) && (y == 0u || y == 2u * BORDER))
+                            continue;
+
+                        const uint index = (thread.y + y) * SIDE + thread.x + x;
+                        const float3 nearDiffuse = g_Diffuse[index];
+                        const float3 nearSpecular = g_Specular[index];
+                        const float used = nearDiffuse.x >= 0.0 ? 1.0 : 0.0;
+                        diffuseSum += nearDiffuse * used;
+                        diffuseSquares += nearDiffuse * nearDiffuse * used;
+                        specularSum += nearSpecular * used;
+                        specularSquares += nearSpecular * nearSpecular * used;
+                        weight += used;
+                    }
+                }
+                const float mostFrames = FramesOf(certainty);
+                // A short history cannot leave long trails, so it gets more room.
+                const float scale = 1.0 + 3.0 * saturate((4.0 - mostFrames) * 0.5);
+                weight = max(weight, 1.0);
+                const Neighbours diffuseNear = BuildNeighbours(diffuseSum, diffuseSquares, weight,
+                    ToYCoCg(diffuse * Exposure()), scale);
+                const Neighbours specularNear = BuildNeighbours(specularSum, specularSquares, weight,
+                    ToYCoCg(specular * Exposure()), scale);
+                float diffuseTrust;
+                float specularTrust;
+                const float3 lastDiffuse = LimitHistory(history.diffuse, diffuseNear, diffuseTrust);
+                const float3 lastSpecular = LimitHistory(history.specular, specularNear, specularTrust);
+                trust = float2(diffuseTrust, specularTrust);
+                const float2 frames = max(min(history.frames + 1.0,
+                    min(lerp(CHANGED_FRAMES, _SwarmLongestHistory, trust), mostFrames)), 1.0);
+                diffuse = lerp(lastDiffuse, diffuse, 1.0 / frames.x);
+                specular = lerp(lastSpecular, specular, 1.0 / frames.y);
+                moments = lerp(history.moments, moments, 1.0 / frames.xxyy);
+                surface.y = dot(frames, 0.5);
+            }
+        }
+    }
+    const float random = SwarmNoise(pixel + 97u, 0.61803399);
+    _SwarmNewDiffuseOut[pixel] = SwarmDither(RemoveInvalid(diffuse), random);
+    _SwarmNewSpecularOut[pixel] = SwarmDither(RemoveInvalid(specular), random);
+    _SwarmNewSurfaceOut[pixel] = surface;
+    if (_SwarmFiltersPixels != 0u)
+    {
+        _SwarmNewMomentsOut[pixel] = AnyIsNaN(moments) || AnyIsInf(moments) ? 0.0 : moments;
+        _SwarmTrustOut[pixel] = trust;
+    }
+}
+#pragma endregion
+
+#pragma region Near pixels
+groupshared float2 g_Trust[SIDE * SIDE];
+// Not 0 when the history of a pixel in or around the group does not fit.
+groupshared uint g_HasDoubt;
+
+void KeepTrust(uint2 group, uint2 place)
+{
+    const int2 pixel = clamp(int2(group * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1);
+    const float2 trust = _SwarmTrust[pixel];
+    g_Trust[place.y * SIDE + place.x] = trust;
+    if (any(trust < 0.99))
+        InterlockedOr(g_HasDoubt, 1u);
+}
+
+// The spread of the trust around a pixel. A wide spread shows noise that the last frames do not show yet.
+float2 TrustSpread(uint2 thread)
+{
+    float2 sum = 0.0;
+    float2 squares = 0.0;
+    for (uint y = 0u; y < 2u * BORDER + 1u; y++)
+    {
+        for (uint x = 0u; x < 2u * BORDER + 1u; x++)
+        {
+            const bool corner = (x == 0u || x == 2u * BORDER) && (y == 0u || y == 2u * BORDER);
+            if (corner || (x == BORDER && y == BORDER))
+                continue;
+
+            const float2 trust = g_Trust[(thread.y + y) * SIDE + thread.x + x];
+            sum += trust;
+            squares += trust * trust;
+        }
+    }
+    const float2 mean = sum / 20.0;
+    return sqrt(max(squares / 20.0 - mean * mean, 0.0));
+}
+
+// The brightness around a pixel with a short history.
+float4 NearMoments(int2 pixel)
+{
+    float4 sum = 0.0;
+    float weights = 0.0;
+    for (int y = -2; y <= 2; y++)
+    {
+        for (int x = -2; x <= 2; x++)
+        {
+            const float weight = exp2(-2.0 * float(x * x + y * y) / 9.0);
+            sum += _SwarmNewMoments[clamp(pixel + int2(x, y), 0, int2(_SwarmScreenSize) - 1)] * weight;
+            weights += weight;
+        }
+    }
+    return sum / weights;
+}
+
+// A point in a circle with a radius of 1. The points of one pixel cover the circle evenly.
+float2 DiskPoint(uint index, float count, float2 turn)
+{
+    const float distance = sqrt(frac((float(index) + 0.5) / count + turn.x));
+    float2 direction;
+    sincos((float(index) * 0.38196601 + turn.y) * TWO_PI, direction.y, direction.x);
+    return direction * distance;
+}
+
+// Blends in near pixels of the same surface, but only where the noise is still visible. Blur elsewhere would cost sharpness.
+[numthreads(GROUP, GROUP, 1)]
+void FilterPixels(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 pixel : SV_DispatchThreadID)
+{
+    if (all(thread == 0u))
+        g_HasDoubt = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    KeepTrust(group, thread);
+    if (thread.x + GROUP < SIDE)
+        KeepTrust(group, thread + uint2(GROUP, 0u));
+    if (thread.y + GROUP < SIDE)
+        KeepTrust(group, thread + uint2(0u, GROUP));
+    if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE)
+        KeepTrust(group, thread + GROUP);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (any(pixel >= _SwarmScreenSize))
+        return;
+
+    float3 diffuse = 0.0;
+    float3 specular = 0.0;
+    const float2 surface = _SwarmNewSurface[pixel];
+    const float certainty = _SwarmCertainty[pixel];
+    if (surface.x > 0.0 && certainty < SWARM_NO_LIGHT_LIMIT)
+    {
+        diffuse = _SwarmNewDiffuse[pixel];
+        specular = _SwarmNewSpecular[pixel];
+        const float mostFrames = FramesOf(certainty);
+        const float newFrames = min(FILTER_NEW_FRAMES, mostFrames - 1.0);
+        const float fresh = newFrames > 0.0 ? 1.0 - saturate((surface.y - 1.0) / newFrames) : 0.0;
+        const bool isNew = fresh > 0.01;
+        const float4 moments = isNew ? NearMoments(int2(pixel)) : _SwarmNewMoments[pixel];
+        const float2 deviation = sqrt(max(moments.yw - moments.xz * moments.xz, 0.0)) * (isNew ? float2(2.0, 1.0) : 1.0);
+        const float2 relative = deviation / max(moments.xz, 0.1);
+        bool2 filters;
+        if (isNew)
+        {
+            filters = relative > 0.2 && bool2(true, mostFrames >= 4.0);
+        }
+        else
+        {
+            bool2 noisy = false;
+            if (g_HasDoubt != 0u)
+                noisy = TrustSpread(thread) > FILTER_CERTAINTY_CHANGE;
+            filters = (relative > 0.5 || noisy) && (mostFrames >= 8.0 || any(noisy));
+        }
+        if (any(filters))
+        {
+            const float3 position = SwarmPosition(pixel, _SwarmDepth[pixel]);
+            const float3 normal = SwarmNormal(pixel);
+            const float roughness = 1.0 - _SwarmGBuffer2[pixel].a;
+            const float lobe = clamp((atan(roughness * roughness * 3.0) + 0.01) * (1.0 + fresh), 0.01, HALF_PI);
+            const float count = floor(FILTER_SAMPLES * (1.0 + fresh) + 0.5);
+            // Four pixels side by side share four patterns, so the reads stay near each other.
+            const uint2 seed = pixel & 1u;
+            const float2 turn = float2(SwarmNoise(seed, 0.75487767), SwarmNoise(seed + 5u, 0.56984029));
+            const float2 center = float2(Luminance(diffuse), Luminance(specular)) * Exposure();
+            float2 weights = 1.0;
+            for (uint index = 0u; index < min((uint)count, MAXIMUM_FILTER_SAMPLES); index++)
+            {
+                const int2 other = int2(floor(float2(pixel) + 0.5 + DiskPoint(index, count, turn) * FILTER_RADIUS));
+                if (any(other < 0) || any(other >= int2(_SwarmScreenSize)))
+                    continue;
+
+                const float otherDepth = _SwarmDepth[other];
+                if (!SwarmHasSurface(otherDepth))
+                    continue;
+
+                const float away = abs(dot(SwarmPosition(other, otherDepth) - position, normal)) / surface.x;
+                const float angle = acos(saturate(dot(normal, SwarmNormal(other))));
+                const float3 otherDiffuse = _SwarmNewDiffuse[other];
+                const float3 otherSpecular = _SwarmNewSpecular[other];
+                const float2 difference = abs(float2(Luminance(otherDiffuse), Luminance(otherSpecular)) * Exposure() - center);
+                const float2 weight = exp2(-FILTER_PLANE_SHARPNESS * away * away) * saturate(1.0 - angle / float2(1.0, lobe)) *
+                    exp2(-difference / max(deviation, 0.001)) * float2(filters);
+                diffuse += otherDiffuse * weight.x;
+                specular += otherSpecular * weight.y;
+                weights += weight;
+            }
+            diffuse /= weights.x;
+            specular /= weights.y;
+        }
+    }
+    const float random = SwarmNoise(pixel + 113u, 0.61803399);
+    _SwarmDiffuseOut[pixel] = SwarmDither(diffuse, random);
+    _SwarmSpecularOut[pixel] = SwarmDither(specular, random);
+}
+#pragma endregion

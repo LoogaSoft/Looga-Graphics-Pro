@@ -10,13 +10,13 @@
 #pragma kernel LoogaFillPageAprons
 #pragma kernel LoogaMovePages
 #pragma kernel LoogaPropagatePageEntries
+#pragma kernel LoogaProbeEngineCasters
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowClipmapLevels.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPages.hlsl"
 
-// Words 0 to 127: marks of the resolve reach. Words 128 to 255: marks of the finest level at each pixel only
-// (the smallest possible set, for comparison; marked only when a page check runs, _LoogaPageMarkOptions).
+// First the marks of the resolve reach (LoogaPageWord). Then the marks of the finest level at each pixel only (the smallest possible set, for comparison; marked only when a page check runs, _LoogaPageMarkOptions).
 #define LOOGA_MINIMUM_MARKS_OFFSET (LOOGA_PAGE_LEVEL_COUNT * LOOGA_PAGE_LEVEL_WORDS)
 #define LOOGA_MARK_WORDS (2 * LOOGA_MINIMUM_MARKS_OFFSET)
 // Coverage check results after the marks: changed pixels, pixels changed by more than 1/255, largest visibility
@@ -30,6 +30,9 @@
 // Texels around each tap: bilinear footprint and the 3 x 3 texel tent of the resolve.
 #define LOOGA_TAP_MARGIN_TEXELS 2.0
 
+#define LOOGA_SHADOW_RECEIVER_OFFSET_READ
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowReceiverOffset.hlsl"
+
 Texture2D<float> _LoogaPageMarkDepth;
 // The resolve result without and with the coverage check (x: visibility, y: penumbra).
 Texture2D<float2> _LoogaPageCheckReference;
@@ -39,9 +42,13 @@ RWStructuredBuffer<uint> _LoogaPageMarksOutput;
 float4x4 _LoogaPageMarkInverseViewProjection;
 // xy: camera target size, zw: one over the size.
 float4 _LoogaPageMarkScreen;
-// x: sample reach of each level in texels, margin included.
+// The sample reach of each level in texels, margin included. x: the filter, y: the blocker search (LoogaSearchLevel).
 float4 _LoogaPageMarkReach[LOOGA_PAGE_LEVEL_COUNT];
-// x: 1 to also mark the minimum set (diagnostics: a page check runs), 0 to skip it.
+// x: 1 to also mark the minimum set (diagnostics: a page check runs), 0 to skip it. y: 1 when the blocker search reads other
+// levels than the filter, 0 when the filter reach holds both. z: 1 for exact marks: each pixel marks the pages of its own
+// reach (0: one rectangle for the 2 x 2 pixels of a thread, which spans the pages between pixels of very different depth).
+// w: 1 when only the first pixel of each block marks (a page is much wider than a pixel block, so the neighbors read the
+// same pages; the jitter of the temporal filter moves the pixel), 0 when all four mark.
 float4 _LoogaPageMarkOptions;
 
 groupshared uint gs_Marks[LOOGA_MARK_WORDS];
@@ -150,9 +157,15 @@ void LoogaComparePageCheck(uint3 dispatchId : SV_DispatchThreadID)
 // Marks the pages of a rectangle of a level in the group's marks.
 void LoogaMarkRect(uint wordOffset, int level, int4 rect)
 {
-    uint rowMask = LoogaPageRowMask(rect.x, rect.z - rect.x + 1);
+    uint2 rowMask = LoogaPageRowMask(rect.x, rect.z - rect.x + 1);
     for (int row = rect.y; row <= rect.w; row++)
-        InterlockedOr(gs_Marks[wordOffset + LoogaPageWord(level, int2(0, row))], rowMask);
+    {
+        uint word = wordOffset + LoogaPageRowWord((uint)level, row);
+        if (rowMask.x != 0u)
+            InterlockedOr(gs_Marks[word], rowMask.x);
+        if (rowMask.y != 0u)
+            InterlockedOr(gs_Marks[word + 1u], rowMask.y);
+    }
 }
 
 // Adds the pages under a square of the reach around a position, clamped to the level window, to the level's page
@@ -195,6 +208,26 @@ void LoogaMarkRects(uint wordOffset, int firstLevel, int4 rects[LOOGA_MARK_SLOTS
     }
 }
 
+// The levels that the blocker search of a receiver reads: the search level of its level, and those of the level handoffs of
+// LoogaEvaluateShadow.
+void LoogaAddSearchReach(inout int4 rects[LOOGA_MARK_SLOTS], int firstLevel, float3 positionWS, int level)
+{
+    [loop]
+    for (int transition = 0; transition < 4; transition++)
+    {
+        int searchLevel = LoogaSearchLevel(level);
+        LoogaAddReach(rects, firstLevel, 0u, searchLevel, LoogaGetShadowCoordinate(positionWS, searchLevel),
+            _LoogaPageMarkReach[searchLevel].y);
+        float edgeBlend = level + 1 < _LoogaClipmapCount
+            ? LoogaClipmapEdgeBlend(LoogaGetShadowCoordinate(positionWS, level), level, 0.0)
+            : 0.0;
+        if (edgeBlend <= 0.0)
+            break;
+
+        level++;
+    }
+}
+
 [numthreads(LOOGA_MARK_GROUP_SIZE, LOOGA_MARK_GROUP_SIZE, 1)]
 void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
@@ -224,7 +257,7 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
     for (uint blockPixel = 0u; blockPixel < LOOGA_MARK_BLOCK * LOOGA_MARK_BLOCK; blockPixel++)
     {
         uint2 pixel = dispatchId.xy * LOOGA_MARK_BLOCK + uint2(blockPixel % LOOGA_MARK_BLOCK, blockPixel / LOOGA_MARK_BLOCK);
-        if (any(pixel >= (uint2)_LoogaPageMarkScreen.xy))
+        if ((_LoogaPageMarkOptions.w > 0.5 && blockPixel > 0u) || any(pixel >= (uint2)_LoogaPageMarkScreen.xy))
             continue;
 
         float deviceDepth = _LoogaPageMarkDepth.Load(int3(pixel, 0));
@@ -235,7 +268,8 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
     #endif
         // The resolve's full-screen UV of this pixel. Its depth sample reads the same texel.
         float2 uv = (pixel + 0.5) * _LoogaPageMarkScreen.zw;
-        float3 positionWS = ComputeWorldSpacePosition(uv, deviceDepth, _LoogaPageMarkInverseViewProjection);
+        float3 positionWS = ComputeWorldSpacePosition(uv, deviceDepth, _LoogaPageMarkInverseViewProjection) +
+            LoogaReceiverOffset(pixel);
         // Pixels beyond the shadow distance count too: the resolve fades their visibility, but its denoise spreads
         // their penumbra estimates to the pixels in front of the distance.
         int level = isSky ? -1 : LoogaFindClipmap(positionWS);
@@ -251,6 +285,10 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
                     LOOGA_TAP_MARGIN_TEXELS);
             }
             LoogaAddReach(reachRects, firstLevel, 0u, level, shadowCoord, _LoogaPageMarkReach[level].x);
+
+            [branch]
+            if (_LoogaPageMarkOptions.y > 0.5)
+                LoogaAddSearchReach(reachRects, firstLevel, positionWS, level);
 
             // The handoffs of LoogaEvaluateShadow and LoogaFilterShadow. Both blends grow with the penumbra, so the
             // maximum penumbra gives every level that any penumbra can reach. The filter of a smaller penumbra starts
@@ -284,6 +322,22 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
                 if (edgeBlend < LOOGA_FULL_HANDOFF)
                     break;
             }
+
+            // Exact marks: the rectangles of this pixel go to the group's marks now, so the next pixel starts empty.
+            [branch]
+            if (_LoogaPageMarkOptions.z > 0.5)
+            {
+                LoogaMarkRects(0u, firstLevel, reachRects);
+                if (_LoogaPageMarkOptions.x > 0.0)
+                    LoogaMarkRects(LOOGA_MINIMUM_MARKS_OFFSET, firstLevel, minimumRects);
+                [unroll]
+                for (int slot = 0; slot < LOOGA_MARK_SLOTS; slot++)
+                {
+                    reachRects[slot] = LOOGA_EMPTY_PAGE_RECT;
+                    minimumRects[slot] = LOOGA_EMPTY_PAGE_RECT;
+                }
+                firstLevel = -1;
+            }
         }
     }
 
@@ -305,8 +359,8 @@ void LoogaMarkPages(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV
 }
 
 // Dynamic page merge: the atlas tile of a paged level, or the scratch target, holds the level's other casters (dynamic
-// casters). Per window page: x, y = level texel of the page's first texel, z = table index (level * 1024 + toroidal
-// row * 32 + column), w = static physical page.
+// casters). Per window page: x, y = level texel of the page's first texel, z = table slot (LoogaPageSlot),
+// w = static physical page.
 Texture2D<float> _LoogaPageMergeTile;
 SamplerState sampler_PointClamp;
 StructuredBuffer<uint4> _LoogaPageMergePages;
@@ -322,7 +376,7 @@ float4 _LoogaPageMergeRange;
 // x: 1 for the GPU-owned table. Then _LoogaPageMergeRange.x is the first level of the dispatch, and the dynamic pages come
 // from the free pages.
 float4 _LoogaPageMergeGpu;
-// The pages that dynamic page writes can touch (per level 32 words, toroidal page row and column), and the lookup of
+// The pages that dynamic page writes can touch (page mask words, LoogaPageWord), and the lookup of
 // their dynamic pages (LoogaShadowPageWrite.hlsl, the index of the page table).
 StructuredBuffer<uint> _LoogaPageDynamicMarks;
 RWStructuredBuffer<uint> _LoogaPageDynamicLookup;
@@ -331,6 +385,8 @@ RWStructuredBuffer<uint> _LoogaPageDynamicLookup;
 #define LOOGA_MERGE_COUNTER_LEVELS 1
 #define LOOGA_MERGE_COUNTER_FALLBACKS (LOOGA_MERGE_COUNTER_LEVELS + LOOGA_PAGE_LEVEL_COUNT)
 #define LOOGA_MERGE_COUNTER_DROPPED (LOOGA_MERGE_COUNTER_FALLBACKS + 1)
+// 1 when the probe target holds an engine caster (LoogaProbeEngineCasters).
+#define LOOGA_MERGE_COUNTER_ENGINE (LOOGA_MERGE_COUNTER_DROPPED + 1)
 
 // 32 x 32 threads per page: a scratch frame merges one level per dispatch (289 pages), so the dispatch time is the
 // time of its slowest page.
@@ -373,7 +429,7 @@ void LoogaMergeDynamicPages(uint3 groupId : SV_GroupID, uint3 threadId : SV_Grou
     {
         uint row = (page.z / LOOGA_PAGE_TABLE_SIZE) % LOOGA_PAGE_TABLE_SIZE;
         uint column = page.z % LOOGA_PAGE_TABLE_SIZE;
-        hasCasters = (_LoogaPageDynamicMarks[level * LOOGA_PAGE_TABLE_SIZE + row] >> column) & 1u;
+        hasCasters = (_LoogaPageDynamicMarks[LoogaPageWord(level, int2(column, row))] >> (column & 31u)) & 1u;
     }
 
     // A marked page needs no scan. The scan reads the tile in blocks of 2 x 2 texels.
@@ -472,7 +528,8 @@ void LoogaMergeDynamicPages(uint3 groupId : SV_GroupID, uint3 threadId : SV_Grou
 // first column of the next page (+x), the first row of the page above (+y) and the corner texel (+x +y) into the
 // page's apron, so a bilinear tap at the page border reads its second texel from the same physical page. A neighbour
 // without a physical page (outside the window, or not wanted by the receiver-driven allocation) gives the page's own
-// last column or row: taps reach such a neighbour only while its marks are late.
+// last column or row: taps reach such a neighbour only while its marks are late. When the window fills the table, the next
+// page of the last window page is the first one: no tap reads that apron (the guard of LoogaContainsPosition).
 [numthreads(64, 1, 1)]
 void LoogaFillPageAprons(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 {
@@ -543,13 +600,15 @@ bool LoogaIsInPropagationWindow(float4 window, int2 page)
     return all(page >= (int2)window.xy) && all(page < (int2)window.xy + (int)window.z);
 }
 
-// One group per level with a coarser level; one thread per window page.
-[numthreads(LOOGA_PAGE_TABLE_SIZE, LOOGA_PAGE_TABLE_SIZE, 1)]
+// One thread per table page: groups of 32 x 32 pages. Dispatch (levels with a coarser level, groups per row, groups per
+// column).
+#define LOOGA_PROPAGATE_GROUP_SIZE 32
+[numthreads(LOOGA_PROPAGATE_GROUP_SIZE, LOOGA_PROPAGATE_GROUP_SIZE, 1)]
 void LoogaPropagatePageEntries(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 {
     int level = (int)groupId.x;
     float4 window = _LoogaPagePropagationWindows[level];
-    int2 page = (int2)window.xy + (int2)threadId.xy;
+    int2 page = (int2)window.xy + (int2)(groupId.yz * LOOGA_PROPAGATE_GROUP_SIZE + threadId.xy);
     if (window.w < 0.5 || !LoogaIsInPropagationWindow(window, page))
         return;
 
@@ -575,4 +634,17 @@ void LoogaPropagatePageEntries(uint3 groupId : SV_GroupID, uint3 threadId : SV_G
             return;
         }
     }
+}
+
+// The small target with the dynamic engine casters of the levels (LoogaShadowRendererFeature.RecordEngineProbe): does it hold
+// any? One thread for each block of 2 x 2 texels.
+Texture2D<float> _LoogaEngineProbe;
+float4 _LoogaEngineProbeSize;
+
+[numthreads(8, 8, 1)]
+void LoogaProbeEngineCasters(uint3 id : SV_DispatchThreadID)
+{
+    float4 depths = _LoogaEngineProbe.GatherRed(sampler_PointClamp, (id.xy * 2 + 1) * _LoogaEngineProbeSize.zw);
+    if (any(depths != UNITY_RAW_FAR_CLIP_VALUE))
+        InterlockedOr(_LoogaPageMergeCounter[LOOGA_MERGE_COUNTER_ENGINE], 1u);
 }

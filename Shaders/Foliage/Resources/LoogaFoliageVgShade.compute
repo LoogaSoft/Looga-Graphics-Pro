@@ -17,6 +17,7 @@
 #define LOOGA_FOLIAGE_GRADE 1
 #define LOOGA_FOLIAGE_LEAF_VARIATION 1
 #define LOOGA_FOLIAGE_GLOW 1
+#define LOOGA_FOLIAGE_EFFECTORS 1
 #define LOOGA_FOLIAGE_VG_RESOLVE 1
 #include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageCore.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShade.hlsl"

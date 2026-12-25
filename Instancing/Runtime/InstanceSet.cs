@@ -108,6 +108,8 @@ namespace LoogaSoft.Instancing
         public Func<Vector3, bool> ColliderFilter => _colliderFilter;
         /// <summary>Number of owner and prototype entries.</summary>
         public int EntryCount => _entries.Count;
+        /// <summary>Changes after each change of the placements in this session. Change tracking compares it.</summary>
+        public int Revision { get; private set; }
         /// <summary>Placements in all entries.</summary>
         public int PlacementCount
         {
@@ -176,11 +178,11 @@ namespace LoogaSoft.Instancing
         #endregion
 
         // An edited prefab keeps its asset identity, so the entries stay the same. Rebuild to compile it again.
-        private void OnSourceAssetsChanged(ICollection<int> instanceIds)
+        private void OnSourceAssetsChanged(ICollection<EntityId> instanceIds)
         {
             foreach (Entry entry in _entries)
             {
-                if (entry.Prototype && instanceIds.Contains(entry.Prototype.GetInstanceID()))
+                if (entry.Prototype && instanceIds.Contains(entry.Prototype.GetEntityId()))
                 {
                     _rebuildRequested = true;
                     // The collider templates are copies of the old prefab.
@@ -229,6 +231,7 @@ namespace LoogaSoft.Instancing
                 _colliders.Remove(_entries[index]);
                 _entries.RemoveAt(index);
                 _sceneDataChanged = true;
+                Revision++;
                 _renderer?.Flush();
                 return;
             }
@@ -249,6 +252,7 @@ namespace LoogaSoft.Instancing
             entry.Colliders = colliders;
             entry.Group = group;
             _sceneDataChanged = true;
+            Revision++;
             UpdateColliders(entry);
             if (_renderer != null && !_rebuildRequested)
             {
@@ -280,6 +284,7 @@ namespace LoogaSoft.Instancing
             if (removed > 0)
             {
                 _sceneDataChanged = true;
+                Revision++;
                 _renderer?.Flush();
             }
             return removed;
@@ -304,6 +309,7 @@ namespace LoogaSoft.Instancing
             if (removed > 0)
             {
                 _sceneDataChanged = true;
+                Revision++;
                 _renderer?.Flush();
             }
             return removed;
@@ -413,6 +419,18 @@ namespace LoogaSoft.Instancing
         {
             int index = FindEntry(owner, prototype);
             return index < 0 ? Array.Empty<Placement>() : (Placement[])_entries[index].Placements.Clone();
+        }
+
+        /// <summary>Return an independent copy of the placements of a prototype of all owners.</summary>
+        public Placement[] CopyPlacements(GameObject prototype)
+        {
+            LoadSceneData();
+            var placements = new List<Placement>();
+            foreach (Entry entry in _entries)
+            {
+                if (entry.Prototype == prototype) placements.AddRange(entry.Placements);
+            }
+            return placements.ToArray();
         }
 
         private int FindEntry(Object owner, GameObject prototype)
@@ -651,14 +669,24 @@ namespace LoogaSoft.Instancing
             }
         }
 
-        // Writes the effector values of each placement. One row applies to all placements.
+        // Writes the effector values of each placement. One row applies to all placements. A stored column that no
+        // prototype material marks (the materials changed after the values were set) is skipped with a warning, so one
+        // prototype does not stop the whole set.
         private void ApplyEffectors(Entry entry, List<InstanceHandle> handles)
         {
             int columns = entry.EffectorProperties.Length;
             var ids = new int[columns];
+            var marked = new bool[columns];
             for (int column = 0; column < columns; column++)
             {
                 ids[column] = Shader.PropertyToID(entry.EffectorProperties[column]);
+                marked[column] = PrototypeMarks(entry.Prototype, ids[column]);
+                if (!marked[column])
+                {
+                    Debug.LogWarning($"Looga Instancing: no material of {entry.Prototype.name} marks " +
+                        $"{entry.EffectorProperties[column]} with [LoogaEffectorTarget]. Its placements keep the material " +
+                        "value of that property.", this);
+                }
             }
             var row = new List<InstanceEffectorValue>(columns);
             bool shared = entry.EffectorOperations.Length == columns;
@@ -671,7 +699,7 @@ namespace LoogaSoft.Instancing
                 for (int column = 0; column < columns; column++)
                 {
                     InstanceEffectorOperation operation = entry.EffectorOperations[start + column];
-                    if (operation == InstanceEffectorOperation.None) continue;
+                    if (operation == InstanceEffectorOperation.None || !marked[column]) continue;
 
                     row.Add(new InstanceEffectorValue(ids[column], operation, entry.EffectorValues[start + column]));
                 }

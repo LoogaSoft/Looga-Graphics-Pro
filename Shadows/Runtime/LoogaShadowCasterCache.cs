@@ -40,7 +40,8 @@ namespace LoogaSoft.Shadows
         internal const int MaximumExposedRects = 4;
         // The changed caster regions of one frame that a level keeps apart (TryGetChangedRect). More regions merge into
         // the one changed rect.
-        internal const int MaximumChangedRects = 64;
+        internal const int MaximumChangedRects = 512;
+
         private const int MaximumScrollRects = 2;
 
         // Rects whose engine casters a level still owes its cache. More rects merge into one bounding rect.
@@ -52,7 +53,7 @@ namespace LoogaSoft.Shadows
 
         internal readonly struct Key : IEquatable<Key>
         {
-            private readonly int _light;
+            private readonly EntityId _light;
             private readonly Quaternion _rotation;
             private readonly float _radius;
             private readonly int _resolution;
@@ -66,7 +67,7 @@ namespace LoogaSoft.Shadows
             private readonly uint _cullingMask;
             private readonly uint _renderingLayers;
 
-            internal Key(int light, Quaternion rotation, float radius, int resolution, float depthRange,
+            internal Key(EntityId light, Quaternion rotation, float radius, int resolution, float depthRange,
                 float lightDepth, Vector4 casterBias, int windClass, uint cullingMask, uint renderingLayers)
             {
                 _cullingMask = cullingMask;
@@ -213,16 +214,16 @@ namespace LoogaSoft.Shadows
                         break;
                     case UnityEditor.ObjectChangeKind.ChangeGameObjectOrComponentProperties:
                         stream.GetChangeGameObjectOrComponentPropertiesEvent(index, out var change);
-                        known = InvalidateCasters(UnityEditor.EditorUtility.EntityIdToObject(change.instanceId), false);
+                        known = InvalidateCasters(LoogaSoft.Instancing.EntityIdValues.ChangedObject(change), false);
                         break;
                     case UnityEditor.ObjectChangeKind.CreateGameObjectHierarchy:
                         stream.GetCreateGameObjectHierarchyEvent(index, out var created);
                         known = InvalidateCasters(
-                            UnityEditor.EditorUtility.EntityIdToObject(created.instanceId), false);
+                            LoogaSoft.Instancing.EntityIdValues.ChangedObject(created), false);
                         break;
                     case UnityEditor.ObjectChangeKind.ChangeGameObjectParent:
                         stream.GetChangeGameObjectParentEvent(index, out var parent);
-                        known = InvalidateCasters(UnityEditor.EditorUtility.EntityIdToObject(parent.instanceId), true);
+                        known = InvalidateCasters(LoogaSoft.Instancing.EntityIdValues.ChangedObject(parent), true);
                         break;
                     default:
                         // Destroyed objects and structure changes: the removed casters are unknown.

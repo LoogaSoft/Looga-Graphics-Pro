@@ -10,10 +10,10 @@ namespace LoogaSoft.Instancing
         private const int MinimumBeneficialCandidates = 8192;
         private const int StaleCameraFrames = 600;
         private static readonly List<InstanceRenderer> _renderers = new();
-        private static readonly Dictionary<int, History> _histories = new();
-        private static readonly Dictionary<int, CameraBinding> _cameras = new();
-        private static readonly Dictionary<int, int> _captureFrames = new();
-        private static readonly List<int> _stale = new();
+        private static readonly Dictionary<EntityId, History> _histories = new();
+        private static readonly Dictionary<EntityId, CameraBinding> _cameras = new();
+        private static readonly Dictionary<EntityId, int> _captureFrames = new();
+        private static readonly List<EntityId> _stale = new();
         private static readonly int[] _consumerKinds = new int[5];
         private static int _leases;
         private static int _externalConsumers;
@@ -57,6 +57,23 @@ namespace LoogaSoft.Instancing
             return TryGet(camera, out snapshot, out _, out _);
         }
 
+        /// <summary>
+        /// Gets the newest depth of a camera, also in the frame that captured it. For consumers after the camera has rendered.
+        /// </summary>
+        public static bool TryGetNewest(Camera camera, out Snapshot snapshot)
+        {
+            snapshot = default;
+            if (_leases == 0 || !camera || camera.stereoEnabled) return false;
+
+            Resolve(camera, out Camera scope, out _);
+            if (!scope || !_histories.TryGetValue(scope.GetEntityId(), out History history) || history.Texture == null ||
+                Time.frameCount - history.Frame > 1 || !Matches(history, scope)) return false;
+
+            snapshot = new Snapshot(history.Texture, history.ViewProjection, history.Width, history.Height, history.Levels,
+                history.Bias, false, history.LastSampleId);
+            return true;
+        }
+
         internal static bool TryGet(Camera camera, out Snapshot snapshot, out Camera scope,
             out InstanceVisibilityCameraKind kind)
         {
@@ -70,7 +87,7 @@ namespace LoogaSoft.Instancing
 
             Cleanup(Time.frameCount);
             Resolve(camera, out scope, out kind);
-            if (!scope || !_histories.TryGetValue(scope.GetInstanceID(), out History history)
+            if (!scope || !_histories.TryGetValue(scope.GetEntityId(), out History history)
                 || history.Texture == null)
             {
                 return false;
@@ -116,7 +133,7 @@ namespace LoogaSoft.Instancing
             }
 
             Resolve(camera, out Camera scope, out _);
-            if (!_histories.TryGetValue(scope.GetInstanceID(), out History history))
+            if (!_histories.TryGetValue(scope.GetEntityId(), out History history))
             {
                 return true;
             }
@@ -136,7 +153,7 @@ namespace LoogaSoft.Instancing
 
             RegisterCamera(camera, scope, kind);
             Cleanup(Time.frameCount);
-            int scopeId = scope.GetInstanceID();
+            EntityId scopeId = scope.GetEntityId();
             if (_captureFrames.TryGetValue(scopeId, out int frame)
                 && frame == Time.frameCount)
             {
@@ -164,23 +181,23 @@ namespace LoogaSoft.Instancing
 
             int frame = Time.frameCount;
             // An unchanged binding only takes the new frame. A new binding for each frame allocates.
-            if (_cameras.TryGetValue(camera.GetInstanceID(), out CameraBinding binding) && binding.Camera == camera
+            if (_cameras.TryGetValue(camera.GetEntityId(), out CameraBinding binding) && binding.Camera == camera
                 && binding.Scope == scope && binding.Kind == kind)
             {
                 binding.LastFrame = frame;
             }
             else
             {
-                _cameras[camera.GetInstanceID()] = new CameraBinding(camera, scope, kind, frame);
+                _cameras[camera.GetEntityId()] = new CameraBinding(camera, scope, kind, frame);
             }
             if (camera == scope && kind == InstanceVisibilityCameraKind.Stack)
             {
                 kind = Classify(scope, false);
             }
-            if (!_cameras.TryGetValue(scope.GetInstanceID(), out CameraBinding existing)
+            if (!_cameras.TryGetValue(scope.GetEntityId(), out CameraBinding existing)
                 || !existing.Camera || existing.Camera != scope)
             {
-                _cameras[scope.GetInstanceID()] = new CameraBinding(scope, scope, kind, frame);
+                _cameras[scope.GetEntityId()] = new CameraBinding(scope, scope, kind, frame);
             }
             else
             {
@@ -269,7 +286,7 @@ namespace LoogaSoft.Instancing
             }
 
             Resolve(camera, out Camera scope, out _);
-            if (!scope || !_histories.TryGetValue(scope.GetInstanceID(), out History history))
+            if (!scope || !_histories.TryGetValue(scope.GetEntityId(), out History history))
             {
                 return;
             }
@@ -299,7 +316,7 @@ namespace LoogaSoft.Instancing
             }
 
             Resolve(camera, out Camera scope, out _);
-            if (!scope || !_histories.TryGetValue(scope.GetInstanceID(), out History history))
+            if (!scope || !_histories.TryGetValue(scope.GetEntityId(), out History history))
             {
                 return false;
             }
@@ -323,7 +340,7 @@ namespace LoogaSoft.Instancing
                 return;
             }
 
-            int scopeId = scope.GetInstanceID();
+            EntityId scopeId = scope.GetEntityId();
             if (!_histories.TryGetValue(scopeId, out History history))
             {
                 history = new History
@@ -424,7 +441,7 @@ namespace LoogaSoft.Instancing
         private static void Resolve(Camera camera, out Camera scope,
             out InstanceVisibilityCameraKind kind)
         {
-            int cameraId = camera.GetInstanceID();
+            EntityId cameraId = camera.GetEntityId();
             if (_cameras.TryGetValue(cameraId, out CameraBinding binding)
                 && binding.Camera == camera && binding.Scope)
             {
@@ -447,7 +464,7 @@ namespace LoogaSoft.Instancing
 
             _nextCleanupFrame = frame + 120;
             _stale.Clear();
-            foreach (KeyValuePair<int, CameraBinding> pair in _cameras)
+            foreach (KeyValuePair<EntityId, CameraBinding> pair in _cameras)
             {
                 if (!pair.Value.Camera || !pair.Value.Scope
                     || frame - pair.Value.LastFrame > StaleCameraFrames)
@@ -455,7 +472,7 @@ namespace LoogaSoft.Instancing
                     _stale.Add(pair.Key);
                 }
             }
-            foreach (int cameraId in _stale)
+            foreach (EntityId cameraId in _stale)
             {
                 if (_cameras.TryGetValue(cameraId, out CameraBinding binding)
                     && binding.Camera == binding.Scope)
@@ -497,7 +514,7 @@ namespace LoogaSoft.Instancing
         {
             if (camera)
             {
-                Invalidate(camera.GetInstanceID());
+                Invalidate(camera.GetEntityId());
             }
         }
 
@@ -510,16 +527,16 @@ namespace LoogaSoft.Instancing
             Resolve(camera, out Camera scope, out _);
             if (scope)
             {
-                _histories.Remove(scope.GetInstanceID());
+                _histories.Remove(scope.GetEntityId());
             }
         }
 
-        internal static void Invalidate(int cameraId)
+        internal static void Invalidate(EntityId cameraId)
         {
             if (_cameras.TryGetValue(cameraId, out CameraBinding binding)
                 && binding.Scope)
             {
-                int scopeId = binding.Scope.GetInstanceID();
+                EntityId scopeId = binding.Scope.GetEntityId();
                 _histories.Remove(scopeId);
                 _captureFrames.Remove(scopeId);
             }

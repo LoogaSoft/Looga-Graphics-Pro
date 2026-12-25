@@ -75,7 +75,11 @@ namespace LoogaSoft.VirtualGeometry.Editor
         private bool IsSourceMissing()
         {
             using var serialized = new SerializedObject(this);
+#if UNITY_6000_7_OR_NEWER
+            return serialized.FindProperty(nameof(_source)).objectReferenceEntityIdValue != EntityId.None;
+#else
             return serialized.FindProperty(nameof(_source)).objectReferenceInstanceIDValue != 0;
+#endif
         }
 
         #region Create

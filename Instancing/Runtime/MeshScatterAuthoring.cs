@@ -404,7 +404,7 @@ namespace LoogaSoft.Instancing
             {
                 throw new ArgumentException("At least one target must have a positive weight, with a finite total.");
             }
-            foreach (var other in FindObjectsByType<MeshScatterAuthoring>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            foreach (var other in LoogaSoft.Instancing.UnityObjects.FindAll<MeshScatterAuthoring>(FindObjectsInactive.Include))
             {
                 if (other == this || string.IsNullOrEmpty(_sourceId) || other._sourceId != _sourceId)
                 {

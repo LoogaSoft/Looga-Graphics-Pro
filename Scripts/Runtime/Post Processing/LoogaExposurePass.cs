@@ -114,6 +114,12 @@ namespace LoogaSoft.PostProcessing
             renderPassEvent = RenderPassEvent.BeforeRenderingPostProcessing;
         }
 
+        /// <summary>
+        /// The exposure of the camera that renders now, from its last frame. [0].x = the multiplier. Null before the first camera.
+        /// A buffer of a removed camera is not valid.
+        /// </summary>
+        internal static GraphicsBuffer Current { get; private set; }
+
         /// <summary>Prepares the pass for one camera.</summary>
         /// <param name="compute">Null when compute shaders are unavailable: the exposure is then the manual value.</param>
         public void Setup(ComputeShader compute, LoogaPostProcessing settings, Camera camera)
@@ -147,6 +153,7 @@ namespace LoogaSoft.PostProcessing
 
             // The lighting of this camera reads the exposure of its last frame (the interior fill).
             Shader.SetGlobalBuffer(ExposureGlobalId, _state.Exposure);
+            Current = _state.Exposure;
             bool fill = settings.IsTonemapActive() && settings.exposureMode.value == LoogaExposureMode.AutoHistogram;
             Shader.SetGlobalVector(InteriorFillParamsId, new Vector4(fill ? settings.interiorFill.value : 0f,
                 settings.interiorFillOffEV100.value, settings.interiorFillFullEV100.value, NitsPerSceneUnit));

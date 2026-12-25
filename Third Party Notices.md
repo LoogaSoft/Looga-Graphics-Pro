@@ -44,3 +44,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---------
+
+Component Name: Unity Core Render Pipeline Library (surface cache and unified ray tracing)
+
+License Type: Unity Companion License
+
+com.unity.render-pipelines.core copyright (c) 2020 Unity Technologies ApS
+
+Licensed under the Unity Companion License for Unity-dependent projects (see
+https://unity3d.com/legal/licenses/unity_companion_license). Unless expressly provided otherwise, the software under this
+license is made available strictly on an "AS IS" BASIS WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. Please review
+the license for details on these and other terms and conditions.
+
+Use: the realtime global illumination. Files in `GlobalIllumination/ShaderLibrary` and `GlobalIllumination/Runtime/Resources`
+that name the package in their first lines are adapted from version 17.7. MODIFIED by LoogaSoft.

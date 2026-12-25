@@ -73,7 +73,7 @@ namespace LoogaSoft.Instancing
         private const int TrianglesPerChunk = 2048;
         private const int MaxChunks = 32;
         // Part of every key. A change of the build method changes it, so libraries build their profiles again.
-        private const string KeyVersion = "canopy-profile-1";
+        private const string KeyVersion = "canopy-profile-2";
 
         /// <summary>Time of the builds since the last <see cref="ResetTimes"/>, in stopwatch ticks.</summary>
         internal struct BuildTimes
@@ -120,8 +120,6 @@ namespace LoogaSoft.Instancing
         {
             var text = new StringBuilder(512);
             text.Append(KeyVersion).Append('|');
-            Append(text, prototype.Bounds.center);
-            Append(text, prototype.Bounds.size);
             foreach (InstancePrototype.Part part in prototype.Parts)
             {
                 if (part.Lod != 0 || !part.Mesh) continue;
@@ -138,6 +136,49 @@ namespace LoogaSoft.Instancing
                 AppendMaterial(text, part.Material);
             }
             return Hash128.Compute(text.ToString()).ToString();
+        }
+
+        /// <summary>
+        /// The bounds of the LOD0 meshes at rest. The prototype bounds also hold the reach of the wind, so a wind change
+        /// would make every stored profile old.
+        /// </summary>
+        public static Bounds RestBounds(InstancePrototype prototype)
+        {
+            Bounds bounds = default;
+            bool any = false;
+            foreach (InstancePrototype.Part part in prototype.Parts)
+            {
+                if (part.Lod != 0 || !part.Mesh) continue;
+
+                Bounds mesh = InstancePrototype.TransformBounds(part.Mesh.bounds, part.Local);
+                if (any)
+                {
+                    bounds.Encapsulate(mesh);
+                }
+                else
+                {
+                    bounds = mesh;
+                    any = true;
+                }
+            }
+            return bounds;
+        }
+
+        /// <summary>
+        /// Requests the mips of the alpha textures that a build reads. False while one of them streams in. The build
+        /// releases the textures.
+        /// </summary>
+        public static bool RequestInputs(InstancePrototype prototype)
+        {
+            bool ready = true;
+            foreach (InstancePrototype.Part part in prototype.Parts)
+            {
+                if (part.Lod != 0 || !part.Mesh) continue;
+
+                Texture2D texture = AlphaTexture(part.Material);
+                if (texture) ready &= TextureStreaming.RequireForRead(texture, Mathf.Min(texture.width, MaxAlphaSize));
+            }
+            return ready;
         }
 
         /// <summary>True when one or more LOD0 parts of the prototype are foliage.</summary>
@@ -160,7 +201,7 @@ namespace LoogaSoft.Instancing
             out string failure)
         {
             failure = null;
-            Bounds bounds = prototype.Bounds;
+            Bounds bounds = RestBounds(prototype);
             float extent = Mathf.Max(bounds.size.x, Mathf.Max(bounds.size.y, bounds.size.z));
             if (extent <= 0f)
             {

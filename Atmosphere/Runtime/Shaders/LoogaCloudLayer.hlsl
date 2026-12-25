@@ -66,6 +66,19 @@ float GetLoogaCloudLayerLodForAngle(float3 direction, float viewHeight, float te
     return max(0.0, log2(max(footprintKm * _LoogaCloudLayerShape.y * _LoogaCloudLayerLighting2.w, 1e-6)));
 }
 
+// Opacity of the cloud layer in one direction. The stars behind the layer use it.
+float GetLoogaCloudLayerOpacity(float3 direction, float viewHeight, float lod)
+{
+    float fade = saturate(direction.y / _LoogaCloudLayerDetail.w);
+    float3 origin = float3(0.0, viewHeight, 0.0);
+    float t = LoogaRaySphereNearest(origin, direction, LOOGA_ATMOSPHERE_BOTTOM + _LoogaCloudLayerShape.x);
+    if (fade <= 0.0 || t <= 0.0) return 0.0;
+
+    float density = GetLoogaCloudLayerDensity(GetLoogaCloudLayerUv((origin + t * direction).xz), lod);
+    float opticalDepth = density * _LoogaCloudLayerLighting.y * _LoogaCloudLayerLighting.x / max(direction.y, 0.05);
+    return (1.0 - exp(-opticalDepth)) * _LoogaCloudLayerDetail.z * fade;
+}
+
 // Blends the cloud layer over the sky colour. color holds the sky and the sun disk.
 // sky holds the sky alone, in the same unit as color. sunIntensity converts luminance to that unit.
 void ApplyLoogaCloudLayer(inout float3 color, float3 sky, float3 direction, float viewHeight, float3 sunIntensity,

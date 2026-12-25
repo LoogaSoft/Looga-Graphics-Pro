@@ -21,6 +21,8 @@ namespace LoogaSoft.Instancing
         private static readonly List<Material> s_Materials = new();
         private static readonly List<Renderer> s_Renderers = new();
         private static readonly HashSet<Renderer> s_Marked = new();
+        // Every renderer that a generator gave to Mark. The marked renderers are a part of it.
+        private static readonly HashSet<Renderer> s_Generated = new();
 
         /// <summary>A renderer became a marked generated caster (<see cref="Mark"/> returned true the first time).</summary>
         public static event Action<Renderer> Marked;
@@ -35,36 +37,52 @@ namespace LoogaSoft.Instancing
             renderers.AddRange(s_Marked);
         }
 
+        /// <summary>
+        /// Adds every generated renderer that still exists: the marked ones, and those whose shadow cannot stay cached (for
+        /// example plants in the wind). The object search of Unity leaves out renderers with <see cref="HideFlags.DontSave"/>,
+        /// so a system that needs every solid object of the world reads them here.
+        /// </summary>
+        public static void GetGenerated(List<Renderer> renderers)
+        {
+            s_Generated.RemoveWhere(renderer => !renderer);
+            renderers.AddRange(s_Generated);
+        }
+
 #if UNITY_EDITOR
         // The list is managed state: a script reload clears it, while hidden generated objects stay and are not marked
-        // again. The editor keeps their instance IDs over the reload.
+        // again. The editor keeps their entity IDs over the reload, as text of their 64-bit values.
         private const string ReloadKey = "LoogaSoft.Instancing.GeneratedShadowCasters.Marked";
 
         [UnityEditor.InitializeOnLoadMethod]
         private static void RestoreAfterReload()
         {
             UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += KeepForReload;
-            foreach (int id in UnityEditor.SessionState.GetIntArray(ReloadKey, Array.Empty<int>()))
+            string kept = UnityEditor.SessionState.GetString(ReloadKey, string.Empty);
+            foreach (string text in kept.Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
-                if (UnityEditor.EditorUtility.InstanceIDToObject(id) is Renderer renderer && renderer &&
-                    renderer.staticShadowCaster)
-                    s_Marked.Add(renderer);
+                if (ulong.TryParse(text, out ulong value) &&
+                    EntityIdValues.ToObject(value) is Renderer renderer && renderer)
+                {
+                    s_Generated.Add(renderer);
+                    if (renderer.staticShadowCaster)
+                        s_Marked.Add(renderer);
+                }
             }
 
-            UnityEditor.SessionState.EraseIntArray(ReloadKey);
+            UnityEditor.SessionState.EraseString(ReloadKey);
         }
 
         private static void KeepForReload()
         {
-            s_Marked.RemoveWhere(renderer => !renderer);
-            var ids = new int[s_Marked.Count];
-            int index = 0;
-            foreach (Renderer renderer in s_Marked)
+            s_Generated.RemoveWhere(renderer => !renderer);
+            var kept = new System.Text.StringBuilder();
+            foreach (Renderer renderer in s_Generated)
             {
-                ids[index++] = renderer.GetInstanceID();
+                if (kept.Length > 0) kept.Append(',');
+                kept.Append(EntityIdValues.ToValue(renderer));
             }
 
-            UnityEditor.SessionState.SetIntArray(ReloadKey, ids);
+            UnityEditor.SessionState.SetString(ReloadKey, kept.ToString());
         }
 #endif
 
@@ -72,7 +90,8 @@ namespace LoogaSoft.Instancing
         /// Marks the renderer as a static shadow caster when its shadow can stay cached: it casts shadows and no
         /// material moves vertices (wind, see <see cref="InstanceShaderInspection.CanDeform"/>). A
         /// <see cref="ShadowMotionOverride"/> on the object changes the rule: Static marks it with motion, Animated
-        /// never. Returns true when the renderer is marked.
+        /// never. Returns true when the renderer is marked. Call it for each generated renderer that lights and shadows must
+        /// know: <see cref="GetGenerated"/> lists it in both cases.
         /// </summary>
         public static bool Mark(Renderer renderer)
         {
@@ -92,6 +111,7 @@ namespace LoogaSoft.Instancing
             }
 
             s_Materials.Clear();
+            s_Generated.Add(renderer);
             renderer.staticShadowCaster = cached;
             if (cached && s_Marked.Add(renderer))
                 Marked?.Invoke(renderer);

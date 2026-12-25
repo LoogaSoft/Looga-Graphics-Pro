@@ -83,14 +83,110 @@ LoogaGBufferOutput LoogaVgShadeUnpack(uint4 packed, uint lighting)
 }
 
 #if defined(SHADER_STAGE_COMPUTE)
-void LoogaVgShadeStore(uint2 pixel, LoogaGBufferOutput output)
+// The store needs the virtual geometry resolve (LoogaVgResolve.hlsl): the pack test shader has none.
+#if defined(LOOGA_VG_RESOLVE_INCLUDED)
+// Direct writes (VgCameraRenderer.DirectGBufferWrites, _VgShadeDirect = 1): the kernel writes the G-buffer targets
+// themselves, as Unreal's compute materials, and no copy pass runs. VgCameraRenderer gives the targets random write
+// access. GBuffer0 is an sRGB texture: its random write view stores the values as they are, so the kernel writes the sRGB
+// encoding (as LoogaVgShadePack). A pixel writes only where the scene depth is its own visibility depth: a mesh of the
+// G-buffer pass in front of it keeps its values (the copy pass tested ZTest Equal). The deferred stencil bits of the copy
+// pass are not written: only the URP deferred lights read them, and the Looga lighting pass, which direct writes need,
+// lights every pixel.
+uint _VgShadeDirect;
+RWTexture2D<float4> _VgGBuffer0;
+RWTexture2D<float4> _VgGBuffer1;
+RWTexture2D<float4> _VgGBuffer2;
+RWTexture2D<float4> _VgGBuffer3;
+Texture2D<float> _VgSceneDepth;
+// The pixels that take the values of a neighbor (LoogaVgClassify.compute VgShareShading). _VgShadeShared = 0: none.
+Texture2D<uint> _VgShadeBins;
+uint _VgShadeShared;
+
+// True when the G-buffer pass left the visibility depth at the pixel (no mesh in front).
+bool LoogaVgShadeDepthMatches(uint2 pixel, float depth)
 {
-    uint4 packed;
-    uint lighting;
-    LoogaVgShadePack(output, packed, lighting);
-    _VgShadeTarget[pixel] = packed;
-    _VgShadeTargetLighting[pixel] = lighting;
+    return asuint(_VgSceneDepth.Load(int3(pixel, 0))) == asuint(depth);
 }
+
+void LoogaVgShadeWriteDirect(uint2 pixel, LoogaGBufferOutput output)
+{
+    _VgGBuffer0[pixel] = float4(LinearToSRGB(saturate((float3)output.GBuffer0.rgb)), output.GBuffer0.a);
+    _VgGBuffer1[pixel] = (float4)output.GBuffer1;
+    _VgGBuffer2[pixel] = (float4)output.GBuffer2;
+    _VgGBuffer3[pixel] = (float4)output.GBuffer3;
+}
+
+// Stores the values of a shaded pixel. depth: its visibility depth. size: the target size. bin: its material bin.
+void LoogaVgShadeStore(uint2 pixel, LoogaGBufferOutput output, float depth, uint2 size, uint bin)
+{
+    [branch]
+    if (_VgShadeDirect == 0u)
+    {
+        uint4 packed;
+        uint lighting;
+        LoogaVgShadePack(output, packed, lighting);
+        _VgShadeTarget[pixel] = packed;
+        _VgShadeTargetLighting[pixel] = lighting;
+        return;
+    }
+
+    if (LoogaVgShadeDepthMatches(pixel, depth)) LoogaVgShadeWriteDirect(pixel, output);
+    [branch]
+    if (_VgShadeShared == 0u) return;
+
+    // The pixels of the 2 x 2 block that take the values of this pixel (LoogaVgClassify.compute VgShareShading, bits 12 to 15).
+    uint takers = (_VgShadeBins.Load(int3(pixel, 0)) >> 12) & 15u;
+    uint2 block = pixel & ~1u;
+    [loop]
+    while (takers != 0u)
+    {
+        uint corner = firstbitlow(takers);
+        takers &= takers - 1u;
+        uint2 neighbor = block + uint2(corner & 1u, corner >> 1);
+        if (any(neighbor >= size)) continue;
+
+        if (LoogaVgShadeDepthMatches(neighbor, asfloat(VgLoadVisibility(neighbor).y)))
+        {
+            LoogaVgShadeWriteDirect(neighbor, output);
+        }
+    }
+}
+
+// The way from the pixel to its place in the shadow pose, for the shadow lookup (LoogaShadowReceiverOffsets).
+// _VgShadowPoseStore = 0: none (a placeholder is bound).
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowPose.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowReceiverOffset.hlsl"
+RWTexture2D<uint> _VgShadowPoseOffsets;
+uint _VgShadowPoseStore;
+
+// After LoogaVgShadeStore, for the same pixels. The target is clear before the first bin.
+void LoogaVgShadeStorePose(uint2 pixel, VgResolvePixel p, uint2 size)
+{
+    if (_VgShadowPoseStore == 0u || _VgShadeDirect == 0u) return;
+
+    uint packed = LoogaPackReceiverOffset(VgShadowPoseOffset(p));
+    [branch]
+    if (packed != 0u)
+    {
+        if (LoogaVgShadeDepthMatches(pixel, p.depth)) _VgShadowPoseOffsets[pixel] = packed;
+        uint takers = _VgShadeShared != 0u ? (_VgShadeBins.Load(int3(pixel, 0)) >> 12) & 15u : 0u;
+        uint2 block = pixel & ~1u;
+        [loop]
+        while (takers != 0u)
+        {
+            uint corner = firstbitlow(takers);
+            takers &= takers - 1u;
+            uint2 neighbor = block + uint2(corner & 1u, corner >> 1);
+            if (any(neighbor >= size)) continue;
+
+            if (LoogaVgShadeDepthMatches(neighbor, asfloat(VgLoadVisibility(neighbor).y)))
+            {
+                _VgShadowPoseOffsets[neighbor] = packed;
+            }
+        }
+    }
+}
+#endif
 #else
 LoogaGBufferOutput LoogaVgShadeLoad(uint2 pixel)
 {

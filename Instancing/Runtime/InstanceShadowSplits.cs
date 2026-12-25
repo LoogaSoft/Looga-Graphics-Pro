@@ -15,6 +15,19 @@ namespace LoogaSoft.Instancing
     public static class InstanceShadowSplits
     {
         /// <summary>
+        /// The entity ID of the object (light or camera) of a culling view. It is the same value as the object's
+        /// GetEntityId. Unity 6.3 gives only the instance ID, which converts to an entity ID.
+        /// </summary>
+        public static EntityId ViewEntityId(BatchPackedCullingViewID viewID)
+        {
+#if UNITY_6000_7_OR_NEWER
+            return viewID.GetEntityId();
+#else
+            return viewID.GetInstanceID();
+#endif
+        }
+
+        /// <summary>
         /// The rendering layer of view cull draws that write Looga Shadows pages (a LoogaShadowPages pass). The other
         /// draws of a view cull have every layer but this one, so a renderer list takes one kind.
         /// </summary>
@@ -70,7 +83,7 @@ namespace LoogaSoft.Instancing
             internal int Count;
             internal int PlaneCount;
             internal int Frame;
-            internal int LightInstanceId;
+            internal EntityId LightInstanceId;
             internal int Layer;
             internal uint CameraCullingMask;
             internal uint ShadowRenderingLayers;
@@ -116,7 +129,7 @@ namespace LoogaSoft.Instancing
             public int DrawLayer => Layer;
 
             /// <summary>The instance ID of the light whose shadows the views draw.</summary>
-            public int ShadowLightId => LightInstanceId;
+            public EntityId ShadowLightId => LightInstanceId;
 
             /// <summary>The culling mask of the rendering camera. Casters on other layers do not draw.</summary>
             public uint RenderingCullingMask => CameraCullingMask;
@@ -232,17 +245,17 @@ namespace LoogaSoft.Instancing
         /// <summary>Most culling planes of one view of a view cull.</summary>
         public const int MaximumViewPlanes = 10;
 
-        private static readonly Dictionary<int, Entry> Entries = new();
-        private static readonly Dictionary<int, ViewCull> ViewCulls = new();
+        private static readonly Dictionary<EntityId, Entry> Entries = new();
+        private static readonly Dictionary<EntityId, ViewCull> ViewCulls = new();
         // The LOD parameters of each light's last shadow cull, with its frame. A view cull of the light selects with them.
-        private static readonly Dictionary<int, (LODParameters Lod, int Frame)> LightLods = new();
-        private static readonly Dictionary<int, int> IgnoredLights = new();
+        private static readonly Dictionary<EntityId, (LODParameters Lod, int Frame)> LightLods = new();
+        private static readonly Dictionary<EntityId, int> IgnoredLights = new();
         // The freeze distances (InstanceShadowMotion.FreezeBeyond) that each instance renderer uses.
         private static readonly Dictionary<object, float[]> FreezeDistances = new();
 
         // Shadow renderers read the regions published since their last draw. Older regions are lost, and a renderer
         // that missed them redraws all its cached casters.
-        private const int MaximumStaticCasterRegions = 256;
+        private const int MaximumStaticCasterRegions = 1024;
         private static readonly Bounds[] StaticCasterRegions = new Bounds[MaximumStaticCasterRegions];
         private static readonly float[] StaticCasterRegionTexels = new float[MaximumStaticCasterRegions];
         private static readonly float[] StaticCasterRegionDistances = new float[MaximumStaticCasterRegions];
@@ -353,7 +366,7 @@ namespace LoogaSoft.Instancing
         {
             if (light == null) throw new ArgumentNullException(nameof(light));
             if (texelSizes.Length > MaximumSplits) throw new ArgumentOutOfRangeException(nameof(texelSizes));
-            int id = light.GetInstanceID();
+            EntityId id = light.GetEntityId();
             if (!Entries.TryGetValue(id, out Entry entry))
             {
                 entry = new Entry();
@@ -411,7 +424,7 @@ namespace LoogaSoft.Instancing
         /// <summary>Stop applying texel rules to the light's shadow culls.</summary>
         public static void Clear(Light light)
         {
-            if (light != null) Entries.Remove(light.GetInstanceID());
+            if (light != null) Entries.Remove(light.GetEntityId());
         }
 
         /// <summary>
@@ -422,20 +435,20 @@ namespace LoogaSoft.Instancing
         public static void IgnoreCulls(Light light)
         {
             if (light == null) throw new ArgumentNullException(nameof(light));
-            IgnoredLights[light.GetInstanceID()] = Time.frameCount;
+            IgnoredLights[light.GetEntityId()] = Time.frameCount;
         }
 
         /// <summary>Cull instances for the light's shadows again.</summary>
         public static void ResumeCulls(Light light)
         {
-            if (light != null) IgnoredLights.Remove(light.GetInstanceID());
+            if (light != null) IgnoredLights.Remove(light.GetEntityId());
         }
 
         /// <summary>
         /// True while the light's shadow culls must draw nothing (see <see cref="IgnoreCulls"/>). A custom
         /// BatchRendererGroup checks it with the light instance ID of its culling view.
         /// </summary>
-        public static bool IsCullIgnored(int lightInstanceId)
+        public static bool IsCullIgnored(EntityId lightInstanceId)
         {
             return IsIgnored(lightInstanceId);
         }
@@ -445,7 +458,7 @@ namespace LoogaSoft.Instancing
         /// False when it published none for this frame or for another split count. A custom BatchRendererGroup
         /// skips the splits in <paramref name="dynamicOnlySplits"/>: the shadow renderer caches their static casters.
         /// </summary>
-        public static bool TryGetSplitTexelSizes(int lightInstanceId, Span<float> texelSizes, out int dynamicOnlySplits)
+        public static bool TryGetSplitTexelSizes(EntityId lightInstanceId, Span<float> texelSizes, out int dynamicOnlySplits)
         {
             return TryGetSplitTexelSizes(lightInstanceId, texelSizes, out dynamicOnlySplits, out _);
         }
@@ -454,7 +467,7 @@ namespace LoogaSoft.Instancing
         /// Copies the texel sizes like the overload above. <paramref name="persistentSplits"/> holds the splits that the
         /// shadow renderer keeps between frames, so a caster must not select its geometry from the camera there.
         /// </summary>
-        public static bool TryGetSplitTexelSizes(int lightInstanceId, Span<float> texelSizes, out int dynamicOnlySplits,
+        public static bool TryGetSplitTexelSizes(EntityId lightInstanceId, Span<float> texelSizes, out int dynamicOnlySplits,
             out int persistentSplits)
         {
             return TryGetSplitTexelSizes(lightInstanceId, texelSizes, out dynamicOnlySplits, out persistentSplits, out _);
@@ -464,7 +477,7 @@ namespace LoogaSoft.Instancing
         /// Copies the texel sizes like the overloads above. <paramref name="windCachedSplits"/> holds the splits where
         /// static casters with shader motion (wind) may stay cached (see <see cref="SetTexelSizes"/>).
         /// </summary>
-        public static bool TryGetSplitTexelSizes(int lightInstanceId, Span<float> texelSizes, out int dynamicOnlySplits,
+        public static bool TryGetSplitTexelSizes(EntityId lightInstanceId, Span<float> texelSizes, out int dynamicOnlySplits,
             out int persistentSplits, out int windCachedSplits)
         {
             persistentSplits = 0;
@@ -485,7 +498,7 @@ namespace LoogaSoft.Instancing
         public static void SetCameraFreeSplits(Light light, int splits)
         {
             if (light == null) throw new ArgumentNullException(nameof(light));
-            if (Entries.TryGetValue(light.GetInstanceID(), out Entry entry) && entry.Frame == Time.frameCount)
+            if (Entries.TryGetValue(light.GetEntityId(), out Entry entry) && entry.Frame == Time.frameCount)
                 entry.CameraFreeSplits = splits;
         }
 
@@ -494,7 +507,7 @@ namespace LoogaSoft.Instancing
         /// (<see cref="SetCameraFreeSplits"/>), or 0. A custom BatchRendererGroup selects its static casters there as
         /// in the persistent splits.
         /// </summary>
-        public static int GetCameraFreeSplits(int lightInstanceId)
+        public static int GetCameraFreeSplits(EntityId lightInstanceId)
         {
             return Entries.TryGetValue(lightInstanceId, out Entry entry) && entry.Frame == Time.frameCount
                 ? entry.CameraFreeSplits
@@ -510,12 +523,12 @@ namespace LoogaSoft.Instancing
         public static void SetViewCullSplits(Light light, int splits)
         {
             if (light == null) throw new ArgumentNullException(nameof(light));
-            if (Entries.TryGetValue(light.GetInstanceID(), out Entry entry) && entry.Frame == Time.frameCount)
+            if (Entries.TryGetValue(light.GetEntityId(), out Entry entry) && entry.Frame == Time.frameCount)
                 entry.ViewCullSplits = splits;
         }
 
         /// <summary>The splits of this frame's cull of the light that a view cull draws (<see cref="SetViewCullSplits"/>).</summary>
-        public static int GetViewCullSplits(int lightInstanceId)
+        public static int GetViewCullSplits(EntityId lightInstanceId)
         {
             return Entries.TryGetValue(lightInstanceId, out Entry entry) && entry.Frame == Time.frameCount
                 ? entry.ViewCullSplits
@@ -554,7 +567,7 @@ namespace LoogaSoft.Instancing
         /// <param name="residentPages">
         /// With pageMarks: the pages that take casters, in the layout of the marks. The GPU cull drops an instance of a
         /// view that marks pages when no such page is under its bounds. With fill views, the pages to fill follow in the
-        /// same layout (from word 320).
+        /// same layout (from word LOOGA_PAGE_FILL_WORD of LoogaShadowPageRects.hlsl).
         /// </param>
         /// <param name="deferred">
         /// Null: the GPU culls execute at once. Else they go to this list. The shadow renderer executes them in the frame
@@ -566,8 +579,7 @@ namespace LoogaSoft.Instancing
         /// + <see cref="MaximumSplits"/> (two-sided).
         /// </param>
         /// <param name="fillPageRects">
-        /// Null, or with fill views: per table slot (level * 1024 + (global page y and 31) * 32 + (global page x and 31))
-        /// the texels that the page to fill fills, x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 in page texels (end
+        /// Null, or with fill views: per table slot (LoogaPageSlot of LoogaShadowPageRects.hlsl) the texels that the page to fill fills, x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 in page texels (end
         /// exclusive). The GPU cull of a fill view then drops an instance whose bounds touch none of these texels.
         /// </param>
         public static void SetViewCull(Camera cullCamera, Light light, int layer, uint cameraCullingMask,
@@ -579,7 +591,7 @@ namespace LoogaSoft.Instancing
             if (cullCamera == null) throw new ArgumentNullException(nameof(cullCamera));
             if (light == null) throw new ArgumentNullException(nameof(light));
             if (views.Length > MaximumSplits) throw new ArgumentOutOfRangeException(nameof(views));
-            int id = cullCamera.GetInstanceID();
+            EntityId id = cullCamera.GetEntityId();
             if (!ViewCulls.TryGetValue(id, out ViewCull cull))
             {
                 cull = new ViewCull();
@@ -615,7 +627,7 @@ namespace LoogaSoft.Instancing
             cull.Count = views.Length;
             cull.PlaneCount = planeCount;
             cull.Frame = Time.frameCount;
-            cull.LightInstanceId = light.GetInstanceID();
+            cull.LightInstanceId = light.GetEntityId();
             cull.Layer = Mathf.Clamp(layer, 0, 31);
             cull.CameraCullingMask = cameraCullingMask;
             cull.ShadowRenderingLayers = shadowRenderingLayers;
@@ -646,7 +658,7 @@ namespace LoogaSoft.Instancing
         /// <summary>Removes the view cull of a camera (see <see cref="SetViewCull"/>).</summary>
         public static void ClearViewCull(Camera cullCamera)
         {
-            if (cullCamera != null) ViewCulls.Remove(cullCamera.GetInstanceID());
+            if (cullCamera != null) ViewCulls.Remove(cullCamera.GetEntityId());
         }
 
         /// <summary>
@@ -655,7 +667,7 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static uint GetViewCullBatchLayers(Camera cullCamera)
         {
-            return cullCamera != null && ViewCulls.TryGetValue(cullCamera.GetInstanceID(), out ViewCull cull) &&
+            return cullCamera != null && ViewCulls.TryGetValue(cullCamera.GetEntityId(), out ViewCull cull) &&
                 cull.Frame == Time.frameCount
                 ? cull.DrawnBatchLayers
                 : 0;
@@ -667,7 +679,7 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static uint GetViewCullPageBatchLayers(Camera cullCamera)
         {
-            return cullCamera != null && ViewCulls.TryGetValue(cullCamera.GetInstanceID(), out ViewCull cull) &&
+            return cullCamera != null && ViewCulls.TryGetValue(cullCamera.GetEntityId(), out ViewCull cull) &&
                 cull.Frame == Time.frameCount
                 ? cull.DrawnPageBatchLayers
                 : 0;
@@ -679,7 +691,7 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static uint GetViewCullMergedPageBatchLayers(Camera cullCamera)
         {
-            return cullCamera != null && ViewCulls.TryGetValue(cullCamera.GetInstanceID(), out ViewCull cull) &&
+            return cullCamera != null && ViewCulls.TryGetValue(cullCamera.GetEntityId(), out ViewCull cull) &&
                 cull.Frame == Time.frameCount
                 ? cull.MergedPageBatchLayers
                 : 0;
@@ -687,13 +699,13 @@ namespace LoogaSoft.Instancing
 
         // Keeps the LOD parameters of a light's shadow cull. The engine gives shadow culls the LOD parameters of the
         // rendering camera, which a view cull (a cull of another camera) does not get.
-        internal static void RecordLightLod(int lightInstanceId, LODParameters lod)
+        internal static void RecordLightLod(EntityId lightInstanceId, LODParameters lod)
         {
             LightLods[lightInstanceId] = (lod, Time.frameCount);
         }
 
         // The LOD parameters of the light's shadow cull in this frame, or false.
-        internal static bool TryGetLightLod(int lightInstanceId, out LODParameters lod)
+        internal static bool TryGetLightLod(EntityId lightInstanceId, out LODParameters lod)
         {
             bool found = LightLods.TryGetValue(lightInstanceId, out (LODParameters Lod, int Frame) entry) &&
                 entry.Frame == Time.frameCount;
@@ -702,18 +714,18 @@ namespace LoogaSoft.Instancing
         }
 
         /// <summary>The view cull of this frame for a culling view (the camera of a camera cull), or false.</summary>
-        public static bool TryGetViewCull(int viewInstanceId, out ViewCull cull)
+        public static bool TryGetViewCull(EntityId viewInstanceId, out ViewCull cull)
         {
             return ViewCulls.TryGetValue(viewInstanceId, out cull) && cull.Frame == Time.frameCount && cull.Count > 0;
         }
 
-        internal static bool IsIgnored(int lightInstanceId)
+        internal static bool IsIgnored(EntityId lightInstanceId)
         {
             return IgnoredLights.TryGetValue(lightInstanceId, out int frame) && frame == Time.frameCount;
         }
 
         // The sizes must describe exactly the view's splits, and come from this frame.
-        internal static bool TryGetTexelSizes(int lightInstanceId, int splitCount, out float[] texelSizes,
+        internal static bool TryGetTexelSizes(EntityId lightInstanceId, int splitCount, out float[] texelSizes,
             out int dynamicOnlySplits, out int persistentSplits, out int windCachedSplits, out float[] windSafeDistances)
         {
             texelSizes = null;

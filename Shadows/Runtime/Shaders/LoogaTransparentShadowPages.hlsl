@@ -9,6 +9,8 @@
 #ifndef LOOGA_TRANSPARENT_SHADOW_PAGES_INCLUDED
 #define LOOGA_TRANSPARENT_SHADOW_PAGES_INCLUDED
 
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaCloudShadow.hlsl"
+
 #if defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
 // Globals that the Looga Shadows resolve sets for the frame: the level transforms and the level choice of the opaque
 // resolve (all levels, stage C2 step 6e), and the atlas size.
@@ -78,7 +80,7 @@ real LoogaTransparentShadowFiltered(float4 shadowCoord, ShadowSamplingData sampl
 
 // The main light's realtime shadow attenuation at a world position (as URP's MainLightRealtimeShadow). Without the
 // keyword it is URP's own function.
-half LoogaTransparentMainLightShadow(float3 positionWS)
+half LoogaTransparentMainLightPageShadow(float3 positionWS)
 {
 #if !defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
     return MainLightRealtimeShadow(TransformWorldToShadowCoord(positionWS));
@@ -132,12 +134,12 @@ half LoogaTransparentMainLightShadow(float3 positionWS)
 
 // The main light's shadow attenuation with the baked shadow and the shadow fade (as URP's MainLightShadow, which
 // GetMainLight(shadowCoord, positionWS, shadowMask) uses).
-half LoogaTransparentMainLightShadow(float3 positionWS, half4 shadowMask)
+half LoogaTransparentMainLightPageShadow(float3 positionWS, half4 shadowMask)
 {
 #if !defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
     return MainLightShadow(TransformWorldToShadowCoord(positionWS), positionWS, shadowMask, _MainLightOcclusionProbes);
 #else
-    half realtimeShadow = LoogaTransparentMainLightShadow(positionWS);
+    half realtimeShadow = LoogaTransparentMainLightPageShadow(positionWS);
     #ifdef CALCULATE_BAKED_SHADOWS
     half bakedShadow = BakedShadow(shadowMask, _MainLightOcclusionProbes, GetMainLightShadowParams());
     #else
@@ -150,6 +152,17 @@ half LoogaTransparentMainLightShadow(float3 positionWS, half4 shadowMask)
     #endif
     return MixRealtimeAndBakedShadows(realtimeShadow, bakedShadow, shadowFade);
 #endif
+}
+
+// The shadow of the world and of the volumetric clouds. Transparent shaders call these two functions.
+half LoogaTransparentMainLightShadow(float3 positionWS)
+{
+    return LoogaTransparentMainLightPageShadow(positionWS) * GetLoogaCloudShadow(positionWS);
+}
+
+half LoogaTransparentMainLightShadow(float3 positionWS, half4 shadowMask)
+{
+    return LoogaTransparentMainLightPageShadow(positionWS, shadowMask) * GetLoogaCloudShadow(positionWS);
 }
 
 #endif

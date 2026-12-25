@@ -1,0 +1,280 @@
+// Adapted from the surface cache of Unity's Core Render Pipeline package (com.unity.render-pipelines.core 17.7),
+// Unity Companion License. See Third Party Notices.md.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal glcore ps5 switch2
+
+#pragma kernel UpsampleMain
+#pragma multi_compile _ _GBUFFER_NORMALS_OCT
+
+#define GROUP_SHARED_CACHE
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/PackNormalsTexture.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiVectorLogic.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiIrradiance.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiPatches.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiCommon.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiLeaf.hlsl"
+
+Texture2D<float> _FullResDepths;
+Texture2D<float> _ResultNdcDepths;
+// The thin leaf mark in a.
+Texture2D<float4> _FullResFlatNormals;
+Texture2D<float3> _FullResShadedNormals;
+Texture2D<float3> _LowResIrradiancesL0;
+Texture2D<float3> _LowResIrradiancesL10;
+Texture2D<float3> _LowResIrradiancesL11;
+Texture2D<float3> _LowResIrradiancesL12;
+RWTexture2D<float4> _FullResIrradiances;
+// Looga GTAO: the open direction in rgb and the visibility in a.
+Texture2D<float4> _GiOcclusion;
+// The part of the occlusion that the lighting pass applies. 0 = no occlusion.
+float _GiOcclusionStrength;
+// The near field (LoogaNearFieldPass): the light that nearby surfaces reflect, times the part of the light that they block.
+Texture2D<float3> _GiNearLight;
+int _GiHasNearLight;
+
+float _Intensity;
+float3 _VolumeTargetPos;
+// The distance from the volume center where the light starts to fade, and one over the fade length.
+float2 _GiFade;
+float4x4 _ClipToWorldTransforms;
+float3 _CameraWorldPos;
+
+#define UPSAMPLE_TILE_SIZE 8
+
+#ifdef GROUP_SHARED_CACHE
+static const int k_CachePixelWidth = UPSAMPLE_TILE_SIZE / lowResScreenScaling + 1;
+static const int k_CachePixelCount = k_CachePixelWidth * k_CachePixelWidth;
+
+// LDS that stores the low resolution data
+groupshared float3 _GroupL0Cache[k_CachePixelCount];
+groupshared float3 _GroupL1Cache[3][k_CachePixelCount];
+groupshared float _GroupDepthCache[k_CachePixelCount];
+groupshared float3 _GroupWorldPosCache[k_CachePixelCount];
+groupshared half3 _GroupFlatNormalsCache[k_CachePixelCount];
+
+void FillUpsampleDataCache(uint groupIndex, uint2 originXY, uint2 lowResSize, float2 rcpFullResSize)
+{
+    const int2 accessCoord = int2(groupIndex % k_CachePixelWidth, groupIndex / k_CachePixelWidth);
+    const int2 lowResCoord = clamp(int2(originXY) + accessCoord, 0, int2(lowResSize) - 1);
+
+    const float sampleDepth = _ResultNdcDepths[lowResCoord];
+    _GroupDepthCache[groupIndex] = sampleDepth;
+    if (sampleDepth == invalidNdcDepth)
+        return;
+
+    const SphericalHarmonics::RGBL1 contribution = IrradianceCompression::LoadAndDecompress(_LowResIrradiancesL0,
+        _LowResIrradiancesL10, _LowResIrradiancesL11, _LowResIrradiancesL12, lowResCoord);
+    if (all(contribution.l0 == PatchUtil::invalidIrradiance))
+    {
+        // Invalidate with depth as this will be checked first when fetching the samples
+        _GroupDepthCache[groupIndex] = invalidNdcDepth;
+        return;
+    }
+
+    _GroupL0Cache[groupIndex] = contribution.l0;
+    _GroupL1Cache[0][groupIndex] = contribution.l1s[0];
+    _GroupL1Cache[1][groupIndex] = contribution.l1s[1];
+    _GroupL1Cache[2][groupIndex] = contribution.l1s[2];
+
+    const int2 fullResCoord = lowResCoord * lowResScreenScaling;
+    const float2 sampleUvPos = PixelPosToUvPos(fullResCoord, rcpFullResSize);
+    _GroupWorldPosCache[groupIndex] = ComputeWorldSpacePosition(sampleUvPos, sampleDepth, _ClipToWorldTransforms);
+    _GroupFlatNormalsCache[groupIndex] = _FullResFlatNormals[fullResCoord].xyz;
+}
+
+uint GetOffsetToCacheAddress(int2 lowResOrigin, int2 lowResPixelCoord)
+{
+    int2 tapAddress = max(0, lowResPixelCoord - lowResOrigin);
+    return uint(min(tapAddress.x + tapAddress.y * k_CachePixelWidth, k_CachePixelCount - 1));
+}
+#endif
+
+// The light from this direction for the same light from all sides of the open half space, relative to the surface normal.
+float EvenLight(float3 direction, float linearScale, float3 flatNormal)
+{
+    return 0.5f + 0.5f * linearScale * saturate(dot(direction, flatNormal));
+}
+
+// The light through the open cone of the pixel, divided by the visibility. The lighting pass multiplies it by the visibility (with
+// the multiple bounces), as it does with the ambient light. The cone is the one of EvaluateSHIrradiance in Unreal: the cosine
+// of its half angle is sqrt(1 - visibility), so the constant part scales with the visibility and the linear part with 1 - cosine^3.
+// The patches hold only the light above their surface, and the probes of Unreal hold the light from all sides. Without the ratio of
+// EvenLight, the cone thus makes each corner too bright. The patches of leaves hold the light from all sides too, so they need no ratio.
+float3 EvaluateOpenLight(SphericalHarmonics::RGBL1 irradiance, float3 normal, float3 flatNormal, float4 occlusion, float strength,
+    bool isLeaf)
+{
+    float3 direction = normal;
+    float linearScale = 1.0f;
+    float evenRatio = 1.0f;
+    if (strength > 0.0f)
+    {
+        const float3 openDirection = SafeNormalize(occlusion.rgb * 2.0f - 1.0f);
+        const float visibility = lerp(1.0f, occlusion.a, strength);
+        // The open direction has half the resolution. On an open surface the normal must stay, or the light loses its fine detail.
+        direction = SafeNormalize(lerp(openDirection, normal, visibility));
+        const float closed = saturate(1.0f - visibility);
+        linearScale = (1.0f - closed * sqrt(closed)) / max(visibility, 0.001f);
+        if (!isLeaf)
+            evenRatio = EvenLight(normal, 1.0f, flatNormal) / EvenLight(direction, linearScale, flatNormal);
+    }
+
+    const float3 constantLight = irradiance.l0 * SphericalHarmonics::y0;
+    const float3 linearLight = SphericalHarmonics::Eval(irradiance, direction) - constantLight;
+    return max(0.0f, constantLight + linearLight * linearScale) * evenRatio;
+}
+
+// With the near field: the light through the open cone, times the visibility, plus the light of the surfaces that block the rest. The
+// lighting pass applies no more occlusion then. The measured light replaces the estimate of the multiple bounces.
+float3 AddNearLight(float3 openLight, float4 occlusion, float3 nearLight, float strength)
+{
+    return openLight * lerp(1.0f, occlusion.a, strength) + nearLight * strength;
+}
+
+// The light on the front of a leaf plus the light that comes through it from behind. The lighting pass divides it by the same sum of the
+// open ambient light.
+float3 EvaluateLeafLight(SphericalHarmonics::RGBL1 irradiance, float3 normal, float3 flatNormal, float4 occlusion, float leafStrength)
+{
+    const float3 front = EvaluateOpenLight(irradiance, normal, flatNormal, occlusion, _GiOcclusionStrength * GI_LEAF_OCCLUSION, true);
+    const float3 back = max(0.0f, SphericalHarmonics::Eval(irradiance, -normal));
+    return front + back * leafStrength;
+}
+
+void Upsample(uint2 targetPixelPos, int groupIndex, uint2 groupId)
+{
+    uint2 lowResSize;
+    uint2 fullResSize;
+    _LowResIrradiancesL0.GetDimensions(lowResSize.x, lowResSize.y);
+    _FullResDepths.GetDimensions(fullResSize.x, fullResSize.y);
+
+    const float2 rcpFullResSize = rcp(float2(fullResSize));
+
+    #ifdef GROUP_SHARED_CACHE
+    const uint2 groupOrigin = groupId * UPSAMPLE_TILE_SIZE;
+    const uint2 lowResOrigin = groupOrigin / lowResScreenScaling;
+
+    // Only k_CachePixelCount workers of the UPSAMPLE_TILE_SIZE * UPSAMPLE_TILE_SIZE region do the pre-fetching,
+    // as there are less low res values to fetch than full res pixels to process.
+    if (groupIndex < k_CachePixelCount)
+    {
+        FillUpsampleDataCache(groupIndex, lowResOrigin, lowResSize, rcpFullResSize);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    #endif
+
+    if (any(targetPixelPos >= fullResSize))
+        return;
+
+    const float fullResNDCDepth = LoadNdcDepth(_FullResDepths, targetPixelPos);
+    if (fullResNDCDepth == invalidNdcDepth)
+    {
+        _FullResIrradiances[targetPixelPos] = 0.0f;
+        return;
+    }
+
+    const float2 fullResUvPos = PixelPosToUvPos(targetPixelPos, rcpFullResSize);
+    const float3 fullResWorldPos = ComputeWorldSpacePosition(fullResUvPos, fullResNDCDepth, _ClipToWorldTransforms);
+    const float4 fullResNormalAndLeaf = _FullResFlatNormals[targetPixelPos];
+    const float3 fullResWorldFlatNormal = fullResNormalAndLeaf.xyz;
+
+    const float2 targetPixelPosLowResFractional = targetPixelPos / float(lowResScreenScaling);
+    const int2 targetPixelPosLowRes = int2(targetPixelPosLowResFractional);
+
+    // -log(0.5) / 0.01^2, chosen empirically. Geometric interpretation:
+    // At a distance of N from the camera, the falloff rate of the plane distance
+    // weight is such that it has half weight (0.5) at a distance N/100.
+    const float k_PlaneDistanceFalloff = 0.6931472f / (0.01f * 0.01f);
+    const float3 targetToCamera = _CameraWorldPos - fullResWorldPos;
+    const float planeDistanceFalloff = k_PlaneDistanceFalloff * rcp(dot(targetToCamera, targetToCamera));
+
+    float weightSum = 0.0f;
+    SphericalHarmonics::RGBL1 irradianceSum = (SphericalHarmonics::RGBL1)0;
+
+    // Do manual bilinear filter with bilateral weights
+    UNITY_LOOP
+    for (uint sampleIdx = 0; sampleIdx < 4; ++sampleIdx)
+    {
+        const int2 deltaPixelPosLowRes = int2(sampleIdx & 0x01, (sampleIdx & 0x02) >> 1);
+        const int2 samplePixelPosLowRes = targetPixelPosLowRes + deltaPixelPosLowRes;
+
+        if(any(VECTOR_LOGIC_OR(samplePixelPosLowRes < 0, int2(lowResSize) <= samplePixelPosLowRes)))
+            continue;
+
+#ifdef GROUP_SHARED_CACHE
+        const uint sampleLDSAddress = GetOffsetToCacheAddress(lowResOrigin, samplePixelPosLowRes);
+        const float sampleDepth = _GroupDepthCache[sampleLDSAddress];
+#else
+        const float sampleDepth = _ResultNdcDepths[samplePixelPosLowRes];
+#endif
+        if (sampleDepth == invalidNdcDepth)
+            continue;
+
+#ifdef GROUP_SHARED_CACHE
+        SphericalHarmonics::RGBL1 contribution;
+        contribution.l0 = _GroupL0Cache[sampleLDSAddress];
+        contribution.l1s[0] = _GroupL1Cache[0][sampleLDSAddress];
+        contribution.l1s[1] = _GroupL1Cache[1][sampleLDSAddress];
+        contribution.l1s[2] = _GroupL1Cache[2][sampleLDSAddress];
+        const float3 sampleWorldPos = _GroupWorldPosCache[sampleLDSAddress];
+        const float3 sampleWorldFlatNormal = _GroupFlatNormalsCache[sampleLDSAddress];
+#else
+        const SphericalHarmonics::RGBL1 contribution = IrradianceCompression::LoadAndDecompress(_LowResIrradiancesL0,
+            _LowResIrradiancesL10, _LowResIrradiancesL11, _LowResIrradiancesL12, samplePixelPosLowRes);
+        if (all(contribution.l0 == PatchUtil::invalidIrradiance))
+            continue;
+        const int2 samplePixelPosFullRes = samplePixelPosLowRes * lowResScreenScaling;
+        const float2 sampleUvPos = PixelPosToUvPos(samplePixelPosFullRes, rcpFullResSize);
+        const float3 sampleWorldPos = ComputeWorldSpacePosition(sampleUvPos, sampleDepth, _ClipToWorldTransforms);
+        const float3 sampleWorldFlatNormal = _FullResFlatNormals[samplePixelPosFullRes].xyz;
+#endif
+
+        // The base weight is the bilinear weight
+        const float2 bilinearWeights = 1.0 - abs(float2(samplePixelPosLowRes) - targetPixelPosLowResFractional);
+        float bilinearWeight = bilinearWeights.x * bilinearWeights.y;
+        float weight = bilinearWeight;
+
+        // Normal distance weight
+        weight *= max(0.0f, dot(fullResWorldFlatNormal, sampleWorldFlatNormal));
+
+        // Plane distance weight.
+        const float planeDistance = dot(fullResWorldFlatNormal, sampleWorldPos - fullResWorldPos);
+        weight *= exp(-(planeDistance*planeDistance) * planeDistanceFalloff);
+
+        // This effectively acts as a fallback in cases where a pixel finds no good samples.
+        weight += 0.01f * bilinearWeight;
+
+        weightSum += weight;
+        SphericalHarmonics::MulAddMut(irradianceSum, weight, contribution);
+    }
+
+    // Alpha: 1 = the pixel has light of the cache, 0 = the lighting pass keeps the ambient light.
+    float3 output = 0.0f;
+    float valid = 0.0f;
+    if (weightSum != 0.0f)
+    {
+        valid = saturate(1.0f - (distance(fullResWorldPos, _VolumeTargetPos) - _GiFade.x) * _GiFade.y);
+        const SphericalHarmonics::RGBL1 irradiance = SphericalHarmonics::MulPure(irradianceSum, rcp(weightSum));
+        const float3 unpackedNormal = UnpackNormalWSFromTexture(_FullResShadedNormals[targetPixelPos]);
+        const float4 occlusion = _GiOcclusionStrength > 0.0f ? _GiOcclusion[targetPixelPos] : 1.0f;
+        const float leafStrength = GiLeafStrength(fullResNormalAndLeaf.w);
+        if (leafStrength > 0.0f)
+            output = EvaluateLeafLight(irradiance, unpackedNormal, fullResWorldFlatNormal, occlusion, leafStrength);
+        else
+            output = EvaluateOpenLight(irradiance, unpackedNormal, fullResWorldFlatNormal, occlusion, _GiOcclusionStrength, false);
+        output *= _Intensity;
+        if (_GiHasNearLight != 0)
+        {
+            output = AddNearLight(output, occlusion, _GiNearLight[targetPixelPos],
+                _GiOcclusionStrength * (leafStrength > 0.0f ? GI_LEAF_OCCLUSION : 1.0f));
+        }
+    }
+
+    _FullResIrradiances[targetPixelPos] = float4(output, valid);
+}
+
+[numthreads(UPSAMPLE_TILE_SIZE, UPSAMPLE_TILE_SIZE, 1)]
+void UpsampleMain(uint2 targetPixelPos : SV_DispatchThreadID, int groupIndex : SV_GroupIndex, uint2 groupId : SV_GroupID)
+{
+    Upsample(targetPixelPos, groupIndex, groupId);
+}
+

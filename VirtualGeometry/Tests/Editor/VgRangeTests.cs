@@ -74,6 +74,36 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         #region Tests
+        // The ranges of one patch give one changed area. Other patches and other shadow ends stay apart.
+        [Test]
+        public void ReportsOfOnePatchMerge()
+        {
+            var reports = new List<(Bounds Bounds, float End)>();
+            var all = new List<(Bounds Bounds, float End)>();
+            for (int patch = 0; patch < 20; patch++)
+            {
+                for (int kind = 0; kind < 12; kind++)
+                {
+                    var center = new Vector3(37f * patch, 0.5f * (kind % 6), 0.1f * (kind % 6));
+                    all.Add((new Bounds(center, new Vector3(37f + kind % 6, 3f + kind, 37f + kind % 6)), float.PositiveInfinity));
+                }
+                all.Add((new Bounds(new Vector3(37f * patch, 0f, 0f), new Vector3(46f, 2f, 46f)), 270f));
+            }
+            reports.AddRange(all);
+            VgScene.MergePlantReports(reports);
+
+            Assert.That(reports.Count, Is.EqualTo(40));
+            foreach ((Bounds bounds, float end) in all)
+            {
+                Assert.That(reports.Exists(report => report.End == end && report.Bounds.Contains(bounds.min + Vector3.one * 0.01f) &&
+                    report.Bounds.Contains(bounds.max - Vector3.one * 0.01f)));
+            }
+            foreach ((Bounds bounds, float _) in reports)
+            {
+                Assert.That(bounds.size.x, Is.LessThan(48f));
+            }
+        }
+
         [Test]
         public void ARangeDrawsLikeTheSameInstances()
         {
@@ -249,6 +279,189 @@ namespace LoogaSoft.VirtualGeometry.Tests
             scene.Flush();
             Assert.That(scene.GetRangeWords(handle)[2] & VgScene.CastShadowsFlag, Is.Zero, "a far camera: no shadows");
             Assert.That(reports, Has.Count.EqualTo(1), "stopping to cast reports the bounds");
+        }
+
+        [Test]
+        public void StoredShadowFadesAheadOfTheCameraMoveLess()
+        {
+            VgMeshData mesh = VgSceneTests.MakeMesh(3, 1f);
+            Matrix4x4[] transforms = Transforms();
+            using var scene = new VgScene { ChangeSink = _ => { }, MeshUploadBytesPerFrame = int.MaxValue };
+            StoreOwner owner = WriteStore(transforms);
+            VgRange range = Range(mesh, owner, transforms, Count);
+            range.View = new VgRangeView { Distance = 160f, FadeDistance = 40f, FarDensity = 1f, Density = 1f };
+            scene.AddRange(range);
+            scene.Flush();
+
+            int WalkMoves(float from, float to, float lead)
+            {
+                int moves = 0;
+                for (int step = 0; step <= 400; step++)
+                {
+                    var camera = new Vector3(0f, 0f, -Mathf.Lerp(from, to, step / 400f));
+                    scene.UpdateStoredFades(camera, true, false, 0.5f, lead);
+                    if (step > 0) moves += scene.LastStoredFadeCells;
+                    scene.UpdateShadowSplits(camera, true, 0.5f, 40f);
+                }
+                return moves;
+            }
+
+            int closer = WalkMoves(260f, 60f, 0f);
+            Assert.That(closer, Is.GreaterThan(4), "no lead: the pages draw again in small steps");
+            Assert.That(WalkMoves(60f, 260f, 0f), Is.GreaterThan(4), "no lead: also when the camera moves away");
+            Assert.That(WalkMoves(260f, 60f, 24f), Is.InRange(1, closer / 2), "a lead: fewer steps");
+            Assert.That(WalkMoves(60f, 260f, 24f), Is.Zero, "a lead: no step when the camera moves away");
+            Assert.That(WalkMoves(260f, 60f, float.PositiveInfinity), Is.Zero, "no steps at all");
+        }
+
+        // A camera walks past a patch in the wind dynamic set. Each slot that changes between the cached pages and the dynamic
+        // views (LoogaVgCull.compute ShadowSplitPart) is in a reported area, at the latest one update before it is back in the
+        // pages, and the areas are much smaller than the whole patch each time.
+        [Test]
+        public void MovingSplitsReportOnlyTheRingOfChangedSlots()
+        {
+            const float wind = 20f;
+            const float reach = 0.3f;
+            const float scale = 0.05f;
+            VgMeshData mesh = VgSceneTests.MakeMesh(3, 1f);
+            var transforms = new Matrix4x4[196];
+            for (int index = 0; index < transforms.Length; index++)
+            {
+                // A slope with small bumps, as plants on a hill.
+                var position = new Vector3(index % 14 * 3f, index / 14 * 0.3f - 2f + Mathf.Sin(index) * 0.3f, index / 14 * 3f);
+                transforms[index] = Matrix4x4.TRS(position, Quaternion.identity, Vector3.one * scale);
+            }
+            using var scene = new VgScene { ChangeSink = _ => { }, MeshUploadBytesPerFrame = int.MaxValue };
+            StoreOwner owner = WriteStore(transforms);
+            VgRange range = Range(mesh, owner, transforms, transforms.Length);
+            range.MaximumScale = scale;
+            range.WorldBounds = new Bounds(new Vector3(19.5f, 0f, 19.5f), new Vector3(41f, 6f, 41f));
+            int handle = scene.AddRange(range);
+            scene.Flush();
+            Vector4 sphere = mesh.Sphere;
+            var center = new Vector3(sphere.x, sphere.y, sphere.z);
+            float radius = sphere.w * scale;
+
+            // The slots in the cached pages now, as the shader decides.
+            bool[] Cached()
+            {
+                uint[] words = scene.GetRangeWords(handle).ToArray();
+                var cached = new bool[transforms.Length];
+                bool split = words[27] >> 16 == 2;
+                bool dynamic = (words[2] & VgScene.WindDynamicFlag) != 0;
+                var offset = new Vector3(Mathf.HalfToFloat((ushort)(words[26] & 0xFFFF)), Mathf.HalfToFloat((ushort)(words[26] >> 16)),
+                    Mathf.HalfToFloat((ushort)(words[27] & 0xFFFF)));
+                for (int slot = 0; slot < cached.Length; slot++)
+                {
+                    float distance = Vector3.Distance(transforms[slot].MultiplyPoint3x4(center), range.WorldBounds.center + offset);
+                    cached[slot] = split ? distance - radius >= wind + VgScene.ShadowSplitMargin : !dynamic;
+                }
+                return cached;
+            }
+
+            float Walk(bool rings, bool knowHeights, out int changes)
+            {
+                bool before = VgCameraRenderer.ShadowRingRedraws;
+                VgCameraRenderer.ShadowRingRedraws = rings;
+                try
+                {
+                    changes = 0;
+                    float volume = 0f;
+                    bool inSet = false;
+                    var last = new List<Bounds>();
+                    scene.UpdateShadowSplits(new Vector3(-80f, 1f, 12f), true, 0.5f, wind);
+                    if (knowHeights)
+                    {
+                        scene.UpdateShadowSplits(new Vector3(-20f, 1f, 12f), true, 0.5f, wind);
+                        scene.Flush();
+                        AsyncGPUReadback.WaitAllRequests();
+                        Assert.That(scene.KnownHeightRanges, Is.EqualTo(1));
+                        scene.UpdateShadowSplits(new Vector3(-80f, 1f, 12f), true, 0.5f, wind);
+                    }
+                    bool[] cached = Cached();
+                    for (int step = 0; step < 500; step++)
+                    {
+                        var camera = new Vector3(-80f + step * 0.4f, 1f, 12f);
+                        long region = InstanceShadowSplits.StaticCasterRegionRevision;
+                        float near = Mathf.Sqrt(range.WorldBounds.SqrDistance(camera));
+                        bool wanted = near <= wind * (inSet ? 1.25f : 1f);
+                        if (wanted != inSet)
+                        {
+                            inSet = wanted;
+                            scene.SetRangeWind(handle, wanted ? new VgWind.RangeWind(0, 0, reach, 0, true) : VgWind.RangeWind.None, step);
+                        }
+                        scene.StepWindLeaves(step);
+                        scene.UpdateShadowSplits(camera, true, 0.5f, wind);
+                        scene.Flush();
+                        var reports = new List<Bounds>();
+                        for (; region < InstanceShadowSplits.StaticCasterRegionRevision; region++)
+                        {
+                            Assert.That(InstanceShadowSplits.TryGetStaticCasterRegion(region, out Bounds bounds));
+                            reports.Add(bounds);
+                        }
+                        volume += CoveredVolume(reports);
+                        bool[] now = Cached();
+                        for (int slot = 0; rings && slot < now.Length; slot++)
+                        {
+                            if (now[slot] == cached[slot]) continue;
+
+                            changes++;
+                            var box = new Bounds(transforms[slot].MultiplyPoint3x4(center), Vector3.one * 2f * (radius + reach * scale));
+                            bool Covers(Bounds report) => report.Contains(box.min + Vector3.one * 0.01f) && report.Contains(box.max - Vector3.one * 0.01f) ||
+                                CoversTogether(box, last) || CoversTogether(box, reports);
+                            Assert.That(last.Exists(Covers) || reports.Exists(Covers), $"step {step}, slot {slot}, cached {now[slot]}");
+                        }
+                        cached = now;
+                        last = reports;
+                    }
+                    Assert.That(cached, Has.All.True, "the camera is away: every slot is back in the pages");
+                    return volume;
+                }
+                finally
+                {
+                    VgCameraRenderer.ShadowRingRedraws = before;
+                }
+            }
+
+            float whole = Walk(false, false, out _);
+            float ring = Walk(true, false, out int changed);
+            float heights = Walk(true, true, out _);
+            Assert.That(changed, Is.GreaterThan(transforms.Length), "slots start and stop to move");
+            Assert.That(ring, Is.LessThan(0.6f * whole), $"ring {ring:F0} m3, whole patches {whole:F0} m3");
+            Assert.That(heights, Is.LessThan(0.6f * ring), $"known heights {heights:F0} m3, ring {ring:F0} m3");
+            Debug.Log($"Split rings: known heights {heights:F0} m3, {ring:F0} m3, whole patches {whole:F0} m3, {changed} slot changes.");
+        }
+
+        // The volume of the test patch in the reports, in cubic meters.
+        private static float CoveredVolume(List<Bounds> reports)
+        {
+            if (reports.Count == 0) return 0f;
+
+            int covered = 0;
+            for (int z = -4; z < 88; z++)
+            {
+                for (int x = -4; x < 88; x++)
+                {
+                    for (int y = -3; y < 3; y++)
+                    {
+                        var point = new Vector3(0.25f + 0.5f * x, 0.5f + y, 0.25f + 0.5f * z);
+                        if (reports.Exists(report => report.Contains(point))) covered++;
+                    }
+                }
+            }
+            return 0.25f * covered;
+        }
+
+        // True when the reports together cover the box in x and z (a grid of points).
+        private static bool CoversTogether(Bounds box, List<Bounds> reports)
+        {
+            for (int point = 0; point < 25; point++)
+            {
+                var position = new Vector3(Mathf.Lerp(box.min.x, box.max.x, 0.01f + 0.98f * (point % 5) / 4f), box.center.y,
+                    Mathf.Lerp(box.min.z, box.max.z, 0.01f + 0.98f * (point / 5) / 4f));
+                if (!reports.Exists(report => report.Contains(position))) return false;
+            }
+            return true;
         }
         #endregion
 

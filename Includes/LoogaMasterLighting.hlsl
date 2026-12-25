@@ -296,9 +296,12 @@ float3 EvaluateGlobalLoogaIndirect(float3 f0, float perceptualRoughness, float o
     perceptualRoughness = GetLoogaSafePerceptualRoughness(saturate(perceptualRoughness));
     // The reflected sky is only as strong as the sky that the point sees. The minimum keeps a material occlusion that
     // already holds the same darkness (cave rock) from counting it twice.
-    occlusion = min(occlusion, GetLoogaPixelSkyVisibility(posWS, (half3)geometricNormalWS));
+    float skyVisibility = GetLoogaPixelSkyVisibility(posWS, (half3)geometricNormalWS);
+    float nearOcclusion = occlusion;
+    occlusion = min(occlusion, skyVisibility);
     // The Source 2 model and the profile's Source 2 option keep their own specular occlusion from the raw AO.
-    float specularOcclusion = GetLoogaSpecularOcclusion(viewDirWS, normalWS, bentNormalWS, geometricNormalWS, occlusion, perceptualRoughness, f0);
+    float specularOcclusion = GetLoogaSpecularOcclusion(viewDirWS, normalWS, bentNormalWS, geometricNormalWS,
+        nearOcclusion, skyVisibility, perceptualRoughness, f0);
     return EvaluateLoogaModelIndirect(f0, perceptualRoughness, occlusion, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters) *
         s_LoogaSpecularEnergyCompensation;
 }

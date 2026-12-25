@@ -28,6 +28,22 @@ float4 _LoogaCanopyWindow;
 // x = 1 when the field is on, y = Min Occlusion, z = Occlusion Exponent (Unreal sky light settings).
 float4 _LoogaCanopySettings;
 
+// The area with realtime global illumination (LoogaGi.cs): xyz = its center, w = 1 when it is on.
+float4 _LoogaGiVolume;
+// x = the distance from the center where the light starts to fade, y = 1 / the fade length.
+float4 _LoogaGiVolumeFade;
+
+// The part of the ambient light that comes from the realtime global illumination, from 0 to 1. A surface with its own stored
+// darkness (for example cave rock) must leave it out by this part, because the global illumination has the real light.
+half GetLoogaGiCoverage(float3 positionWS)
+{
+    if (_LoogaGiVolume.w < 0.5)
+        return 0.0h;
+
+    // As in LoogaGiUpsample.compute.
+    return (half)saturate(1.0 - (distance(positionWS, _LoogaGiVolume.xyz) - _LoogaGiVolumeFade.x) * _LoogaGiVolumeFade.y);
+}
+
 // Sky visibility of the cave volume, from 0 to 1. The point moves half a cell along the normal, so a surface reads the
 // air in front of it. 1 outside the volume and without a volume.
 half GetLoogaCaveVisibility(float3 positionWS, half3 normalWS)

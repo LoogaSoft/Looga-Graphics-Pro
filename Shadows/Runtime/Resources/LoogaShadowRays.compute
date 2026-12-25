@@ -1,0 +1,389 @@
+// Soft sun shadows from short rays through the shadow pages, with an early end (LoogaShadowRays.cs). The method of Unreal's
+// shadow map ray tracing: a ray goes from the receiver to a point of the sun disk, a limited way that grows with the camera
+// distance. It walks from its far end to the receiver over a few stored depths. After the first ray, a wave of neighbor pixels
+// whose rays all found light is lit. When all rays of the wave found a caster, it is in full shadow. Only the waves on a shadow
+// edge trace all rays. No blocker search runs.
+#pragma kernel LoogaTraceShadowRays
+#pragma use_dxc
+// Unity enables this keyword when the device supports wave operations (as LoogaVgCull.compute). Without it each pixel ends alone.
+#pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
+// 3 steps on a ray in place of 4 (LoogaShadowRendererFeature.QuickRaySteps).
+#pragma multi_compile_local _ LOOGA_THREE_RAY_STEPS
+
+// Doubling levels with a page table that propagates its entries: the other page modes use the filter.
+#define _LOOGA_SHADOW_PAGES_PROPAGATED 1
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/DynamicScalingClamping.hlsl"
+
+// The filter file needs a penumbra texture. The rays do not read it.
+TEXTURE2D_X(_LoogaPenumbraTexture);
+float4 _LoogaPenumbraTexture_TexelSize;
+#define LOOGA_PENUMBRA_TEXTURE _LoogaPenumbraTexture
+#define LOOGA_PENUMBRA_TEXEL_SIZE _LoogaPenumbraTexture_TexelSize
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaScreenSpaceShadowFilter.hlsl"
+
+// x: the most rays of a pixel, y: 1 for the even ray pattern, z: the length of a ray as a share of the camera distance, w: the
+// shortest length of a ray in meters.
+float4 _LoogaRayTrace;
+// x: the width of the texel dither in texels, y: 1 for the early end, z: the rays before a wave can end in full shadow, w: the
+// largest height that a caster gains or loses along a ray where the map is blind, in meters.
+float4 _LoogaRayTraceOptions;
+RWTexture2D<float2> _LoogaRayTarget;
+
+#define LOOGA_RAY_GROUP 8
+
+// The pixel of a thread in Z order: the lanes of a wave are then neighbors.
+uint2 LoogaRayPixel(uint index)
+{
+    return uint2(
+        (index & 1u) | ((index >> 1) & 2u) | ((index >> 2) & 4u),
+        ((index >> 1) & 1u) | ((index >> 2) & 2u) | ((index >> 3) & 4u));
+}
+
+// A larger value is nearer to the light.
+float LoogaTowardLight(float depth)
+{
+#if UNITY_REVERSED_Z
+    return depth;
+#else
+    return -depth;
+#endif
+}
+
+// The steps of a ray, and its depth reads: one for each step and one at the receiver.
+#if defined(LOOGA_THREE_RAY_STEPS)
+#define LOOGA_RAY_STEPS 3
+#else
+#define LOOGA_RAY_STEPS 4
+#endif
+#define LOOGA_RAY_READS (LOOGA_RAY_STEPS + 1)
+
+// The section of a ray that LoogaCastGuidedRay reads first: no hit yet, and the first ray of a pixel.
+#define LOOGA_GUESS_NONE -1
+#define LOOGA_GUESS_FIRST -2
+
+// The place of a step on its ray, from the far end to the receiver. The power 2.5 makes the steps shorter near the receiver.
+float LoogaRayPlace(int index, float noise)
+{
+    float place = saturate(1.0 - (index + 1.0 - noise) / LOOGA_RAY_STEPS);
+    return index == LOOGA_RAY_STEPS ? 0.0 : place * place * sqrt(place);
+}
+
+// The height of the caster in a texel over the start of a ray. entry: the page table entry of the texel.
+float LoogaRayTexelHeight(uint entry, int2 globalTexel, int level, float origin)
+{
+    // As LoogaLoadPagedDepth with propagated entries, without branches. No page: no caster.
+    int coarser = max(LoogaPageEntryLevelDifference(entry), 0);
+    float depth = asfloat(_LoogaPagePool.Load(int3(LoogaPhysicalTexel(entry, globalTexel >> coarser), 0))) -
+        LoogaPageDepthOffset(level, coarser);
+    return entry == 0u ? -1.0 : LoogaTowardLight(depth) - origin;
+}
+
+// True when a caster blocks the ray. start, change: the texel of the level's tile and the depth at the receiver (moved by the bias),
+// and their change over the whole ray. height: the height of the caster in depth units over the start.
+// section: the step that found the caster, or LOOGA_GUESS_NONE.
+// All reads of a ray are independent and run together: first the page entries, then the depths. One after the other, each step
+// waited for two memory reads (Kubera World 2026-12-21).
+bool LoogaCastShortRay(float3 start, float3 change, int level, float noise, float heightLimit, inout int section, out float height)
+{
+    float places[LOOGA_RAY_READS];
+    int2 texels[LOOGA_RAY_READS];
+    uint entries[LOOGA_RAY_READS];
+    float heights[LOOGA_RAY_READS];
+    float tileResolution = _LoogaVirtualShadowAtlasSize.z;
+    int2 pageOrigin = (int2)_LoogaPageOrigins[level].xy;
+    float origin = LoogaTowardLight(start.z);
+    float rise = LoogaTowardLight(change.z);
+    int index;
+    [unroll]
+    for (index = 0; index < LOOGA_RAY_READS; index++)
+    {
+        places[index] = LoogaRayPlace(index, noise);
+        // A step past the border of the level reads the border.
+        float2 texel = clamp(start.xy + change.xy * places[index], 1.5, tileResolution - 1.5);
+        texels[index] = (int2)floor(texel) + pageOrigin;
+    }
+
+    [unroll]
+    for (index = 0; index < LOOGA_RAY_READS; index++)
+        entries[index] = _LoogaPageTable[LoogaPageTableIndex(level, LoogaGlobalPage(texels[index]))];
+
+    [unroll]
+    for (index = 0; index < LOOGA_RAY_READS; index++)
+        heights[index] = LoogaRayTexelHeight(entries[index], texels[index], level, origin);
+
+    // A caster above the far end blocks the ray.
+    float previousRay = rise * places[0];
+    height = heights[0];
+    bool blocked = height > previousRay;
+    section = blocked ? 0 : LOOGA_GUESS_NONE;
+    // The last caster height that the map showed in front of the ray, its place on the ray, and the change of the height.
+    float lastHeight = heights[0];
+    float lastPlace = places[0];
+    float slope = 0.0;
+    [unroll]
+    for (index = 1; index < LOOGA_RAY_READS; index++)
+    {
+        float ray = rise * places[index];
+        // The ray went down by this much since the last step (with a margin for the rounding).
+        float fall = (previousRay - ray) * 1.05;
+        // The map can show a caster above this part of the ray, and hides what is under it: the last known caster goes on.
+        bool hidden = heights[index] - ray > fall;
+        float caster = hidden ? lastHeight + slope * (places[index] - lastPlace) : heights[index];
+        if (!hidden)
+        {
+            slope = clamp((heights[index] - lastHeight) / min(places[index] - lastPlace, -0.000001), -heightLimit, heightLimit);
+            lastHeight = heights[index];
+            lastPlace = places[index];
+        }
+        if (!blocked && caster > ray && caster - ray < fall)
+        {
+            blocked = true;
+            height = caster;
+            section = index;
+        }
+        previousRay = ray;
+    }
+
+    return blocked;
+}
+
+// The height of the caster at a place of the ray over its start.
+float LoogaRayCasterHeight(float3 start, float3 change, int level, float place)
+{
+    float2 texel = clamp(start.xy + change.xy * place, 1.5, _LoogaVirtualShadowAtlasSize.z - 1.5);
+    int2 globalTexel = (int2)floor(texel) + (int2)_LoogaPageOrigins[level].xy;
+    uint entry = _LoogaPageTable[LoogaPageTableIndex(level, LoogaGlobalPage(globalTexel))];
+    return LoogaRayTexelHeight(entry, globalTexel, level, LoogaTowardLight(start.z));
+}
+
+// As LoogaCastShortRay, with fewer depth reads for a blocked ray: the depth reads are most of the time of a ray (Kubera World
+// 2026-12-22: half of it). A caster inside one section of the ray blocks it, whatever the other sections hold. The rays of a pixel
+// mostly hit the same caster, so the section of the last hit comes first. The first ray takes the section from the caster over the
+// receiver. Without a hit there, the ray reads all its sections. section: LOOGA_GUESS_FIRST for the first ray of a pixel.
+bool LoogaCastGuidedRay(float3 start, float3 change, int level, float noise, float heightLimit, inout int section, out float height)
+{
+    float rise = LoogaTowardLight(change.z);
+    bool blocked = false;
+    height = 0.0;
+    [branch]
+    if (section == LOOGA_GUESS_FIRST)
+    {
+        float over = LoogaRayCasterHeight(start, change, level, 0.0);
+        section = LOOGA_GUESS_NONE;
+        [unroll]
+        for (int index = LOOGA_RAY_STEPS; index >= 0; index--)
+            section = over > rise * LoogaRayPlace(index, noise) ? index : section;
+    }
+
+    [branch]
+    if (section >= 0)
+    {
+        float place = LoogaRayPlace(section, noise);
+        float ray = rise * place;
+        float fall = section == 0 ? 1.0 : rise * (LoogaRayPlace(section - 1, noise) - place) * 1.05;
+        height = LoogaRayCasterHeight(start, change, level, place);
+        blocked = height > ray && (section == 0 || height - ray < fall);
+    }
+
+    [branch]
+    if (!blocked)
+        blocked = LoogaCastShortRay(start, change, level, noise, heightLimit, section, height);
+    return blocked;
+}
+
+// As LoogaPositionDerivative.
+float3 LoogaRayDerivative(LoogaScreenBasis basis, int2 pixel, int2 step, float3 positionRWS)
+{
+    float3 forward = LoogaScreenPosition(basis, pixel + step, LoogaLoadShadowDepth(pixel + step)) - positionRWS;
+    float3 backward = positionRWS - LoogaScreenPosition(basis, pixel - step, LoogaLoadShadowDepth(pixel - step));
+    return dot(forward, forward) < dot(backward, backward) ? forward : backward;
+}
+
+// The rays of one pixel.
+struct LoogaPixelRays
+{
+    // The level, or -1: no shadow at this pixel.
+    int level;
+    // The place of the pixel in its 4 x 4 tile.
+    uint phase;
+    // 1 in every second tile, as on a chess board.
+    uint oddTile;
+    float2 receiverTexel;
+    float receiverDepth;
+    // The change of the depth for one texel.
+    float2 depthGradient;
+    float planeLimit;
+    // The change over a ray: along the light in texels and depth, and to the sides in texels for the edge of the sun disk.
+    float3 alongLight;
+    float side;
+    float heightLimit;
+    // The share of light at the end of the shadow distance.
+    float fade;
+};
+
+LoogaPixelRays LoogaGetPixelRays(uint2 pixel)
+{
+    LoogaPixelRays rays = (LoogaPixelRays)0;
+    rays.level = -1;
+    float deviceDepth = LoogaLoadShadowDepth(pixel);
+    [branch]
+    if (!LoogaIsSky(deviceDepth))
+    {
+        LoogaScreenBasis basis = LoogaGetScreenBasis(_LoogaShadowDepthTexture_TexelSize.xy);
+        float3 positionRWS = LoogaScreenPosition(basis, pixel, deviceDepth);
+        float3 positionWS = positionRWS + _WorldSpaceCameraPos + LoogaReceiverOffset(pixel);
+        int level = LoogaFindClipmap(positionWS);
+        [branch]
+        if (level >= 0)
+        {
+            rays.phase = LoogaTilePhase(pixel);
+            rays.oddTile = ((pixel.x ^ pixel.y) >> 2) & 1u;
+            // The handoff to the next level: a share of the pixels takes it.
+            float4 coordinate = LoogaGetShadowCoordinate(positionWS, level);
+            if (LoogaClipmapEdgeBlend(coordinate, level, 0.0) > frac((rays.phase + 0.5) / 16.0 + 0.5) && level + 1 < _LoogaClipmapCount)
+            {
+                level++;
+                coordinate = LoogaGetShadowCoordinate(positionWS, level);
+            }
+
+            float range = max(_LoogaShadowBiasData.z, 0.00001);
+            float worldTexel = _LoogaClipmapRadii[level].y;
+            float cameraDistance = length(positionRWS);
+            // With a low sun the casters are far away. A ray that ends before them makes their wide, dim penumbra narrow and bright.
+            float rayLength = max(_LoogaRayTrace.z * cameraDistance, _LoogaRayTrace.w);
+            rays.level = level;
+            rays.receiverTexel = coordinate.xy * _LoogaVirtualShadowAtlasSize.x -
+                float2(level & 1, level >> 1) * _LoogaVirtualShadowAtlasSize.z;
+            rays.receiverDepth = coordinate.z + LoogaTowardLight(max(_LoogaShadowBiasData.x, worldTexel * 0.0625) / range);
+            rays.depthGradient = LoogaReceiverDepthGradient(
+                LoogaRayDerivative(basis, pixel, int2(1, 0), positionRWS),
+                LoogaRayDerivative(basis, pixel, int2(0, 1), positionRWS),
+                level) * _LoogaVirtualShadowAtlasSize.y;
+            // The dither moves a ray over the receiver plane, at most this far in depth on steep receivers.
+            rays.planeLimit = 8.0 * worldTexel / range;
+            rays.alongLight = mul((float3x3)_LoogaWorldToShadow[level], _LoogaShadowLightDirection.xyz) *
+                (rayLength * float3(_LoogaVirtualShadowAtlasSize.xx, 1.0));
+            rays.side = rayLength * tan(radians(_LoogaSoftShadowData.x) * 0.5) * _LoogaSoftShadowData.y * _LoogaClipmapRadii[level].z;
+            rays.heightLimit = _LoogaRayTraceOptions.w / range;
+            rays.fade = max(
+                smoothstep(_LoogaShadowDistanceData.y, _LoogaShadowDistanceData.x, cameraDistance),
+                LoogaOuterEdgeFade(positionWS, level));
+        }
+    }
+    return rays;
+}
+
+// The 16 pixels of a 4 x 4 tile share one set of rays, spread evenly over the sun disk, the texel and the steps. The denoise takes the
+// mean of one tile, so its result has no grain, and the pattern is the same in each frame: nothing flickers. Noise that changes each
+// frame flickers in leaves (Kubera World 2026-12-21: 14 to 24 % more).
+bool LoogaTracePixelRay(LoogaPixelRays rays, uint ray, uint rayCount, inout int section, out float height)
+{
+    float angle;
+    float area;
+    float2 dither = 0.0;
+    float stepNoise;
+    [branch]
+    if (_LoogaRayTrace.y > 0.5)
+    {
+        // Each ray has its own ring of the disk, and the 16 pixels stand evenly on it, at 16 radii. The spread over the texel is a disk
+        // too, a quarter turn from the place on the sun. Fewer rays then find the same light as a spiral over all rays.
+        float radius = (((rays.phase * 7u + 3u) & 15u) + 0.5) / 16.0;
+        // The early end needs first rays that see the whole disk. In every second tile the first ray takes the outer ring: a caster that
+        // comes in from the side covers it first, and light that is left stays there last. The other rays take the rings in an order
+        // of their own for each pixel, so a wave of two tiles also sees small casters and small gaps inside the disk. With the center
+        // first, the waves ended inside the penumbra and cut its edges off in blocks of 8 x 4 pixels.
+        uint innerRings = max(rayCount, 2u) - 1u;
+        uint outerFirst = ray == 0u ? rayCount - 1u : (ray - 1u + rays.phase) % innerRings;
+        uint ring = rays.oddTile == 1u ? (ray + rays.phase) % rayCount : outerFirst;
+        angle = ring * LOOGA_GOLDEN_ANGLE + rays.phase * (LOOGA_PI / 8.0);
+        area = (ring + radius) / rayCount;
+        stepNoise = frac((((rays.phase * 5u + 1u) & 15u) + 0.5) / 16.0 + ring * 0.6180340);
+    }
+    else
+    {
+        float place = rays.phase * rayCount + ray;
+        angle = place * LOOGA_GOLDEN_ANGLE;
+        area = (place + 0.5) / (16.0 * rayCount);
+        dither = frac(0.5 + place * float2(0.7548777, 0.5698403)) - 0.5;
+        stepNoise = frac(0.5 + place * 0.6180340);
+    }
+    float2 disk;
+    sincos(angle, disk.y, disk.x);
+    disk *= sqrt(area);
+    // The disk has the same spread as the square of the spiral pattern.
+    if (_LoogaRayTrace.y > 0.5)
+        dither = float2(-disk.y, disk.x) * 0.5773503;
+    dither *= _LoogaRayTraceOptions.x;
+    disk *= rays.side;
+    float lift = clamp(dot(rays.depthGradient, dither), -rays.planeLimit, rays.planeLimit);
+    return LoogaCastGuidedRay(
+        float3(rays.receiverTexel + dither, rays.receiverDepth + lift),
+        float3(rays.alongLight.xy + disk, rays.alongLight.z),
+        rays.level, stepNoise, rays.heightLimit, section, height);
+}
+
+// The visibility and the penumbra width. The penumbra guides the denoise. It is 0 in full light and full shadow, so the denoise skips
+// uniform tiles. heights: the sum of the caster heights in meters.
+float2 LoogaRayResult(uint blocked, uint traced, float heights, float fade)
+{
+    float sourceSlope = tan(radians(_LoogaSoftShadowData.x) * 0.5) * _LoogaSoftShadowData.y;
+    float visibility = 1.0 - (float)blocked / max(traced, 1u);
+    float penumbra = blocked == 0u || blocked == traced
+        ? 0.0
+        : min(max(heights / blocked, 0.0) * sourceSlope, _LoogaSoftShadowData.z);
+    return float2(lerp(visibility, 1.0, fade), penumbra);
+}
+
+[numthreads(LOOGA_RAY_GROUP, LOOGA_RAY_GROUP, 1)]
+void LoogaTraceShadowRays(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint2 pixel = group.xy * LOOGA_RAY_GROUP + LoogaRayPixel(thread);
+    if (any(pixel >= (uint2)_LoogaShadowDepthTexture_TexelSize.zw))
+        return;
+
+    LoogaPixelRays pixelRays = LoogaGetPixelRays(pixel);
+    float2 result = float2(1.0, 0.0);
+    [branch]
+    if (pixelRays.level >= 0)
+    {
+        float range = max(_LoogaShadowBiasData.z, 0.00001);
+        uint rays = (uint)_LoogaRayTrace.x;
+        uint blocked = 0u;
+        uint traced = 0u;
+        float heights = 0.0;
+        int guess = LOOGA_GUESS_FIRST;
+        [loop]
+        for (uint ray = 0u; ray < rays; ray++)
+        {
+            float height;
+            bool hit = LoogaTracePixelRay(pixelRays, ray, rays, guess, height);
+            traced++;
+            if (hit)
+            {
+                blocked++;
+                heights += height;
+            }
+
+        #if defined(UNITY_DEVICE_SUPPORTS_WAVE_ANY)
+            // The same answer in all lanes, so a wave ends together.
+            if (_LoogaRayTraceOptions.y > 0.5)
+            {
+                if (ray == 0u)
+                {
+                    if (WaveActiveAllTrue(!hit))
+                        break;
+                }
+                else if (ray >= (uint)_LoogaRayTraceOptions.z && WaveActiveAllTrue(blocked == traced))
+                {
+                    break;
+                }
+            }
+        #endif
+        }
+
+        result = LoogaRayResult(blocked, traced, heights * range, pixelRays.fade);
+    }
+
+    _LoogaRayTarget[pixel] = result;
+}

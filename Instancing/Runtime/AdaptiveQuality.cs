@@ -132,8 +132,7 @@ namespace LoogaSoft.Instancing
         public void RefreshTargets()
         {
             _targets.Clear();
-            foreach (MonoBehaviour behaviour in FindObjectsByType<MonoBehaviour>(
-                         FindObjectsInactive.Include, FindObjectsSortMode.None))
+            foreach (MonoBehaviour behaviour in LoogaSoft.Instancing.UnityObjects.FindAll<MonoBehaviour>(FindObjectsInactive.Include))
             {
                 if (behaviour != this && behaviour is IAdaptiveQualityTarget target)
                 {

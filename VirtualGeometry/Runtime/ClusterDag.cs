@@ -222,6 +222,17 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The number of material slots (1 to <see cref="VgMeshData.MaximumMaterials"/>).</summary>
         public int MaterialCount = 1;
+
+        /// <summary>
+        /// The material slots (one bit each) whose triangles never become voxels
+        /// (<see cref="VgMeshSettings.SolidSlots"/>).
+        /// </summary>
+        public uint SolidSlots;
+
+        /// <summary>
+        /// The most bricks of a root voxel cluster (<see cref="VgMeshSettings.RootBricks"/>). 0: 32, as Unreal Nanite.
+        /// </summary>
+        public int RootBricks;
     }
 
     /// <summary>

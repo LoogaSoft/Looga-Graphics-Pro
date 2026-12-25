@@ -35,7 +35,7 @@ namespace LoogaSoft.Instancing
         // UV areas below this value are degenerate. One texel of a 65536^2 texture has an area of 2.3e-10.
         private const double MinimumUvArea = 1e-14;
 
-        private static readonly Dictionary<(int Mesh, int Submesh, int Channel), (float Value, UvDensitySource Source)>
+        private static readonly Dictionary<(EntityId Mesh, int Submesh, int Channel), (float Value, UvDensitySource Source)>
             Cache = new();
 
         /// <summary>
@@ -58,7 +58,7 @@ namespace LoogaSoft.Instancing
             source = UvDensitySource.None;
             if (!mesh || submesh < 0 || submesh >= mesh.subMeshCount) return 0f;
 
-            var key = (mesh.GetInstanceID(), submesh, channel);
+            var key = (mesh.GetEntityId(), submesh, channel);
             if (!Cache.TryGetValue(key, out var cached))
             {
                 ResolveSubmeshes(mesh, channel, table, canMeasure);
@@ -99,7 +99,7 @@ namespace LoogaSoft.Instancing
             }
             try
             {
-                int id = mesh.GetInstanceID();
+                EntityId id = mesh.GetEntityId();
                 for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
                 {
                     // The copy of a mesh without Read/Write has no mesh LODs, so the LOD0 index count is the source's.

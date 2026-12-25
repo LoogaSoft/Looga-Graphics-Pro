@@ -81,7 +81,7 @@ namespace LoogaSoft.Shadows
         public const int PlanesPerView = 10;
 
         /// <summary>The number of dirty mask rows of one view (window page rows).</summary>
-        public const int MaskRows = 32;
+        public const int MaskRows = LoogaShadowPageStatistics.TableSize;
 
         /// <summary>
         /// The rendering layer bit of the page write draws (stage D2): in a view with page writes, a batch whose material
@@ -173,6 +173,8 @@ namespace LoogaSoft.Shadows
             public BatchKey Key;
             public BatchMeshID MeshId;
             public BatchMaterialID MaterialId;
+            // The key's material, or its page caster (GetPageCaster).
+            public Material DrawnMaterial;
             public uint IndexCount;
             public uint IndexStart;
             public uint BaseVertex;
@@ -204,7 +206,8 @@ namespace LoogaSoft.Shadows
         private readonly Vector4[] _infoData = new Vector4[MaximumViews];
         // Per view: the level and the first global page of a view whose GPU cull takes the page masks (x below 0: none).
         private readonly Vector4[] _viewPageData = new Vector4[MaximumViews];
-        private readonly uint[] _dirtyData = new uint[MaximumViews * MaskRows];
+        // The dirty rows of the views, two words for each row (LoogaShadowPageRows).
+        private readonly uint[] _dirtyData = new uint[MaximumViews * MaskRows * 2];
         private readonly bool[] _viewHasDirtyPages = new bool[MaximumViews];
         // Views whose batches with a LoogaShadowPages pass draw as page writes (AddView).
         private readonly bool[] _viewPageWrites = new bool[MaximumViews];
@@ -253,7 +256,7 @@ namespace LoogaSoft.Shadows
         // The cell key of each slot: batch, then the cell coordinates.
         private NativeArray<int4> _instanceCells;
         private NativeArray<float4> _viewData;
-        private NativeArray<uint> _viewDirty;
+        private NativeArray<ulong> _viewDirty;
         private NativeArray<byte> _touched;
         private int _maximumUploadsPerFrame = 16384;
         // This frame's changes for the level caches (InstanceShadowSplits regions).
@@ -312,7 +315,7 @@ namespace LoogaSoft.Shadows
             _cellIndices = new NativeHashMap<int4, int>(MinimumCapacity, Allocator.Persistent);
             _cells = new NativeList<Cell>(MinimumCapacity, Allocator.Persistent);
             _viewData = new NativeArray<float4>(MaximumViews * ViewVectors, Allocator.Persistent);
-            _viewDirty = new NativeArray<uint>(MaximumViews * MaskRows, Allocator.Persistent);
+            _viewDirty = new NativeArray<ulong>(MaximumViews * MaskRows, Allocator.Persistent);
             _touched = new NativeArray<byte>(MaximumViews * MinimumCapacity, Allocator.Persistent);
             _changes = new NativeList<float4>(MinimumCapacity, Allocator.Persistent);
             Resize(MinimumCapacity);
@@ -549,10 +552,7 @@ namespace LoogaSoft.Shadows
             foreach (Batch batch in _batches)
             {
                 if (batch.Key.Material == material)
-                {
-                    batch.HasPass = material.FindPass("ShadowCaster") >= 0;
-                    batch.HasPagePass = HasLightMode(material, PageWriteTag);
-                }
+                    SetBatchMaterial(batch);
             }
 
             // The regions publish in PrepareFrame: a material in many cells publishes their union there.
@@ -688,7 +688,7 @@ namespace LoogaSoft.Shadows
         /// <param name="lodWindow">The world size of the level window, for the LOD bands.</param>
         /// <param name="dirtyRows">The dirty pages: one row per window page row, bit = window page column.</param>
         public int AddView(ReadOnlySpan<Plane> planes, Vector4 worldToTexelX, Vector4 worldToTexelY, Vector2Int firstPage,
-            int windowPages, float lodWindow, ReadOnlySpan<uint> dirtyRows)
+            int windowPages, float lodWindow, ReadOnlySpan<ulong> dirtyRows)
         {
             return AddView(planes, worldToTexelX, worldToTexelY, firstPage, windowPages, lodWindow, dirtyRows, false);
         }
@@ -699,7 +699,7 @@ namespace LoogaSoft.Shadows
         /// int, bool, bool)"/>), and its other batches in its scratch lists.
         /// </summary>
         public int AddView(ReadOnlySpan<Plane> planes, Vector4 worldToTexelX, Vector4 worldToTexelY, Vector2Int firstPage,
-            int windowPages, float lodWindow, ReadOnlySpan<uint> dirtyRows, bool pageWrites)
+            int windowPages, float lodWindow, ReadOnlySpan<ulong> dirtyRows, bool pageWrites)
         {
             if (_viewCount >= MaximumViews)
                 return -1;
@@ -719,9 +719,10 @@ namespace LoogaSoft.Shadows
             _texelYData[view] = worldToTexelY;
             _infoData[view] = new Vector4(lodWindow, firstPage.x, firstPage.y, Mathf.Clamp(windowPages, 1, MaskRows));
             bool dirty = false;
+            Span<ulong> rows = LoogaShadowPageRows.Of(_dirtyData).Slice(view * MaskRows, MaskRows);
             for (int row = 0; row < MaskRows && row < dirtyRows.Length; row++)
             {
-                _dirtyData[view * MaskRows + row] = dirtyRows[row];
+                rows[row] = dirtyRows[row];
                 dirty |= dirtyRows[row] != 0;
             }
 
@@ -731,7 +732,7 @@ namespace LoogaSoft.Shadows
 
         /// <summary>
         /// The GPU cull of a view takes the pages to fill from the page masks (a GPU-owned page table), not the dirty rows
-        /// of <see cref="AddView(ReadOnlySpan{Plane}, Vector4, Vector4, Vector2Int, int, float, ReadOnlySpan{uint}, bool)"/>.
+        /// of <see cref="AddView(ReadOnlySpan{Plane}, Vector4, Vector4, Vector2Int, int, float, ReadOnlySpan{ulong}, bool)"/>.
         /// The dirty rows then only plan the draws, so they must hold every page that the masks can hold.
         /// </summary>
         /// <param name="view">The view.</param>
@@ -811,7 +812,7 @@ namespace LoogaSoft.Shadows
             // The scene's cull runs before the GPU cull and refers to these buffers.
             EnsureViewBuffers();
 
-            NativeArray<uint>.Copy(_dirtyData, _viewDirty, _viewCount * MaskRows);
+            LoogaShadowPageRows.Of(_dirtyData).Slice(0, _viewCount * MaskRows).CopyTo(_viewDirty.AsSpan());
             int touchedCount = _viewCount * _tableBatchCount;
             if (_touched.Length < touchedCount)
             {
@@ -957,7 +958,7 @@ namespace LoogaSoft.Shadows
         }
 
         // True when a world box touches a dirty page of a view. The math matches LoogaCasterCull.
-        private static bool TouchesDirtyPage(NativeArray<float4> views, NativeArray<uint> dirty, int view, float3 boundsMin,
+        private static bool TouchesDirtyPage(NativeArray<float4> views, NativeArray<ulong> dirty, int view, float3 boundsMin,
             float3 boundsMax)
         {
             float4 rowX = views[view * ViewVectors + 0];
@@ -976,8 +977,7 @@ namespace LoogaSoft.Shadows
 
             first = math.max(first, 0);
             last = math.min(last, window - 1);
-            int width = last.x - first.x + 1;
-            uint bits = (width >= 32 ? uint.MaxValue : (1u << width) - 1u) << first.x;
+            ulong bits = LoogaShadowPageRows.Range(first.x, last.x - first.x + 1);
             for (int row = first.y; row <= last.y; row++)
             {
                 if ((dirty[view * MaskRows + row] & bits) != 0)
@@ -993,7 +993,7 @@ namespace LoogaSoft.Shadows
         {
             [ReadOnly] public NativeArray<Cell> Cells;
             [ReadOnly] public NativeArray<float4> Views;
-            [ReadOnly] public NativeArray<uint> Dirty;
+            [ReadOnly] public NativeArray<ulong> Dirty;
             public int ViewCount;
             public int BatchCount;
             public NativeArray<byte> Touched;
@@ -1215,7 +1215,9 @@ namespace LoogaSoft.Shadows
             var drawing = new DrawingSettings(pageWrites ? PageWriteTag : ShadowCasterTag, sorting)
             {
                 enableInstancing = true,
+#if !UNITY_6000_7_OR_NEWER
                 enableDynamicBatching = false,
+#endif
                 perObjectData = PerObjectData.None
             };
             var filtering = new FilteringSettings(RenderQueueRange.all, 1 << _cullLayer)
@@ -1249,10 +1251,10 @@ namespace LoogaSoft.Shadows
             if (_drawPlan.Count == 0 && _mergedPlan.Count == 0)
                 return default;
             int cull = -1;
-            int viewId = context.viewID.GetInstanceID();
+            EntityId viewId = LoogaSoft.Instancing.InstanceShadowSplits.ViewEntityId(context.viewID);
             for (int index = 0; index < _cullCameras.Count; index++)
             {
-                if (_cullCameras[index] != null && _cullCameras[index].GetInstanceID() == viewId)
+                if (_cullCameras[index] != null && _cullCameras[index].GetEntityId() == viewId)
                     cull = index;
             }
             if (cull < 0)
@@ -1428,23 +1430,72 @@ namespace LoogaSoft.Shadows
 
             Mesh mesh = key.Mesh;
             int subMesh = key.SubMesh;
-            Material material = key.Material;
             EnsureGroup();
             index = _batches.Count;
-            _batches.Add(new Batch
+            var batch = new Batch
             {
                 Key = key,
                 MeshId = _group.RegisterMesh(mesh),
-                MaterialId = _group.RegisterMaterial(material),
                 IndexCount = mesh.GetIndexCount(subMesh),
                 IndexStart = mesh.GetIndexStart(subMesh),
-                BaseVertex = (uint)mesh.GetBaseVertex(subMesh),
-                HasPass = material.FindPass("ShadowCaster") >= 0,
-                HasPagePass = HasLightMode(material, PageWriteTag)
-            });
+                BaseVertex = (uint)mesh.GetBaseVertex(subMesh)
+            };
+            SetBatchMaterial(batch);
+            _batches.Add(batch);
             _batchIndices.Add(key, index);
             _batchesChanged = true;
             return index;
+        }
+
+        // The material that draws a batch and its passes. The register count of a replaced material stays until the group goes.
+        private void SetBatchMaterial(Batch batch)
+        {
+            Material material = batch.Key.Material;
+            Material drawn = GetPageCaster(material);
+            if (batch.DrawnMaterial != drawn)
+            {
+                batch.DrawnMaterial = drawn;
+                batch.MaterialId = _group.RegisterMaterial(drawn);
+            }
+
+            batch.HasPass = material.FindPass("ShadowCaster") >= 0;
+            batch.HasPagePass = HasLightMode(drawn, PageWriteTag);
+        }
+
+        // The shaders of URP whose casters are the plain mesh with URP's shadow bias, as the page pass of LoogaSoft/Lit.
+        private static readonly string[] PlainCasterShaders =
+        {
+            "Universal Render Pipeline/Lit", "Universal Render Pipeline/Simple Lit", "Universal Render Pipeline/Complex Lit",
+            "Universal Render Pipeline/Baked Lit"
+        };
+
+        // LoogaSoft/Lit materials for the plain casters, per cull mode.
+        private readonly Dictionary<int, Material> _pageCasters = new();
+
+        // A caster without a LoogaShadowPages pass needs a scratch target of a whole level in each frame that fills a page near
+        // it. An opaque material of a URP shader casts as LoogaSoft/Lit does, so that shader draws it into the pages.
+        // Alpha clipped materials and other shaders keep the compatibility path.
+        private Material GetPageCaster(Material material)
+        {
+            if (material.shader == null || HasLightMode(material, PageWriteTag) ||
+                material.FindPass("ShadowCaster") < 0 || Array.IndexOf(PlainCasterShaders, material.shader.name) < 0 ||
+                material.IsKeywordEnabled("_ALPHATEST_ON") || material.HasProperty("_AlphaClip") && material.GetFloat("_AlphaClip") > 0.5f)
+            {
+                return material;
+            }
+
+            int cull = material.HasProperty("_Cull") ? (int)material.GetFloat("_Cull") : (int)CullMode.Back;
+            if (_pageCasters.TryGetValue(cull, out Material caster) && caster != null)
+                return caster;
+
+            Shader shader = Shader.Find("LoogaSoft/Lit");
+            if (shader == null)
+                return material;
+
+            caster = new Material(shader) { name = "Looga Shadow Page Caster", hideFlags = HideFlags.HideAndDontSave };
+            caster.SetFloat("_Cull", cull);
+            _pageCasters[cull] = caster;
+            return caster;
         }
 
         private void AddToBatch(int batchIndex)
@@ -1734,7 +1785,7 @@ namespace LoogaSoft.Shadows
                 };
             }
 
-            _dirty ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaximumViews * MaskRows, 4)
+            _dirty ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, _dirtyData.Length, 4)
             {
                 name = "Looga Shadow Caster Dirty Pages"
             };
@@ -1745,6 +1796,9 @@ namespace LoogaSoft.Shadows
         {
             _group?.Dispose();
             _group = null;
+            foreach (Material caster in _pageCasters.Values)
+                CoreUtils.Destroy(caster);
+            _pageCasters.Clear();
             foreach (Camera camera in _cullCameras)
             {
                 if (camera != null)

@@ -63,9 +63,9 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshData Data;
         }
 
-        // One entry for each mesh and settings variant (masked or not, wind grid, leaf slots): a changed source replaces
-        // the entry.
-        private static readonly Dictionary<(Mesh, bool, Vector2, uint), Entry> Loaded = new();
+        // One entry for each mesh and settings variant (masked or not, wind grid, leaf slots, solid slots): a changed
+        // source replaces the entry.
+        private static readonly Dictionary<(Mesh, bool, Vector2, uint, uint), Entry> Loaded = new();
 
         private sealed class PendingBuild
         {
@@ -97,6 +97,23 @@ namespace LoogaSoft.VirtualGeometry
 
         // The builds with opaque leaf geometry that wait for the editor update, in the order of the requests.
         private static readonly List<PendingBuild> Pending = new();
+
+        /// <summary>What to do with opaque leaf geometry that is not in the Library folder.</summary>
+        internal enum MissingLeaves
+        {
+            /// <summary>Build it in the background queue.</summary>
+            Queue,
+            /// <summary>Build it now.</summary>
+            Build,
+            /// <summary>Do not build it.</summary>
+            Skip
+        }
+
+        /// <summary>The start of the reason for <see cref="MissingLeaves.Skip"/>.</summary>
+        internal const string LeavesNotStored = "The opaque leaf geometry is not stored.";
+
+        /// <summary>The start of the reason when a build cannot read the leaf textures of a mesh yet.</summary>
+        internal const string LeafTexturesNotReady = "The leaf textures stream in.";
 
         /// <summary>The leaf cutout of the editor assembly, or null (then leaf cards build as masked cards).</summary>
         internal static IVgLeafCutout LeafCutout { get; set; }
@@ -138,6 +155,14 @@ namespace LoogaSoft.VirtualGeometry
         internal static bool TryGet(Mesh mesh, bool masked, Vector2 windSkeletonGrid, out VgMeshData data,
             out string reason)
         {
+            return TryGet(mesh, masked, windSkeletonGrid, 0u, out data, out reason);
+        }
+
+        // As TryGet(mesh, masked, windSkeletonGrid), with the solid slots of the materials (VgMeshSettings.SolidSlots,
+        // masked builds only).
+        private static bool TryGet(Mesh mesh, bool masked, Vector2 windSkeletonGrid, uint solidSlots,
+            out VgMeshData data, out string reason)
+        {
             data = null;
             // A wind skeleton makes the mesh foliage (VgMeshRule.Check).
             reason = VgMeshRule.Check(mesh, windSkeletonGrid != Vector2.zero);
@@ -145,9 +170,13 @@ namespace LoogaSoft.VirtualGeometry
 
             VgMeshSettings settings = windSkeletonGrid == Vector2.zero ? VgMeshRule.GetBuildSettings(masked) :
                 VgMeshRule.GetBuildSettings(masked, windSkeletonGrid);
+            if (!masked) solidSlots = 0u;
+            settings.SolidSlots = solidSlots;
+            settings.RootBricks = VgMeshRule.GetRootBricks(mesh, settings);
             VgMeshSource source = null;
             Hash128 key = Key(mesh, settings, ref source);
-            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid, 0u), out Entry entry) && entry.Key == key)
+            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid, 0u, solidSlots), out Entry entry) &&
+                entry.Key == key)
             {
                 data = entry.Data;
                 return true;
@@ -176,7 +205,7 @@ namespace LoogaSoft.VirtualGeometry
                 BuildSeconds += EditorApplication.timeSinceStartup - start;
                 WriteFile(key, data);
             }
-            Loaded[(mesh, masked, windSkeletonGrid, 0u)] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, masked, windSkeletonGrid, 0u, solidSlots)] = new Entry { Key = key, Data = data };
             return true;
         }
 
@@ -189,24 +218,40 @@ namespace LoogaSoft.VirtualGeometry
         /// <param name="wait">Build data with opaque leaf geometry now (for a player build) instead of in the queue.</param>
         internal static bool TryGet(Mesh mesh, Material[] materials, bool wait, out VgMeshData data, out string reason)
         {
+            return TryGet(mesh, materials, wait ? MissingLeaves.Build : MissingLeaves.Queue, out data, out reason);
+        }
+
+        /// <summary>True when opaque leaf geometry of the mesh waits in the queue or builds: the editor draws the mesh.</summary>
+        internal static bool IsQueued(Mesh mesh)
+        {
+            return (_running != null && _running.Mesh == mesh) || Pending.Exists(item => item.Mesh == mesh);
+        }
+
+        /// <summary>As the overload with <c>wait</c>, with the rule for missing opaque leaf geometry.</summary>
+        internal static bool TryGet(Mesh mesh, Material[] materials, MissingLeaves missing, out VgMeshData data,
+            out string reason)
+        {
             data = null;
             if (materials == null) return TryGet(mesh, false, Vector2.zero, out data, out reason);
 
             bool masked = VgMaterials.AnyMasked(materials);
             VgMaterials.TryGetWindSkeletonGrid(materials, out Vector2 grid);
             uint slots = masked && LeafCutout != null ? LeafCutout.LeafSlots(materials) : 0u;
-            if (slots == 0u) return TryGet(mesh, masked, grid, out data, out reason);
+            uint solidSlots = VgMaterials.SolidSlots(materials);
+            if (slots == 0u) return TryGet(mesh, masked, grid, solidSlots, out data, out reason);
 
             reason = VgMeshRule.Check(mesh, true);
             if (reason != null) return false;
 
             VgMeshSettings settings = grid == Vector2.zero ? VgMeshRule.GetBuildSettings(true) :
                 VgMeshRule.GetBuildSettings(true, grid);
+            settings.SolidSlots = solidSlots;
+            settings.RootBricks = VgMeshRule.GetRootBricks(mesh, settings);
             VgMeshSource source = null;
             Hash128 key = Key(mesh, settings, ref source);
             key.Append("opaque leaves");
             LeafCutout.AppendKey(ref key, materials, slots);
-            if (Loaded.TryGetValue((mesh, true, grid, slots), out Entry entry) && entry.Key == key)
+            if (Loaded.TryGetValue((mesh, true, grid, slots, solidSlots), out Entry entry) && entry.Key == key)
             {
                 data = entry.Data;
                 return true;
@@ -220,6 +265,11 @@ namespace LoogaSoft.VirtualGeometry
                     reason = ClusterDagBuilder.UnsupportedMessage;
                     return false;
                 }
+                if (missing == MissingLeaves.Skip)
+                {
+                    reason = $"{LeavesNotStored} Mesh '{mesh.name}'.";
+                    return false;
+                }
                 var build = new PendingBuild
                 {
                     Key = key,
@@ -229,7 +279,7 @@ namespace LoogaSoft.VirtualGeometry
                     Settings = settings,
                     Grid = grid
                 };
-                if (!wait)
+                if (missing == MissingLeaves.Queue)
                 {
                     Enqueue(build);
                     reason = $"The opaque leaf geometry of '{mesh.name}' builds in the background. The meshes draw " +
@@ -241,8 +291,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     if (!ready)
                     {
-                        reason = $"The leaf textures of '{mesh.name}' stream in. Build its virtual geometry in the editor " +
-                            "first (the build queue), then build again.";
+                        reason = $"{LeafTexturesNotReady} Mesh '{mesh.name}'.";
                         return false;
                     }
                     data = BuildNow(build, out reason);
@@ -253,7 +302,7 @@ namespace LoogaSoft.VirtualGeometry
                     LeafCutout.ReleaseInputs(build.Materials, slots);
                 }
             }
-            Loaded[(mesh, true, grid, slots)] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, true, grid, slots, solidSlots)] = new Entry { Key = key, Data = data };
             return true;
         }
 
@@ -413,7 +462,8 @@ namespace LoogaSoft.VirtualGeometry
             BuildSeconds += EditorApplication.timeSinceStartup - build.Started;
             if (build.Mesh != null)
             {
-                Loaded[(build.Mesh, true, build.Grid, build.Slots)] = new Entry { Key = build.Key, Data = build.Result };
+                Loaded[(build.Mesh, true, build.Grid, build.Slots, build.Settings.SolidSlots)] =
+                    new Entry { Key = build.Key, Data = build.Result };
                 string kind = build.PlacedSlots != 0u ? "opaque leaf geometry" : "masked leaf cards";
                 Debug.Log($"Looga Virtual Geometry: built '{build.Name}' with {kind} " +
                     $"({build.Result.SourceTriangles:N0} triangles, {build.Result.ByteSize / 1024:N0} KB, " +

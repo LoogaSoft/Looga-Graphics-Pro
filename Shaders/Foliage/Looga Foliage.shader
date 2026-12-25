@@ -4,13 +4,17 @@ Shader "LoogaSoft/Foliage"
     {
         _RvtGroundParams ("RVT Ground (Color, Normal, Distance, Height Offset)", Vector) = (0,0,1,0)
         [MainTexture] _BaseMap ("Albedo & Alpha", 2D) = "white" {}
-        [MainColor] _BaseColor ("Color", Color) = (1, 1, 1, 1)
-        _Saturation ("Saturation", Range(0.0, 1.5)) = 1.0
+        [MainColor] [LoogaEffectorTarget] _BaseColor ("Color", Color) = (1, 1, 1, 1)
+        [LoogaEffectorTarget] _Saturation ("Saturation", Range(0.0, 1.5)) = 1.0
+        [LoogaEffectorTarget] _HueShift ("Hue Shift: radians, original color added, axis component (0 unit), plant spread (radians)", Vector) = (0, 0, 0, 0)
+        [LoogaEffectorTarget] _BaseMapDesaturation ("Base Map Desaturation (before the tint)", Float) = 0
         [ToggleUI] _RegionGrade ("Region Grade (Vegetation Grade Field shades)", Float) = 0
         _LeafVariation ("Leaf Variation: hue (deg), saturation, value, clump size (m)", Vector) = (0, 0, 0, 3)
         [NoScaleOffset] _GlowMap ("Glow Map (R)", 2D) = "black" {}
-        [HDR] _GlowColor ("Glow Color", Color) = (1, 1, 1, 1)
-        _GlowParams ("Glow: intensity, world noise scale (1/m), pulse speed, minimum share", Vector) = (0, 0.05, 0.15, 0.2)
+        [HDR] [LoogaEffectorTarget] _GlowColor ("Glow Color", Color) = (1, 1, 1, 1)
+        [LoogaEffectorTarget] _GlowParams ("Glow: intensity, world noise scale (1/m), pulse speed, minimum share", Vector) = (0, 0.05, 0.15, 0.2)
+        [LoogaEffectorTarget] _GlowAlbedoTint ("Glow Tinted By Albedo", Range(0.0, 1.0)) = 0.0
+        _FuzzyShading ("Fuzzy Shading: weight at albedo alpha 0, weight at albedo alpha 1", Vector) = (0, 0, 0, 0)
         [Enum(Opaque, 0, Transparent, 1)] _Surface ("Surface Type", Float) = 0.0
         _Cull ("Render Face", Float) = 0.0
         [Enum(Mirror, 0, Flip, 1)] _BackfaceNormalMode ("Backface Normals", Float) = 1.0
@@ -97,7 +101,9 @@ Shader "LoogaSoft/Foliage"
         // Virtual geometry compute shading (VgComputeShading): VgShadeCompute names the compute form of the material
         // (Resources), VgShadeOptionalTextures the globals that it reads and that a feature sets only while it is on
         // (name:2D or name:3D; a dispatch binds black for an unset one). Keep the list in step with the kernel.
-        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "VgMaskedProperty" = "_AlphaClip" "VgBrickAlpha" = "_BaseMap" "VgBrickCutoff" = "_Cutoff" "VgShadowBias" = "Urp" "VgShadeCompute" = "LoogaFoliageVgShade" "VgShadeOptionalTextures" = "_LoogaRvtAlbedoAtlas:2D _LoogaRvtNormalAtlas:2D _LoogaRvtHeightAtlas:2D _LoogaGradeRegion:2D _LoogaCoverRegion:2D _LoogaCoverColor0:2D _LoogaCoverColor1:2D _LoogaCoverNormal0:2D _LoogaCoverNormal1:2D _LoogaCoverMask0:2D _LoogaCoverMask1:2D _LoogaCoverHeight0:2D _LoogaCoverHeight1:2D _LoogaCanopyGround0:2D _LoogaCanopyGround1:2D _LoogaRadianceLobe0:3D _LoogaRadianceDirection0:3D _LoogaRadianceLobe1:3D _LoogaRadianceDirection1:3D _LoogaSkyVisibilityVolume:3D _LoogaCanopyVisibility0:3D _LoogaCanopyVisibility1:3D" "Queue" = "AlphaTest" }
+        // VgInstanceProperties lists the per-instance effector values that virtual geometry reads from the instance block
+        // (LoogaVgInstanceProperties.hlsl), in the order of LoogaFoliageCore.hlsl (LOOGA_FOLIAGE_EFFECTORS).
+        Tags { "RenderType" = "TransparentCutout" "RenderPipeline" = "UniversalPipeline" "UniversalMaterialType" = "Lit" "LoogaForwardPass" = "TransparentOnly" "AlwaysRenderMotionVectors"="true" "LoogaInstanceDeformation"="Vegetation" "LoogaInstanceAppearance"="Data" "VgMaskedProperty" = "_AlphaClip" "VgBrickAlpha" = "_BaseMap" "VgBrickCutoff" = "_Cutoff" "VgShadowBias" = "Urp" "VgShadeCompute" = "LoogaFoliageVgShade" "VgInstanceProperties" = "_BaseColor _Saturation _HueShift _GlowColor _GlowParams _GlowAlbedoTint _BaseMapDesaturation" "VgShadeOptionalTextures" = "_LoogaRvtAlbedoAtlas:2D _LoogaRvtNormalAtlas:2D _LoogaRvtHeightAtlas:2D _LoogaGradeRegion:2D _LoogaCoverRegion:2D _LoogaCoverColor0:2D _LoogaCoverColor1:2D _LoogaCoverNormal0:2D _LoogaCoverNormal1:2D _LoogaCoverMask0:2D _LoogaCoverMask1:2D _LoogaCoverHeight0:2D _LoogaCoverHeight1:2D _LoogaCanopyGround0:2D _LoogaCanopyGround1:2D _LoogaRadianceLobe0:3D _LoogaRadianceDirection0:3D _LoogaRadianceLobe1:3D _LoogaRadianceDirection1:3D _LoogaSkyVisibilityVolume:3D _LoogaCanopyVisibility0:3D _LoogaCanopyVisibility1:3D" "Queue" = "AlphaTest" }
         Cull [_Cull]
 
         HLSLINCLUDE
@@ -107,6 +113,8 @@ Shader "LoogaSoft/Foliage"
         #define LOOGA_FOLIAGE_GRADE 1
         #define LOOGA_FOLIAGE_LEAF_VARIATION 1
         #define LOOGA_FOLIAGE_GLOW 1
+        // Per-instance color grade and glow values for Looga Instancing material effectors ([LoogaEffectorTarget]).
+        #define LOOGA_FOLIAGE_EFFECTORS 1
         // Each pass includes DOTS.hlsl and the input file itself: the virtual geometry resolve defines
         // LOOGA_FOLIAGE_VG_RESOLVE before the input file, and only the mesh passes take the DOTS instancing variants.
         ENDHLSL

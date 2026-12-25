@@ -1,0 +1,104 @@
+// Looga virtual geometry: the nearest instance of each mesh to the camera points of the texture streaming
+// (VgScene.Nearest.cs). The streaming then knows the real distance of GPU-written instances, not only their world cell.
+#pragma kernel VgNearestClear
+#pragma kernel VgNearestInstances
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+#define VG_NEAREST_GROUP 64u
+#define VG_NEAREST_POINTS 8u
+// The bits of the largest float: no instance.
+#define VG_NEAREST_NONE 0x7F7FFFFFu
+// Instances nearer than this measure the boxes of their materials, in meters.
+#define VG_NEAREST_REFINE 60.0
+// A limit for the loop (VgPartBoxes.MaximumBoxes).
+#define VG_NEAREST_BOXES 2048u
+
+// Three words for each mesh slot, as float bits (positive floats order as their bits): the smallest distance divided by
+// the instance scale, the smallest instance scale, and the smallest distance of the instances that did not measure
+// their boxes. Then one word for each material slot of the meshes with boxes: the smallest distance to its boxes.
+RWByteAddressBuffer _VgNearest;
+uint _VgNearestMeshes;
+uint _VgNearestWords;
+// The first box and the box count of each mesh slot.
+StructuredBuffer<uint2> _VgNearestRanges;
+// Two rows for each box in object space, floats as bits: the center and the word index in _VgNearest, then the half size.
+StructuredBuffer<uint4> _VgNearestBoxes;
+// The first instance slot and the slot count of this dispatch.
+uint _VgNearestFirst;
+uint _VgNearestCount;
+float4 _VgNearestPoints[VG_NEAREST_POINTS];
+uint _VgNearestPointCount;
+
+[numthreads(VG_NEAREST_GROUP, 1, 1)]
+void VgNearestClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _VgNearestWords)
+    {
+        _VgNearest.Store(id.x * 4u, VG_NEAREST_NONE);
+    }
+}
+
+// The read first saves most atomic writes: few instances are nearer than all before them.
+void StoreSmaller(uint address, float value)
+{
+    uint bits = asuint(max(value, 0.0));
+    if (bits < _VgNearest.Load(address))
+    {
+        _VgNearest.InterlockedMin(address, bits);
+    }
+}
+
+[numthreads(VG_NEAREST_GROUP, 1, 1)]
+void VgNearestInstances(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgNearestCount) return;
+
+    uint slot = _VgNearestFirst + id.x;
+    uint meshSlot = VgInstanceMesh(slot);
+    // Also a free slot (VG_DEAD_MESH).
+    if (meshSlot >= _VgNearestMeshes) return;
+
+    float4x4 objectToWorld = VgLoadInstance(slot).objectToWorld;
+    VgMeshEntry mesh = VgLoadMesh(meshSlot);
+    float3 axisX = objectToWorld._m00_m10_m20;
+    float3 axisY = objectToWorld._m01_m11_m21;
+    float3 axisZ = objectToWorld._m02_m12_m22;
+    float3 scale = max(sqrt(float3(dot(axisX, axisX), dot(axisY, axisY), dot(axisZ, axisZ))), 1e-4);
+    float largest = max(scale.x, max(scale.y, scale.z));
+    float3 center = mul(objectToWorld, float4(mesh.boxCenter, 1.0)).xyz;
+    // The distance to the oriented box of the instance, in meters.
+    float nearest = asfloat(VG_NEAREST_NONE);
+    uint points = min(_VgNearestPointCount, VG_NEAREST_POINTS);
+    for (uint index = 0u; index < points; index++)
+    {
+        float3 offset = _VgNearestPoints[index].xyz - center;
+        float3 position = abs(float3(dot(offset, axisX), dot(offset, axisY), dot(offset, axisZ))) / scale;
+        nearest = min(nearest, length(max(position - mesh.boxExtent * scale, 0.0)));
+    }
+    StoreSmaller(meshSlot * 12u, nearest / largest);
+    StoreSmaller(meshSlot * 12u + 4u, largest);
+
+    uint2 range = _VgNearestRanges[meshSlot];
+    if (range.y == 0u || nearest >= VG_NEAREST_REFINE)
+    {
+        StoreSmaller(meshSlot * 12u + 8u, nearest / largest);
+        return;
+    }
+    // A camera under a large tree is inside its box, but not near all its materials.
+    uint boxes = min(range.y, VG_NEAREST_BOXES);
+    for (uint box = 0u; box < boxes; box++)
+    {
+        uint4 row = _VgNearestBoxes[(range.x + box) * 2u];
+        float3 boxExtent = asfloat(_VgNearestBoxes[(range.x + box) * 2u + 1u].xyz) * scale;
+        float3 boxCenter = mul(objectToWorld, float4(asfloat(row.xyz), 1.0)).xyz;
+        float boxNearest = asfloat(VG_NEAREST_NONE);
+        for (uint boxPoint = 0u; boxPoint < points; boxPoint++)
+        {
+            float3 offset = _VgNearestPoints[boxPoint].xyz - boxCenter;
+            float3 position = abs(float3(dot(offset, axisX), dot(offset, axisY), dot(offset, axisZ))) / scale;
+            boxNearest = min(boxNearest, length(max(position - boxExtent, 0.0)));
+        }
+        StoreSmaller(row.w * 4u, boxNearest / largest);
+    }
+}

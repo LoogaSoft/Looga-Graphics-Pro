@@ -116,7 +116,7 @@ namespace LoogaSoft.Rendering.Editor.StreamingVirtualTexturing
                 EditorUtility.SetDirty(settings);
                 AssetDatabase.SaveAssetIfDirty(settings);
                 AssetDatabase.Refresh();
-                var bindings = UnityEngine.Object.FindObjectsByType<LoogaStreamingVirtualTexture>(FindObjectsSortMode.None)
+                var bindings = LoogaSoft.Instancing.UnityObjects.FindAll<LoogaStreamingVirtualTexture>()
                     .Where(binding => binding.Asset == output && binding.isActiveAndEnabled).ToArray();
                 foreach (var binding in bindings)
                 {

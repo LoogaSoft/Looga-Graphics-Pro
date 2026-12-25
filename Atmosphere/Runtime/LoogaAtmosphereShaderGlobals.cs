@@ -90,7 +90,8 @@ namespace LoogaSoft.Atmosphere
                 direction = sun.DirectionToSun;
                 illuminance = sun.GetIlluminanceAtTop();
                 sourceAngle = sun.SourceAngle;
-                diskScale = sun.SunDiskScale;
+                // The body in front covers a part of the disk. The rest of the disk stays as bright as before.
+                diskScale = sun.SunDiskScale / Mathf.Max(LoogaSkyState.Current.SunVisibility, 1e-3f);
             }
             else if (RenderSettings.sun != null)
             {

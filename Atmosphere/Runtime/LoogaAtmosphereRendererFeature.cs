@@ -41,6 +41,15 @@ namespace LoogaSoft.Atmosphere
         // Altitude in km of the distant sky light samples (Unreal r.SkyAtmosphere.DistantSkyLightLUT.Altitude).
         public const float DistantSkyLightAltitudeKm = 6f;
 
+        /// <summary>Draws the light shafts of the sun light (Unreal r.LightShaftQuality). It is not saved.</summary>
+        public static bool LightShafts { get; set; } = true;
+
+        /// <summary>
+        /// Makes the cells of the volumetric fog this many times wider, higher and deeper than the grid of the feature. 2 = an
+        /// eighth of the cells. It is not saved.
+        /// </summary>
+        public static int VolumetricFogCellScale { get; set; } = 1;
+
         [Header("Volumetric Fog")]
         // Default: Unreal High (16 px, 64 slices). Epic (8, 128) needs 8x the memory: 168 MB for each camera at 1440p.
         [Tooltip("Screen pixels for each froxel column. Unreal High 16, Epic 8.")]
@@ -64,6 +73,7 @@ namespace LoogaSoft.Atmosphere
         private RenderTexture _cloudMap;
         private int _cloudMapSeed = int.MinValue;
         private LutPass _pass;
+        private SkyLightPass _skyLightPass;
         private RTHandle _transmittanceLut;
         private RTHandle _multipleScatteringLut;
         private RTHandle _skyViewLut;
@@ -72,13 +82,16 @@ namespace LoogaSoft.Atmosphere
         private Material _fogMaterial;
         private FogPass _fogPass;
         private readonly LutState _state = new LutState();
-        private readonly LoogaSkyLightCapture _skyLight = new LoogaSkyLightCapture();
+        private LoogaSkyStarsRenderer _stars;
+        private LoogaSkyBodyRenderer _bodies;
+        private LoogaSkyCloudsRenderer _clouds;
+        private LoogaSkyLightCapture _skyLight;
         private ReflectionPass _reflectionPass;
 
         // The atmosphere that the base LUTs hold. The pass updates it when it records a rebuild.
         private sealed class LutState
         {
-            public int AtmosphereId;
+            public EntityId AtmosphereId;
             public int AtmosphereVersion = -1;
         }
 
@@ -86,8 +99,9 @@ namespace LoogaSoft.Atmosphere
         public override void Create()
         {
             name = FeatureDisplayName;
+            LoogaSkyCloudsRenderer.SetShadowOff();
             _pass ??= new LutPass();
-            _pass.renderPassEvent = RenderPassEvent.AfterRenderingOpaques;
+            _skyLightPass ??= new SkyLightPass { renderPassEvent = RenderPassEvent.AfterRenderingOpaques };
             _reflectionPass ??= new ReflectionPass();
             _reflectionPass.renderPassEvent = RenderPassEvent.BeforeRenderingPrePasses;
             _fogPass ??= new FogPass();
@@ -108,6 +122,7 @@ namespace LoogaSoft.Atmosphere
             {
                 // Transparent shaders read the fog globals: turn them off, or they keep the last atmosphere.
                 LoogaAtmosphereFogGlobals.SetOff();
+                LoogaSkyCloudsRenderer.SetShadowOff();
                 return;
             }
 
@@ -123,7 +138,7 @@ namespace LoogaSoft.Atmosphere
             LoogaAtmosphereShaderGlobals.SetSun(LoogaDirectionalLight.ActiveSun);
             LoogaAtmosphereShaderGlobals.SetLuts(_transmittanceLut, _multipleScatteringLut, _skyViewLut);
 
-            int atmosphereId = atmosphere.GetInstanceID();
+            EntityId atmosphereId = atmosphere.GetEntityId();
             bool rebuildBaseLuts = atmosphereId != _state.AtmosphereId || atmosphere.Version != _state.AtmosphereVersion;
 
             float cameraHeight = renderingData.cameraData.camera.transform.position.y;
@@ -134,8 +149,7 @@ namespace LoogaSoft.Atmosphere
             LoogaCloudLayer cloudLayer = LoogaCloudLayer.Active;
             Texture cloudMap = cloudLayer == null ? null :
                 cloudLayer.CloudMap != null ? cloudLayer.CloudMap : GetGeneratedCloudMap(cloudLayer.Seed);
-            double time = Application.isPlaying ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
-            LoogaAtmosphereShaderGlobals.SetCloudLayer(cloudLayer, cloudMap, cameraPosition, time);
+            LoogaAtmosphereShaderGlobals.SetCloudLayer(cloudLayer, cloudMap, cameraPosition, LoogaSky.MotionTime);
 
             _pass.Setup(_compute, _transmittanceLut, _multipleScatteringLut, _skyViewLut, _state, rebuildBaseLuts,
                 atmosphereId, atmosphere.Version, viewHeight);
@@ -153,10 +167,33 @@ namespace LoogaSoft.Atmosphere
 
             // The sky light captures after the sky view LUT of one camera in each frame. Every camera reads the last
             // reflection: URP binds its own sky reflection for each camera, so an early pass binds ours again.
+            _stars ??= new LoogaSkyStarsRenderer();
+            _bodies ??= new LoogaSkyBodyRenderer();
+            _clouds ??= new LoogaSkyCloudsRenderer();
+            _skyLight ??= new LoogaSkyLightCapture(_stars, _bodies, _clouds);
             LoogaSkyLight skyLight = LoogaSkyLight.Active;
-            bool capture = skyLight != null && _skyLight.ShouldCapture(skyLight, cameraType);
-            _pass.SetSkyLightCapture(capture ? _skyLight : null, skyLight);
+            bool capture = skyLight != null && _skyLight.ShouldCapture(skyLight, cameraType, viewHeight);
+            // The LUTs need nothing of the scene, and clouds that start after the G-buffer read them.
+            ScriptableRenderPass cloudPass = _clouds.Setup(camera, parameters);
+            bool earlyClouds = cloudPass != null && LoogaSkyCloudsRenderer.StartsEarly;
+            _pass.renderPassEvent = earlyClouds ? RenderPassEvent.AfterRenderingGbuffer : RenderPassEvent.AfterRenderingOpaques;
             renderer.EnqueuePass(_pass);
+            if (earlyClouds) renderer.EnqueuePass(_clouds.EarlyPass);
+            if (capture)
+            {
+                _skyLightPass.Setup(_skyLight, skyLight, viewHeight);
+                renderer.EnqueuePass(_skyLightPass);
+            }
+
+            // The bodies cover the stars, so they draw after them.
+            ScriptableRenderPass starPass = _stars.Setup();
+            if (starPass != null) renderer.EnqueuePass(starPass);
+
+            ScriptableRenderPass bodyPass = _bodies.Setup();
+            if (bodyPass != null) renderer.EnqueuePass(bodyPass);
+
+            // The clouds cover the stars and the bodies.
+            if (cloudPass != null) renderer.EnqueuePass(cloudPass);
 
             RenderTexture reflection = skyLight != null && skyLight.RealTimeCapture ? _skyLight.Reflection : null;
             if (reflection != null)
@@ -167,7 +204,7 @@ namespace LoogaSoft.Atmosphere
             }
 
             LoogaAtmosphereFogGlobals.SetHeightFog(LoogaHeightFog.Active, atmosphere.HeightFogContribution,
-                LoogaDirectionalLight.ActiveSun, skyLight, reflection, cameraPosition.y);
+                LoogaDirectionalLight.ActiveSun, skyLight, reflection, reflection != null ? _skyLight.Haze : null, cameraPosition.y);
 
             LoogaVolumetricLighting lighting =
                 LoogaAtmosphereFogGlobals.SetVolumetricLighting(LoogaDirectionalLight.ActiveSun, skyLight);
@@ -176,21 +213,22 @@ namespace LoogaSoft.Atmosphere
 
             // Light shafts: the occlusion pass goes before the fog pass, which reads it.
             _lightShafts ??= new LoogaLightShaftsRenderer();
-            _lightShafts.Setup(LoogaDirectionalLight.ActiveSun, camera, out bool shaftOcclusion, out bool shaftBloom);
+            _lightShafts.Setup(LightShafts ? LoogaDirectionalLight.ActiveSun : null, camera, out bool shaftOcclusion, out bool shaftBloom);
             if (shaftOcclusion) renderer.EnqueuePass(_lightShafts.OcclusionPass);
             if (shaftBloom) renderer.EnqueuePass(_lightShafts.BloomPass);
 
             _volumetricFog ??= new LoogaVolumetricFogRenderer();
             RenderTextureDescriptor target = renderingData.cameraData.cameraTargetDescriptor;
-            if (_volumetricFog.Setup(camera, target.width, target.height, _volumetricFogGridPixelSize,
-                    _volumetricFogGridSizeZ, LoogaHeightFog.Active, lighting, _localFogVolumes, viewProjection,
+            int cellScale = Mathf.Max(1, VolumetricFogCellScale);
+            if (_volumetricFog.Setup(camera, target.width, target.height, _volumetricFogGridPixelSize * cellScale,
+                    _volumetricFogGridSizeZ / cellScale, LoogaHeightFog.Active, lighting, _localFogVolumes, viewProjection,
                     GetFrustumCorners(camera)))
             {
                 renderer.EnqueuePass(_volumetricFog.Pass);
             }
             if (GetFogMaterial() != null)
             {
-                _fogPass.Setup(_fogMaterial, shaftOcclusion);
+                _fogPass.Setup(_fogMaterial, shaftOcclusion, cloudPass != null ? _clouds.PictureProperties : null);
                 renderer.EnqueuePass(_fogPass);
             }
         }
@@ -217,7 +255,10 @@ namespace LoogaSoft.Atmosphere
             }
 
             _cloudMapSeed = int.MinValue;
-            _skyLight.Dispose();
+            _skyLight?.Dispose();
+            _stars?.Dispose();
+            _bodies?.Dispose();
+            _clouds?.Dispose();
             _volumetricFog?.Dispose();
             _volumetricFog = null;
             _localFogVolumes?.Dispose();
@@ -226,6 +267,7 @@ namespace LoogaSoft.Atmosphere
             _lightShafts = null;
             _state.AtmosphereVersion = -1;
             _pass = null;
+            _skyLightPass = null;
             base.Dispose(disposing);
         }
         #endregion
@@ -340,10 +382,8 @@ namespace LoogaSoft.Atmosphere
             private RTHandle _multipleScatteringLut;
             private RTHandle _skyViewLut;
             private LutState _state;
-            private LoogaSkyLightCapture _skyLightCapture;
-            private LoogaSkyLight _skyLight;
             private bool _rebuildBaseLuts;
-            private int _atmosphereId;
+            private EntityId _atmosphereId;
             private int _atmosphereVersion;
             private float _viewHeight;
             private int _transmittanceKernel;
@@ -379,7 +419,7 @@ namespace LoogaSoft.Atmosphere
             }
 
             public void Setup(ComputeShader compute, RTHandle transmittanceLut, RTHandle multipleScatteringLut,
-                RTHandle skyViewLut, LutState state, bool rebuildBaseLuts, int atmosphereId, int atmosphereVersion,
+                RTHandle skyViewLut, LutState state, bool rebuildBaseLuts, EntityId atmosphereId, int atmosphereVersion,
                 float viewHeight)
             {
                 if (_compute != compute)
@@ -415,25 +455,10 @@ namespace LoogaSoft.Atmosphere
                 _volumeParams2 = volumeParams2;
             }
 
-            public void SetSkyLightCapture(LoogaSkyLightCapture capture, LoogaSkyLight skyLight)
-            {
-                _skyLightCapture = capture;
-                _skyLight = skyLight;
-            }
-
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
             {
                 if (_compute == null) return;
 
-                RecordLuts(renderGraph);
-                if (_skyLightCapture != null && _skyLight != null)
-                {
-                    _skyLightCapture.Record(renderGraph, _skyLight, _viewHeight);
-                }
-            }
-
-            private void RecordLuts(RenderGraph renderGraph)
-            {
                 using IComputeRenderGraphBuilder builder =
                     renderGraph.AddComputePass("Looga Sky Atmosphere LUTs", out PassData passData);
 
@@ -441,6 +466,9 @@ namespace LoogaSoft.Atmosphere
                 passData.transmittanceLut = renderGraph.ImportTexture(_transmittanceLut);
                 passData.multipleScatteringLut = renderGraph.ImportTexture(_multipleScatteringLut);
                 passData.skyViewLut = renderGraph.ImportTexture(_skyViewLut);
+                LoogaSkyLutData luts = frameData.GetOrCreate<LoogaSkyLutData>();
+                luts.Transmittance = passData.transmittanceLut;
+                luts.SkyView = passData.skyViewLut;
                 passData.rebuildBaseLuts = _rebuildBaseLuts;
                 passData.viewHeight = _viewHeight;
                 passData.transmittanceKernel = _transmittanceKernel;
@@ -549,6 +577,28 @@ namespace LoogaSoft.Atmosphere
         }
 
         /// <summary>
+        /// Captures the sky light after the opaque scene. It reads the LUTs of this camera.
+        /// </summary>
+        private sealed class SkyLightPass : ScriptableRenderPass
+        {
+            private LoogaSkyLightCapture _capture;
+            private LoogaSkyLight _light;
+            private float _viewHeight;
+
+            public void Setup(LoogaSkyLightCapture capture, LoogaSkyLight light, float viewHeight)
+            {
+                _capture = capture;
+                _light = light;
+                _viewHeight = viewHeight;
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                if (_light != null) _capture.Record(renderGraph, _light, _viewHeight);
+            }
+        }
+
+        /// <summary>
         /// Full-screen height fog and aerial perspective over the opaque scene and the sky (the Unreal fog pass).
         /// It blends color x transmittance + in-scattering and reads the camera depth texture.
         /// </summary>
@@ -556,17 +606,21 @@ namespace LoogaSoft.Atmosphere
         {
             private Material _material;
             private bool _lightShaftOcclusion;
+            private MaterialPropertyBlock _clouds;
             private BaseRenderFunc<PassData, RasterGraphContext> _renderFunc;
 
             private sealed class PassData
             {
                 public Material material;
+                public MaterialPropertyBlock clouds;
             }
 
-            public void Setup(Material material, bool lightShaftOcclusion)
+            /// <param name="clouds">The cloud picture of this camera, or null without volumetric clouds.</param>
+            public void Setup(Material material, bool lightShaftOcclusion, MaterialPropertyBlock clouds)
             {
                 _material = material;
                 _lightShaftOcclusion = lightShaftOcclusion;
+                _clouds = clouds;
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -579,13 +633,15 @@ namespace LoogaSoft.Atmosphere
                 using IRasterRenderGraphBuilder builder =
                     renderGraph.AddRasterRenderPass("Looga Atmosphere Fog", out PassData passData);
                 passData.material = _material;
+                passData.clouds = _clouds;
                 builder.SetRenderAttachment(resourceData.activeColorTexture, 0);
                 builder.UseTexture(resourceData.cameraDepthTexture);
                 // The light shaft occlusion pass sets its result as a global before this pass.
                 if (_lightShaftOcclusion) builder.UseGlobalTexture(LoogaLightShaftsRenderer.OcclusionId);
                 builder.SetRenderFunc(_renderFunc ??= (PassData data, RasterGraphContext context) =>
                 {
-                    context.cmd.DrawProcedural(Matrix4x4.identity, data.material, 0, MeshTopology.Triangles, 3);
+                    context.cmd.DrawProcedural(Matrix4x4.identity, data.material, data.clouds != null ? 1 : 0,
+                        MeshTopology.Triangles, 3, 1, data.clouds);
                 });
             }
         }

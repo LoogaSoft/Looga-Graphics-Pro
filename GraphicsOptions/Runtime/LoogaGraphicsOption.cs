@@ -1,0 +1,110 @@
+using System;
+using System.Collections.Generic;
+
+namespace LoogaSoft.GraphicsOptions
+{
+    /// <summary>
+    /// One graphics value with named levels. An option of a <see cref="LoogaQualityGroup"/> has a level for each quality level and
+    /// follows its group. An option without a group is only for developers. <see cref="Level"/> replaces the group for comparisons.
+    /// </summary>
+    public sealed class LoogaGraphicsOption
+    {
+        /// <summary>The level without an override: the group applies, or the project setting.</summary>
+        public const int ProjectLevel = -1;
+
+        private readonly Action<int> _apply;
+        private readonly int[] _qualityLevels;
+
+        /// <summary>Creates a developer option. It does nothing until it is registered and gets a level.</summary>
+        /// <param name="id">A stable name for saved choices.</param>
+        /// <param name="category">The heading in the Graphics Options window.</param>
+        /// <param name="name">The name in the window.</param>
+        /// <param name="tooltip">What the option changes.</param>
+        /// <param name="levels">The level names, from fastest to best.</param>
+        /// <param name="apply">Applies a level, or the project setting for <see cref="ProjectLevel"/>.</param>
+        public LoogaGraphicsOption(string id, string category, string name, string tooltip, IReadOnlyList<string> levels,
+            Action<int> apply)
+        {
+            if (string.IsNullOrEmpty(id)) throw new ArgumentException("An option needs an id.", nameof(id));
+            if (levels == null || levels.Count == 0) throw new ArgumentException("An option needs levels.", nameof(levels));
+
+            Id = id;
+            Category = category;
+            Name = name;
+            Tooltip = tooltip;
+            Levels = levels;
+            _apply = apply ?? throw new ArgumentNullException(nameof(apply));
+        }
+
+        /// <summary>Creates an option of a quality group.</summary>
+        /// <param name="id">A stable name for saved choices and the quality table.</param>
+        /// <param name="group">The setting of the player that sets this option.</param>
+        /// <param name="name">The name in the window.</param>
+        /// <param name="tooltip">What the option changes.</param>
+        /// <param name="levels">The level names, from fastest to best.</param>
+        /// <param name="qualityLevels">The level for each of <see cref="LoogaQualityGroup.Levels"/>. The last one must be the same as the project setting.</param>
+        /// <param name="apply">Applies a level, or the project setting for <see cref="ProjectLevel"/>.</param>
+        public LoogaGraphicsOption(string id, LoogaQualityGroup group, string name, string tooltip, IReadOnlyList<string> levels,
+            int[] qualityLevels, Action<int> apply)
+            : this(id, group?.Name, name, tooltip, levels, apply)
+        {
+            Group = group ?? throw new ArgumentNullException(nameof(group));
+            if (qualityLevels == null || qualityLevels.Length != group.Levels.Count)
+            {
+                throw new ArgumentException("An option of a group needs one level for each level of the group.", nameof(qualityLevels));
+            }
+            if (Array.Exists(qualityLevels, level => level < 0 || level >= levels.Count))
+            {
+                throw new ArgumentOutOfRangeException(nameof(qualityLevels));
+            }
+            _qualityLevels = qualityLevels;
+        }
+
+        public string Id { get; }
+        public string Category { get; }
+        public string Name { get; }
+        public string Tooltip { get; }
+        public IReadOnlyList<string> Levels { get; }
+        /// <summary>The setting of the player that sets this option, or null: a developer option.</summary>
+        public LoogaQualityGroup Group { get; }
+        /// <summary>The level that replaces the group, or <see cref="ProjectLevel"/>.</summary>
+        public int Level { get; private set; } = ProjectLevel;
+        /// <summary>The level that applies now, or <see cref="ProjectLevel"/>: the project setting.</summary>
+        public int ActiveLevel { get; private set; } = ProjectLevel;
+
+        /// <summary>The level that the package gives to a quality level. The quality table can replace it.</summary>
+        public int GetDefaultLevel(LoogaQualityLevel quality)
+        {
+            return _qualityLevels != null ? _qualityLevels[Math.Max(Group.IndexOf(quality), 0)] : ProjectLevel;
+        }
+
+        internal bool SetLevel(int level)
+        {
+            if (level < ProjectLevel || level >= Levels.Count) throw new ArgumentOutOfRangeException(nameof(level));
+            if (level == Level) return false;
+
+            Level = level;
+            return true;
+        }
+
+        // Gives a level to the setting only. The settings check uses it, then applies ActiveLevel again.
+        internal void Probe(int level)
+        {
+            _apply(level);
+        }
+
+        // The override wins, then the level of the group, then the project setting.
+        internal void Refresh(LoogaQualityTable table)
+        {
+            int level = Level;
+            if (level == ProjectLevel && Group?.Level is { } quality)
+            {
+                level = table != null ? table.GetLevel(this, quality) : GetDefaultLevel(quality);
+            }
+            if (level == ActiveLevel) return;
+
+            _apply(level);
+            ActiveLevel = level;
+        }
+    }
+}

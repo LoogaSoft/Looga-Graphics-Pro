@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using LoogaSoft.Instancing;
 using NUnit.Framework;
 using UnityEngine;
@@ -277,6 +279,62 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(Route(renderer, index).Reason, Does.Contain("not on the GPU"));
         }
 
+        // The sink reports the shadow changes of the instances that it draws. The renderer reports only while cached shadows
+        // can hold its meshes.
+        [Test]
+        public void TheRendererReportsOnlyTheShadowsOfItsMeshes()
+        {
+            RequireInstanceRenderer();
+            InstancePrototype prototype = InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset));
+            var sink = new FakeSink { Resident = false };
+            using var renderer = new InstanceRenderer { StaticShadowCaster = true };
+            // The sink of this renderer only: a sink change of the host moves the instances of every renderer in the scene.
+            SetField(renderer, "_virtualGeometrySink", sink);
+            int index = renderer.Register(prototype);
+            renderer.Add(index, Matrix4x4.identity);
+            ShadowReports(renderer);
+
+            InstanceHandle moved = renderer.Add(index, Matrix4x4.Translate(new Vector3(10f, 0f, 0f)));
+            Assert.That(ShadowReports(renderer), Is.EqualTo(1), "the meshes draw: the renderer reports them");
+
+            // A cached shadow view drew the meshes before the sink draws the population.
+            object population = ((IList)GetField(renderer, "_populations"))[index];
+            SetField(population, "CachedMeshShadows", true);
+            sink.Resident = true;
+            Assert.That(Route(renderer, index).Reason, Is.Null);
+            Assert.That(ShadowReports(renderer), Is.EqualTo(1), "the cached shadows drop the meshes one time");
+
+            renderer.Update(moved, Matrix4x4.Translate(new Vector3(5f, 0f, 0f)));
+            Assert.That(ShadowReports(renderer), Is.Zero, "the sink reports a move");
+            renderer.Add(index, Matrix4x4.Translate(new Vector3(20f, 0f, 0f)));
+            renderer.Remove(moved);
+            Assert.That(ShadowReports(renderer), Is.Zero, "the sink reports new and removed instances");
+
+            // A camera without virtual geometry keeps the meshes in its cached shadows.
+            SetField(population, "CachedMeshShadows", true);
+            renderer.Add(index, Matrix4x4.Translate(new Vector3(30f, 0f, 0f)));
+            Assert.That(ShadowReports(renderer), Is.EqualTo(1), "the renderer reports while cached shadows hold its meshes");
+        }
+
+        // The shadow regions that the renderer publishes at its next cull.
+        private static long ShadowReports(InstanceRenderer renderer)
+        {
+            renderer.Flush();
+            long before = InstanceShadowSplits.StaticCasterRegionRevision;
+            renderer.TrackStaticCasterChanges();
+            return InstanceShadowSplits.StaticCasterRegionRevision - before;
+        }
+
+        private static object GetField(object owner, string name)
+        {
+            return owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(owner);
+        }
+
+        private static void SetField(object owner, string name, object value)
+        {
+            owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).SetValue(owner, value);
+        }
+
         private static InstanceVirtualGeometryRoute Route(InstanceRenderer renderer, int prototype)
         {
             var routes = new List<InstanceVirtualGeometryRoute>();
@@ -316,6 +374,65 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
             Assert.That(renderer.DrawsThroughVirtualGeometry(index), Is.False);
             Assert.That(sink.Live.Count, Is.Zero);
+        }
+
+        [Test]
+        public void EffectorValuesReachTheSceneInstances()
+        {
+            RequireInstanceRenderer();
+            // A still Looga Foliage material (zero wind amplitudes) that draws through virtual geometry.
+            Material foliage = Track(new Material(Shader.Find("LoogaSoft/Foliage")));
+            foliage.SetFloat("_AlphaClip", 0f);
+            foliage.SetVector("_WindParams", new Vector4(0f, 1.5f, 5f, 0f));
+            foliage.SetVector("_LeafWind", new Vector4(0f, 5f, 0f, 0f));
+            foliage.SetVector("_BranchWind", new Vector4(0f, 2f, 3f, 0f));
+            foliage.SetColor("_BaseColor", new Color(0.5f, 0.5f, 0.5f, 1f));
+            InstancePrototype prototype = InstancePrototype.FromPrefab(MakePrefab(_mesh, foliage, _asset));
+            using var scene = new VgScene { ChangeSink = null };
+            var sink = new SceneSink(scene);
+            InstanceVirtualGeometryHost.Attach(sink);
+            // Other open instance renderers (an open scene) also attach to the sink. Count only the blocks of this test.
+            int others = scene.InstancePropertyCount;
+            using var renderer = new InstanceRenderer();
+            int index = renderer.Register(prototype);
+            renderer.Add(index, Matrix4x4.identity);
+            InstanceHandle tinted = renderer.Add(index, Matrix4x4.Translate(new Vector3(10f, 0f, 0f)));
+            Assert.That(renderer.DrawsThroughVirtualGeometry(index), Is.True, Route(renderer, index).Reason);
+            Assert.That(scene.InstancePropertyCount, Is.EqualTo(others), "instances without effector values have no block");
+
+            // Multiply resolves against the material value, Set replaces it. The other properties keep the material.
+            renderer.SetEffectorValues(tinted, new[]
+            {
+                new InstanceEffectorValue(Shader.PropertyToID("_BaseColor"), InstanceEffectorOperation.Multiply,
+                    new Vector4(2f, 1f, 1f, 1f)),
+                new InstanceEffectorValue(Shader.PropertyToID("_HueShift"), InstanceEffectorOperation.Set,
+                    new Vector4(0.5f, 1f, 0f, 0f))
+            });
+            // The first effector value of a prototype rebuilds its storage, so the instances can have new handles.
+            Assert.That(scene.InstancePropertyCount, Is.EqualTo(others + 1));
+            int valued = sink.Handles.FindLast(handle => scene.IsLive(handle) && scene.HasInstanceProperties(handle));
+            ReadOnlySpan<Vector4> values = scene.GetInstanceProperties(valued);
+            Assert.That(values.Length, Is.EqualTo(7), "one material slot, seven properties of VgInstanceProperties");
+            bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            Color baseColor = linear ? new Color(1f, 0.5f, 0.5f, 1f).linear : new Color(1f, 0.5f, 0.5f, 1f);
+            Assert.That(values[0].x, Is.EqualTo(baseColor.r).Within(1e-4f), "base color red, linear");
+            Assert.That(values[0].y, Is.EqualTo(baseColor.g).Within(1e-4f), "base color green, linear");
+            Assert.That(values[1].x, Is.EqualTo(1f).Within(1e-5f), "saturation keeps the material value");
+            Assert.That(values[2], Is.EqualTo(new Vector4(0.5f, 1f, 0f, 0f)), "hue shift");
+            Assert.That(values[4], Is.EqualTo(foliage.GetVector("_GlowParams")), "glow keeps the material value");
+
+            // No effector value returns the instance to the material values.
+            renderer.SetEffectorValues(tinted, ReadOnlySpan<InstanceEffectorValue>.Empty);
+            Assert.That(scene.InstancePropertyCount, Is.EqualTo(others));
+            renderer.SetEffectorValues(tinted, new[]
+            {
+                new InstanceEffectorValue(Shader.PropertyToID("_Saturation"), InstanceEffectorOperation.Set,
+                    new Vector4(0.25f, 0f, 0f, 0f))
+            });
+            valued = sink.Handles.FindLast(handle => scene.IsLive(handle) && scene.HasInstanceProperties(handle));
+            Assert.That(scene.GetInstanceProperties(valued)[1].x, Is.EqualTo(0.25f).Within(1e-5f));
+            renderer.Dispose();
+            Assert.That(scene.InstancePropertyCount, Is.EqualTo(others), "removed instances free their blocks");
         }
 
         [Test]
@@ -680,7 +797,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
             public bool DrawsCamera(Camera camera) => true;
 
-            public bool DrawsShadows(int lightInstanceId) => true;
+            public bool DrawsShadows(EntityId lightInstanceId) => true;
 
             public int Add(in VgInstance instance)
             {
@@ -766,7 +883,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
             public bool DrawsCamera(Camera camera) => false;
 
-            public bool DrawsShadows(int lightInstanceId) => false;
+            public bool DrawsShadows(EntityId lightInstanceId) => false;
 
             public int Add(in VgInstance instance)
             {
@@ -778,6 +895,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
             public void SetTransform(int handle, Matrix4x4 localToWorld) => _scene.SetTransform(handle, localToWorld);
 
             public void SetCustomData(int handle, Vector4 customData) => _scene.SetCustomData(handle, customData);
+
+            public void SetInstanceProperties(int handle, ReadOnlySpan<Vector4> values, int valuesPerSlot) =>
+                _scene.SetInstanceProperties(handle, values, valuesPerSlot);
 
             public void Remove(int handle) => _scene.Remove(handle);
 

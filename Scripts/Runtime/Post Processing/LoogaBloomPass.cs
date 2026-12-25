@@ -12,7 +12,8 @@ namespace LoogaSoft.PostProcessing
     /// FFT convolution. They use an unsafe pass, so the renderer and the tests share one dispatch path that takes a
     /// command buffer. A raster pass then writes the scene with the bloom and the lens dirt to a new camera color texture,
     /// multiplied by the exposure (LoogaExposureData), so URP post-processing and its color grading see the exposed image,
-    /// as in Unreal. Without bloom (no kernels) the pass only applies the exposure.
+    /// as in Unreal. Without bloom (no kernels) the pass only applies the exposure. When LoogaCombinedPost runs, Standard bloom has no
+    /// raster pass: LoogaTonemapPass adds the bloom (LoogaBloomData) and applies the exposure.
     /// </summary>
     internal sealed class LoogaBloomPass : ScriptableRenderPass
     {
@@ -36,6 +37,7 @@ namespace LoogaSoft.PostProcessing
         private LoogaBloomFFT _fft;
         private Material _compositeMaterial;
         private LoogaPostProcessing _settings;
+        private bool _combined;
 
         // The kernel spectrum persists between frames. It is rebuilt only when its inputs change.
         private RTHandle _kernelSpectrum;
@@ -49,9 +51,11 @@ namespace LoogaSoft.PostProcessing
         }
 
         /// <param name="kernels">Null when the bloom is off: the pass then only applies the exposure.</param>
+        /// <param name="combined">True: the tonemap pass follows without URP post-processing between them (LoogaCombinedPost).</param>
         public void Setup(LoogaBloomKernels kernels, LoogaBloomFFT fft, Material compositeMaterial,
-            LoogaPostProcessing settings)
+            LoogaPostProcessing settings, bool combined)
         {
+            _combined = combined;
             _kernels = kernels;
             _fft = fft;
             _compositeMaterial = compositeMaterial;
@@ -70,14 +74,14 @@ namespace LoogaSoft.PostProcessing
         {
             private readonly int _size;
             private readonly float _kernelSize;
-            private readonly int _textureId;
+            private readonly EntityId _textureId;
             private readonly uint _textureUpdateCount;
 
             public KernelKey(int size, float kernelSize, Texture texture)
             {
                 _size = size;
                 _kernelSize = kernelSize;
-                _textureId = texture != null ? texture.GetInstanceID() : 0;
+                _textureId = texture != null ? texture.GetEntityId() : EntityId.None;
                 _textureUpdateCount = texture != null ? texture.updateCount : 0u;
             }
 
@@ -153,6 +157,10 @@ namespace LoogaSoft.PostProcessing
             // The threshold is measured after the exposure (on the GPU), so it matches the brightness the viewer sees.
             LoogaExposureData exposureData = frameData.Get<LoogaExposureData>();
             BufferHandle exposure = exposureData.exposure;
+            // Only the Standard bloom: the other modes take light out of the picture.
+            bool combined = _combined && (!bloomOn || standard);
+            if (combined && !bloomOn) return;
+
             LoogaBloomSettings settings = new LoogaBloomSettings(_settings.bloomThreshold.value,
                 _settings.bloomKnee.value, _settings.bloomScatter.value, standard);
             TextureHandle bloom = renderGraph.defaultResources.blackTexture;
@@ -229,6 +237,21 @@ namespace LoogaSoft.PostProcessing
                     CommandBufferHelpers.GetNativeCommandBuffer(context.cmd)));
             }
 
+            Texture dirt = _settings.lensDirtTexture.value;
+            bool hasDirt = bloomOn && dirt != null && _settings.lensDirtIntensity.value > 0f;
+            Texture lensDirt = hasDirt ? dirt : Texture2D.blackTexture;
+            Vector4 lensDirtScaleOffset = hasDirt ? CoverFit(dirt, sourceSize) : new Vector4(1f, 1f, 0f, 0f);
+            if (combined)
+            {
+                LoogaBloomData bloomData = frameData.Create<LoogaBloomData>();
+                bloomData.Bloom = bloom;
+                bloomData.Tint = _settings.bloomTint.value;
+                bloomData.Tint.w = hasDirt ? _settings.lensDirtIntensity.value : 0f;
+                bloomData.LensDirt = lensDirt;
+                bloomData.LensDirtScaleOffset = lensDirtScaleOffset;
+                return;
+            }
+
             TextureDesc destinationDesc = sourceDesc;
             destinationDesc.name = "Looga Bloom Camera Color";
             destinationDesc.clearBuffer = false;
@@ -251,10 +274,8 @@ namespace LoogaSoft.PostProcessing
                 passData.threshold = LoogaBloomKernels.ThresholdVector(settings);
                 passData.exposure = exposure;
                 passData.tint = _settings.bloomTint.value;
-                Texture dirt = _settings.lensDirtTexture.value;
-                bool hasDirt = bloomOn && dirt != null && _settings.lensDirtIntensity.value > 0f;
-                passData.lensDirt = hasDirt ? dirt : Texture2D.blackTexture;
-                passData.lensDirtScaleOffset = hasDirt ? CoverFit(dirt, sourceSize) : new Vector4(1f, 1f, 0f, 0f);
+                passData.lensDirt = lensDirt;
+                passData.lensDirtScaleOffset = lensDirtScaleOffset;
                 builder.UseTexture(source, AccessFlags.Read);
                 builder.UseTexture(bloom, AccessFlags.Read);
                 builder.UseBuffer(exposure, AccessFlags.Read);

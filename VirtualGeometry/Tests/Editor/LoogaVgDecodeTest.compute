@@ -9,6 +9,7 @@
 #pragma kernel VgReadDepth
 #pragma kernel VgReadVisibility
 #pragma kernel VgWindPositions
+#pragma kernel VgDecodeTriangleInputs
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
@@ -192,5 +193,41 @@ void VgWindPositions(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     {
         _VgTestAttributes[base + local] = float4(VgWindPosition(w, cluster, local, VgClusterPosition(cluster, local)),
             w.active ? 1.0 : 0.0);
+    }
+}
+
+// The channels that VgDecodeTriangleInputs reads together, and the corner that it writes.
+uint _VgTestNeeded;
+uint _VgTestCorner;
+
+// _VgTestChannel of every vertex through VgReadTriangleInputs: the vertex is corner _VgTestCorner, and the two other
+// corners are its neighbours in the cluster (corner 3: all three corners are the vertex, as a voxel reads it).
+// _VgTestFound: the found bits of the last vertex of each cluster.
+[numthreads(64, 1, 1)]
+void VgDecodeTriangleInputs(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgMeshEntry mesh = VgLoadMesh(_VgTestMeshSlot);
+    uint clusterIndex = group.x;
+    if (clusterIndex >= mesh.clusterCount) return;
+
+    VgClusterRecord cluster = VgLoadCluster(VgClusterId(mesh, clusterIndex));
+    uint base = _VgTestBase[clusterIndex];
+    for (uint local = thread; local < cluster.vertexCount; local += 64u)
+    {
+        uint next = (local + 1u) % cluster.vertexCount;
+        uint last = (local + 2u) % cluster.vertexCount;
+        uint3 locals = _VgTestCorner == 0u ? uint3(local, next, last) : _VgTestCorner == 1u ? uint3(next, local, last) :
+            _VgTestCorner == 2u ? uint3(next, last, local) : uint3(local, local, local);
+        VgTriangleInputs inputs = VgReadTriangleInputs(_VgTestMeshSlot, mesh, clusterIndex, cluster, locals, _VgTestNeeded,
+            _VgTestCorner == 3u);
+        VgCorners corners = inputs.uv3;
+        if (_VgTestChannel == VG_CHANNEL_NORMAL) corners = inputs.normal;
+        if (_VgTestChannel == VG_CHANNEL_COLOR) corners = inputs.color;
+        if (_VgTestChannel == VG_CHANNEL_UV0) corners = inputs.uv0;
+        if (_VgTestChannel == VG_CHANNEL_UV1) corners = inputs.uv1;
+        if (_VgTestChannel == VG_CHANNEL_UV2) corners = inputs.uv2;
+        _VgTestAttributes[base + local] = _VgTestCorner == 1u ? corners.corner1 : _VgTestCorner == 2u ? corners.corner2 :
+            corners.corner0;
+        if (local + 1u == cluster.vertexCount) _VgTestFound[clusterIndex] = inputs.found;
     }
 }

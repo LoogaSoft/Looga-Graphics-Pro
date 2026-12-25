@@ -17,13 +17,13 @@ namespace LoogaSoft.Instancing.Editor
             InstancePrototypeCompiler.SourceAssetsChanged += RefreshSources;
         }
 
-        private static void RefreshSources(ICollection<int> changedIds)
+        private static void RefreshSources(ICollection<EntityId> changedIds)
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode) return;
-            foreach (var author in Object.FindObjectsByType<MeshScatterAuthoring>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            foreach (var author in LoogaSoft.Instancing.UnityObjects.FindAll<MeshScatterAuthoring>(FindObjectsInactive.Include))
             {
                 Mesh mesh = author.Surface ? author.Surface.sharedMesh : null;
-                if (mesh && changedIds.Contains(mesh.GetInstanceID()))
+                if (mesh && changedIds.Contains(mesh.GetEntityId()))
                 {
                     author.RequestRebuild();
                 }

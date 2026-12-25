@@ -2,6 +2,693 @@
 
 ## Unreleased
 
+- New near field (`LoogaNearFieldPass`) in place of the Looga GTAO pass: one half-size pass finds how much light the surfaces within 1 m
+  block, the open direction, and the light that these surfaces reflect, from the last picture of Looga Temporal Antialiasing. So grass and
+  small plants, which are not in the ray scene, also give bounced light. The measured light replaces the multi-bounce estimate, so nothing
+  counts twice. A visibility bitmask keeps light behind thin leaves. Unreal has the same feature (short range global illumination of Lumen,
+  off by default). Differences: the bitmask also gives the open direction, the light has no extra cosine at the surface that reflects it,
+  and there is no time filter of its own. Without the global illumination or without the last picture there is only the occlusion. The
+  settings Intensity, Step Count and Blur Radius of the GTAO feature have no effect with the near field. Developer option Near Field,
+  `LoogaGtaoRendererFeature.NearField`, on by default (off = GTAO). Kubera World at 4K in the editor (RTX 5080), four views: 0.22 to
+  0.25 ms less for the occlusion and the global illumination together, with the same flicker.
+- Fixed: bright spots in reflections on dense plants below a dark sky visibility (caves, forests). The sky visibility was one narrow cone
+  around the bent normal. It now has its own cone around the normal (`GetLoogaSpecularOcclusion`). Surfaces without a bent normal do not
+  change.
+- The realtime global illumination now lights thin leaves from both sides. The light cache collects the light behind a leaf too, and that
+  light comes through the leaf. Before, the light on the front also set the light through the leaf. Leaves with the bright sky behind them
+  get brighter, and leaves above dark ground get darker. As in Unreal, leaves take only 0.7 of the ambient occlusion. One difference to
+  Unreal: a cache patch of a leaf sends half of its rays to each side, because the other patches hold only the light above their surface.
+  Developer option Global Illumination Through Leaves, `LoogaGi.LeafLight`, on by default. It needs the thin leaf mark in GBuffer1 G
+  (virtual geometry foliage and Looga Terrain grass). Kubera World at 4K in the editor (RTX 5080), four views: 0.02 to 0.08 ms more.
+- The realtime global illumination now takes the light in corners and creases from their open side: the bent normal and the visibility of
+  Looga GTAO select the direction and the cone, as Unreal Lumen does. Before, the occlusion only darkened the light from all sides. One
+  difference to Unreal: a correction keeps even light unchanged, because the light cache holds only the light above each surface. GTAO now
+  runs before the global illumination (`BeforeRenderingDeferredLights - 3`; on the async queue the global illumination follows it), and
+  publishes its texture as `LoogaOcclusionData`. Developer option Global Illumination Open Side, `LoogaGi.DirectionalOcclusion`, on by
+  default. It has no effect without GTAO or its bent normals. Kubera World at 4K in the editor (RTX 5080), four views: 0.02 ms or less, and
+  the mean light stays within 0.7 %.
+- The realtime global illumination reaches farther: full light to 256 m from the camera and none from 304 m (102 m and 122 m before).
+  `LoogaGiSettings.VolumeSize` is 640 and `Cascades` is 6, so the smallest cells are 0.42 m (0.33 m before). Plants and objects are in the
+  ray scene to 320 m (new `LoogaGiSettings.ObjectRange`; 128 m and 160 m before) if they are large enough for their distance, so far giant
+  trees shade the ground with a low sun. Virtual geometry objects now have this size rule too. Kubera World at 4K in the editor (RTX 5080),
+  five views: 0.62 to 0.92 ms with hardware rays (0.51 to 0.89 ms before). Software rays cost 0.9 to 2.1 ms more in three views (3.8 to
+  4.5 ms). The cache uses 94 MB (81 MB before).
+- Fixed: the realtime global illumination needed several seconds to fill in after the camera moved. A full cache gave back at most about 128
+  places in each frame, so new surfaces kept the ambient light until a place was free. A list of all free places, new in each frame,
+  replaces the ring and its defragmentation (compute shader LoogaGiDefrag and `Settings.DefragPasses` are removed). Surfaces that nobody
+  sees leave a full cache sooner, and a new surface gets more rays at first and has no second time filter. Kubera World, after a flight
+  of 100 m: 2.8 % of the forest picture has no light when the camera stops (56 % before; about 2 % is the settled value). Cost at 4K in
+  the editor (RTX 5080): 0.11 to 0.14 ms more in a flight, 0.05 ms or less when settled.
+- Fixed: the soft edges of the sun shadows ended in steps of about 8 pixels, seen on smooth surfaces near the camera. The quick shadow
+  rays aimed the first ray of each pixel at the middle of the sun, so the early end cut off the outer parts of a soft edge in blocks. The
+  first rays now cover the whole sun. Kubera World at 4K in the editor (RTX 5080): 0.03 to 0.10 ms more in three views.
+- New `LoogaGpuTimeline` for diagnostics: the exact start and end time on the GPU of each profiler marker with GPU work, also the markers of
+  Unity. The time between two steps becomes visible: work without a marker, and waits. The plugin looga_gpu_overlap writes the times. It needs
+  Windows, Direct3D 12, and the editor or a development build, and it has no cost until `Start`. Compute queue work has no times.
+  In Unity 6.7 a build shows the names of URP render passes only with the scripting define `UNITY_INCLUDE_INSTRUMENTATION`.
+- The editor warns once for each virtual geometry material that uses the slower pixel pass although the compute shading is on. The warning
+  gives the material and the reason. A renderer setting that turns the compute shading off for all materials gets one warning too.
+- Virtual geometry materials with the keyword of run-time values but without values (`VgMaterialValues`) now shade in compute with zero values.
+  Before, they drew the slower pixel pass. New `VgMaterialValues.RequirePixelPass` for an owner whose values the compute shading cannot read, and
+  new shader tag `VgShadeMaterialValuesUnsupportedKeywords` for keywords that have no compute form together with the values.
+- Fixed: in a player build, virtual geometry whose material needs the VgResolve pixel pass had no shading (flat blue), for example a rock face
+  with Blend Into Terrain Ground on and no terrain values. The build kept the pixel variants but removed the vertex stage, which has no pixel
+  keywords, so the pass was missing. The stripping now also has a callback version, so a change of its rules reaches the next build.
+- `SceneInstanceProvider` also takes the hidden objects of a generator (`HideFlags.DontSave`), which are in no scene. Before, it kept them on
+  native rendering. A generated mesh that moves in the wind can now use the stored far shadows of Looga Instancing.
+- `SceneInstanceProvider.OccludesSky` and `InstanceRenderer.OccludesSky` (on by default): off keeps the sources out of the canopy sky
+  occlusion. For a mesh that holds many plants, for example the vines of a whole wall.
+- `LoogaShadowRendererSource.GetEngineCasters`: the renderers whose sun shadows Unity draws in each frame. For diagnostics.
+- The realtime global illumination with hardware rays now runs on the async compute queue in a player, while the GPU draws the sun shadows
+  (developer option Global Illumination Beside Shadows, `LoogaGi.AsyncCompute`, on by default). The light is the same. The editor and the
+  software rays use the graphics queue as before. Kubera World at 4K in a built game (RTX 5080): the frame is about 0.2 ms faster in a forest
+  (inside the noise) and about 0.5 ms at a river.
+- New, not complete, off by default: LightSwarm (developer option LightSwarm, `LoogaLightSwarm.Enabled`). All point lights and spotlights get
+  shadows at a cost that follows the pixels more than the number of lights. Each pixel at half resolution picks 4 lights by their brightness
+  and traces one ray to each, as MegaLights of Unreal does. The light of up to 12 frames of the same surface is blended, so the noise is calm,
+  and lights that were hidden in the last frame get fewer rays. It has no limit of 256 lights (4,096 instead). It needs the realtime global
+  illumination with hardware rays. Light through leaves and skin, light layers, cookies and second specular lobes are missing.
+  The pixel filter of Unreal is there, but off (`LoogaLightSwarm.SmoothOverPixels`), because it made no measurable difference.
+  Kubera World at 4K in the editor: its passes take 1.6 ms with 100 lights and 2.4 ms with 1,000 lights on the terrain, and 2.4 ms in a cave
+  with 96 lights, where the lighting pass gets 0.6 ms faster. It uses about 300 MB of graphics memory. One ray for each light takes 7.4 ms there.
+- New editor-only test `LoogaExactLightShadows` (developer option, off by default, not in builds): every point and spot light gets a hard shadow
+  from one hardware ray per pixel. It is slow and serves as the reference picture for shadowed local lights. `RaySceneError` shows how far the ray
+  scene is from the visible surface.
+- Fixed: the realtime global illumination knew only the 32 point and spot lights nearest to the camera, so a place with more lights was too
+  dark. The limit is now 256. Kubera World at 4K in the editor, a cave with 96 lights: 0.07 ms more with hardware rays.
+- New shader function `GetLoogaGiCoverage` (LoogaSkyVisibility.hlsl): how much of the ambient light at a point comes from the realtime global
+  illumination. Shaders with stored darkness use it to not darken this light a second time.
+- Fixed: the realtime global illumination did not see generated objects, for example the rock of a cave, cliff walls and vines. The object search
+  of Unity leaves out renderers with `HideFlags.DontSave`, so light went through this rock. The ray scene now also takes the renderers that a
+  generator gives to `GeneratedShadowCasters.Mark`, also when they come later or change (new `GeneratedShadowCasters.GetGenerated`). A generated
+  cave gets darker, because its rock now blocks the light.
+  Kubera World at 4K in the editor, three views of a quarry cave: no measurable change with hardware rays, 0.3 to 1.1 ms with software rays.
+- New setting Fast Movement Shadows (graphics option in the group Shadows, `VgCameraRenderer.HoldShadowsWhenFast`), off by default (level
+  Sway). Level Still: while a camera moves at `VgCameraRenderer.FastCameraSpeed` (10 m/s) or faster, the shadows of the plants near it stand
+  still. The plants keep swaying, and the shadows sway again when the camera slows down. A plant that comes near a fast camera then redraws
+  no stored shadow. The start and the end take 0.85 s and go patch by patch, so no stored shadow is lost. Each camera has its own state, and
+  a camera cut does not start it. It needs Matched Wind Distance and the shadow poses. Unreal limits the motion only by distance.
+  Kubera World at 4K in the editor, about 15 to 20 m/s, three places: the frame is 1.9 to 2.6 ms faster while the shadows stand still, 1.5 to
+  2.0 ms with the start. A still camera costs the same.
+- Fixed: `VgScene.SetMaterials` threw a `NullReferenceException` for a material with a wind skeleton after the upload of the mesh, and left
+  the instance half changed. It now takes the mesh data from the wind mesh of an instance with the same mesh. When no such instance
+  exists, give the mesh in the new optional parameter; without it the plant keeps the rest pose and a warning says why. An instance that
+  keeps its wind material also keeps its wind mesh.
+- Fixed: the layer of a virtual geometry object shared two bits with the flags of plants that move in the wind (`VgScene.LayerShift`). An
+  object on an odd layer counted as a moving plant, so the stored shadows near the camera left it out. A plant that moved also gave a
+  wrong layer to the realtime global illumination. The layer now has its own bits.
+- Fixed: the plant shadow draw with Brick Shadow Groups could start before the GPU had counted its groups, and then drew no far plant
+  shapes into the shadows. `VgExpandBrickGroups` took its dispatch from the same buffer that it writes. It now has its own buffer. In
+  Kubera World other GPU jobs between the two hid the fault: two views have the same shadows as before.
+- New setting Coarse Plant Shapes (Project Settings > LoogaSoft > Virtual Geometry, `VgMeshRule.CoarsePlantShapes`, on by default): plants
+  with leaf cards of at most 2 m get coarser voxel levels, 16, 8, 4 and 2 bricks (`VgMeshSettings.RootBricks`). Unreal Nanite stops at 32
+  bricks. Distant grass then draws faster into the shadows. The editor builds the meshes of these plants again in the background, and a
+  change of the setting reaches loaded plants at once (`VgMeshes.SettingsChanged`).
+  Kubera World at 4K in the editor, two flights close to the ground: average 0.3 to 0.5 ms faster, the slowest 5 % of the frames 1.1 to
+  1.7 ms. The data grows by 3 KB for each kind of plant.
+- Fixed: `InstanceRenderer` reported a shadow change for plants that virtual geometry draws and reports too. The second report also redrew
+  coarser shadow levels, where virtual geometry does not draw plants this small. The renderer now reports only while the stored shadows
+  can hold its own meshes: before virtual geometry draws a prototype, or for a camera without virtual geometry. The picture is the same.
+  Kubera World at 4K in the editor, flight close to the ground: average 0.3 ms faster, the slowest 5 % of the frames about 0.6 ms.
+- An arriving or leaving patch of plants reports one changed shadow area, not one for each kind of plant, and not two times. So in most frames
+  the pages redraw only their changed texels (`VgScene.MergePlantReports`). The picture is the same.
+  Kubera World at 4K in the editor, flight close to the ground: about 85 % fewer changed areas, average 0.6 / 0.4 ms faster, the slowest 5 %
+  1.1 / 1.8 ms.
+- Fixed: with more than 64 changed areas in one frame, a stored shadow level drew everything between them again. A fast camera loads many
+  patches of plants in a ring around it, so nearly the whole view drew again. A level now keeps 512 areas apart, and
+  `InstanceShadowSplits` keeps 1,024 changed regions (before: 256). The picture is the same.
+  Kubera World at 4K in the editor, flight close to the ground, 4 m for each frame: average 24.4 -> 20.3 and 20.6 -> 17.7 ms, the
+  slowest 5 % of the frames 36.6 -> 24.8 and 39.2 -> 24.7 ms.
+- New developer option Plant Shadow Redraw (`VgCameraRenderer.ShadowRingRedraws`, on by default): when plants near a moving camera start
+  or stop to sway in the shadows, only the stored shadow pages under these plants draw again, and the patches take turns. Before, the
+  pages under each whole patch drew again, most patches in one frame. A plant or tree that starts to sway no longer redraws the coarser
+  shadow levels, which never draw it each frame. A small GPU pass (`LoogaVgRangeHeights.compute`) gives the real heights of the plants in
+  each 2 m cell of the near patches, so a low sun does not redraw the pages at every height of the patch.
+  Kubera World at 4K in the editor, three places, 20 m/s: the slowest 5 % of the frames 31 to 36 ms before, 23 to 26 ms now; average 1.4
+  to 4 ms faster; two to three times fewer pages redrawn.
+- New levels of the developer option Stored Plant Shadow Fade (`VgCameraRenderer.StoredPlantShadowLead`): 24 m Ahead and Keep. The stored
+  shadow pages of far plants draw again only when the camera came much closer, or never. Small plants keep their shadows farther from the
+  camera. The default is now Keep, as in Unreal (before: Small Steps).
+  Kubera World at 4K, median of three places: 0.9 to 1.6 ms faster at 6 m/s, 1.1 to 3.2 ms (24 m Ahead) or 2.0 to 4.1 ms (Keep) at 20 m/s.
+- Fixed: the deferred lighting reads the live sky reflection (`LoogaSkyLight`) when reflection probe blending is off in the URP asset.
+  Before, it read the reflection probe slot of drawn objects, which a full-screen pass does not set. The slot was black, or held the
+  baked sky of the scene, so surfaces in shade could look different after each start of the editor.
+- The volumetric clouds can run on the second GPU queue (async compute) while the GPU filters the shadows and lights the scene
+  (`LoogaSkyCloudsRenderer.AsyncCompute`, on by default). In a deferred renderer they start after the G-buffer, and the sky LUTs move
+  before them. The shadow map of the clouds and the read of the scene depth stay on the graphics queue. A forward renderer keeps the old
+  order. The picture is the same. The Unity editor has no second queue, so only a player can show a gain: not measured yet.
+- New option Overlapping GPU Jobs (`LoogaGpuOverlap`, Developer, on by default): the shading jobs of the virtual geometry materials, the selections
+  of its shadow views and its draws into the shadow pages do not wait for each other. The picture is the same. The native plugin
+  `looga_gpu_overlap` removes the waits that Unity adds. It needs Windows and Direct3D 12, and stops for the session after a problem. It is
+  not an official use of the Unity plugin interface: test it again after each Unity update.
+  Kubera World, built game at 4K: 13.7 -> 12.6 ms in the forest, 18.4 -> 16.3 ms in the main view, median of a flight 19.6 -> 16.7 ms.
+- The realtime global illumination is on by default (`LoogaGi.DefaultMode`): hardware rays, or software rays on a card without ray tracing.
+  It is now the player setting Global Illumination with the levels Low (off) and High. It does nothing while the Looga lighting pass does
+  not run, and it goes on after the end of Play mode in the editor.
+- Materials that glow light their surroundings in the realtime global illumination: the glow map of LoogaSoft/Foliage, and `_EMISSION` with
+  `_EmissionColor` and `_EmissionMap`. Each simplified mesh gets the mean glow of its material. `LoogaGiSettings.EmissionScale` sets the
+  strength (1 by default, 0 = no light). The GPU time is the same.
+- Fix surfaces that glow in the realtime global illumination: they kept the old ambient light, which made a sharp line on a surface that glows
+  only in part.
+- Fix the Hardware mode of the realtime global illumination: only the first quarter of the stored patches got light, so surfaces near the
+  camera became black after movement or in a dense forest. The dispatch used the wrong group size.
+- The realtime global illumination makes its simplified meshes in Burst jobs and reads the material colors from the GPU without a wait.
+  One source looks for near objects in each frame, and jobs test the plants and the virtual geometry. The meshes and the colors are the
+  same as before. Largest main thread time in one frame, Kubera World: 4.2 ms in a flight (before: 54 ms), 10 to 13 ms at the start
+  (before: 70 to 548 ms). `LoogaGiColors.Ground.Albedo` can be null until a provider has the colors.
+- Texture streaming knows the distance of the plants that virtual geometry draws. Before, it used the distance to their world cell, so a
+  plant type far from the camera loaded its largest textures. A compute pass (`LoogaVgNearest.compute`, `VgScene.Nearest`) finds the nearest
+  instance of each mesh, and an asynchronous readback brings the distance to `TextureStreaming`. A mesh larger than 1.5 m has small boxes
+  around the geometry of each material (`VgPartBoxes`), so a camera under a tree does not load the textures of its crown in full size.
+  Plants that wait for their first distance keep their textures as they are, for at most 2 seconds. The sink interface has two new
+  methods with a default (`IInstanceVirtualGeometrySink.RequestNearest`, `GetNearest`).
+- The joint candidate list of the shadow views gives each view a region with the size of its own list. Before, all views got the size of the
+  largest one: 160 MB in the flythrough of Kubera World.
+- Virtual geometry buffers are smaller: they start smaller and follow the measured use of each view.
+- `LoogaCombinedPost` releases the temporal history texture of URP when no pass reads it (63 MB at 4K).
+- Fixed: a player build silently left out the virtual geometry of plants whose leaf textures were not loaded. A build now stops with an
+  error when a plant that the editor draws has no data, and gives a warning for plants that the scene only references. It no longer builds
+  the leaf geometry of plants that nothing draws. `VgMeshTableBuild.WhenBuildsEnd` waits for the background builds. The menu "Prepare
+  Player Meshes" builds the plants that only a script places.
+- Player builds compile much less shader code. The `VgResolve` pixel pass is left out for the materials that shade in compute, except for
+  the variants that the compute form does not cover (`VgShaderStripping`); the compute shading kernels keep only the keyword sets that
+  a project material has (`VgShadeMaterials`); the G-buffer passes keep only the render pass and normal format states that URP uses
+  (`LoogaGBufferVariantStripper`). The G-buffer and resolve passes no longer have the main light shadow keywords, which did not change
+  their code. The `VgResolve` passes compile with DXC. "Solid Compute Shading" and "Run-Time Value Compute Shading" count only in the
+  editor. `VgMaterials.HasResolve` tells if virtual geometry can shade a material.
+- Fix a compile error of the 64-bit hardware raster with the plant fade Dissolve in Unity 6.7 (interpolation of the position).
+- Less graphics memory for virtual geometry: the instance upload buffer is 2 MB and a load uploads in batches, the wind palette starts at
+  16 MB and grows when it is three quarters full, the cluster lists of the shadow views shrink after 60 readbacks with at most half
+  the use, and an instance buffer over 262,144 instances grows by a quarter, not to the double. Kubera World 2026-12-22: -405 MB.
+- The ambient occlusion and bent normal targets have 8 bits for each channel (before 16-bit floats): 63 -> 32 MB at 4K, and half for its two
+  work targets. The SSSS ping-pong target has the description of the temporal anti-aliasing output, so both use the same 63 MB.
+- Realtime global illumination, in development (`LoogaGi`, developer graphics option "Global Illumination", default Off): light that bounces
+  from surfaces and sky light that objects block, near the camera. A cache of surface patches stores the light. Rays against
+  simplified meshes of the terrain, plants, renderers and virtual geometry update it, with ray tracing hardware or with a compute
+  shader (Software) for cards without it. Kubera World 2026-12-22, 4K, RTX 5080, GPU time of its passes in a cave / forest / view from above:
+  Hardware 0.7 / 0.6 / 0.6 ms, Software 2.6 / 5.6 / 3.6 ms. The cache and the ray buffers use approximately 90 to 100 MB.
+- Fix a compile error in players: the Scene view part of `LoogaTemporalAntialiasing` used an editor-only variable.
+- Combined Post Processing (`LoogaCombinedPost`, developer graphics option, default Combined): the Looga tonemap pass also adds the
+  bloom and draws the vignette and the dithering, as the one Tonemap pass of Unreal. URP then skips its LUT, invalid value, temporal
+  and Uber passes. A camera keeps the passes in turn when it uses something that the Looga pass cannot draw: another antialiasing
+  than the Looga temporal pass, a URP effect besides the vignette, MSAA, a render scale, XR, an HDR display, or alpha output.
+- Standard bloom is cheaper with the same light: one bilinear sample for level 0, four for each next level, and the Gaussian blur
+  reads two texels with one sample (`LoogaBloomKernels.GetGaussianTaps`), as Unreal does.
+- The local exposure blur reads 18 trilinear samples in place of 75 cells, and blurs its tiles along rows, then along columns.
+  With the combined pass, its grid reads one pixel of each 2 x 2 block.
+- `LoogaPreviousPicture.HasPostProcessing` tells if a render has post-processing, also when the Looga passes draw it in place of URP.
+- Virtual geometry shading reads the vertex attributes of a pixel with one decoder for each channel (`VgReadTriangleInputs`), as Nanite
+  has one format for each attribute, in place of one loop over all fields and formats. A voxel pixel reads one vertex, not three. The
+  values and the mesh format are the same. Kubera World 2026-12-22, 4K, Compute Shade forest / main view: 2.94 -> 2.80 / 3.87 -> 3.67 ms.
+- Soft Shadow Ray Steps (`LoogaShadowRendererFeature.QuickRaySteps`, 3 or 4, default 4, quality group Shadows): the depth reads of a
+  quick shadow ray. Medium shadows now have 6 rays with 3 steps (before 8 with 4). Low and High did not change. Kubera World 2026-12-22, 4K,
+  Medium, lookup + denoise forest / main view: 0.79 -> 0.69 / 1.31 -> 1.05 ms.
+- Moving Shadow Distance (`VgCameraRenderer.PlantShadowDistance`, `TreeShadowPoseDistance`, developer option, default 20 m, before
+  40 m): the shadows of plants and trees move with the wind only within this distance. The plants sway as before; past the distance the leaves take the
+  shadow of their rest pose. Kubera World 2026-12-22, 4K, all shadow passes forest / main view: 3.1 -> 2.0 / 3.1 -> 2.5 ms.
+- Quality groups (`LoogaQualityGroup`, `LoogaGraphicsOptions.SetQuality` / `SetOverallQuality`): the settings for a player menu, for
+  example Shadows and Foliage. A group offers only the tiers that make a difference (`Levels`): Low and High, Low to High, or Low to
+  Ultra; its last tier is the project settings. An overall tier that a group does not offer uses the nearest one. A tier sets all
+  options of its group. `LoogaQualityTable`, an asset in a Resources folder, replaces the levels of the package; the Graphics Options window
+  makes and edits it. `SaveChoices` / `LoadChoices` keep the tiers of a player; a build loads them at its start. The four old
+  presets (`LoogaGraphicsPreset`, `ApplyPreset`, `presetLevels`) are gone. Shadows is the first complete group: Shadow Resolution, Soft
+  Shadow Rays (now 2 to 16), Tree Shadow Motion (was Far Tree Shadows, new level Still for all trees) and Moving Shadow Error.
+  Kubera World 2026-12-22, 4K, camera GPU time forest / main view: Low 15.5 / 19.1, Medium 15.7 / 19.6, High 16.7 / 20.1 ms.
+- Texture Detail (`TextureStreaming.QualityMipBias`, quality group Textures): Low and Medium keep the streamed textures at a quarter
+  and half of their size. Kubera World 2026-12-22, forest view, streamed textures: Low 146, Medium 337, High 1,130 MB; the GPU
+  time is the same.
+- Quality group Post Processing (Low, High): Low turns off ambient occlusion and the new option Sun Rays
+  (`LoogaAtmosphereRendererFeature.LightShafts`). Kubera World 2026-12-22, 4K, camera GPU time forest / main view: Low 16.0 / 19.4,
+  High 17.2 / 20.5 ms. Sun rays cost 0.3 ms, only in a view toward the sun.
+- Developer graphics options: Fog Detail (`VolumetricFogCellScale`, 0.5 ms less with volumetric fog on) and Cloud Sharpness (0.1 ms).
+  Anti-Aliasing and Effects have no option, so a menu does not show them.
+- Fixed: wrong, too dark sun shadows of plants after a change of the vegetation quality. `InstanceRenderer.SetQuality` took all
+  virtual geometry instances of a prototype out and added them again, so the mesh left the GPU, and the cached shadows drew with its
+  coarse clusters. The new instances now come before the old ones leave, and an equal quality does nothing.
+- Settings check: after a reload the editor warns about a public static graphics setting that no option sets and that is not marked
+  with `LoogaGraphicsOptions.MarkDeveloperSettings`.
+- Quick shadow rays and their denoise cost less with the same picture. A ray first tests the part of its way where the last ray of the
+  pixel found its caster, and reads all depths only without a hit there; the denoise keeps the depth and a packed normal for
+  each pixel in place of positions. `EvenQuickRays`:
+  8 Even (default, the ray count of Unreal at Epic) = an even ring of the sun disk for each ray, more exact than before; 6 Even = the
+  same with 6 rays, about as exact as before. Kubera World 2026-12-22, 4K,
+  lookup + denoise forest / main view: 1.00 -> 0.90 / 1.46 -> 1.38 ms, with 8 Even 0.87 / 1.35, with 6 Even 0.79 / 1.15. `QuickRayReach` is now
+  `QuickRayMinimumLength`; the noise that changed each frame is gone (more flicker in leaves).
+- `VgGBufferAccess`: the step that makes the G-buffer writable for compute shading is public, so other packages can use it
+  (Looga Terrain shared ground shading). The virtual geometry uses the same step as before.
+- Rest shadows (`VgCameraRenderer.RestTreeShadows`, developer graphics option "Far Tree Shadows", default Still): the
+  shadow of a tree past `TreeShadowPoseDistance` (40 m, from its pivot) stands still in its rest pose and stays in the stored
+  pages, while its leaves sway to `TreeWindDistance` (giants too). The virtual geometry shading writes the way of each pixel to
+  its place in the shadow pose (`LoogaVgShadowPose.hlsl`, 32 bits for each pixel) and the page marks and the shadow lookup add it
+  (`LoogaShadowReceiverOffsets`), so leaves do not move through the shadow of their own tree. The shadow goes to its rest pose
+  over the last 30 % of the distance. It needs the direct G-buffer writes; a
+  camera without them keeps the moving shadows. Kubera World 2026-12-22, 4K, camera GPU time forest /
+  main view: still 20.6 -> 18.4 / 22.9 -> 20.7 ms, walking 22.2 -> 19.6 / 23.9 -> 21.5; moving casters 3.3 -> 1.4 / 2.8 -> 0.9.
+- Moving shadow error (`MovingShadowErrorScale`, option "Moving Shadow Error") 1.5 -> 2 texels, as the shadow LOD bias of Nanite in
+  Unreal. Kubera World 2026-12-21, 4K, moving casters forest / main view 3.9 -> 3.2 / 3.4 -> 2.8 ms, 1.7 % less sunlight in the
+  forest view.
+- Moving shadow occlusion (`VgCameraRenderer.MovingShadowOcclusion`, developer graphics option "Moving Shadow Occlusion", default
+  On): a dynamic caster that the static shadow pages cover completely does not draw. `LoogaShadowGpuPages` keeps the farthest
+  static depth of each page in tiles of 16 to 128 texels (`PageBounds`, updated for the filled pages) and the pages with
+  complete static depth (`Occluders`); `LoogaShadowCasterViews.PageOccluders` / `PageBounds` give them to the casters. The
+  picture is the same. Kubera World 2026-12-21, 4K: moving casters in the forest view 2.18 -> 1.86 ms with trees to 60 m,
+  4.29 -> 4.16 to 180 m, main view equal; the test costs up to 0.1 ms.
+- Matched wind distance (`VgCameraRenderer.MatchedWindDistance`, developer graphics option "Tree Wind Distance", default 180 m):
+  a virtual geometry plant and its shadow move with the wind within the same distance and rest past it, as the World Position
+  Offset disable distance of Unreal. Before, plants moved at any distance while the shadows of plants past
+  `WindCasterCacheDistance`, and of slow trees, stood still, so leaves moved through old shadows and faded darker and lighter.
+  The distance is 20 times the radius of an instance, between `PlantWindDistance` (40 m; also for all ranges) and
+  `TreeWindDistance`, from the camera to its center; a giant (a radius of 50 m or more) has `GiantWindDistance` (60 m), because
+  its cut-out leaves make about half of the moving shadow time. The motion fades out over the last 30 %. Off keeps the old rule.
+- Moving shadows take the brick detail of the stored shadows (`MovingBrickShadowCoarseness` 4 -> 1, option "Moving Brick Shadow
+  Detail" default Full): larger bricks took 8 % of the sunlight in the forest view, so a tree got darker when it began to move.
+  Kubera World 2026-12-21, 4K, camera GPU time still, forest / main view: old rule 18.8 / 22.1 ms, trees to 60 m 20.7 / 22.2,
+  100 m 22.1 / 23.8, 180 m 22.8 / 24.9.
+- Plant change refills (`VgCameraRenderer.PlantRangeRefills`, developer graphics option "Plant Change Refills", default On):
+  a change of the instances of a grass or detail range (camera view rules: add, write, remove) refills only the shadow
+  levels finer than the coarse levels, within its shadow end (`VgScene.PlantRefillTexel`,
+  `InstanceShadowSplits.NotifyStaticCastersChanged` with limits), as the stored plant fade does. Before, each streamed
+  detail cell (about 30 ranges of 40 m, 150 to 350 m from a moving camera) refilled every level under it. Kubera World
+  2026-12-21, walking north2 (0.1 m per frame, 300 frames): camera 95 % 28.1 -> 25.9 ms; main unchanged.
+- Direct G-buffer writes (`VgCameraRenderer.DirectGBufferWrites`, developer graphics option "Direct G-Buffer Writes",
+  default On): the virtual geometry compute shading writes the URP G-buffer targets directly, as Unreal's compute
+  materials, and the VgShadeCopy pass does not run. Stock URP only: the resolve replaces the G-buffer textures (and the
+  camera color, GBuffer3) with the same textures with random write access at BeforeRenderingGbuffer, after URP made them
+  and before its G-buffer pass draws (`UniversalResourceData.gBuffer` and `cameraColor` are public). The sRGB GBuffer0
+  takes the raw values of its random write view, so the kernel writes the sRGB encoding. A pixel writes only where the
+  scene depth is its visibility depth; the pixels that take the values of a neighbor (shared shading) get them from the
+  shading pixel, which `VgShareShading` now marks in bits 12 to 15 of the 16-bit shade bins. The deferred stencil bits
+  are not written, so the direct writes run only with the Looga lighting pass (`_LoogaLightingPassActive`, set by
+  `LoogaLightingFeature`), and not into the back buffer; else the copy pass runs. Kubera World 2026-12-21, 4K, 3 pairs,
+  north2 / main: `Looga VG Resolve` 3.58 -> 3.38 / 4.24 -> 4.14 ms (G-Buffer Writes 0.48 -> 0, Compute Shade +0.28 /
+  +0.30), no shade target (about 165 MB). The picture is the same (difference = two runs of the copy pass).
+- Virtual geometry compute shading: a pixel of a bin's pixel list skips the bin tests of `VgLoadResolvePixel` (the classify
+  already put it in the bin), and its visibility and bin code load together (`VgResolveBinKnown`). Before, each test
+  waited for the read before it. Kubera World 2026-12-21, 4K, 3 pairs: `Looga VG Compute Shade` 2.53 -> 2.47 / 3.35 ->
+  3.29 ms (north2 / main). The selection is the same (`VgComputeShadingTests`, `VgMaskedTests`).
+- `InstanceOcclusion.TryGetNewest`: the newest depth capture of a camera, also in the frame that captured it, for
+  consumers after the camera has rendered (Looga Terrain close ground page requests).
+- Instance groups (`VgCameraRenderer.InstanceChunks`, developer graphics option "Instance Groups", default On): the virtual
+  geometry instances are in groups of up to 64 for each 64 m square of the world. The camera and each shadow level test the
+  bounds of the groups first, then only the instances of the groups that they can see, as Unreal's instance hierarchy. The
+  groups go through the range cull, so there are no more dispatches than before. Before, each view tested every instance of
+  the world. The visible instances are the same (`VgInstanceChunkTests`). Kubera World 2026-12-21, 766,000 instances, 4K,
+  north2 / main, walking: `Looga Shadows Prepare GPU Casters` 2.02 -> 0.81 / 1.98 -> 0.78 ms, camera 20.05 -> 18.8 /
+  23.4 -> 22.15 ms. Still: 0.38 -> 0.26 / 0.36 -> 0.24 ms.
+- Joint shadow fills (`VgCameraRenderer.JointShadowFills`, developer graphics option "Joint Shadow Fills", default On): the
+  views that fill cached shadow pages join the cluster hierarchy traversals of the shadow levels, up to four views in each.
+  Walking: `Looga Shadows Prepare GPU Casters` 2.22 -> 2.02 / 2.21 -> 1.99 ms (without the instance groups).
+- Quick shadow rays (`LoogaShadowRendererFeature.QuickShadowRays`, developer graphics option "Soft Shadow Method", level
+  "Quick Rays", now the default): soft sun shadows in one compute pass, the method of Unreal's shadow map ray tracing. Each
+  pixel traces up to 8 short rays (Unreal's Epic quality) through the shadow pages. A wave of neighbor pixels stops after
+  the first ray when all its rays found light, and after two rays when all found a caster (wave operations; without them
+  all rays run). No blocker search runs. The compute denoise follows. The 16 pixels of a 4 x 4 tile share one ray pattern,
+  the same in each frame. All depth reads of a ray run together: 1.10 -> 0.95 / 2.00 -> 1.43 ms at 8 rays. A ray is at
+  least 250 m long: Unreal's length (1.5 times the camera distance) made the dim penumbrae of far casters bright with a
+  low sun. It needs paged doubling levels, the compute denoise and a camera with TAA; other cameras use the filter. Kubera
+  World 2026-12-21, 4K, north2 / main: `Looga Shadows Resolve Virtual Clipmaps` 1.72 -> 0.95 / 1.97 -> 1.43 ms. Flicker
+  after the Looga TAA against the filter: +3 / +2 % in the wind, +5 / +4 % without wind; the picture is about 4 % sharper.
+  Mean error of one pixel to 64 sun points without TAA: 0.0116 / 0.062, the filter 0.0107 / 0.045.
+- Stored plant shadow fade (`VgCameraRenderer.StoredPlantShadowFade`, developer graphics option "Stored Plant Shadow
+  Fade", default On): the cached shadow pages hold the grass and small plants whose shadows fade out with distance. Each
+  patch of plants keeps the camera position of its fade, and the pages under it draw again only after its distance from
+  the camera has changed by about 6 m, one patch per frame (more with a fast camera). Unreal also keeps each instance in
+  the cached pages until they draw again. Before, these plants drew in every frame. Kubera World 2026-12-21, 4K, 3 pairs,
+  north2 / main: camera 19.85 -> 18.65 / 23.7 -> 22.15 ms, walking 22.7 -> 21.3 / 26.1 -> 24.5 ms with the same 95 %
+  frames. The shadow mask, its flicker in the wind and while walking, and the flash check in flight do not change.
+- Shadow page marks: one pixel of each 2 x 2 block marks the shadow pages that it reads, as in Unreal
+  (`LoogaShadowRendererFeature.SparsePageMarks`, developer graphics option "Shadow Page Mark Pixels", default Quarter).
+  Kubera World 2026-12-21, 4K, 3 pairs, north2 / main: `Looga Shadows Mark Pages` 0.74 -> 0.24 / 0.66 -> 0.22 ms, camera
+  about -0.5 ms. The shadow mask, its flicker in the wind and its flicker while walking differ no more than two runs of
+  the old marks.
+- Shadow resolve: a pixel whose blocker search found a blocker at every sample is in full shadow and skips the filter
+  and, in a uniform area, the denoise (`LoogaShadowRendererFeature.SkipFullShadow`, developer graphics option "Skip Full
+  Shadow", default On). `Looga Shadows Resolve Virtual Clipmaps` 1.85 -> 1.59 ms at north2 (85 % of the pixels in shadow),
+  camera about -0.4 ms; no change at main.
+- `LoogaWindSkeletonBaker.BakeHanging`: a wind skeleton for plants that hang from their origin, such as vines (a chain of
+  links from the attachment point down). With it they draw through virtual geometry and move in the wind.
+  `LoogaWindResponse` limits their motion by their length.
+- Instance Surface Scatter (`InstanceSurfaceScatter`): places plants on the surfaces of other objects, for example vines
+  that hang from giant trees and fallen trunks. It does the steps of an Unreal PCG graph: Mesh Sampler (random points by
+  area on the host mesh), Normal To Density (surface angle), World Raycast (free space below), Self Pruning (spacing)
+  and Copy Points (each copy of a host prefab reuses the points of the prefab). Hosts are the placements of prefabs in
+  an `InstanceSet`, for example of a stamp world, and prefab instances under a scene object. A plant longer than the
+  free space is not placed. Clumps leave gaps. The plants go into the `InstanceSet` on the same GameObject, and the
+  editor places them again when an input changes. Unreal 5.8 has no vine tool of its own.
+- `InstanceSet.Revision` changes with each change of the placements. `InstanceSet.CopyPlacements(prototype)` gives the
+  placements of a prototype of all owners.
+- Moving shadow error (`VgCameraRenderer.MovingShadowErrorScale`, developer graphics option "Moving Shadow Error",
+  default 1.5 texels): the virtual geometry shadow views that draw each frame allow a larger cluster error, so plants
+  whose voxel bricks are just above 1 texel draw as bricks and not as triangles. The cached shadows stay at 1 texel: a
+  larger error there takes up to 28 % of the sun from far tree crowns. Kubera World 2026-12-20, 4K, 3 rounds, north2 /
+  main: Dynamic Page Casters 1.52 -> 1.04 / 1.55 -> 1.26 ms. Shadow mask in the full wind, settings changed each frame:
+  0.00 / 0.19 % of the pixels change by more than 0.1; the wind, walk and flight checks show no more flicker or flashes
+  than before.
+- Virtual geometry compute shading binds the material of each bin with one `CommandBuffer.SetComputeParamsFromMaterial`
+  call (`VgCameraRenderer.OneCallMaterialBinding`, developer graphics option "Compute Material Binding", default One
+  Call); unassigned textures still get the defaults of their properties. Before, `BindMaterial` set each shader property
+  with its own call (Foliage about 99 calls per bin, Bark 113, Lit 108, rock faces 198 to 226; about 13,000 per frame).
+  Kubera World 2026-12-20, north2, 4 alternating pairs of 120 frames: main-thread recording (`Inl_Looga VG Compute
+  Shade`) 1.135 -> 0.482 ms; render thread (`Looga VG Compute Shade`) 1.60 -> 1.62 ms (unchanged: Unity expands the
+  material into the same parameter work); GPU unchanged (3 pairs: Compute Shade 3.645 / 3.65, camera 22.98 / 22.86 ms);
+  pictures at the noise level.
+- Virtual geometry compute shading with run-time material values: `VgMaterialValues` (public) holds a property block for
+  a material whose owner writes values outside the shader properties onto it (a material does not give them back by
+  name). New subshader tags: `VgShadeMaterialValues` ("name:2D name:Vector name:Float ...", bound from the block; a
+  missing or destroyed texture, a texture of another dimension or a render texture without its GPU resource gets black)
+  and `VgShadeMaterialValuesKeyword` (a material with this keyword on shades in compute only while it has a block).
+  `VgShadeOptionalTextures` accepts `name:2DArray`. Switch `VgCameraRenderer.RuntimeValueComputeShading`, developer
+  graphics option "Run-Time Value Compute Shading", default on. Unity 6.7 D3D12 limit found: a compute kernel that binds
+  more than 64 resources (textures and buffers) crashed the editor at its first dispatch (three
+  "HasFlag(Flags::kIsResource)" assertions, then `D3D12CommandList::EmitPlacedResourceInit`); Unity does not report it.
+  The rock ground variant bound 68 and crashed three times; each of its textures read alone in compute was fine; at 60
+  it runs. Count the "Resource Bindings" textures in the DXC `-Fc` output of each compute variant and keep them at 64 or
+  fewer. Kubera World 2026-12-20, 4K, 6 alternating pairs: G-Buffer Writes 0.53 / 0.53 (north2), 0.41 / 0.41 ms (main),
+  camera within 0.02 ms (the ground rock pixels are few at these poses). Pictures at the noise level; the rock face
+  pixels are the same.
+- Virtual geometry compute shading for opaque surfaces ("Solid" group): Looga Lit has a compute form
+  (`Shaders/Resources/LoogaLitVgShade.compute`) and a `VgShadeCopy` pass, as Looga Foliage and Bark. Its material buffer
+  moved unchanged to `Includes/LoogaLitInput.hlsl`, and `LoogaLitVgResolve.hlsl` has one material function
+  (`LoogaLitVgShade`) for the pixel pass and the compute form. The foliage kernel (`LoogaFoliageVgShadeKernel.hlsl`)
+  takes the material of another shader through two macros (`LOOGA_VG_SHADE_CHANNELS`, `LOOGA_VG_SHADE`). New subshader
+  tags for `VgComputeShading`: `VgShadeUnsupportedKeywords` (a material with one of these keywords on draws its VgResolve
+  pass; Looga Lit: `_USE_BACKLIGHTING _LOOGA_VERTEX_CAVITY`, which keeps the compute form at 48 variants) and
+  `VgShadeComputeGroup` = `Solid` (switch `VgCameraRenderer.SolidComputeShading`, graphics option "Solid Compute
+  Shading", default on). An unset 3D or 2D array texture property now gets a 1 x 1 default (by its default name) in the
+  compute dispatch, as a material gives a pixel shader. Kubera World 2026-12-20, 4K: the pixel-shader resolve of the 22
+  rock and Looga Lit bins was 0.51 ms of "Looga VG G-Buffer Writes" at north2 (0.37 main). A/B, 5 alternating pairs
+  north2 / 4 main, medians on / off: G-Buffer Writes 0.53 / 1.01, 0.41 / 0.76 ms; VG Compute Shade 3.73 / 3.44, 3.83 /
+  3.56; VG Resolve 4.89 / 5.07, 4.82 / 4.89; camera 21.58 / 21.81, 24.33 / 24.48. Pictures at the frame-to-frame noise
+  level. Tried and removed: `CommandBuffer.SetComputeParamsFromMaterial` (to bind the run-time terrain ground values of
+  rock faces). The crash at that time came from the 64-resource limit (entry above), not from this call.
+- Virtual geometry placeholder buffers (VgView.Dispose): the shared empty buffers of the brick placements
+  (`s_NoBrickPlaces`) and of the vertex pre-pass (`s_NoDeform`) were not released, so each domain reload reported
+  "Leak Detected: Persistent allocates 2 individual allocations" with stack traces into VgView.NoBrickPlaces and
+  VgView.UnbindDeform (Kubera World 2026-12-20). VgView.Dispose now releases them with the other shared placeholders; a
+  later view creates them again. No leak in the four reloads after the fix.
+- GTAO reduced samples (LoogaGTBN.compute PrepareSamples, LoogaGtaoRendererFeature.ReducedSamples): at half resolution each of
+  the 32 slice samples of a pixel read the full resolution depth and the full resolution G-buffer normal, then decoded the
+  normal and turned it into view space: 64 scattered 4K reads for each half resolution pixel (Kubera World 2026-12-20,
+  4K: GTAO = 1.6 ms of the north2 frame, ~1.0 ms of it proportional to the samples). A prepare kernel now stores the raw
+  depth and the octahedral view-space normal (16 bits for each axis) of the pixel of each half resolution texel once
+  (R32G32_UInt, 8 bytes a texel), and a sample reads that texel. A sample takes the pixel of its texel, the same pixel grid
+  that the half resolution AO evaluates. Full resolution AO keeps the old reads. Switch
+  `LoogaGtaoRendererFeature.ReducedSamples`, graphics option "AO Reduced Samples" (default on). Kubera World 4K, 5
+  alternating pairs north2 / 4 main, medians: GTAO 1.51 -> 1.14 / 1.16 -> 0.98 ms, camera 21.815 -> 21.47 / 23.035 ->
+  22.85. Pictures at the frame-to-frame noise level, no brightness shift.
+- Virtual geometry brick placements (VgView.BrickPlaces.cs, LoogaVgWind.hlsl VgWindBrickMovePacked, VgCameraBrickInstance
+  and VgPlacedBrickInstance, LoogaVgRaster.compute): the camera brick raster places each brick of a wind instance once, but
+  the tile classification and the resolve placed it again for each of its pixels (Kubera World 2026-12-20, 4K: 0.2 ms of
+  the compute shading at north2 and main, the largest step of the brick pixel load; a far material saves only 0.08 / 0.25
+  ms). VgRasterBricks now keeps the packed move of each brick and the first brick of each voxel cluster for its visible
+  list entry; VgClassifyTiles and VgLoadBrickPixel read it. A packed move is 16 bytes: the rotation as a quaternion of four
+  signed 16-bit values and the shift of the brick centre as three 21-bit values over +-64 m (worst error 0.09 mm at the
+  corner of a 1.2 m brick in a test of 20,000 random moves). Every camera path places its bricks from the packed move
+  (also the large brick raster and a cluster past the capacity), so raster, classification and resolve agree to the bit;
+  the shadows keep the exact move. The buffer follows a readback of the bricks of the last frame, grows to the need and a
+  tenth (at most 4 M bricks) and shrinks after 120 low readbacks. Switch `VgCameraRenderer.BrickPlacements`, graphics
+  option "Brick Placements" (default on). Kubera World 4K, 5 alternating pairs north2 / 4 main, medians: VG Compute Shade
+  3.87 -> 3.735 / 3.295 -> 3.085 ms, VG Classify 0.40 -> 0.33 / 0.36 -> 0.30, Brick Raster +0.01 / +0.02, camera 21.11 ->
+  20.92 / 24.215 -> 23.98. Pictures at the frame-to-frame noise level. Memory: the Review Camera at 4K needed 2.59 M
+  bricks, 39.5 MB (124 MB with the first 48-byte transforms). Tried before it (no gain): splitting the shading by geometry
+  kind or sorting the pixel lists bricks first, and a cheap far material for brick pixels.
+- Shadow resolve compute denoise (LoogaShadowDenoise.cs, LoogaShadowDenoise.hlsl, LoogaShadowDenoise.compute,
+  LoogaShadowDenoiseWide.compute): the bilateral denoise of the half resolution blocker search (four pixel passes) and of the
+  full resolution filter result (two pixel passes) read the depth of each pixel five times in each pass and rebuilt its
+  position each time. Each pair of passes is now one compute dispatch of 16 x 16 pixel tiles. A group reads the shadow,
+  depth, position, normal and footprint of its tile and its border into groupshared memory one time, then runs the
+  horizontal and the vertical pass from it. A tile with one shadow value keeps the source (both passes return it). The
+  shadow values are halves in groupshared memory, as in the textures between the pixel passes, so the result is the
+  same; only pixels at the screen edge can differ (the pixel passes clamp the UV of a sample). The kernel with samples two
+  pixels apart has its own shader, because its wider border needs more groupshared memory: 30 KB groups ran slower than
+  the pixel passes at the main pose, 14 and 20 KB groups are faster. The texture between the two full resolution passes
+  is no longer allocated (33 MB at 4K). The pixel passes stay for half resolution, rays and normals from depth. Switch
+  `LoogaShadowRendererFeature.ComputeDenoise`, graphics option "Compute Shadow Denoise" (default on). Kubera World 4K:
+  Resolve Virtual Clipmaps 2.51 -> 1.95 ms north2 (blocker search 0.71 -> 0.51, filter denoise 0.74 -> 0.40) and 1.87 ->
+  1.80 ms main; camera -0.6 ms north2, -0.1 ms main (medians of 6 alternating runs). Tried and dropped (no gain): reading
+  the filter taps in batches of 8, reusing the page entry of the receiver for its taps, rebuilding positions from a
+  screen ray in the pixel denoise, and a table of disk directions in place of sin and cos for each tap.
+- Virtual geometry brick shadow setups (VgView.BrickSetups, VgExpandBrickGroups, LoogaVgShadowBricks.hlsl): the grouped brick
+  draw of the dynamic wind shadow views placed each of the 8 corners of a brick with the wind again and loaded the
+  cluster, instance and brick records for each corner (Kubera World 2026-12-20, 4K: wind 0.18-0.30 ms and the record loads
+  about 0.2 ms of 0.95-1.30 ms Page Bricks). VgExpandBrickGroups now runs one group for each voxel cluster of these views
+  and writes a 64-byte setup for each brick slot: the world box as the wind placed it once, the occupancy mask, the fade
+  and the light ray in grid units (halves for all but the box center). The vertex function reads it; a slot past the
+  capacity and the fill views place their corners as before. The buffer follows a readback of the group count of the
+  last frame (a readback right after the expansion read the count before its writes), grows to the need and a tenth, at
+  most 1 M slots, and shrinks after 120 low readbacks. Switch `VgCameraRenderer.BrickShadowSetups`, graphics option "Brick
+  Shadow Setups" (default on). Kubera World 4K: Page Bricks 1.01 -> 0.66 ms north2, 1.42 -> 0.85 ms main; Prepare GPU
+  Casters +0.08 / +0.16 ms; camera about -0.3 ms north2, -0.58 ms main (GPU frame median). Memory: 5-10 MB north2, up to
+  about 100 MB main (four views, 630 k slots in the largest). The old per-corner path is 0.06-0.12 ms slower than before
+  (fill views, switch off).
+- Virtual geometry vertex pre-pass of a camera pass (VgView.Deform.cs, kernels VgPrepareDeform and VgDeformVertices appended
+  last): the hardware raster ran the vertex function three times for each triangle, and the resolve moved the three corners of
+  each pixel again, each with the wind. The pre-pass moves each vertex of the wind clusters of the lists of the pass (hardware,
+  software and masked) once and stores it in 12 bytes: the object-space position as 21 bits on each axis in the range of its
+  cluster (the largest offset from the box center after the wind, stored with the base of the cluster: about a millionth of
+  the cluster size) and the normal as 16-bit octahedral codes. VgVisibilityVertex and VgLoadTrianglePixel read it, so the
+  raster and the resolve take the same corners; a cluster at rest or past the capacity moves its vertices as before. The
+  two-sided test of the vertex function takes the corners as the wind moves them. The buffer grows to the need of a frame and
+  a tenth, and shrinks again after 120 readbacks in a row under 60 % of it. Switch `VgCameraRenderer.VertexPrepass`, graphics
+  option "Vertex Pre-pass" (default on). Kubera World 4K: VG Compute Shade 4.6 -> 3.51 ms north2 and 4.48 -> 3.59 ms main,
+  Hardware Bins 1.23 -> 0.75 / ~1.9 -> 0.91, pre-pass 0.50 / 1.06-1.22 ms; camera about -1 ms north2, about -0.5 to -1 ms
+  main. Memory: 6.4 M vertices north2 (~84 MB), 13.1 M main (152 MB).
+- Virtual geometry resolve: the wind of the three corners of a pixel's triangle walks the bone chain once when the three
+  corners take the same bone (new `VgWindDeformTriangle`; `VgWindFinish` holds the anchor and interaction end of
+  `VgWindDeformAt` for both). Each corner keeps its own turn, so the corners stay at the raster positions. Kubera World 4K:
+  VG Compute Shade 5.07 -> 4.58 ms north2, about 5.0 -> 4.35 ms main. A split test of the triangle rebuild (north2): wind
+  1.0-1.2 ms, vertex values 0.67, positions and weights 0.24, records and bin tests 0.96, visibility 0.53; a second bin
+  test skip for classified pixels gave no gain.
+- Virtual geometry dynamic wind shadow views traverse the cluster hierarchy together (VgView.Joint.cs): each view culls its own
+  instances, then one traversal visits the hierarchy of all views with one dispatch for each level (new kernels VgPrepareNodesViews,
+  VgSelectNodesViews and VgPrepareCandidatesViews, appended last), and each view selects its candidates from its own region of a
+  joint candidate list. The view tests take an explicit view state (VgViewState), so each view selects the same clusters as alone.
+  Switch `VgCameraRenderer.JointShadowViews`, graphics option "Joint Shadow Views" (default on). Kubera World 4K: the 4 wind views
+  ran 104 small dispatches in 0.7 ms with the GPU almost idle (GPU Trace); Prepare GPU Casters 0.86 -> 0.65 ms north2,
+  0.83 -> 0.73 ms main; per-level instances, clusters and triangles the same.
+- Shared shading by contrast (graphics option "Shared Shading" level "Contrast", `VgCameraRenderer.SharedShadingContrast`), now the
+  DEFAULT (`PixelsPerShade` 4, `SharedShadingContrast` 4; Off, Half and Quarter stay in the option): two pixels of one surface share a shading (up to one of four) only where the finished picture of the last render shows at
+  most 4 steps of 255 between them in each display channel, as the software variable rate shading of Unreal Nanite. VgShareShading
+  reprojects each pixel into that picture (new `LoogaPreviousPicture`, Instancing assembly, which the Looga temporal pass fills when it
+  runs) and maps it with the exposure. Without a picture of the last render (no Looga temporal pass), no pixel shares. Kubera World 4K,
+  4 rounds with wind: north2 28.0 -> 26.6 ms, flicker 0.337 -> 0.324, error to the still reference 1.63 -> 1.72 (Quarter: 25.9 ms,
+  2.02); main 27.1 -> 26.6 ms, flicker 0.608 -> 0.604, error 2.29 -> 2.37 (Quarter: 0.666, 2.91).
+- Fixed: big hitches while the camera moves (Kubera World Scene view at 1 m per frame: about 200 ms every 9 frames). The plant shadow
+  split (VgScene.UpdateShadowSplits) moves all split centers together each 9 m and reported the whole bounds of every split range, so
+  the cached shadow pages refilled them all at once (Scene Page Writes 185 ms). Now only a range whose slots can move between the cached
+  pages and the dynamic views reports (SplitSlotsCanChange, the CPU form of ShadowSplitPart). Same flight: no frame over 60 ms,
+  GPU max 203 -> 29 ms.
+- LoogaTemporalAntialiasing: the Scene view jitter also sets Camera.nonJitteredProjectionMatrix (Unity's pattern for a custom
+  TAA jitter). The shadow page plan compares that projection between frames; without it every jittered Scene view frame counted as
+  camera motion (in a test of the same jitter on a Game camera: about 7,900 planned pages and +4 ms CPU each still frame).
+- Virtual geometry dynamic wind shadow views cull a short list of instances (VgScene.WindCandidates: the instances with
+  WindDynamicFlag or ShadowBothFlag, kept by SetWindDynamic) with the new kernel VgCullInstanceList (appended last), not all instances.
+  Switch `VgCameraRenderer.WindInstanceList` (default on). Kubera World 4K: Prepare GPU Casters 0.95 -> 0.83 ms north2, 0.92 -> 0.71
+  main (4 views scanned 509,148 instances for about 7 candidates); the views select the same instances.
+- Two full-screen copies removed: LoogaTonemapPass writes into a new texture that becomes the camera color (no "Looga Tonemap Copy"),
+  and LoogaLightingFeature hands its lighting target on as the camera color (no "Looga Lighting Blit"). A back buffer target keeps the
+  old copies. Kubera World 4K: -0.09 and -0.14 ms; same-session A/B pictures differ less than two pictures of the same path.
+- LoogaTemporalAntialiasing: the resolve pass has a GPU sampler, "Looga TAA Resolve".
+- Shader warnings fixed: LoogaVolumetricCloudNoise `CellRandom` wraps cells with an unsigned modulus (same result; FXC "integer
+  modulus may be much slower"); LoogaVolumetricFog disables FXC X4008 around URP's Shadows.hlsl (a division by w in a branch the main
+  light never takes); LoogaVgData.hlsl `VgListStart` has one return (FXC "potentially uninitialized variable" in some callers). Not
+  fixed: LoogaVgCull VgSelectClusters/VgSelectCandidates/VgSelectSpans use 9 to 11 UAVs, more than D3D11.0 hardware allows (Direct3D 12
+  allows 64).
+- Coarser voxel cut of moving shadows (`VgCameraRenderer.MovingBrickShadowCoarseness`, default 4; graphics option "Moving Brick
+  Shadow Detail" Full/Half/Quarter): in the dynamic wind views, a mesh whose cut is already in its voxel clusters cuts at 4 times the
+  shadow error (LoogaVgCull.compute `_VgWindBrickErrorPixels`, MeshErrorLimit), so the far plants of the plant shadow fade band draw
+  fewer, larger bricks each frame. Kubera World 4K with brick groups: north2 26.7 -> 25.9 ms (moving casters 2.55 -> 1.82), main
+  25.1 -> 24.7, walking 28.9 -> 27.9; pictures within noise. Unset (0) = the old cut.
+- Virtual geometry brick shadows in groups (`VgCameraRenderer.GroupedShadowBricks`, default on): the brick shadow casters draw one instance for each
+  group of 8 bricks of a voxel cluster (LoogaVgCull.compute `VgExpandBrickGroups`, appended last; LoogaVgShadowBricks.hlsl
+  `_VgBrickIndexed` 2), not 128 brick slots for each voxel cluster. The empty slots still ran their vertices (with the cluster record
+  load) and triangle setup: in Kubera World the brick pass time followed the slot count (128 slots 2.43 ms, 8 slots 0.21 ms in north2).
+  The group buffer follows the largest brick list of the view statistics (16 groups for each voxel cluster, 25 % more; a few MB in all,
+  not ~166 MB for the brick list capacities). A frame whose groups overflow it also draws the old form (`VgView.BrickFallbackOffset`),
+  so no shadow piece is lost. Kubera World 4K: brick pass 2.33 -> 1.43 ms north2 (camera 27.8 -> 26.8), 1.62 -> 0.91 ms main
+  (25.8 -> 25.2); 4 to 13 groups for each voxel cluster, so most of the remaining cost is real bricks.
+- Looga Shadows exact page marks (`LoogaShadowRendererFeature.ExactPageMarks`, graphics option "Shadow Page Marks", default Exact):
+  each pixel marks the pages of its own sample reach. Before, a thread marked one rectangle for its 2 x 2 pixels; in foliage those pixels
+  have very different depths, and the rectangle took the pages between them (a study of 2026-12-17 found about 37-42 % of the read pages
+  sampled by no pixel). LoogaShadowPageMark.compute `_LoogaPageMarkOptions.z`. Kubera World 4K: wanted pages -29 % (north2) and -25 %
+  (main), the coverage check (UnmarkedShadowed) changes 0 pixels; north2 -0.6 ms still, -0.4 ms walking with steadier slow frames; the
+  marking pass +0.1 ms.
+- Virtual geometry shadow split (`VgCameraRenderer.ShadowSplit`, graphics option "Plant Shadow Split", default On): a grass range in a
+  dynamic shadow set casts per slot. Plant shadow fade ranges: only the slots past the fade band start minus a 10 m margin draw each
+  frame; wind ranges: only the slots within the wind shadow distance plus 10 m. Their other slots stay in the cached pages. Before, the
+  whole range (about 39 m) drew each frame. The range row 6 zw holds the split center (half floats from the bounds center) and the kind;
+  a split holds while the camera is within the margin of its center, then the range takes a new center and its cached pages refill
+  (`VgScene.UpdateShadowSplits`, ranges one by one). LoogaVgCull.compute `ShadowSplitPart`. Kubera World 4K with
+  Plant Shadow Fade Edge: north2 30.8 -> 28.0 ms, walking 33.0 -> 30.3 ms, the picture unchanged; with the fade Off 24.9 -> 24.0 ms.
+- Looga Shadows page pool pressure (`LoogaShadowReach.Pressure`), as Unreal's page pool load factor (0.85): the level reach now
+  shortens one step (about 9 % of the texels) for each feedback once the wanted pages pass 85 % of the pool, before any page is
+  denied, and goes back one step at a time only below 70 %. Over the whole pool it still shortens at once. Before, the reach changed
+  only at a full pool (pages already denied in that frame) and went back up to four steps at once (a visible sharpness step).
+- Virtual geometry wind shadows: a wind range or instance that leaves the shadow dynamic set (VgWind, 20 m) stays in the dynamic
+  views for `VgScene.WindLeaveFrames` (8) frames (`ShadowBothFlag`), as the plant shadow fade does. The wind update runs after the
+  frame's flush, so the cached pages took the caster only in the next frame: for one frame it cast no shadow anywhere. Flying backward,
+  each row of grass ranges that passed 25 m flashed light in a band (Kubera World grass strip: every 31.25 m, about 40-70 m ahead);
+  trees and bushes that left the set lost their shadow for a frame. Joining the set did not change (a frame drawn twice, not visible).
+- Scene view TAA (editor): the Scene Camera menu "Rendering (Looga)" offers TAA beside FXAA and SMAA. It runs the Looga temporal pass
+  (`LoogaTemporalAntialiasing`) for the Scene view, which URP renders without TAA: the pass jitters the projection of the Scene view
+  camera itself (Halton 2, 3, 8 frames) and keeps a history for it. Its motion is the motion vectors of URP less the change of the jitter
+  (kernel `SceneMotionJitter`), so moving objects and wind keep their motion; the pass adds URP's camera data to the hidden Scene view
+  camera for them. Without those vectors it finds the camera motion from the depth (kernel `SceneMotion`).
+- Virtual geometry camera lists grow to the need of every frame. A camera view is read back only every few frames, so a short peak
+  between two readbacks (for example flying backward, when the last frame's depth hides more clusters and the deferred list fills)
+  dropped clusters without a growth. `VgClear` now folds each frame's counts into peak words of the statistics buffer
+  (`VgView.StatisticsPeakWord`), and the camera readback grows the lists to the peaks and starts them again. A feature renderer made
+  again (a renderer asset change) starts with the list sizes of the last one (`VgCameraRenderer.RestoreCameraLists`), as Unreal's fixed
+  Nanite cluster budgets. A growth logs one line, so a frame with dropped clusters shows in the console.
+- Virtual geometry plant fade (`VgCameraRenderer.PlantFade`, graphics option "Plant Fade"; LoogaVgPlantFade.hlsl): range slots that the
+  camera view rules thin with distance (grass, detail plants) no longer appear and go in one frame. Each slot gets a fade amount from its
+  stable fraction against the drawn share of the density (about 10 m of camera distance in the Kubera World grass). Dissolve (default)
+  draws a growing part of the pixels (interleaved gradient noise moved each frame, smoothed by the temporal filter) in the software raster,
+  the voxel bricks and the hardware visibility passes (keyword VG_PLANT_DISSOLVE: a left out pixel writes the far depth with
+  SV_DepthLessEqual, so the early depth test stays). Grow scales a fading slot about its origin in the triangle camera passes (visibility,
+  software raster, resolve, motion); bricks keep the full size. Off keeps the old rule. Shadow views keep every slot. Kubera World at 4K:
+  Dissolve costs about 0.1 ms in the visibility pass.
+- Virtual geometry range wind shadows: the motion of a range slot's shadow fades with the slot's distance from the camera and
+  stops at the wind shadow distance (LoogaVgWindShadowFade.hlsl, last 30 %). A range joins and leaves the shadow dynamic set as a
+  whole (about 40 x 40 m of grass), and its cached shadow froze the wind pose of the fill frame: the whole block of grass shadows
+  jumped when it joined or left. Now every slot is at its rest pose at that moment, in the cached and in the dynamic pages.
+- Looga Shadows pages: no page waits for a later frame while the camera moves. The coarse levels no longer defer their fills when
+  the fill views do not fit into one cull (`DefersFillViews` is false by default: the frame takes a second cull), and a resident page
+  that must draw again keeps showing its old texels until its fill (`GpuShowStalePages`) instead of the coarser level. The waiting
+  pages read a coarser level without the fine casters, so grass shadows popped in by squares of pages. Kubera World, 48 m walk: frames
+  with late pages 160 -> 2 of 600; cost while moving about 1 ms CPU and 0.1 to 0.6 ms GPU at 4K, nothing with a still camera.
+- Virtual geometry ranges: only a shadow distance shorter than the camera view distance limits the shadows of a range. Else a range
+  casts at every distance (as Unreal Nanite casts into virtual shadow maps at all distances): a shadow distance starts the shadows of a whole range
+  (about 40 x 40 m of grass) at once, which showed as blocks of grass shadows popping in at that distance, and past the draw distance the
+  coarse shadow levels already skip casters as small as grass. Kubera World at 4K: the same cost as the old grass shadow distance of
+  40 m with a still camera, less while walking (no range switches its shadows).
+- Virtual geometry plant shadow fade (`VgCameraRenderer.PlantShadowFade`, graphics option "Plant Shadow Fade"; LoogaVgPlantFade.hlsl):
+  the shadows of range slots end slot by slot where the plants fade out (Edge, default), or also thin with them (Full), with a
+  shadow dither fixed in time, in the hardware, software and brick shadow casters. Ranges with camera view rules no longer cast
+  into the coarse shadow levels. The ranges in the fade band join the shadow dynamic set (`VgScene.UpdatePlantShadowFade`), as
+  the wind ranges near the camera: the dynamic views draw them each frame, and a range refills the cached pages (finer levels
+  only) only when it joins or leaves. Looga Shadows `LoogaShadowRendererFeature.DynamicCasterDistance` gives the levels that
+  draw the dynamic set each frame beyond the wind distance. Refilling the cached pages of the fading ranges while the camera
+  moved cost +4 to +33 ms at 4K while walking. Cost of the dynamic set not measured yet.
+- Looga Shadows shared filter (experimental, off: `LoogaShadowRendererFeature.PixelsPerShadow`, graphics option "Shared Shadows"): the pixels
+  of one surface in a 2 x 2 block take turns to run the soft shadow filter, 1 of 2 or 1 of 4 in each frame (LoogaSharedShadowFilter.compute).
+  A shadow never crosses an edge of depth, and the disk samples belong to the block, so the grain does not change with the turn. Game cameras
+  with temporal antialiasing and paged doubling levels. The filter of the pixel pass moved to LoogaScreenSpaceShadowFilter.hlsl. Kubera World
+  at 4K, 1 of 2: 0.3 to 0.5 ms less, 1 to 3 % more shadow error, 4 to 12 % more flicker alone; with the shared shading of virtual geometry
+  at 1 of 2: 1.5 to 1.8 ms less and -7 to +3 % flicker.
+- Looga Shadows: the shadows of moving plants no longer jump on and off when the page pool is full. Each level now has a reach, the part of
+  its window that serves receivers (`LoogaShadowReach`). It gets shorter when the pages of the frame do not fit the pool, and comes back later
+  when they fit with room to spare (as the resolution bias of the virtual shadow maps in Unreal). It is also shorter when the picture has too
+  few pixels to show the texels: before, a small Scene view needed as many pages as a 4K picture.
+- Virtual geometry shared shading (experimental, off: `VgCameraRenderer.PixelsPerShade`, graphics option "Shared Shading"): the pixels of one
+  surface in a 2 x 2 block take turns to compute their material, 1 of 2 or 1 of 4 in each frame. The visibility, depth, lighting and
+  shadows keep each pixel, and a value never crosses the edge of an object. Only for game cameras with temporal antialiasing:
+  `LoogaTemporalAntialiasing.SharedWeight` gives the borrowed pixels a small weight. Kubera World at 4K, 1 of 2: 0.6 to 2.1 ms less, the same
+  flicker. 1 of 4: 1.5 to 2.3 ms less, up to 8 % more flicker. After J. Hable, Software VRS with Visibility Buffer Rendering (2021).
+- Looga Shadows: levels of 4,096 and 8,192 texels (`LoogaShadowRendererFeature.LevelResolution`, graphics option "Shadow Resolution").
+  The default is 8,192, also for existing renderers: the page pool takes 640 MB for each camera at medium quality (was 160 MB). The page table has 64 x 64 pages for each level (was 32 x 32), and a page mask row has two
+  words. LoogaShadowPageRects.hlsl has the layout for all systems (instancing, terrain and virtual geometry used copies). With more
+  texels, the levels keep their texel sizes and reach farther, the blocker search reads the level that 2,048 texels would give,
+  and the always resident levels keep only the 16 x 16 pages in the middle. 2,048 texels give the same shadows as before.
+- Looga Shadows: no more light and dark speckles in wide soft shadows near the camera. The 16 pixels of each 4 x 4 pixel tile now share one disk
+  of 384 samples (24 for each pixel at medium quality), and the denoise takes the mean of one tile. Before, each shadow texel had its own random
+  turn of the same 24 samples. The denoise was too narrow for texels of several pixels, most of all with 8,192 texels. Kubera World at 4K, trunk
+  under a canopy: 14 to 1.9 % of the penumbra pixels with visible grain, at most 0.1 ms more.
+- Virtual geometry shadows: moving casters (wind) draw straight into the dynamic shadow pages, small clusters with the software raster
+  (`VgShadowRasterPages`). Before, each level drew them into a scratch target of a whole level and scanned its pages. Page casters
+  can use this with `LoogaShadowCasterViews.DynamicPageMarks` and `LoogaShadowPageTarget.Dynamic`.
+- Looga Shadows: no scratch target without a caster that needs it. Dynamic engine casters draw into a small probe target in each
+  frame, and the scratch target comes when the probe holds one (its shadow then comes some frames later). In Edit mode the engine no longer
+  draws the static casters that have a copy in the caster scene. Opaque URP Lit materials draw into the pages with LoogaSoft/Lit.
+- Virtual geometry shadows: moving casters draw only above the shadow pages that a receiver reads. Kubera World, jungle view at 4K: 0.5 ms
+  less.
+- Virtual geometry shadows: each fill of a cached shadow level now checks its cluster lists. Before, only one readback ran at a
+  time: a second fill in the next frames had no check, and when its lists were too small, the shadows of the lost casters stayed away
+  until something redrew them (whole trees without shadows after camera jumps, loading or a turn of the sun). A fill also
+  draws again when an earlier fill already made the lists larger. The shared budget of the fills is five maximum lists (was
+  three): a low sun needs 6.3 M entries in Kubera World. 16 MB more there.
+- Shadow rays (experimental, off: `LoogaShadowRendererFeature.ShadowRays`, graphics option "Soft Shadow Method"): short rays through
+  the shadow pages to points of the sun disk, in place of the blocker search and filter. For cameras with temporal antialiasing.
+- Looga temporal antialiasing (`LoogaTemporalAntialiasing.Enabled`, graphics option "Temporal Antialiasing", on by default in `LoogaPostProcessingFeature`): a
+  replacement for the TAA of URP at native resolution, for game cameras with TAA. Each pixel averages up to 32 frames, 5 while it moves. A
+  running difference of the local light tells a real change from the noise of leaves, so old light leaves quickly and the
+  picture stays calm. It runs before the exposure and the bloom, so both see the calm picture. URP still gives the jitter and the
+  motion vectors, and its own TAA lets the picture through for the time of the render. Kubera World at 4K: 27 to 44 % more detail
+  than the TAA of URP, 32 to 61 % less flicker with wind, +0.2 to 0.3 ms, 166 MB of history. Tests: `LoogaTemporalAntialiasingTests`.
+- Virtual geometry: motion vectors for the plants that the wind moves (`VgCameraRenderer.WindMotionVectors`, off by default). The wind
+  pass also writes the angles of each bone at the time of the last frame, and one pass adds the motion to the motion vectors of
+  URP. Against the exact motion the mean error is 0.001 pixels. The TAA and STP of URP show no visible change with it, and it costs
+  0.6 to 0.8 ms in dense jungle at native 4K: it is for a temporal pass with a long history.
+- Height fog with the sky light capture: fog near the camera takes the mean light around (a blurred mip of the sky light reflection)
+  and gets the colour of the sky behind it with the distance (`Sky Light Capture Full Distance`, default 10 km, 0 = as before).
+  Before, the colours of the horizon showed in the mist in front of a near wall.
+- Looga Sky (`Atmosphere/Runtime/Sky`): one sky profile and one time of day for the sun, the atmosphere, the height fog, the
+  ambient light, the cloud layer and post-processing. `LoogaSky` is the scene component (fixed or running time, `SetTime`,
+  `SetMotionClock` for the wind). `LoogaSkyProfile` holds the sun path, base values and time keys. Each value has a tick box: a
+  value that is not ticked stays as the scene component has it. The profile does not write into the components. "Create Profile
+  From Scene" saves the current sky as a profile with the same look. Without a `LoogaSky` nothing changes. A change of the sun
+  direction redraws all cached shadow pages, so a running time is expensive in dense scenes. Tests: `LoogaSkyProfileTests`.
+- Looga Sky bodies: planets with rings, flat pictures (stations) and glowing arcs in a sky profile (`LoogaSkyBody`). A body has a
+  fixed place in the sky or an orbit around another body. The player can stand on any body, also on a moon that always shows the
+  same side to its planet. Sun path, seasons, moon phases and eclipses follow from the orbits; an eclipse dims the sunlight and the
+  sky. Places come from a formula for the time, not from steps. The bodies draw after the skybox, behind the atmosphere and the
+  cloud layer, and can light the ambient capture (`Lights Scene`). `Night Light` and the far rim fade out at sunset,
+  so the dark side melts into a dark sky. `LoogaGasGiantSurface` bakes a gas giant pattern into a
+  texture. Kubera World giant at 4K: 0.26 -> 0.05 ms. Tests: `LoogaSkyOrbitsTests`.
+- Looga Sky volumetric clouds: clouds with real depth in the sky profile (tab "Clouds"): amount, height, uneven bases, edges, density,
+  high streaks and ripples, wind, and one storm cloud with a flat top. A quarter of a half-size picture gets new rays in each frame.
+  The clouds light the ambient capture and the reflections, and throw soft moving shadows on all solid surfaces, water and volumetric
+  fog without a redraw of the cached shadow pages (`LoogaCloudShadow.hlsl`). Air in the shadow of a cloud shows no sun glow. Without a set cloud amount there is no pass and no memory.
+  The fog pass also draws the clouds in front of land that is farther away than they are, such as a high mountain. The height fog
+  takes its colour from a capture without the cloud shapes. "Clear View" makes the clouds fewer along a line to a landmark.
+  Graphics option "Cloud Sharpness". The old 2D layer is now the tab "Flat Clouds". Kubera World at 4K: +0.41 to +0.50 ms with
+  shadows. Tests: `LoogaSkyCloudsTests`.
+  The clouds skip the rays that the scene hides: a small pass finds the farthest scene depth of each block, and rays whose
+  block and neighbour blocks are nearer than the cloud base keep the last picture. Kubera World at 4K under a forest canopy:
+  0.54 -> 0.24 ms, open view 0.59 -> 0.50 ms.
+- Looga Sky Light `Steady Interval` (default 30 frames): while the sun, the atmosphere and the camera height do not change, as at a
+  fixed time of day, the sky light captures at this interval. A changing sky keeps the `Update Interval`. Kubera World at 4K:
+  0.096 -> 0.006 ms mean.
+- Looga Sky stars: up to 50,000 stars from a seed and a star band (a galaxy seen from inside), both in the sky profile. The stars
+  turn with the planet, flicker, and lie behind the atmosphere, the clouds and the sky bodies. `Daylight Visibility` shows stars in
+  the day sky by a share of the sky brightness. Only the visible stars draw. Without a star value in the profile there is no pass and
+  no memory. Kubera World at 4K: below 0.01 ms. Tests: `LoogaSkyStarFieldTests`.
+- Canopy sky occlusion: a wind change no longer makes the stored crown profiles old. The profile key and grid use the bounds
+  of the meshes at rest (`CanopyProfileBuilder.RestBounds`), not the prototype bounds with the wind reach. A plant whose
+  alpha texture streams in during a profile build waits and gets its profile later. Before, it stayed without occlusion
+  until the next script reload, so giant crowns looked too light. The least plant height is 1 m at rest (before: 1.5 m with the wind reach). All profiles
+  build again once.
+- Virtual geometry wind shadows: the shadow of a plant follows the wind when a part of it within the wind shadow distance moves at
+  least 0.01 radians per second for the camera. Before, the distance went to the bounds of the plant, so a giant tree over the
+  camera drew its whole shadow each frame. Kubera World, 4K, view between two giant trees: shadow levels 1.83 -> 1.13 ms.
+- `LoogaWindResponse.LimitToSize`: limits the wind skeleton motion of plants to their size, so all plants show one wind level
+  without a setting for each plant. The sway grows with the square root of the plant height, the speed falls with it, and a long branch turns less. All
+  materials of one skeleton change together. The rule only reduces motion. Tests: `LoogaWindResponseTests`.
+- Texture streaming: in the editor it also starts with the first render after a script reload. An editor in the background did
+  not start it, so leaf textures stayed at low mips (grey, blurred leaves) until the editor window had the focus.
+- Virtual geometry shadows: the cluster lists of the cached shadow fills have a shared budget of three maximum lists, in
+  place of two (25 MB more at most). After a world load or a jump of the camera all levels now fit in one frame. Before, the
+  leaf cards of some trees cast no shadow for 10 to 20 seconds, or until the next redraw.
+- Foliage on virtual geometry: a triangle under 8 pixels takes the canopy depth, crown direction, leaf variation and color
+  variation of its nearest corner, in place of three corners. At native 4K in dense jungle the frame takes 0.4 ms less.
+- GTAO: in a player it runs on the async compute queue while the GPU draws the shadow maps
+  (`LoogaGtaoRendererFeature.AsyncCompute`). At native 4K the frame takes 0.3 to 2 ms less at half resolution and 1.2 to
+  2.7 ms less at full resolution. The Unity editor runs async compute on the graphics queue, so nothing changes there.
+- Virtual geometry: one full-screen draw writes the values of all compute shaded materials into the G-buffer, in place of
+  one draw for each material with overlapping tiles (`VgCameraRenderer.MergeShadeCopies`). At native 4K in dense jungle
+  the step takes 0.4 ms less and the frame about 0.2 ms less. Each shader with a `VgShadeCopy` pass must have the same stencil in it. The resolve has GPU markers
+  for its steps: `Looga VG Classify`, `Pixel Binning`, `Compute Shade` and `G-Buffer Writes`.
+- Graphics options: `LoogaGraphicsOptions` holds named levels for each feature and the presets Low, Medium, High and
+  Ultra, for a game options menu. A level is a temporary override (`LoogaGtaoRendererFeature.QualityOverride`,
+  `LoogaShadowRendererFeature.HalfResolutionResolveOverride`), so it never changes a saved asset. A package or a project
+  registers its own options. Editor window: Window > LoogaSoft > Graphics Options. It also measures the GPU time of the
+  Game view before and after a change. The choices last until the editor closes.
+- Virtual geometry compute shading packs the pixels of each material bin (`VgCameraRenderer.PackShadingPixels`, default
+  on), as the shade binning of Unreal. The classification makes one pixel list per bin (`VgPixelList*` kernels), and a
+  shading group takes 64 pixels of the list, not one 8 x 8 tile of the bin. With foliage only about a third of the
+  shading threads had a pixel of their bin. Kubera World, north band: GPU frame -1.4 to -2.2 ms at 2560 x 1440 and -3.3
+  to -4.9 ms at 3840 x 2160, the same image; no change at a rock wall. The lists take 4 bytes per screen pixel. Test:
+  `VgComputeShadingTests.PixelListsHoldEachPixelOfABinOnce`.
 - Virtual geometry streams from a page file in a player (stage S4), as Unreal Nanite streams its bulk data. A Windows
   or Linux player build splits each mesh that can stream (`VgPageFileBuild`, `VgPagedPayload`, data format 8): the
   scene table keeps the resident data and the resident pages, and the other pages go into one page file per scene in
@@ -19,6 +706,12 @@
   without software clusters (as Unreal Nanite). Before, the coarse brick levels of all masked meshes did not draw.
   Shadow views are not affected (`VgShadowCaster` uses its own raster). `ForceHardwareRaster` still has no brick raster.
   Kubera World: the GPU cost at the default 64 px did not change (9.4-9.5 ms). At 0 px the brick raster adds 0.47 ms.
+- Virtual geometry bark stays triangles: opaque one-sided material slots of masked meshes (`VgMaterials.IsSolid`,
+  `VgMeshSettings.SolidSlots`) never become voxel bricks. The build groups their clusters apart from the other clusters,
+  and the voxel coverage rays skip their triangles. Voxel shells of bark let rays through to the far side, which drew
+  dark speckle on trunks at 12-20 m (Kubera World: Jungle Pine 1). Kubera World: 10 tree meshes rebuild, frame cost
+  equal (22.7 ms off, 22.2 ms on, at the stage S3 cost spots), 15-25 % more triangles in view. Meshes without solid slots
+  keep their cache keys. Test: `VgBrickTests.SolidSlotsKeepTriangles`.
 - Virtual geometry streams its mesh data, as Unreal Nanite (stage S3). The pages of each streamed mesh install on demand
   into a fixed slot range of the mesh pool (`VgScene.StreamingPoolBytes`, default 512 MB); the cluster records, the
   hierarchy, one state word per cluster and the root pages stay resident. The cut (`SelectCluster`) draws a streaming
@@ -2458,6 +3151,13 @@
   table after the field was enabled before its groups. In edit mode, LateUpdate does not run while the editor is in
   the background, so after a domain reload stamp-placed plants could keep the material colors until the editor got
   the focus. The field still publishes each frame in LateUpdate.
+- Fixed: virtual geometry dropped clusters for some frames after a start, a script reload, or a camera move into a denser area ("the
+  camera lists grew after a frame dropped clusters"). The hierarchy lists of a camera start larger (9 MB for each view), also
+  the software raster list of each pass, the camera lists grow when they are 80 % full, and the editor keeps their sizes over a script reload.
+- Fixed: after an import of a material shader in the editor, the compute shading of virtual geometry logged "Local keyword ... comes from
+  a different shader" in each frame until the next script reload.
+- Fixed: compiler warnings in a player build for fields that only the editor reads. `LoogaGi.ShowLight` is marked as a developer
+  setting.
 
 ## 2.0.0 - 2026-10-14
 

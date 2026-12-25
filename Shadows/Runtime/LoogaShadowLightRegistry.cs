@@ -8,13 +8,13 @@ namespace LoogaSoft.Shadows
     /// </summary>
     internal static class LoogaShadowLightRegistry
     {
-        private static readonly Dictionary<int, LoogaShadowLight> Lights = new(4);
+        private static readonly Dictionary<EntityId, LoogaShadowLight> Lights = new(4);
 
         public static void Register(LoogaShadowLight shadowLight)
         {
             Light light = shadowLight != null ? shadowLight.Light : null;
             if (light != null)
-                Lights[light.GetInstanceID()] = shadowLight;
+                Lights[light.GetEntityId()] = shadowLight;
         }
 
         public static void Unregister(LoogaShadowLight shadowLight)
@@ -23,7 +23,7 @@ namespace LoogaSoft.Shadows
             if (light == null)
                 return;
 
-            int lightId = light.GetInstanceID();
+            EntityId lightId = light.GetEntityId();
             if (Lights.TryGetValue(lightId, out LoogaShadowLight current) && current == shadowLight)
                 Lights.Remove(lightId);
         }
@@ -31,12 +31,12 @@ namespace LoogaSoft.Shadows
         public static bool TryGet(Light light, out LoogaShadowLight shadowLight)
         {
             shadowLight = null;
-            if (light == null || !Lights.TryGetValue(light.GetInstanceID(), out LoogaShadowLight candidate))
+            if (light == null || !Lights.TryGetValue(light.GetEntityId(), out LoogaShadowLight candidate))
                 return false;
 
             if (candidate == null || !candidate.isActiveAndEnabled)
             {
-                Lights.Remove(light.GetInstanceID());
+                Lights.Remove(light.GetEntityId());
                 return false;
             }
 

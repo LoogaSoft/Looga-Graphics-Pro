@@ -2,6 +2,8 @@
 // Include it with #include_with_pragmas inside the pass, after #define LOOGA_FOLIAGE_VG_RESOLVE 1 and the foliage input
 // file. No include guard: pragmas must stay outside preprocessor conditions.
 // The material is LoogaFoliageVgShade (LoogaFoliageVgShade.hlsl).
+// DXC: FXC needs one to three minutes for a variant.
+#pragma use_dxc
 #pragma target 4.5
 #pragma vertex VgResolveVertex
 #pragma fragment LoogaFoliageVgResolveFragment
@@ -11,7 +13,6 @@
 #pragma dynamic_branch_local_fragment _ _RECEIVE_SHADOWS_OFF
 #pragma dynamic_branch_local_fragment _ _SPECULARHIGHLIGHTS_OFF
 #pragma dynamic_branch_local_fragment _ _ENVIRONMENTREFLECTIONS_OFF
-#pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
 #pragma multi_compile_fragment _ EVALUATE_SH_MIXED EVALUATE_SH_VERTEX
 #pragma multi_compile_fragment _ _SCREEN_SPACE_IRRADIANCE
 #pragma multi_compile_fragment _ SHADOWS_SHADOWMASK
@@ -28,6 +29,7 @@
 
 LoogaGBufferOutput LoogaFoliageVgResolveFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth)
 {
+    LoogaFoliageVgSelectChannels();
     VgResolvePixel p;
     if (!VgLoadResolvePixel(pixel.xy, p)) discard;
 

@@ -22,6 +22,7 @@
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgBrickMarch.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowPose.hlsl"
 
 float3 _LightDirection;
 
@@ -54,6 +55,8 @@ struct VgShadowBrickVaryings
     // distance of the ray start ahead of the box point toward the light.
     nointerpolation float4 directionEdge : TEXCOORD2;
     nointerpolation uint2 mask : TEXCOORD3;
+    // The shadow dissolve amount of the plant fade (LoogaVgPlantFade.hlsl VgShadowFadeAmount).
+    nointerpolation float fade : TEXCOORD4;
 };
 
 // 1 = the indexed draw (VgShadowCaster.BrickIndices, VgBrickIndexedArgs): the vertex is a corner of a brick slot
@@ -63,7 +66,42 @@ struct VgShadowBrickVaryings
 // needs no special case. 0 = one vertex for each box vertex (36
 // for each brick slot) that collapses the faces turned away from the light: the draw of old scripts while a shader
 // import and the script reload disagree.
+// 2 = the grouped draw (VgExpandBrickGroups): each instance is one group of 8 brick slots of a voxel cluster, _VgBrickGroups
+// holds its brick list entry << 4 | group, and the index buffer is the first 8 boxes of the indexed draw.
 uint _VgBrickIndexed;
+ByteAddressBuffer _VgBrickGroups;
+uint _VgBrickGroupCapacity;
+// The brick setups of a grouped draw (LoogaVgCull.compute VgStoreBrickSetup): 16 words for each brick slot of each
+// group, the box of the brick as the wind placed it once and the ray of the light through it. A slot at or past the
+// capacity places its corners here.
+ByteAddressBuffer _VgBrickSetups;
+uint _VgBrickSetupCapacity;
+
+// The corner of a brick slot from its setup. False for a slot past the brick count of its cluster (nothing drawn).
+bool VgLoadBrickSetup(uint record, float3 side, inout VgShadowBrickVaryings output)
+{
+    uint address = record * 64u;
+    uint4 last = _VgBrickSetups.Load4(address + 48u);
+    if (last.w == 0u) return false;
+
+    uint4 first = _VgBrickSetups.Load4(address);
+    uint4 axes = _VgBrickSetups.Load4(address + 16u);
+    uint4 rest = _VgBrickSetups.Load4(address + 32u);
+    float3 axisX = float3(f16tof32(axes.x), f16tof32(axes.x >> 16), f16tof32(axes.y));
+    float3 axisY = float3(f16tof32(axes.y >> 16), f16tof32(axes.z), f16tof32(axes.z >> 16));
+    float3 axisZ = float3(f16tof32(axes.w), f16tof32(axes.w >> 16), f16tof32(rest.x));
+    float3 grid = float3(f16tof32(rest.z), f16tof32(rest.z >> 16), f16tof32(rest.w));
+    float3 gridExtent = float3(f16tof32(last.x), f16tof32(last.x >> 16), f16tof32(last.y));
+    float3 direction = float3(f16tof32(last.y >> 16), f16tof32(last.z), f16tof32(last.z >> 16));
+    float3 positionWS = asfloat(first.xyz) + side.x * axisX + side.y * axisY + side.z * axisZ;
+    output.positionWS = positionWS;
+    output.positionCS = ApplyShadowClamping(TransformWorldToHClip(positionWS));
+    output.gridStart = grid + side * gridExtent;
+    output.directionEdge = float4(direction, f16tof32(rest.w >> 16));
+    output.mask = uint2(first.w, rest.y);
+    output.fade = f16tof32(rest.x >> 16);
+    return true;
+}
 
 VgShadowBrickVaryings VgShadowBrickVertex(uint vertexId, uint instanceId)
 {
@@ -71,7 +109,32 @@ VgShadowBrickVaryings VgShadowBrickVertex(uint vertexId, uint instanceId)
     bool indexed = _VgBrickIndexed != 0u;
     uint brickIndex = indexed ? vertexId / 8u : vertexId / VG_BOX_VERTICES;
     uint boxVertex = vertexId % VG_BOX_VERTICES;
-    uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgList) + instanceId));
+    uint entry = instanceId;
+    [branch]
+    if (_VgBrickIndexed == 2u)
+    {
+        // A group past the capacity of the group buffer draws nothing.
+        if (instanceId >= _VgBrickGroupCapacity)
+        {
+            output.positionCS = float4(0.0, 0.0, 0.0, 1.0);
+            return output;
+        }
+        // A slot with a setup of this frame (its group is under the group count, so VgExpandBrickSetups wrote it).
+        uint record = instanceId * 8u + brickIndex;
+        [branch]
+        if (record < _VgBrickSetupCapacity)
+        {
+            uint setupCorner = vertexId % 8u;
+            float3 setupSide = float3(setupCorner & 1u ? 1.0 : -1.0, setupCorner & 2u ? 1.0 : -1.0,
+                setupCorner & 4u ? 1.0 : -1.0);
+            if (!VgLoadBrickSetup(record, setupSide, output)) output.positionCS = float4(0.0, 0.0, 0.0, 1.0);
+            return output;
+        }
+        uint group = _VgBrickGroups.Load(instanceId * 4u);
+        entry = group >> 4;
+        brickIndex += (group & 15u) * 8u;
+    }
+    uint2 visible = _VgVisible.Load2(VgEntryAddress(VgListStart(_VgList) + entry));
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     // Brick slots past the cluster collapse onto one point (nothing drawn), before the instance load: most slots of a
     // cluster are empty.
@@ -85,7 +148,12 @@ VgShadowBrickVaryings VgShadowBrickVertex(uint vertexId, uint instanceId)
     VgInstanceRecord instance = VgLoadInstance(visible.x);
     VgBrick brick = VgLoadBrick(cluster, brickIndex);
     // A brick of a wind instance moves rigidly with its bone.
-    instance = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
+    float poseShare = VgShadowPoseShare(instance, visible.x);
+    [branch]
+    if (poseShare > 0.0)
+    {
+        VgShadowPlaceBrick(VgWindLoadCluster(instance, visible.x, visible.y, 0u), cluster, brick, poseShare, instance);
+    }
     uint corner;
     [branch]
     if (indexed)
@@ -123,6 +191,7 @@ VgShadowBrickVaryings VgShadowBrickVertex(uint vertexId, uint instanceId)
     output.gridStart = (positionOS - brick.origin) / edge + lightOS * lead;
     output.directionEdge = float4(-lightOS / edge, edge * lead);
     output.mask = brick.mask;
+    output.fade = VgShadowFadeAmount(VgLoadInstance(visible.x), visible.x);
     return output;
 }
 

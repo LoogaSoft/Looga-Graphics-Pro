@@ -47,6 +47,8 @@ namespace LoogaSoft.Shadows
         public const int TableSize = LoogaShadowPageStatistics.TableSize;
         public const int LevelCount = LoogaShadowPageStatistics.LevelCount;
         public const int LevelEntries = TableSize * TableSize;
+        // The pages on each axis of one group of LoogaPropagatePageEntries.
+        private const int PropagateGroupSize = 32;
 
         private const int CopyGroupSize = 8;
         // Level difference + 1 of an entry that points at a page of its own level (LoogaEncodePageEntry in
@@ -77,7 +79,9 @@ namespace LoogaSoft.Shadows
         private const int CounterLevels = 1;
         private const int CounterFallbacks = CounterLevels + LevelCount;
         private const int CounterDropped = CounterFallbacks + 1;
-        private const int CounterCount = CounterDropped + 1;
+        // The engine caster probe (LoogaProbeEngineCasters).
+        private const int CounterEngine = CounterDropped + 1;
+        private const int CounterCount = CounterEngine + 1;
 
         private static readonly int CopySourceId = Shader.PropertyToID("_LoogaPageCopySource");
         private static readonly int PoolOutputId = Shader.PropertyToID("_LoogaPagePoolOutput");
@@ -100,6 +104,8 @@ namespace LoogaSoft.Shadows
         private static readonly int PageDepthRowsId = Shader.PropertyToID("_LoogaPageDepthRows");
         private static readonly int PropagationWindowsId = Shader.PropertyToID("_LoogaPagePropagationWindows");
         private static readonly int PropagationDataId = Shader.PropertyToID("_LoogaPagePropagationData");
+        private static readonly int EngineProbeId = Shader.PropertyToID("_LoogaEngineProbe");
+        private static readonly int EngineProbeSizeId = Shader.PropertyToID("_LoogaEngineProbeSize");
         private static readonly int MoveSourceId = Shader.PropertyToID("_LoogaPageMoveSource");
         private static readonly int MovesId = Shader.PropertyToID("_LoogaPageMoves");
         private static readonly int MoveDataId = Shader.PropertyToID("_LoogaPageMoveData");
@@ -309,6 +315,7 @@ namespace LoogaSoft.Shadows
         private int _apronKernel;
         private int _moveKernel;
         private int _propagateKernel;
+        private int _probeKernel;
         // The GPU-owned table: its kernels, and buffers for the kernels of a CPU-owned table.
         private LoogaShadowGpuPages.Kernels _gpuKernels;
         private GraphicsBuffer _noGpuBuffer;
@@ -393,6 +400,7 @@ namespace LoogaSoft.Shadows
             _apronKernel = _shader.FindKernel("LoogaFillPageAprons");
             _moveKernel = _shader.FindKernel("LoogaMovePages");
             _propagateKernel = _shader.FindKernel("LoogaPropagatePageEntries");
+            _probeKernel = _shader.FindKernel("LoogaProbeEngineCasters");
         }
 
         /// <summary>The compute shader of the GPU-owned table (LoogaShadowPageTable.compute).</summary>
@@ -408,17 +416,20 @@ namespace LoogaSoft.Shadows
         /// Starts a frame with the GPU-owned table (stage D2 step 4): the level windows and keys. Then call
         /// <see cref="PlanGpuLevel"/> for each paged level. The GPU allocates the pages after the marks
         /// (<see cref="ExecuteAllocate"/>). The arguments are those of <see cref="Allocate"/>. maximumPenumbra: the largest
-        /// penumbra of the resolve (world units).
+        /// penumbra of the resolve (world units). kernelRadiusScale: LoogaShadowResolvedSettings.KernelRadiusScale.
         /// </summary>
         public bool BeginGpuFrame(Camera camera, int clipmapCount, int tileResolution, Vector4[] pageOrigins,
-            LevelKey[] levelKeys, bool[] paged, int budgetPages, Vector2[] cameraPages, float maximumPenumbra)
+            LevelKey[] levelKeys, bool[] paged, int budgetPages, Vector2[] cameraPages, float maximumPenumbra,
+            float kernelRadiusScale)
         {
             if (!IsSupported || !SupportsGpuTable || camera == null)
                 return false;
 
             using ProfilerMarker.AutoScope scope = AllocateMarker.Auto();
             RemoveDestroyedCameras();
-            budgetPages = Mathf.Max(budgetPages, 2 * WindowPagesPerLevel(tileResolution));
+            // The floor: the resident pages of a level with their dynamic pages, two times.
+            budgetPages = Mathf.Max(budgetPages,
+                2 * WindowPagesPerLevel(LoogaShadowGpuPages.ResidentWindowPages * PageTexels));
             CameraState state = GetOrCreateState(camera, clipmapCount, tileResolution, budgetPages, true);
             state.BudgetPages = budgetPages;
             state.Frame++;
@@ -455,8 +466,8 @@ namespace LoogaSoft.Shadows
                 state.WindowFirstTexel[level] = firstTexel;
                 // The sample reach of the marks (LoogaShadowPageMarking).
                 float pageSize = levelKeys[level].TexelSize * PageTexels;
-                float reach = Mathf.Min(maximumPenumbra, 0.225f * levelKeys[level].TexelSize * tileResolution) / pageSize +
-                    2f / PageTexels;
+                float reach = Mathf.Min(maximumPenumbra,
+                    0.225f * levelKeys[level].TexelSize * tileResolution * kernelRadiusScale) / pageSize + 2f / PageTexels;
                 state.Gpu.SetLevel(level, state.Paged[level], state.WindowFirstPage[level], cameraPages[level], reach, free,
                     refill);
             }
@@ -904,8 +915,7 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>
-        /// The pages with a physical page of the camera's windows after Allocate: per level 32 words (page row modulo 32,
-        /// bit = page column modulo 32).
+        /// The pages with a physical page of the camera's windows after Allocate, in the layout of the marks.
         /// </summary>
         public void GetResidentPages(Camera camera, uint[] words)
         {
@@ -922,14 +932,14 @@ namespace LoogaSoft.Shadows
                 Vector2Int last = state.WindowLastPage[level];
                 for (int y = first.y; y <= last.y; y++)
                 {
-                    uint word = 0u;
+                    ulong columns = 0ul;
                     for (int x = first.x; x <= last.x; x++)
                     {
                         if (state.SlotPages[SlotIndex(level, x, y)] >= 0)
-                            word |= 1u << (x & (TableSize - 1));
+                            columns |= 1ul << (x & (TableSize - 1));
                     }
 
-                    words[level * TableSize + (y & (TableSize - 1))] = word;
+                    LoogaShadowPageRows.Of(words)[level * TableSize + (y & (TableSize - 1))] = columns;
                 }
             }
         }
@@ -1132,6 +1142,7 @@ namespace LoogaSoft.Shadows
             if (state.Gpu != null)
             {
                 cmd.SetBufferData(state.CounterBuffer, ZeroCounter);
+                state.Gpu.RecordBounds(cmd, state.Pool);
                 return;
             }
 
@@ -1271,8 +1282,22 @@ namespace LoogaSoft.Shadows
                 cmd.SetComputeVectorArrayParam(_shader, PropagationWindowsId, state.PropagationWindows);
                 cmd.SetComputeVectorParam(_shader, PropagationDataId, new Vector4(state.ClipmapCount, 0f, 0f, 0f));
                 // One group per level that has a coarser level.
-                cmd.DispatchCompute(_shader, _propagateKernel, state.ClipmapCount - 1, 1, 1);
+                cmd.DispatchCompute(_shader, _propagateKernel, state.ClipmapCount - 1, TableSize / PropagateGroupSize,
+                    TableSize / PropagateGroupSize);
             }
+        }
+
+        /// <summary>
+        /// Writes to the merge counters if the probe target (square, size texels) holds an engine caster. Call between BeginMerges
+        /// and FinishMerges: the page feedback of the frame takes the result.
+        /// </summary>
+        public void ProbeEngineCasters(CommandBuffer cmd, CameraState state, RenderTargetIdentifier probe, int size)
+        {
+            cmd.SetComputeTextureParam(_shader, _probeKernel, EngineProbeId, probe);
+            cmd.SetComputeVectorParam(_shader, EngineProbeSizeId, new Vector4(size, size, 1f / size, 1f / size));
+            cmd.SetComputeBufferParam(_shader, _probeKernel, MergeCounterId, state.CounterBuffer);
+            // Groups of 8 x 8 blocks of 2 x 2 texels.
+            cmd.DispatchCompute(_shader, _probeKernel, size / 16, size / 16, 1);
         }
 
         /// <summary>Binds the pages for the resolve and the transparent receivers.</summary>
@@ -1360,12 +1385,14 @@ namespace LoogaSoft.Shadows
         private static readonly ProfilingSampler ApronSampler = new("Looga Shadows Page Aprons");
         private static readonly ProfilingSampler PropagateSampler = new("Looga Shadows Page Propagation");
         private static readonly ProfilingSampler PageCastersSampler = new("Looga Shadows Page Casters");
+        private static readonly ProfilingSampler DynamicPageCastersSampler = new("Looga Shadows Dynamic Page Casters");
 
         /// <summary>
-        /// The registered page casters draw their static casters into this frame's static pages. The static page write
-        /// pass of a scratch frame calls this while the page write state is bound (<see cref="BeginPageWrites"/>).
+        /// The registered page casters draw their static casters into this frame's static pages, or (dynamic) their dynamic
+        /// casters into the dynamic pages. The page write passes of a scratch frame call this while the page write state is bound
+        /// (<see cref="BeginPageWrites"/>, <see cref="BeginDynamicPageWrites"/>).
         /// </summary>
-        public void DrawPageCasters(CommandBuffer cmd, CameraState state)
+        public void DrawPageCasters(CommandBuffer cmd, CameraState state, bool dynamic)
         {
             List<ILoogaShadowCaster> casters = LoogaShadowCasters.Casters;
             if (_casterViews == null || casters.Count == 0)
@@ -1379,8 +1406,9 @@ namespace LoogaSoft.Shadows
 
             _pageTarget.Set(_casterViews, state.Pool, state.PoolPages, state.TableBuffer,
                 state.Gpu?.Fills ?? state.CopyBuffer, state.ClipmapCount, state.LevelFirstCopy, state.LevelCopyCount,
-                _levelViews, state.Gpu?.Counters);
-            using var scope = new ProfilingScope(cmd, PageCastersSampler);
+                _levelViews, state.Gpu?.Counters, dynamic,
+                dynamic ? GetDynamicLookup(state) : state.Gpu?.StaticLookup ?? state.WriteLookupBuffer);
+            using var scope = new ProfilingScope(cmd, dynamic ? DynamicPageCastersSampler : PageCastersSampler);
             foreach (ILoogaShadowCaster caster in casters)
             {
                 if (caster is ILoogaShadowPageCaster pageCaster)

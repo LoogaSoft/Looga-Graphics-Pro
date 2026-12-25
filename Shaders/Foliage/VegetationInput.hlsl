@@ -40,6 +40,8 @@ UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
 #define _LoogaInstanceData UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _LoogaInstanceData)
 #endif
 
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/VegetationUrpLitInput.hlsl"
+
 struct LoogaVegetationAttributes
 {
     float4 positionOS : POSITION;

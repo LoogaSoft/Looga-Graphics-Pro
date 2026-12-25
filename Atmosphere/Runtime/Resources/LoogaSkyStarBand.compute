@@ -1,0 +1,85 @@
+// Builds the star band of a sky (the glow of a galaxy seen from inside) as the six faces of a cube in orbit space:
+// a soft band, a bright core and dark dust. The brightest part is about 1.
+#pragma kernel GenerateBand
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaSkyCube.hlsl"
+
+RWTexture2DArray<float3> _LoogaSkyStarBandOutput;
+// x = face size in texels, y = seed.
+float4 _LoogaSkyStarBandParams;
+// xyz = pole of the band.
+float4 _LoogaSkyStarBandPole;
+
+uint3 HashCell(uint3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v;
+}
+
+float CellValue(int3 cell)
+{
+    return HashCell((uint3)(cell + 4096)).x * (1.0 / 4294967296.0);
+}
+
+float ValueNoise(float3 p)
+{
+    int3 cell = (int3)floor(p);
+    float3 f = p - floor(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(
+        lerp(lerp(CellValue(cell), CellValue(cell + int3(1, 0, 0)), f.x),
+            lerp(CellValue(cell + int3(0, 1, 0)), CellValue(cell + int3(1, 1, 0)), f.x), f.y),
+        lerp(lerp(CellValue(cell + int3(0, 0, 1)), CellValue(cell + int3(1, 0, 1)), f.x),
+            lerp(CellValue(cell + int3(0, 1, 1)), CellValue(cell + int3(1, 1, 1)), f.x), f.y),
+        f.z);
+}
+
+float Fbm(float3 p)
+{
+    float sum = 0.0;
+    float amplitude = 0.5;
+    [unroll]
+    for (int octave = 0; octave < 5; octave++)
+    {
+        sum += amplitude * ValueNoise(p);
+        p = p * 2.03 + 17.1;
+        amplitude *= 0.5;
+    }
+    return sum / 0.96875;
+}
+
+[numthreads(8, 8, 1)]
+void GenerateBand(uint3 id : SV_DispatchThreadID)
+{
+    float size = _LoogaSkyStarBandParams.x;
+    if (any(id.xy >= (uint2)size) || id.z >= 6u) return;
+
+    float3 direction = LoogaCubeTexelDirection(id, size);
+    float3 pole = _LoogaSkyStarBandPole.xyz;
+    float3 core = normalize(cross(pole, float3(0.0, 0.0, 1.0)));
+    float3 offset = _LoogaSkyStarBandParams.y * float3(0.37, 1.13, 0.71);
+
+    float height = dot(direction, pole) + (Fbm(direction * 2.5 + offset) - 0.5) * 0.12;
+    float towardCore = saturate(dot(direction, core));
+    float width = lerp(0.10, 0.24, towardCore * towardCore);
+    float glow = exp(-Sq(height / width));
+    float bulge = exp(-Sq(height / 0.2)) * pow(towardCore, 12.0);
+
+    // Star clouds: large patches with finer grain in them.
+    float patches = smoothstep(0.25, 0.8, Fbm(direction * 6.0 + offset + 5.0));
+    float grain = smoothstep(0.2, 0.85, Fbm(direction * 22.0 + offset + 23.0));
+    float clouds = lerp(0.2, 1.9, patches) * lerp(0.6, 1.4, grain);
+    // Dust lies close to the middle of the band.
+    float dust = smoothstep(0.42, 0.62, Fbm(direction * 4.5 + offset + 11.0)) * exp(-Sq(height / 0.09));
+    float light = (0.45 * glow + 0.7 * bulge) * clouds * (1.0 - 0.85 * dust);
+    float3 color = lerp(float3(0.72, 0.82, 1.0), float3(1.0, 0.86, 0.68), saturate(bulge * 1.5 + 0.25 * dust));
+    _LoogaSkyStarBandOutput[id] = light * color;
+}

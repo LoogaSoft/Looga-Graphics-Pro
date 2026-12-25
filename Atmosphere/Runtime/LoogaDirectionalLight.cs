@@ -84,6 +84,8 @@ namespace LoogaSoft.Atmosphere
             "near objects too).")]
         [SerializeField] private bool _bloomFollowsHaze = true;
 
+        private static readonly LoogaSkySunSettings NoSky = new LoogaSkySunSettings();
+
         private Light _light;
         private Quaternion _lastRotation;
         private int _lastAtmosphereVersion = -1;
@@ -105,18 +107,24 @@ namespace LoogaSoft.Atmosphere
         }
 
         public Light Light => _light != null ? _light : _light = GetComponent<Light>();
-        public float SourceAngle => _sourceAngle;
-        public float SunDiskScale => _sunDiskScale;
+        public float SourceAngle => Sky.sourceAngle.Or(_sourceAngle);
+        public float SunDiskScale => Sky.sunDiskScale.Or(_sunDiskScale);
         public float VolumetricScatteringIntensity => _volumetricScatteringIntensity;
         public bool LightShaftOcclusion => _lightShaftOcclusion;
         public float OcclusionMaskDarkness => _occlusionMaskDarkness;
         public float OcclusionDepthRange => _occlusionDepthRange;
         public bool LightShaftBloom => _lightShaftBloom;
-        public float BloomScale => _bloomScale;
+        public float BloomScale => Sky.lightShaftStrength.Or(_bloomScale);
         public float BloomThreshold => _bloomThreshold;
         public float BloomMaxBrightness => _bloomMaxBrightness;
         public Color BloomTint => _bloomTint;
         public bool BloomFollowsHaze => _bloomFollowsHaze;
+
+        // The sky profile sets only the atmosphere sun. Other directional lights keep their own values.
+        private LoogaSkySunSettings Sky => ActiveSun == this ? LoogaSkyState.Current.Sun : NoSky;
+        // An eclipse dims the sunlight and the sky with it.
+        private float Illuminance => Sky.illuminance.Or(_illuminance) * (ActiveSun == this ? LoogaSkyState.Current.SunVisibility : 1f);
+        private Color Tint => Sky.color.Or(_color);
 
         /// <summary>
         /// Direction toward the sun in world space.
@@ -161,14 +169,14 @@ namespace LoogaSoft.Atmosphere
         /// </summary>
         public Vector3 GetIlluminanceAtTop()
         {
-            Color color = _color.linear;
+            Color color = Tint.linear;
             Light light = Light;
             if (light != null && light.useColorTemperature)
             {
                 color *= Mathf.CorrelatedColorTemperatureToRGB(light.colorTemperature);
             }
 
-            float intensity = _illuminance * LoogaAtmosphereMath.LuxToUnityIntensity;
+            float intensity = Illuminance * LoogaAtmosphereMath.LuxToUnityIntensity;
             return new Vector3(color.r, color.g, color.b) * intensity;
         }
 
@@ -177,7 +185,18 @@ namespace LoogaSoft.Atmosphere
             ApplyToLight();
         }
 
-        private void ApplyToLight()
+        /// <summary>Copies the values of this component into profile settings.</summary>
+        internal void CopyTo(LoogaSkySunSettings settings)
+        {
+            settings.illuminance.Set(_illuminance);
+            settings.color.Set(_color);
+            settings.sourceAngle.Set(_sourceAngle);
+            settings.sunDiskScale.Set(_sunDiskScale);
+            settings.lightShaftStrength.Set(_bloomScale);
+        }
+
+        /// <summary>Updates the colour and the intensity of the light from the settings, the direction and the sky.</summary>
+        internal void ApplyToLight()
         {
             Light light = Light;
             if (light == null) return;
@@ -192,10 +211,10 @@ namespace LoogaSoft.Atmosphere
                 transmittance = atmosphere.GetTransmittanceAtGround(DirectionToSun);
             }
 
-            Color tint = _color.linear;
+            Color tint = Tint.linear;
             Color linearColor = new Color(tint.r * transmittance.x, tint.g * transmittance.y, tint.b * transmittance.z);
             Color color = linearColor.gamma;
-            float intensity = _illuminance * LoogaAtmosphereMath.LuxToUnityIntensity;
+            float intensity = Illuminance * LoogaAtmosphereMath.LuxToUnityIntensity;
 
             if (Mathf.Abs(light.intensity - intensity) > WriteTolerance * Mathf.Max(1f, intensity))
             {

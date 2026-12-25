@@ -7,6 +7,14 @@
 #pragma kernel VgClassifyTiles
 #pragma kernel VgClassifyPrefix
 #pragma kernel VgClassifyScatter
+// The pixel list of each bin for the packed compute shading: VgPixelListClear, VgPixelListCount (pixels of each bin),
+// VgPixelListPrefix (first pixel and shading dispatch of each bin), VgPixelListScatter (the lists).
+#pragma kernel VgPixelListClear
+#pragma kernel VgPixelListCount
+#pragma kernel VgPixelListPrefix
+#pragma kernel VgPixelListScatter
+// The pixels that take the shading of a neighbor, before the pixel lists.
+#pragma kernel VgShareShading
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
@@ -85,8 +93,8 @@ void VgClassifyTiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, u
             {
                 VgClusterRecord cluster = VgLoadCluster(visible.y);
                 VgBrick brickRecord = VgLoadBrick(cluster, VgBrickIdBrick(visibility));
-                VgInstanceRecord instance = VgWindBrickInstance(VgLoadInstance(visible.x), visible.x, visible.y, cluster,
-                    brickRecord);
+                VgInstanceRecord instance = VgPlacedBrickInstance(VgLoadInstance(visible.x), visible.x, visible.y, cluster,
+                    brickRecord, VgBrickIdEntry(visibility), VgBrickIdBrick(visibility));
                 uint voxelIndex = VgBrickPixelVoxel(instance, cluster, brickRecord, id.xy, asfloat(pixel.y));
                 slot = VgLoadVoxel(cluster, VgBrickRank(brickRecord, voxelIndex)).materialSlot;
                 voxelCode = (voxelIndex + 1u) << 9;
@@ -180,5 +188,242 @@ void VgClassifyScatter(uint3 id : SV_DispatchThreadID)
             _VgBinData.InterlockedAdd((VG_BIN_CURSOR_WORD + bin) * 4u, 1u, entry);
             _VgBinTiles.Store((start + entry) * 4u, packed);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pixel lists. A shading group of a tile and a bin has idle threads for the pixels of the other bins in the tile. With
+// foliage a tile has about two bins, so more than half of the threads were idle. As the shade binning of Unreal, each bin
+// gets the list of its own pixels, and a shading group takes 64 pixels of the list (LoogaFoliageVgShadeKernel.hlsl).
+// ---------------------------------------------------------------------------------------------------------------
+
+// The pixel bins of VgClassifyTiles, read only.
+Texture2D<uint> _VgPixelBinsRead;
+// The words of the lists: pixel count, first pixel and write cursor of each bin.
+RWByteAddressBuffer _VgPixelListData;
+// The pixels of all bins (x | y << 16), from the first pixel of the bin. It has room for each screen pixel, so the lists
+// always fit.
+RWByteAddressBuffer _VgPixelList;
+
+#define VG_TILE_PIXELS 64u
+// The groups in one row of a shading dispatch: one dimension holds at most 65,535 groups, fewer than a 4K target needs.
+#define VG_SHADE_GROUP_ROW 1024u
+
+// The bin + 1 of each pixel of the tile (0 = none), and the first list entry of the tile for the first pixel of each bin.
+groupshared uint VgTileBins[VG_TILE_PIXELS];
+groupshared uint VgTileStarts[VG_TILE_PIXELS];
+
+uint VgLoadPixelBin(uint2 pixel)
+{
+    return all(pixel < _VgClassifySize.xy) ? _VgPixelBinsRead.Load(int3(pixel, 0)) & 511u : 0u;
+}
+
+// The pixels of the tile with the bin: x = all, y = those before the pixel, z = the index of the first one.
+uint3 VgCountTilePixels(uint binCode, uint index)
+{
+    uint3 count = uint3(0u, 0u, VG_TILE_PIXELS);
+    [loop]
+    for (uint other = 0u; other < VG_TILE_PIXELS; other++)
+    {
+        uint same = VgTileBins[other] == binCode ? 1u : 0u;
+        count.x += same;
+        count.y += other < index ? same : 0u;
+        count.z = same != 0u ? min(count.z, other) : count.z;
+    }
+    return count;
+}
+
+[numthreads(64, 1, 1)]
+void VgPixelListClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < VG_MAX_BINS)
+    {
+        _VgPixelListData.Store((VG_BIN_COUNT_WORD + id.x) * 4u, 0u);
+        _VgPixelListData.Store((VG_BIN_CURSOR_WORD + id.x) * 4u, 0u);
+    }
+}
+
+// One group for each tile. The first pixel of each bin adds the pixels of the bin in the tile.
+[numthreads(8, 8, 1)]
+void VgPixelListCount(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    uint binCode = VgLoadPixelBin(id.xy);
+    VgTileBins[index] = binCode;
+    GroupMemoryBarrierWithGroupSync();
+    if (binCode == 0u) return;
+
+    uint3 count = VgCountTilePixels(binCode, index);
+    if (count.z == index)
+    {
+        _VgPixelListData.InterlockedAdd((VG_BIN_COUNT_WORD + binCode - 1u) * 4u, count.x);
+    }
+}
+
+// One group: the first pixel of each bin (as VgClassifyPrefix) and the shading dispatch of 64 pixels for each group.
+[numthreads(256, 1, 1)]
+void VgPixelListPrefix(uint index : SV_GroupIndex)
+{
+    uint count = index < _VgClassifyParameters.x ? _VgPixelListData.Load((VG_BIN_COUNT_WORD + index) * 4u) : 0u;
+    VgPrefix[index] = count;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint offset = 1u; offset < VG_MAX_BINS; offset <<= 1)
+    {
+        uint add = index >= offset ? VgPrefix[index - offset] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        VgPrefix[index] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (index >= _VgClassifyParameters.x) return;
+
+    _VgPixelListData.Store((VG_BIN_START_WORD + index) * 4u, VgPrefix[index] - count);
+    uint groups = (count + VG_TILE_PIXELS - 1u) / VG_TILE_PIXELS;
+    uint rows = (groups + VG_SHADE_GROUP_ROW - 1u) / VG_SHADE_GROUP_ROW;
+    _VgBinDispatch.Store3(index * 12u, uint3(min(groups, VG_SHADE_GROUP_ROW), rows, 1u));
+}
+
+// One group for each tile. The first pixel of each bin takes the list entries of the tile, then each pixel writes itself.
+[numthreads(8, 8, 1)]
+void VgPixelListScatter(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    uint binCode = VgLoadPixelBin(id.xy);
+    VgTileBins[index] = binCode;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint3 count = uint3(0u, 0u, VG_TILE_PIXELS);
+    if (binCode != 0u)
+    {
+        count = VgCountTilePixels(binCode, index);
+        if (count.z == index)
+        {
+            uint entry;
+            _VgPixelListData.InterlockedAdd((VG_BIN_CURSOR_WORD + binCode - 1u) * 4u, count.x, entry);
+            VgTileStarts[index] = _VgPixelListData.Load((VG_BIN_START_WORD + binCode - 1u) * 4u) + entry;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (binCode == 0u) return;
+
+    _VgPixelList.Store((VgTileStarts[min(count.z, VG_TILE_PIXELS - 1u)] + count.y) * 4u, id.x | (id.y << 16));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared shading. The visibility stays at full resolution, and the pixels of one surface in a 2 x 2 block take the material
+// values of one of them. After J. Hable, Software VRS with Visibility Buffer Rendering (2021). A surface = the same material
+// bin and instance at about the same depth, so a value never crosses the edge of an object. Another pixel of the block shades
+// in each frame, and the temporal antialiasing joins the frames. The lighting and the shadows still run for each pixel.
+// ---------------------------------------------------------------------------------------------------------------
+
+// The pixel bins of the pixels that shade. A pixel that takes the values of a neighbor has bin 0 and the neighbor in bits 9
+// (x) and 10 (y): its position = the pixel with these bits of the position flipped. A pixel that shades (bits 0 to 8 not 0) has the pixels
+// of its 2 x 2 block that take its values in bits 12 to 15 (bit 12 + x + 2 y of their place in the block), for the direct
+// G-buffer writes (LoogaFoliageVgShadeTarget.hlsl). The texture has 16 bits.
+RWTexture2D<uint> _VgShadeBins;
+// x = the pixels that one shading can serve, y = the frame, z = 1: a nearer pixel has a larger depth.
+uint4 _VgShare;
+// The largest difference of the depth in one surface, relative to the depth.
+float _VgShareDepth;
+// The contrast rule (VgCameraRenderer.SharedShadingContrast): x the largest difference in each channel of the displayed picture
+// (0..1, 0 = off), y = 1 when the finished picture of the last frame exists, zw the size of the visibility target in pixels.
+float4 _VgShareContrast;
+// The view projection of this frame, inverted (the raster view projection, with the jitter), and of the last picture (without it).
+float4x4 _VgShareInverseViewProj;
+float4x4 _VgSharePreviousViewProj;
+// The last picture (before the exposure, LoogaPreviousPicture) and its exposure (x of element 0).
+Texture2D<float4> _VgPreviousPicture;
+StructuredBuffer<float4> _VgPreviousExposure;
+SamplerState sampler_LinearClamp;
+
+// The displayed color of the last picture where the point of this pixel was, roughly: the exposure, x / (1 + x) and 1 / 2.2. w = 0:
+// the point was off that picture.
+float4 VgSharePreviousDisplay(uint2 pixel, float depth, float exposure)
+{
+    float2 ndc = float2((pixel.x + 0.5) / _VgShareContrast.z * 2.0 - 1.0, 1.0 - (pixel.y + 0.5) / _VgShareContrast.w * 2.0);
+    float4 world = mul(_VgShareInverseViewProj, float4(ndc, depth, 1.0));
+    float4 previous = mul(_VgSharePreviousViewProj, float4(world.xyz / world.w, 1.0));
+    if (previous.w <= 0.0) return 0.0;
+
+    float2 uv = float2(previous.x / previous.w * 0.5 + 0.5, 0.5 - previous.y / previous.w * 0.5);
+    if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
+
+    float3 color = max(_VgPreviousPicture.SampleLevel(sampler_LinearClamp, uv, 0.0).rgb, 0.0) * exposure;
+    return float4(pow(color / (1.0 + color), 1.0 / 2.2), 1.0);
+}
+
+// One thread for each 2 x 2 block.
+[numthreads(8, 8, 1)]
+void VgShareShading(uint3 block : SV_DispatchThreadID)
+{
+    uint2 corner = block.xy * 2u;
+    if (any(corner >= _VgClassifySize.xy)) return;
+
+    // The first pixel of the order shades. The order goes around the block, so a pair has a common side. The extra step after
+    // four frames keeps it apart from the subpixel positions of the jitter, which also repeat after four frames.
+    uint start = _VgShare.y + (_VgShare.y >> 2) + (((block.x ^ block.y) & 1u) << 1) + (block.y & 1u);
+    uint2 pixels[4];
+    uint bins[4];
+    uint instances[4];
+    float depths[4];
+    float4 displays[4];
+    bool contrast = _VgShareContrast.x > 0.0;
+    float exposure = contrast && _VgShareContrast.y > 0.0 ? max(_VgPreviousExposure[0].x, 1e-6) : 0.0;
+    uint turn;
+    [unroll]
+    for (turn = 0u; turn < 4u; turn++)
+    {
+        uint place = (start + turn) & 3u;
+        uint2 pixel = corner + uint2((place ^ (place >> 1)) & 1u, place >> 1);
+        uint binCode = VgLoadPixelBin(pixel);
+        uint2 visibility = VgLoadVisibility(min(pixel, _VgClassifySize.xy - 1u));
+        uint entry = VgIsBrickId(visibility.x) ? VgBrickIdEntry(visibility.x) : (visibility.x >> 7) - 1u;
+        pixels[turn] = pixel;
+        bins[turn] = binCode;
+        instances[turn] = binCode != 0u ? _VgVisible.Load(VgEntryAddress(entry)) : 0xFFFFFFFFu;
+        float depth = asfloat(visibility.y);
+        depths[turn] = _VgShare.z != 0u ? depth : 1.0 - depth;
+        displays[turn] = exposure > 0.0 ? VgSharePreviousDisplay(pixel, depth, exposure) : 0.0;
+    }
+    uint sources[4] = { 0u, 1u, 2u, 3u };
+    uint served[4] = { 1u, 1u, 1u, 1u };
+    [unroll]
+    for (turn = 1u; turn < 4u; turn++)
+    {
+        [unroll]
+        for (uint other = 0u; other < turn; other++)
+        {
+            // The depth of a perspective view with reversed depth is about near / distance.
+            bool same = bins[turn] != 0u && bins[other] == bins[turn] && instances[other] == instances[turn] &&
+                abs(depths[other] - depths[turn]) <= _VgShareDepth * max(depths[other], depths[turn]);
+            // The contrast rule: both points were on the last picture and look alike there (without a picture: no share).
+            float3 difference = abs(displays[other].rgb - displays[turn].rgb);
+            same = same && (!contrast || displays[other].w > 0.0 && displays[turn].w > 0.0 &&
+                max(difference.r, max(difference.g, difference.b)) <= _VgShareContrast.x);
+            bool takes = same && sources[turn] == turn && sources[other] == other && served[other] < _VgShare.x;
+            sources[turn] = takes ? other : sources[turn];
+            served[other] += takes ? 1u : 0u;
+        }
+    }
+    uint takers[4] = { 0u, 0u, 0u, 0u };
+    [unroll]
+    for (turn = 1u; turn < 4u; turn++)
+    {
+        [unroll]
+        for (uint source = 0u; source < turn; source++)
+        {
+            takers[source] |= sources[turn] == source ? 1u << (12u + (pixels[turn].x & 1u) + 2u * (pixels[turn].y & 1u)) : 0u;
+        }
+    }
+    [unroll]
+    for (turn = 0u; turn < 4u; turn++)
+    {
+        uint value = bins[turn] | takers[turn];
+        [unroll]
+        for (uint source = 0u; source < turn; source++)
+        {
+            uint2 offset = pixels[source] ^ pixels[turn];
+            value = sources[turn] == source ? (offset.x | (offset.y << 1)) << 9 : value;
+        }
+        // Writes outside the target have no effect.
+        _VgShadeBins[pixels[turn]] = value;
     }
 }

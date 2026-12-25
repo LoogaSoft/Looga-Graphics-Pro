@@ -1,4 +1,5 @@
 #pragma kernel CSMain
+#pragma kernel PrepareSamples
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 Texture2D<float> _LoogaGtaoDepthTexture;
@@ -80,6 +81,65 @@ bool TryReconstructSample(float2 uv, out float3 sampleViewPos)
         {
             sampleViewPos = ReconstructViewPos(uv, NormalizeDeviceDepth(rawDepth));
             valid = true;
+        }
+    }
+    return valid;
+}
+
+// Reduced samples (LoogaGtaoRendererFeature.ReducedSamples): PrepareSamples stores, for each texel of the work
+// resolution, the raw depth and the view-space normal (octahedral, 16 bits for each axis) of the full resolution pixel
+// that the texel evaluates. The slice samples read this one small texture instead of the full resolution depth and
+// G-buffer normal, so a sample is one cache-friendly read and no normal decode. A sample takes the pixel of its texel.
+Texture2D<uint2> _LoogaGtaoSamples;
+RWTexture2D<uint2> _RW_GtaoSamples;
+int _LoogaGtaoReducedSamples;
+
+// The full resolution pixel that a work resolution texel evaluates (CSMain).
+uint2 GtaoWorkPixel(uint2 texel)
+{
+    return min(texel * (uint)_GTBNResolutionScale, (uint2)_GTBNFullSize.xy - 1);
+}
+
+bool TryReadReducedSample(float2 uv, out float3 sampleViewPos, out float3 sampleNormalVS)
+{
+    sampleViewPos = 0.0;
+    sampleNormalVS = 0.0;
+    bool valid = false;
+    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+    {
+        uint width, height;
+        _LoogaGtaoSamples.GetDimensions(width, height);
+        uint2 texel = min((uint2)(uv * float2(width, height)), uint2(width - 1, height - 1));
+        uint2 stored = _LoogaGtaoSamples.Load(int3(texel, 0));
+        float rawDepth = asfloat(stored.x);
+        if (!IsRawFarDepth(rawDepth))
+        {
+            float2 pixelUV = (float2(GtaoWorkPixel(texel)) + 0.5) * _GTBNFullSize.zw;
+            sampleViewPos = ReconstructViewPos(pixelUV, NormalizeDeviceDepth(rawDepth));
+            float2 octNormal = float2(stored.y & 0xFFFFu, stored.y >> 16) / 65535.0 * 2.0 - 1.0;
+            sampleNormalVS = UnpackNormalOctQuadEncode(octNormal);
+            valid = true;
+        }
+    }
+    return valid;
+}
+
+// The position and view-space normal of a slice sample.
+bool TryReadSample(float2 uv, out float3 sampleViewPos, out float3 sampleNormalVS)
+{
+    bool valid;
+    sampleNormalVS = 0.0;
+    UNITY_BRANCH
+    if (_LoogaGtaoReducedSamples != 0)
+    {
+        valid = TryReadReducedSample(uv, sampleViewPos, sampleNormalVS);
+    }
+    else
+    {
+        valid = TryReconstructSample(uv, sampleViewPos);
+        if (valid)
+        {
+            sampleNormalVS = SampleGBufferNormalVS(uv);
         }
     }
     return valid;
@@ -261,7 +321,8 @@ void CSMain (uint3 id : SV_DispatchThreadID)
             float2 offsetUV1 = uv + omega * texelSize * samplePixels;
             float3 pos1;
 
-            if (TryReconstructSample(offsetUV1, pos1))
+            float3 sampleNormalVS1;
+            if (TryReadSample(offsetUV1, pos1, sampleNormalVS1))
             {
                 sliceSampleWeight += 1.0;
                 totalSampleWeight += 1.0;
@@ -271,7 +332,7 @@ void CSMain (uint3 id : SV_DispatchThreadID)
                 // Sample gbuffer normal directly instead of reconstructing from 4 depth taps.
                 // Normal-map detail in the sampled normal is fine here - creaseWeight only fires
                 // on large angle differences that normal maps don't typically produce.
-                float3 sampleNormalVS = SampleGBufferNormalVS(offsetUV1);
+                float3 sampleNormalVS = sampleNormalVS1;
 
                 if (TryGetOccludingSample(pos1, sampleNormalVS, vpos, geometryNormalVS, effectiveRadius, radius, occlusionWeight, sampleDirectionVS))
                 {
@@ -289,14 +350,15 @@ void CSMain (uint3 id : SV_DispatchThreadID)
             float2 offsetUV2 = uv - omega * texelSize * samplePixels;
             float3 pos2;
 
-            if (TryReconstructSample(offsetUV2, pos2))
+            float3 sampleNormalVS2;
+            if (TryReadSample(offsetUV2, pos2, sampleNormalVS2))
             {
                 sliceSampleWeight += 1.0;
                 totalSampleWeight += 1.0;
 
                 float occlusionWeight;
                 float3 sampleDirectionVS;
-                float3 sampleNormalVS = SampleGBufferNormalVS(offsetUV2);
+                float3 sampleNormalVS = sampleNormalVS2;
 
                 if (TryGetOccludingSample(pos2, sampleNormalVS, vpos, geometryNormalVS, effectiveRadius, radius, occlusionWeight, sampleDirectionVS))
                 {
@@ -352,4 +414,19 @@ void CSMain (uint3 id : SV_DispatchThreadID)
     _RW_GTBNTarget[id.xy] = float4(
         bentNormalWS * 0.5 + 0.5,
         finalOcclusion);
+}
+
+// One thread for each work resolution texel: the raw depth and the packed view-space normal of its pixel (reduced samples).
+[numthreads(8, 8, 1)]
+void PrepareSamples(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    _RW_GtaoSamples.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height) return;
+
+    float2 uv = (float2(GtaoWorkPixel(id.xy)) + 0.5) * _GTBNFullSize.zw;
+    float rawDepth = _LoogaGtaoDepthTexture.SampleLevel(sampler_PointClamp, uv, 0).r;
+    float2 octNormal = PackNormalOctQuadEncode(normalize((float3)SampleGBufferNormalVS(uv))) * 0.5 + 0.5;
+    uint2 packedNormal = (uint2)round(saturate(octNormal) * 65535.0);
+    _RW_GtaoSamples[id.xy] = uint2(asuint(rawDepth), packedNormal.x | (packedNormal.y << 16));
 }

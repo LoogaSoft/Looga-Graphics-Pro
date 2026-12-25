@@ -87,6 +87,11 @@ namespace LoogaSoft.Atmosphere
         [Range(0f, 1f)]
         [SerializeField] private float _skyLightCaptureInscatteringRoughness = 0.15f;
 
+        [Tooltip("Distance in m at which the fog has the full colour of the sky behind it. Nearer fog takes more of the mean " +
+            "light around, so the horizon does not show in the mist in front of a wall. 0 = the sky colour at each distance.")]
+        [Min(0f)]
+        [SerializeField] private float _skyLightCaptureFullDistance = 10000f;
+
         [Header("Volumetric Fog")]
         [Tooltip("Froxel volumetric fog near the camera: shadowed light shafts in the height fog medium (Unreal " +
             "Volumetric Fog). The height fog covers the distance beyond it.")]
@@ -139,19 +144,22 @@ namespace LoogaSoft.Atmosphere
         /// </summary>
         public static LoogaHeightFog Active => Instances.Count > 0 ? Instances[Instances.Count - 1] : null;
 
+        private static LoogaSkyFogSettings Sky => LoogaSkyState.Current.Fog;
+
         public float FogHeight => transform.position.y;
-        public float FogDensity => _fogDensity;
-        public float FogHeightFalloff => _fogHeightFalloff;
+        public float FogDensity => Sky.fogDensity.Or(_fogDensity);
+        public float FogHeightFalloff => Sky.fogHeightFalloff.Or(_fogHeightFalloff);
         public float SecondFogDensity => _secondFogDensity;
         public float SecondFogHeightFalloff => _secondFogHeightFalloff;
         public float SecondFogHeight => transform.position.y + _secondFogHeightOffset;
-        public Color FogInscatteringLuminance => _fogInscatteringLuminance;
-        public Color SkyAtmosphereAmbientContributionColorScale => _skyAtmosphereAmbientContributionColorScale;
+        public Color FogInscatteringLuminance => Sky.inscatteringLuminance.Or(_fogInscatteringLuminance);
+        public Color SkyAtmosphereAmbientContributionColorScale =>
+            Sky.ambientColorScale.Or(_skyAtmosphereAmbientContributionColorScale);
         public float DirectionalInscatteringExponent => _directionalInscatteringExponent;
         public float DirectionalInscatteringStartDistance => _directionalInscatteringStartDistance;
         public Color DirectionalInscatteringLuminance => _directionalInscatteringLuminance;
-        public float FogMaxOpacity => _fogMaxOpacity;
-        public float StartDistance => _startDistance;
+        public float FogMaxOpacity => Sky.fogMaxOpacity.Or(_fogMaxOpacity);
+        public float StartDistance => Sky.startDistance.Or(_startDistance);
         public float FogCutoffDistance => _fogCutoffDistance;
         public Cubemap InscatteringColorCubemap => _inscatteringColorCubemap;
         public float InscatteringColorCubemapAngle => _inscatteringColorCubemapAngle;
@@ -161,6 +169,7 @@ namespace LoogaSoft.Atmosphere
             Mathf.Min(_nonDirectionalInscatteringColorDistance, _fullyDirectionalInscatteringColorDistance);
         public float SkyLightCaptureInscatteringStrength => _skyLightCaptureInscatteringStrength;
         public float SkyLightCaptureInscatteringRoughness => _skyLightCaptureInscatteringRoughness;
+        public float SkyLightCaptureFullDistance => _skyLightCaptureFullDistance;
         public bool VolumetricFog => _volumetricFog;
         public float VolumetricFogScatteringDistribution => _volumetricFogScatteringDistribution;
         public Color VolumetricFogAlbedo => _volumetricFogAlbedo;
@@ -182,5 +191,16 @@ namespace LoogaSoft.Atmosphere
             Instances.Remove(this);
         }
         #endregion
+
+        /// <summary>Copies the values of this component into profile settings.</summary>
+        internal void CopyTo(LoogaSkyFogSettings settings)
+        {
+            settings.fogDensity.Set(_fogDensity);
+            settings.fogHeightFalloff.Set(_fogHeightFalloff);
+            settings.startDistance.Set(_startDistance);
+            settings.fogMaxOpacity.Set(_fogMaxOpacity);
+            settings.ambientColorScale.Set(_skyAtmosphereAmbientContributionColorScale);
+            settings.inscatteringLuminance.Set(_fogInscatteringLuminance);
+        }
     }
 }

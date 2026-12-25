@@ -88,6 +88,9 @@ namespace LoogaSoft.VirtualGeometry
         private Camera _culledCamera;
         private int _culledFrame = -1;
 
+        /// <summary>True when the feature shades its materials in compute (VgCameraRenderer.ComputeShading).</summary>
+        public bool ComputeShading => _computeShading;
+
         /// <summary>The camera renderer of the feature. Null before Create.</summary>
         public VgCameraRenderer Renderer => _renderer;
 
@@ -101,6 +104,8 @@ namespace LoogaSoft.VirtualGeometry
         {
             _renderer?.Dispose();
             _renderer = new VgCameraRenderer();
+            // A renderer asset change creates the renderer again: it keeps the camera list sizes of the last one.
+            _renderer.RestoreCameraLists();
             Support = VgSupport.Get(_renderer, VgSupport.FindRendererData(this));
             VgSupport.LogOnce(Support);
             if (_renderer.IsSupported)

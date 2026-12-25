@@ -153,6 +153,9 @@ namespace LoogaSoft.Lighting
         private static readonly int GBufferNormalsAreOctID = Shader.PropertyToID("_LoogaGBufferNormalsAreOct");
         // 1: the G-buffer passes leave the sky visibility to the lighting pass (PackLoogaGBufferLighting).
         private static readonly int DeferredSkyVisibilityID = Shader.PropertyToID("_LoogaDeferredSkyVisibility");
+        // 1 while the lighting pass lights the camera that records now (Looga virtual geometry reads it on the CPU: its
+        // direct G-buffer writes need this pass).
+        private static readonly int LightingPassActiveID = Shader.PropertyToID("_LoogaLightingPassActive");
         private static readonly int AdvancedMaterialDataEnabledID = Shader.PropertyToID("_LoogaAdvancedMaterialDataEnabled");
         private static readonly int SubsurfaceScatteringEnabledID = Shader.PropertyToID("_LoogaSubsurfaceScatteringEnabled");
         private static readonly int BacklightingEnabledID = Shader.PropertyToID("_LoogaBacklightingEnabled");
@@ -252,6 +255,51 @@ namespace LoogaSoft.Lighting
                 LightType.Spot => spotLightAttenuation,
                 _ => defaultLightAttenuation
             };
+        }
+
+        /// <summary>The falloff of a light without its own <see cref="LoogaLightAttenuation"/>, as shader data.</summary>
+        internal void BuildDefaultAttenuationData(
+            LightType lightType,
+            out Vector4 parameters,
+            out Vector4 curveSamplesA,
+            out Vector4 curveSamplesB)
+        {
+            LoogaLightAttenuationMode mode =
+                GetDefaultAttenuationMode(lightType);
+            float rangeFadeStart = defaultRangeFadeStart;
+            float sourceRadius = defaultSourceRadius;
+            float falloffExponent = defaultFalloffExponent;
+            AnimationCurve attenuationCurve = defaultAttenuationCurve;
+
+            if (lightAttenuationConfiguration ==
+                LightAttenuationConfiguration.PerLightType)
+            {
+                switch (lightType)
+                {
+                    case LightType.Point:
+                        rangeFadeStart = pointRangeFadeStart;
+                        sourceRadius = pointSourceRadius;
+                        falloffExponent = pointFalloffExponent;
+                        attenuationCurve = pointAttenuationCurve;
+                        break;
+                    case LightType.Spot:
+                        rangeFadeStart = spotRangeFadeStart;
+                        sourceRadius = spotSourceRadius;
+                        falloffExponent = spotFalloffExponent;
+                        attenuationCurve = spotAttenuationCurve;
+                        break;
+                }
+            }
+
+            LoogaLightAttenuation.BuildShaderData(
+                mode,
+                rangeFadeStart,
+                sourceRadius,
+                falloffExponent,
+                attenuationCurve,
+                out parameters,
+                out curveSamplesA,
+                out curveSamplesB);
         }
 
         // True when the material extras pass writes data that the lighting pass reads. Model parameters are
@@ -356,6 +404,12 @@ namespace LoogaSoft.Lighting
 
             _activeLightingMaterialModel = lightingModel;
         }
+
+        /// <summary>The last frame (<see cref="Time.renderedFrameCount"/>) in which the lighting pass lit a camera.</summary>
+        public static int LastActiveFrame { get; private set; } = int.MinValue / 2;
+
+        /// <summary>The feature of the last camera with the lighting pass. It can be destroyed.</summary>
+        internal static LoogaLightingFeature Active { get; private set; }
 
         /// <summary>
         /// The models with a keyword in the forward passes (LoogaLightingModelKeywords.hlsl). Disney Burley has none.
@@ -476,6 +530,7 @@ namespace LoogaSoft.Lighting
 
             // The G-buffer passes of this camera apply the sky visibility themselves unless the lighting pass runs.
             Shader.SetGlobalInteger(DeferredSkyVisibilityID, 0);
+            Shader.SetGlobalInteger(LightingPassActiveID, 0);
 
             if (!isActive || (renderingData.cameraData.cameraType != CameraType.Game && renderingData.cameraData.cameraType != CameraType.SceneView))
                 return;
@@ -492,6 +547,9 @@ namespace LoogaSoft.Lighting
             {
                 _customLightingPass.SetRenderer(renderer);
                 renderer.EnqueuePass(_customLightingPass);
+                Shader.SetGlobalInteger(LightingPassActiveID, 1);
+                LastActiveFrame = Time.renderedFrameCount;
+                Active = this;
                 bool deferredSkyVisibility = HasFloatAlpha(renderingData.cameraData.cameraTargetDescriptor.graphicsFormat);
                 Shader.SetGlobalInteger(DeferredSkyVisibilityID, deferredSkyVisibility ? 1 : 0);
             }
@@ -517,6 +575,7 @@ namespace LoogaSoft.Lighting
             Shader.SetGlobalVector(SpecularAAParamsID, Vector4.zero);
             Shader.SetGlobalInteger(AdditionalLightAttenuationCountID, 0);
             Shader.SetGlobalInteger(DeferredSkyVisibilityID, 0);
+            Shader.SetGlobalInteger(LightingPassActiveID, 0);
             if (_activeLightingMaterial != null) CoreUtils.Destroy(_activeLightingMaterial);
             if (_ssssMaterial != null) CoreUtils.Destroy(_ssssMaterial);
 
@@ -822,7 +881,12 @@ namespace LoogaSoft.Lighting
 
                 if (_feature.enableSubsurfaceScattering && ssssProfileTarget.IsValid())
                 {
-                    TextureHandle ssssPingPong = renderGraph.CreateTexture(new TextureDesc(desc) { name = "SSSS PingPong Target" });
+                    TextureHandle ssssPingPong = renderGraph.CreateTexture(new TextureDesc(desc)
+                    {
+                        // The same description as later full-screen targets (the temporal anti-aliasing output), so the render
+                        // graph gives them the same memory.
+                        name = "SSSS PingPong Target", enableRandomWrite = true
+                    });
 
                     using (var builder = renderGraph.AddRasterRenderPass<SSSSPassData>("Looga SSSS Horizontal", out var passData))
                     {
@@ -871,19 +935,29 @@ namespace LoogaSoft.Lighting
                     }
                 }
 
-                using (var builder = renderGraph.AddRasterRenderPass<BlitPassData>("Looga Lighting Blit", out var passData))
+                // The lit image becomes the camera color (no full-screen copy, 0.14 ms at 4K). Only a back buffer
+                // target cannot be replaced: then the lit image is copied into it.
+                if (!resourceData.isActiveTargetBackBuffer)
                 {
-                    passData.source = tempLightingTarget;
-
-                    builder.UseTexture(passData.source, AccessFlags.Read);
-
-                    builder.SetRenderAttachment(activeColor, 0, AccessFlags.Write);
-
-                    builder.SetRenderFunc((BlitPassData data, RasterGraphContext context) =>
+                    resourceData.cameraColor = tempLightingTarget;
+                    activeColor = tempLightingTarget;
+                }
+                else
+                {
+                    using (var builder = renderGraph.AddRasterRenderPass<BlitPassData>("Looga Lighting Blit", out var passData))
                     {
-                        RasterCommandBuffer cmd = context.cmd;
-                        Blitter.BlitTexture(cmd, data.source, new Vector4(1,1,0,0), 0.0f, false);
-                    });
+                        passData.source = tempLightingTarget;
+
+                        builder.UseTexture(passData.source, AccessFlags.Read);
+
+                        builder.SetRenderAttachment(activeColor, 0, AccessFlags.Write);
+
+                        builder.SetRenderFunc((BlitPassData data, RasterGraphContext context) =>
+                        {
+                            RasterCommandBuffer cmd = context.cmd;
+                            Blitter.BlitTexture(cmd, data.source, new Vector4(1,1,0,0), 0.0f, false);
+                        });
+                    }
                 }
 
                 if (stencilTexture.IsValid())
@@ -918,12 +992,12 @@ namespace LoogaSoft.Lighting
             private int BuildAdditionalLightAttenuationData(
                 UniversalLightData lightData)
             {
-                BuildDefaultAttenuationData(
+                _feature.BuildDefaultAttenuationData(
                     LightType.Point,
                     out Vector4 pointParameters,
                     out Vector4 pointCurveA,
                     out Vector4 pointCurveB);
-                BuildDefaultAttenuationData(
+                _feature.BuildDefaultAttenuationData(
                     LightType.Spot,
                     out Vector4 spotParameters,
                     out Vector4 spotCurveA,
@@ -995,50 +1069,6 @@ namespace LoogaSoft.Lighting
                 }
 
                 return additionalLightIndex;
-            }
-
-            private void BuildDefaultAttenuationData(
-                LightType lightType,
-                out Vector4 parameters,
-                out Vector4 curveSamplesA,
-                out Vector4 curveSamplesB)
-            {
-                LoogaLightAttenuationMode mode =
-                    _feature.GetDefaultAttenuationMode(lightType);
-                float rangeFadeStart = _feature.defaultRangeFadeStart;
-                float sourceRadius = _feature.defaultSourceRadius;
-                float falloffExponent = _feature.defaultFalloffExponent;
-                AnimationCurve attenuationCurve = _feature.defaultAttenuationCurve;
-
-                if (_feature.lightAttenuationConfiguration ==
-                    LightAttenuationConfiguration.PerLightType)
-                {
-                    switch (lightType)
-                    {
-                        case LightType.Point:
-                            rangeFadeStart = _feature.pointRangeFadeStart;
-                            sourceRadius = _feature.pointSourceRadius;
-                            falloffExponent = _feature.pointFalloffExponent;
-                            attenuationCurve = _feature.pointAttenuationCurve;
-                            break;
-                        case LightType.Spot:
-                            rangeFadeStart = _feature.spotRangeFadeStart;
-                            sourceRadius = _feature.spotSourceRadius;
-                            falloffExponent = _feature.spotFalloffExponent;
-                            attenuationCurve = _feature.spotAttenuationCurve;
-                            break;
-                    }
-                }
-
-                LoogaLightAttenuation.BuildShaderData(
-                    mode,
-                    rangeFadeStart,
-                    sourceRadius,
-                    falloffExponent,
-                    attenuationCurve,
-                    out parameters,
-                    out curveSamplesA,
-                    out curveSamplesB);
             }
 
             private static void GetMainLightConstants(UniversalLightData lightData, out Vector4 lightPosition, out Vector4 lightColor)

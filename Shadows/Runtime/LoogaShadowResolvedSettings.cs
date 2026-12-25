@@ -31,16 +31,23 @@ namespace LoogaSoft.Shadows
         // Stage C2 step 7 (U-C35 = A): the page pool budget in MB of the quality tier (PagedResolve).
         public readonly float PagePoolBudget;
 
-        // Doubling frames: every tier uses level tiles of 2,048 texels (16 x 16 pages). A tile of 4,096 texels has
-        // a window of 33 x 33 pages, more than the page table holds (32 x 32).
-        private const int DoublingAtlasResolution = 4096;
+        // The part of a level's radius that limits its kernels (LoogaKernelRadius of LoogaShadowClipmapLevels.hlsl).
+        public readonly float KernelRadiusScale;
+
+        /// <summary>The level resolution of the near clipmap radius and of the level count: 16 x 16 pages.</summary>
+        internal const int BaseLevelResolution = 2048;
+
+        // The page table holds 64 x 64 pages of 128 texels for each level.
+        private const int MaximumLevelResolution =
+            LoogaShadowPageStatistics.TableSize * LoogaShadowPageStatistics.PageTexels;
 
         private LoogaShadowResolvedSettings(
             LoogaShadowSettings settings,
             LoogaShadowLight shadowLight,
             string settingsSource,
             int maximumDoublingLevels,
-            LoogaShadowQuality? quality)
+            LoogaShadowQuality? quality,
+            int levelResolution)
         {
             Quality = quality ?? settings.Quality;
             RenderSceneView = settings.RenderSceneView;
@@ -78,13 +85,25 @@ namespace LoogaSoft.Shadows
             // Doubling levels (U-C23 = A): levels until the radius reaches the shadow distance, at most the maximum.
             // A larger ratio keeps the doubling and stops short of the shadow distance.
             DoublingLevels = maximumDoublingLevels > 0;
+            KernelRadiusScale = 1f;
             if (DoublingLevels)
             {
                 // The tier moves the finest level by whole doublings (U-C35 = A). For camera-centred doubling
                 // levels, this gives the same pages as a whole-level resolution bias.
-                AtlasResolution = DoublingAtlasResolution;
                 NearClipmapRadius *= GetDoublingRadiusScale(Quality);
                 ClipmapCount = GetDoublingLevelCount(NearClipmapRadius, ShadowDistance, maximumDoublingLevels);
+                // More texels: the levels keep their texel sizes and grow, so the coarsest levels do not change. Finer levels
+                // come in front, down to the near radius, while the level capacity has room.
+                int resolution = Mathf.Clamp(Mathf.ClosestPowerOfTwo(levelResolution), BaseLevelResolution,
+                    MaximumLevelResolution);
+                int scale = resolution / BaseLevelResolution;
+                int doublings = Mathf.RoundToInt(Mathf.Log(scale, 2f));
+                int finerLevels = Mathf.Min(doublings, maximumDoublingLevels - ClipmapCount);
+                ClipmapCount += finerLevels;
+                NearClipmapRadius *= 1 << (doublings - finerLevels);
+                AtlasResolution = 2 * resolution;
+                KernelRadiusScale = 1f / scale;
+                PagePoolBudget *= scale;
             }
 
             // The finest level is never cached, and each cached level needs up to two extra culling splits.
@@ -136,12 +155,14 @@ namespace LoogaSoft.Shadows
         /// <param name="maximumDoublingLevels">
         /// 0: the quality table's receiver-fitted levels. Else paged doubling levels, at most this many (stage C2 6c).
         /// </param>
+        /// <param name="levelResolution">The texels on each axis of a doubling level.</param>
         /// <param name="quality">A tier that replaces the settings' quality (Scene view quality), or null.</param>
         public static LoogaShadowResolvedSettings Resolve(
             LoogaShadowSettings rendererSettings,
             LoogaShadowLight shadowLight,
             int maximumDoublingLevels = 0,
-            LoogaShadowQuality? quality = null)
+            LoogaShadowQuality? quality = null,
+            int levelResolution = BaseLevelResolution)
         {
             rendererSettings.EnsureInitialized();
             LoogaShadowProfile lightProfile = shadowLight != null ? shadowLight.ProfileOverride : null;
@@ -160,7 +181,8 @@ namespace LoogaSoft.Shadows
             }
 
             settings.Validate();
-            return new LoogaShadowResolvedSettings(settings, shadowLight, source, maximumDoublingLevels, quality);
+            return new LoogaShadowResolvedSettings(settings, shadowLight, source, maximumDoublingLevels, quality,
+                levelResolution);
         }
     }
 }

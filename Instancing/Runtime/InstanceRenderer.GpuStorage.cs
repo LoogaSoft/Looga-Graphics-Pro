@@ -122,7 +122,7 @@ namespace LoogaSoft.Instancing
             Bounds world = pivots;
             world.Expand(2 * reach);
             population.IncludeWorldBounds(world);
-            if (population.StaticCaster) IncludeStaticCasterBounds(world, GetStaticCasterLimits(population));
+            if (population.StaticCaster) IncludeStaticCasterBounds(population, world);
             if (InstanceCount == 0)
             {
                 _worldBounds = world;
@@ -148,10 +148,7 @@ namespace LoogaSoft.Instancing
             CheckDisposed();
             CheckGpuStorage();
             if (!TryResolve(range, out Population population, out Population.RangeRecord record)) return false;
-            if (population.StaticCaster)
-            {
-                IncludeStaticCasterBounds(RangeBounds(population, record), GetStaticCasterLimits(population));
-            }
+            if (population.StaticCaster) IncludeStaticCasterBounds(population, RangeBounds(population, record));
             RemoveVirtualGeometryRange(population, record);
             population.RemoveRange(record);
             ChangeRangeCells(range.Prototype, record.Pivots, range.Count, -1);
@@ -206,10 +203,7 @@ namespace LoogaSoft.Instancing
                     TryResolve(write.Range, out _, out Population.RangeRecord record);
                     record.Written = true;
                     MarkVirtualGeometryRange(population, record);
-                    if (population.StaticCaster)
-                    {
-                        IncludeStaticCasterBounds(RangeBounds(population, record), GetStaticCasterLimits(population));
-                    }
+                    if (population.StaticCaster) IncludeStaticCasterBounds(population, RangeBounds(population, record));
                     EnsureDescriptorCapacity((ranges + 1) * 4);
                     _rangeDescriptorData[ranges * 4] = (uint)write.SourceOffset;
                     _rangeDescriptorData[ranges * 4 + 1] = (uint)record.Start;

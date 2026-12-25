@@ -1,0 +1,50 @@
+// Looga virtual geometry: the lowest and the highest slot in each cell of instance ranges (VgScene.Heights.cs). The moving
+// shadow split then redraws only the shadow pages at the real height of the plants, not at every height of the patch.
+#pragma kernel VgHeightsClear
+#pragma kernel VgHeightsRange
+
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+#define VG_HEIGHTS_GROUP 64u
+// The heights of a cell are 16 bit steps from the lowest to the highest point of the range bounds.
+#define VG_HEIGHTS_STEPS 65535.0
+
+// Two words for each cell: the lowest and the highest step. A cell without a live slot keeps lowest > highest.
+RWByteAddressBuffer _VgHeights;
+uint _VgHeightsWords;
+// The first range slot, the slot count, and the first word of the range in _VgHeights.
+uint _VgHeightsFirst;
+uint _VgHeightsCount;
+uint _VgHeightsOffset;
+// The first cell (x, z) and the cell counts.
+int4 _VgHeightsGrid;
+// x the lowest height, y the steps for each meter, z the cells for each meter.
+float4 _VgHeightsScale;
+// The center of the mesh sphere, as the split of the cull uses it (LoogaVgCull.compute ShadowSplitPart).
+float4 _VgHeightsCenter;
+
+[numthreads(VG_HEIGHTS_GROUP, 1, 1)]
+void VgHeightsClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x * 2u < _VgHeightsWords)
+    {
+        _VgHeights.Store2(id.x * 8u, uint2(0xFFFFFFFFu, 0u));
+    }
+}
+
+[numthreads(VG_HEIGHTS_GROUP, 1, 1)]
+void VgHeightsRange(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VgHeightsCount) return;
+
+    uint slot = _VgHeightsFirst + id.x;
+    if (VgInstanceMesh(slot) == VG_DEAD_MESH) return;
+
+    float3 center = mul(VgLoadInstance(slot).objectToWorld, float4(_VgHeightsCenter.xyz, 1.0)).xyz;
+    // A center outside the bounds counts in the border cell.
+    int2 cell = clamp((int2)floor(center.xz * _VgHeightsScale.z) - _VgHeightsGrid.xy, 0, _VgHeightsGrid.zw - 1);
+    float height = clamp((center.y - _VgHeightsScale.x) * _VgHeightsScale.y, 0.0, VG_HEIGHTS_STEPS);
+    uint address = (_VgHeightsOffset + (uint)(cell.y * _VgHeightsGrid.z + cell.x) * 2u) * 4u;
+    _VgHeights.InterlockedMin(address, (uint)floor(height));
+    _VgHeights.InterlockedMax(address + 4u, (uint)ceil(height));
+}

@@ -227,6 +227,56 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void RootBricksIsInTheHashOnlyWhenSet()
+        {
+            VgMeshSource source = CrownWithTrunk();
+            VgMeshSettings usual = VgMeshSettings.Default;
+            usual.VoxelBricks = true;
+            VgMeshSettings coarse = usual;
+            coarse.RootBricks = 2;
+            Assert.That(VgMeshBuilder.ComputeSourceHash(source, coarse),
+                Is.Not.EqualTo(VgMeshBuilder.ComputeSourceHash(source, usual)), "with bricks");
+            // Without voxel bricks the field has no effect: the data keeps its key.
+            usual.VoxelBricks = coarse.VoxelBricks = false;
+            Assert.That(VgMeshBuilder.ComputeSourceHash(source, coarse),
+                Is.EqualTo(VgMeshBuilder.ComputeSourceHash(source, usual)), "without bricks");
+        }
+
+        [Test]
+        public void SolidSlotsKeepTriangles()
+        {
+            VgMeshSource source = CrownWithTrunk();
+            VgMeshSettings bricksOnly = VgMeshSettings.Default;
+            bricksOnly.VoxelBricks = true;
+            VgMeshSettings solid = bricksOnly;
+            solid.SolidSlots = 1u;
+            Assert.That(VgMeshBuilder.ComputeSourceHash(source, solid),
+                Is.Not.EqualTo(VgMeshBuilder.ComputeSourceHash(source, bricksOnly)), "the solid slots are in the hash");
+
+            // Without the rule the trunk becomes voxels too (the test sees the change).
+            VgMeshData mixed = VgMeshBuilder.Build(source, bricksOnly);
+            Assert.That(VoxelMaterials(mixed), Has.Member(0), "trunk voxels without solid slots");
+
+            VgMeshData data = VgMeshBuilder.Build(source, solid);
+            Assert.That(data.FindDamage(), Is.Null, "damage");
+            Assert.That(data.HasBricks, Is.True, "the cards still take bricks");
+            Assert.That(VoxelMaterials(data), Has.No.Member(0), "no trunk voxels");
+            // The trunk triangles reach the roots: the coarsest cut still draws the trunk.
+            bool rootTrunk = false;
+            foreach (VgCluster cluster in data.Clusters)
+            {
+                if (cluster.IsBrick || cluster.ParentError < VgCluster.RootParentError) continue;
+
+                for (int triangle = 0; triangle < cluster.TriangleCount && !rootTrunk; triangle++)
+                {
+                    VgMeshDecoder.Triangle(data, cluster, triangle, out _, out _, out _, out int material);
+                    rootTrunk = material == 0;
+                }
+            }
+            Assert.That(rootTrunk, Is.True, "trunk triangles in a root cluster");
+        }
+
+        [Test]
         public void OneFlatCardGivesItsAxisBothSides()
         {
             // 100 cards on one plane, each with a twin facing away: one axis, full agreement (n n^T counts a card the
@@ -293,6 +343,97 @@ namespace LoogaSoft.VirtualGeometry.Tests
         #region Helpers
         // Built rock data with one voxel cluster root of two bricks appended. The voxel attribute ranges take the minimum
         // codes of cluster 0 with 0 bits, so each voxel has the same attributes.
+        // The cards of VgBrickDagTests.MakeCrown (slot 1) around a closed trunk (slot 0): a capped cylinder of radius
+        // 0.25 through the crown, 48 sides and 64 rings.
+        private static VgMeshSource CrownWithTrunk()
+        {
+            VgBrickDagTests.MakeCrown(out Vector3[] cardPositions, out Vector3[] cardNormals, out Vector4[] cardUvs,
+                out int[] cardIndices);
+            const int Sides = 48, Rings = 64;
+            const float Radius = 0.25f, Bottom = -2f, Top = 2f;
+            var positions = new List<Vector3>();
+            var normals = new List<Vector4>();
+            var uvs = new List<Vector4>();
+            var indices = new List<int>();
+            for (int ring = 0; ring <= Rings; ring++)
+            {
+                for (int side = 0; side <= Sides; side++)
+                {
+                    float angle = side * 2f * Mathf.PI / Sides;
+                    var normal = new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle));
+                    positions.Add(normal * Radius + Vector3.up * Mathf.Lerp(Bottom, Top, ring / (float)Rings));
+                    normals.Add(normal);
+                    uvs.Add(new Vector4(side / (float)Sides, ring / (float)Rings, 0f, 0f));
+                }
+            }
+            for (int ring = 0; ring < Rings; ring++)
+            {
+                for (int side = 0; side < Sides; side++)
+                {
+                    int a = ring * (Sides + 1) + side, b = a + 1, c = a + Sides + 1, d = c + 1;
+                    indices.AddRange(new[] { a, c, b, b, c, d });
+                }
+            }
+            foreach ((float y, float facing) in new[] { (Bottom, -1f), (Top, 1f) })
+            {
+                int centre = positions.Count;
+                positions.Add(Vector3.up * y);
+                normals.Add(Vector3.up * facing);
+                uvs.Add(new Vector4(0.5f, 0.5f, 0f, 0f));
+                for (int side = 0; side < Sides; side++)
+                {
+                    float angle = side * 2f * Mathf.PI / Sides;
+                    positions.Add(new Vector3(Mathf.Cos(angle) * Radius, y, Mathf.Sin(angle) * Radius));
+                    normals.Add(Vector3.up * facing);
+                    uvs.Add(new Vector4(0.5f + 0.5f * Mathf.Cos(angle), 0.5f + 0.5f * Mathf.Sin(angle), 0f, 0f));
+                }
+                for (int side = 0; side < Sides; side++)
+                {
+                    int first = centre + 1 + side, second = centre + 1 + (side + 1) % Sides;
+                    indices.AddRange(facing > 0f ? new[] { centre, second, first } : new[] { centre, first, second });
+                }
+            }
+            int trunkTriangles = indices.Count / 3;
+            int trunkVertices = positions.Count;
+            positions.AddRange(cardPositions);
+            normals.AddRange(cardNormals.Select(normal => (Vector4)normal));
+            uvs.AddRange(cardUvs);
+            indices.AddRange(cardIndices.Select(index => index + trunkVertices));
+            var materials = new int[indices.Count / 3];
+            for (int triangle = trunkTriangles; triangle < materials.Length; triangle++)
+            {
+                materials[triangle] = 1;
+            }
+            var source = new VgMeshSource
+            {
+                Positions = positions.ToArray(),
+                Normals = normals.ToArray(),
+                Indices = indices.ToArray(),
+                TriangleMaterials = materials,
+                MaterialCount = 2
+            };
+            source.Uvs[0] = uvs.ToArray();
+            source.UvComponents[0] = 2;
+            return source;
+        }
+
+        // The material slots of all voxels of the data.
+        private static HashSet<int> VoxelMaterials(VgMeshData data)
+        {
+            var materials = new HashSet<int>();
+            foreach (VgCluster cluster in data.Clusters)
+            {
+                if (!cluster.IsBrick) continue;
+
+                for (int rank = 0; rank < cluster.VertexCount; rank++)
+                {
+                    VgMeshDecoder.Voxel(data, cluster, rank, out _, out int material);
+                    materials.Add(material);
+                }
+            }
+            return materials;
+        }
+
         private static VgMeshData WithBrick(out int brick)
         {
             VgMeshData data = VgMeshBuilder.Build(VgMeshTests.MakeRockSource(2, 1f), VgMeshSettings.Default);

@@ -42,6 +42,14 @@ namespace LoogaSoft.VirtualGeometry
         [Min(1)]
         [SerializeField] private int _minimumTriangles = 1000;
 
+        [Tooltip("Small plants with leaf cards get two to four simpler far versions. Distant grass then draws faster into the " +
+            "shadows. A change builds these meshes again.")]
+        [SerializeField] private bool _coarsePlantShapes = true;
+
+        // The largest side of the bounds of a small plant in meters, and the most bricks of its last level.
+        private const float SmallPlantSize = 2f;
+        private const int SmallPlantRootBricks = 2;
+
         /// <summary>True when the rule gives data to static meshes.</summary>
         public bool Enabled
         {
@@ -54,6 +62,32 @@ namespace LoogaSoft.VirtualGeometry
         {
             get => _minimumTriangles;
             set => _minimumTriangles = Mathf.Max(1, value);
+        }
+
+        /// <summary>
+        /// True (default): small plants (voxel bricks, bounds of at most 2 m) get coarser voxel levels than Unreal Nanite
+        /// (<see cref="VgMeshSettings.RootBricks"/>). A change reaches loaded plants at once
+        /// (<see cref="VgMeshes.SettingsChanged"/>), or after the background build when the data is not stored yet.
+        /// </summary>
+        public bool CoarsePlantShapes
+        {
+            get => _coarsePlantShapes;
+            set
+            {
+                if (_coarsePlantShapes == value) return;
+
+                _coarsePlantShapes = value;
+                VgMeshes.NotifySettingsChanged();
+            }
+        }
+
+        /// <summary>The <see cref="VgMeshSettings.RootBricks"/> of a mesh by the rule.</summary>
+        internal static int GetRootBricks(Mesh mesh, in VgMeshSettings settings)
+        {
+            if (!instance._coarsePlantShapes || !settings.VoxelBricks) return 0;
+
+            Vector3 size = mesh.bounds.size;
+            return Mathf.Max(size.x, Mathf.Max(size.y, size.z)) <= SmallPlantSize ? SmallPlantRootBricks : 0;
         }
 
         /// <summary>The build settings of the rule. The error of 1 pixel is a draw setting, not a build setting.</summary>

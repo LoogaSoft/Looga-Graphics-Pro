@@ -1,0 +1,76 @@
+// Adapted from the surface cache of Unity's Core Render Pipeline package (com.unity.render-pipelines.core 17.7),
+// Unity Companion License. See Third Party Notices.md.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal ps5 switch2
+#pragma kernel Evict
+#pragma kernel ClearFreeList
+#pragma kernel CollectFreePatches
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiPatches.hlsl"
+
+RWStructuredBuffer<uint> _FreeListCounts;
+RWStructuredBuffer<uint> _FreeListOutput;
+RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
+RWStructuredBuffer<uint> _CellAllocationMarks;
+RWStructuredBuffer<uint> _CellPatchIndices;
+RWStructuredBuffer<uint> _PatchCellIndices;
+
+uint _FrameIdx;
+uint _BouncePatchAllocation;
+
+[numthreads(256, 1, 1)]
+void Evict(uint patchIdx : SV_DispatchThreadID)
+{
+    const uint cellIdx = _PatchCellIndices[patchIdx];
+    if (cellIdx == PatchUtil::invalidCellIndex)
+        return;
+
+    PatchUtil::PatchStatisticsSet stats = _PatchStatistics[patchIdx];
+
+    const uint framesSinceHeartbeat = PatchUtil::GetFramesSinceHeartbeat(_FrameIdx, PatchUtil::GetHeartbeat(stats.requestState));
+
+    // The counts are those of the last frame. From a quarter of the cache on, less room means a shorter time.
+    const uint freeCount = _FreeListCounts[PatchUtil::freeListLength] -
+        min(_FreeListCounts[PatchUtil::freeListTaken], _FreeListCounts[PatchUtil::freeListLength]);
+    const float room = saturate(float(freeCount) / (0.25 * patchCapacity));
+    const uint threshold = uint(lerp(float(PatchUtil::evictionThresholdFull), float(PatchUtil::evictionThreshold), room));
+
+    if (threshold < framesSinceHeartbeat)
+    {
+        // If Bounce Patch Allocation is enabled, then rank 0 patches are
+        // first demoted to rank 1, then later they are evicted.
+        // If Bounce Patch Allocation is disabled we go directly to
+        // eviction.
+        if (_BouncePatchAllocation && PatchUtil::GetRank(stats.requestState) == 0)
+        {
+            PatchUtil::SetRank(stats.requestState, 1);
+            PatchUtil::SetHeartbeat(stats.requestState, _FrameIdx);
+            _PatchStatistics[patchIdx] = stats;
+        }
+        else
+        {
+            _PatchCellIndices[patchIdx] = PatchUtil::invalidCellIndex;
+            _CellAllocationMarks[cellIdx] = 0;
+            _CellPatchIndices[cellIdx] = PatchUtil::invalidPatchIndex;
+        }
+    }
+}
+
+[numthreads(1, 1, 1)]
+void ClearFreeList()
+{
+    _FreeListCounts[PatchUtil::freeListLength] = 0;
+    _FreeListCounts[PatchUtil::freeListTaken] = 0;
+}
+
+// All patches without a cell are free for this frame. Unreal has a free list for the probes of its radiance cache too.
+[numthreads(256, 1, 1)]
+void CollectFreePatches(uint patchIdx : SV_DispatchThreadID)
+{
+    if (patchIdx >= patchCapacity || _PatchCellIndices[patchIdx] != PatchUtil::invalidCellIndex)
+        return;
+
+    uint place;
+    InterlockedAdd(_FreeListCounts[PatchUtil::freeListLength], 1, place);
+    _FreeListOutput[place] = patchIdx;
+}

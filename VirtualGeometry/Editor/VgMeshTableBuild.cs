@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
@@ -56,6 +57,7 @@ namespace LoogaSoft.VirtualGeometry.Editor
     public sealed class VgMeshTableBuild : IProcessSceneWithReport
     {
         private const string TableName = "Looga Virtual Geometry Meshes";
+        private const string PrepareMenu = "LoogaSoft/Graphics Pro/Virtual Geometry/Prepare Player Meshes";
 
         public int callbackOrder => 0;
 
@@ -65,6 +67,20 @@ namespace LoogaSoft.VirtualGeometry.Editor
             if (!BuildPipeline.isBuildingPlayer) return;
 
             VgMeshTableContent content = Collect(scene);
+            // Without its data a player draws a plant the slow way, and nothing shows that the build is not complete.
+            string[] notReady = content.Skipped.Where(reason => reason.StartsWith(VgMeshCache.LeafTexturesNotReady)).ToArray();
+            if (notReady.Length > 0)
+            {
+                throw new BuildFailedException($"[Virtual Geometry] {notReady.Length} meshes have no virtual geometry yet. " +
+                    "Wait in the editor until the background builds end, then build again.\n" + string.Join("\n", notReady));
+            }
+            string[] unused = content.Skipped.Where(reason => reason.StartsWith(VgMeshCache.LeavesNotStored)).ToArray();
+            if (unused.Length > 0)
+            {
+                Debug.LogWarning($"[Virtual Geometry] {unused.Length} plant meshes ship without virtual geometry. The scene " +
+                    $"references them, but the editor did not draw them. If a script places them, run {PrepareMenu}.\n" +
+                    string.Join("\n", unused));
+            }
             if (content.Entries.Count == 0) return;
 
             if (VgPageFileBuild.Supports(report.summary.platform)) VgPageFileBuild.Page(content, scene);
@@ -78,9 +94,43 @@ namespace LoogaSoft.VirtualGeometry.Editor
                 $"{content.PageFileBytes / (1024f * 1024f):F1} MB.");
         }
 
+        #region Prepare
+        /// <summary>
+        /// Waits until the background builds end, then calls <paramref name="ready"/> with the number of builds. Use it
+        /// before a player build: leaf cards need their textures at full size, and textures cannot stream in while a build
+        /// blocks the editor.
+        /// </summary>
+        public static void WhenBuildsEnd(Action<int> ready)
+        {
+            int before = VgMeshCache.BuildCount;
+            EditorApplication.update += Wait;
+
+            void Wait()
+            {
+                if (VgMeshCache.PendingCount > 0) return;
+
+                EditorApplication.update -= Wait;
+                ready(VgMeshCache.BuildCount - before);
+            }
+        }
+
+        [MenuItem(PrepareMenu)]
+        private static void PrepareOpenScene()
+        {
+            // Also the plants that the scene only references. The largest trees need several GB of memory.
+            Collect(SceneManager.GetActiveScene(), false);
+            WhenBuildsEnd(builds =>
+                Debug.Log($"[Virtual Geometry] The meshes of the scene are ready for a player build. {builds} built."));
+        }
+        #endregion
+
         #region Collect
         /// <summary>Collects the meshes of a scene and of the prefabs in its dependencies.</summary>
-        public static VgMeshTableContent Collect(Scene scene)
+        /// <param name="wait">
+        /// Build the missing leaf geometry of the plants that the editor draws now, and no other. False: all of it, in the
+        /// background queue.
+        /// </param>
+        public static VgMeshTableContent Collect(Scene scene, bool wait = true)
         {
             var roots = new List<GameObject>(scene.GetRootGameObjects());
             if (!string.IsNullOrEmpty(scene.path))
@@ -93,13 +143,13 @@ namespace LoogaSoft.VirtualGeometry.Editor
                     if (prefab != null) roots.Add(prefab);
                 }
             }
-            return Collect(roots);
+            return Collect(roots, wait);
         }
 
         /// <summary>
         /// Collects the meshes of the LOD0 renderers under the roots whose materials virtual geometry can draw.
         /// </summary>
-        public static VgMeshTableContent Collect(IEnumerable<GameObject> roots)
+        public static VgMeshTableContent Collect(IEnumerable<GameObject> roots, bool wait = true)
         {
             var content = new VgMeshTableContent();
             // Each mesh once, with the materials of its first renderer; a later renderer with a masked or a wind skeleton
@@ -135,7 +185,9 @@ namespace LoogaSoft.VirtualGeometry.Editor
             }
             foreach (Mesh mesh in order)
             {
-                if (!VgMeshCache.TryGet(mesh, meshes[mesh], true, out VgMeshData data, out string reason))
+                VgMeshCache.MissingLeaves missing = !wait ? VgMeshCache.MissingLeaves.Queue :
+                    VgMeshCache.IsQueued(mesh) ? VgMeshCache.MissingLeaves.Build : VgMeshCache.MissingLeaves.Skip;
+                if (!VgMeshCache.TryGet(mesh, meshes[mesh], missing, out VgMeshData data, out string reason))
                 {
                     content.Skipped.Add(reason);
                     continue;

@@ -99,6 +99,37 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         [Test]
+        public void WindReachKeepsTheProfileKey()
+        {
+            Shader shader = Shader.Find("LoogaSoft/Foliage");
+            if (!shader) Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, new Vector3(0f, 10f, 0f), new Vector3(2f, 10f, 2f) }, triangles = new[] { 0, 1, 2 }
+            };
+            mesh.RecalculateBounds();
+            mesh.RecalculateNormals();
+            _objects.Add(mesh);
+            var material = new Material(shader);
+            _objects.Add(material);
+            material.EnableKeyword("_LOOGA_WIND_SKELETON");
+            GameObject source = UnityEditor.EditorUtility.CreateGameObjectWithHideFlags("Windy tree", HideFlags.HideAndDontSave);
+            _objects.Add(source);
+            source.AddComponent<MeshFilter>().sharedMesh = mesh;
+            source.AddComponent<MeshRenderer>().sharedMaterial = material;
+
+            material.SetVector("_WindSkeletonGrid", new Vector4(1f, 1f, 1f, 2f));
+            InstancePrototype calm = InstancePrototype.CompileUncached(source, null, InstanceShaderCapabilities.Surface);
+            material.SetVector("_WindSkeletonGrid", new Vector4(1f, 1f, 1f, 8f));
+            InstancePrototype windy = InstancePrototype.CompileUncached(source, null, InstanceShaderCapabilities.Surface);
+
+            Assert.That(windy.Bounds.size.y, Is.GreaterThan(calm.Bounds.size.y), "the draw bounds hold the wind reach");
+            Assert.That(CanopyProfileBuilder.GetKey(windy), Is.EqualTo(CanopyProfileBuilder.GetKey(calm)));
+            Assert.That(CanopyProfileBuilder.RestBounds(windy).size.y, Is.EqualTo(10f).Within(1e-3f));
+        }
+
+        [Test]
         public void EmptyFieldSeesTheWholeSky()
         {
             float visibility = TraceUniformSlab(0f, 0, 0);

@@ -128,26 +128,31 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public static unsafe int[] SimplifyFree(float3[] positions, int[] indices, int targetTriangles, bool sloppy)
         {
-            var result = new uint[indices.Length];
-            ulong count;
+            var result = new int[indices.Length];
+            int count;
             fixed (float3* points = positions)
             fixed (int* source = indices)
-            fixed (uint* destination = result)
+            fixed (int* destination = result)
             {
-                ulong target = (ulong)Math.Max(1, targetTriangles) * 3;
-                count = sloppy ?
-                    meshopt_simplifySloppy(destination, (uint*)source, (ulong)indices.Length, (float*)points,
-                        (ulong)positions.Length, (ulong)sizeof(float3), null, target, float.MaxValue, null) :
-                    meshopt_simplify(destination, (uint*)source, (ulong)indices.Length, (float*)points,
-                        (ulong)positions.Length, (ulong)sizeof(float3), target, float.MaxValue, ErrorAbsolute | Prune,
-                        null);
+                count = SimplifyFree(points, positions.Length, source, indices.Length, targetTriangles, sloppy, destination);
             }
-            var triangles = new int[(int)count];
-            for (int index = 0; index < triangles.Length; index++)
-            {
-                triangles[index] = (int)result[index];
-            }
-            return triangles;
+            Array.Resize(ref result, count);
+            return result;
+        }
+
+        /// <summary>
+        /// The same for a Burst job. The result has room for all source indices. Returns the number of result indices.
+        /// The caller checks <see cref="IsSupported"/> before it starts the job.
+        /// </summary>
+        internal static unsafe int SimplifyFree(float3* positions, int positionCount, int* indices, int indexCount,
+            int targetTriangles, bool sloppy, int* result)
+        {
+            ulong target = (ulong)math.max(1, targetTriangles) * 3;
+            return sloppy ?
+                (int)meshopt_simplifySloppy((uint*)result, (uint*)indices, (ulong)indexCount, (float*)positions,
+                    (ulong)positionCount, (ulong)sizeof(float3), null, target, float.MaxValue, null) :
+                (int)meshopt_simplify((uint*)result, (uint*)indices, (ulong)indexCount, (float*)positions,
+                    (ulong)positionCount, (ulong)sizeof(float3), target, float.MaxValue, ErrorAbsolute | Prune, null);
         }
 
         // The Nanite attribute weights of a group (see the remarks): 4 x its mean triangle size x the Nanite weight; a UV

@@ -1,9 +1,10 @@
 #ifndef LOOGA_LIT_VG_RESOLVE_INCLUDED
 #define LOOGA_LIT_VG_RESOLVE_INCLUDED
 
-// Virtual geometry resolve of LoogaSoft/Lit: its "VgResolve" pass (contract: LoogaVgResolve.hlsl). For each pixel of a
-// virtual geometry instance it rebuilds the values that Vert and the interpolation give a mesh pixel, with their pixel
-// steps, and runs the G-buffer surface of the mesh pass (LoogaLitGBufferFragment, LoogaLitGBuffer.hlsl).
+// Virtual geometry material of LoogaSoft/Lit (contract: LoogaVgResolve.hlsl). For each pixel of a virtual geometry
+// instance it rebuilds the values that Vert and the interpolation give a mesh pixel, with their pixel steps, and runs
+// the G-buffer surface of the mesh pass (LoogaLitGBufferFragment, LoogaLitGBuffer.hlsl). The "VgResolve" pass
+// (LitVgResolveFragment) and the compute shading (Resources/LoogaLitVgShade.compute) both call LoogaLitVgShade.
 // Differences from the mesh path: the tangent frame comes from the triangle (VgResolveTriangleTangent; virtual geometry
 // stores no tangents), probes sample per pixel, and there are no lightmaps. Impasto and SSSS do not run here: the shader
 // tag VgUnsupportedKeywords keeps such materials on meshes.
@@ -24,24 +25,29 @@ static float3 LoogaLitVgPivot;
 #endif
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLitGBuffer.hlsl"
 
-LoogaGBufferOutput LitVgResolveFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth)
+// Call it before VgLoadResolvePixel: the vertex channels of the material, in addition to the default channels.
+void LoogaLitVgSelectChannels()
 {
-    VgResolvePixel p;
-    if (!VgLoadResolvePixel(pixel.xy, p)) discard;
+    #if defined(_LOOGA_VERTEX_CAVITY)
+        VgResolveChannels |= VG_CHANNEL_BIT(VG_CHANNEL_COLOR);
+    #endif
+}
 
-    depth = p.depth;
-    VgAttribute uv = VgResolveAttribute(p, VG_CHANNEL_UV0);
+// The G-buffer values of one virtual geometry pixel (VgLoadResolvePixel returned true). pixel: the pixel center.
+LoogaGBufferOutput LoogaLitVgShade(VgResolvePixel p, float2 pixel)
+{
+    VgAttribute uv = VgResolveInput(p, VG_CHANNEL_UV0);
     VgAttribute normal = VgResolveNormal(p);
 
     // The values that Vert and the interpolation give a mesh pixel.
     Varyings input = (Varyings)0;
-    input.positionCS = float4(pixel.xy, depth, 1.0);
+    input.positionCS = float4(pixel, p.depth, 1.0);
     input.positionWS = p.positionWS;
     input.uv = uv.value.xy * _BaseMap_ST.xy + _BaseMap_ST.zw;
     input.normalWS = normal.value.xyz;
-    input.tangentWS = VgResolveTriangleTangent(p, VG_CHANNEL_UV0, input.normalWS);
+    input.tangentWS = VgResolveTriangleTangent(p, input.normalWS);
     #if defined(_LOOGA_VERTEX_CAVITY)
-        input.cavity = (half)VgResolveAttribute(p, VG_CHANNEL_COLOR).value.g;
+        input.cavity = (half)VgResolveInput(p, VG_CHANNEL_COLOR).value.g;
     #endif
     OUTPUT_SH4(p.positionWS, input.normalWS, GetWorldSpaceNormalizeViewDir(p.positionWS), input.vertexSH,
         input.probeOcclusion);
@@ -63,5 +69,17 @@ LoogaGBufferOutput LitVgResolveFragment(float4 pixel : SV_POSITION, out float de
 
     return LoogaLitGBufferFragment(input, VgResolveFrontFace(p));
 }
+
+#if !defined(SHADER_STAGE_COMPUTE)
+LoogaGBufferOutput LitVgResolveFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth)
+{
+    LoogaLitVgSelectChannels();
+    VgResolvePixel p;
+    if (!VgLoadResolvePixel(pixel.xy, p)) discard;
+
+    depth = p.depth;
+    return LoogaLitVgShade(p, pixel.xy);
+}
+#endif
 
 #endif

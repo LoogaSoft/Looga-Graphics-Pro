@@ -22,11 +22,15 @@ namespace LoogaSoft.Lighting.Editor
             MaterialProperty baseMap = FindProperty("_BaseMap", properties);
             MaterialProperty baseColor = FindProperty("_BaseColor", properties, false);
             MaterialProperty saturation = FindProperty("_Saturation", properties, false);
+            MaterialProperty hueShift = FindProperty("_HueShift", properties, false);
+            MaterialProperty baseMapDesaturation = FindProperty("_BaseMapDesaturation", properties, false);
             MaterialProperty regionGrade = FindProperty("_RegionGrade", properties, false);
             MaterialProperty leafVariation = FindProperty("_LeafVariation", properties, false);
             MaterialProperty glowMap = FindProperty("_GlowMap", properties, false);
             MaterialProperty glowColor = FindProperty("_GlowColor", properties, false);
             MaterialProperty glowParams = FindProperty("_GlowParams", properties, false);
+            MaterialProperty glowAlbedoTint = FindProperty("_GlowAlbedoTint", properties, false);
+            MaterialProperty fuzzyShading = FindProperty("_FuzzyShading", properties, false);
             MaterialProperty cutoff = FindProperty("_Cutoff", properties);
             MaterialProperty normalMap = FindProperty("_BumpMap", properties);
             MaterialProperty normalScale = FindProperty("_BumpScale", properties);
@@ -54,6 +58,18 @@ namespace LoogaSoft.Lighting.Editor
                 materialEditor.TexturePropertySingleLine(new GUIContent("Base Map (RGB) Alpha (A)"), baseMap,
                     baseColor);
                 if (saturation != null) materialEditor.ShaderProperty(saturation, "Saturation");
+                if (hueShift != null)
+                {
+                    materialEditor.ShaderProperty(hueShift, new GUIContent("Hue Shift",
+                        "X: turn around the gray axis in radians. Y: share of the color before the turn that is added. " +
+                        "Z: each axis component (0 = unit axis). W: extra turn of each plant in radians, times its " +
+                        "variation (-1 to 1). (0, 0, 0, 0) keeps the color."));
+                }
+                if (baseMapDesaturation != null)
+                {
+                    materialEditor.ShaderProperty(baseMapDesaturation, new GUIContent("Base Map Desaturation",
+                        "Desaturates the base map before the tint (Rec. 601 luma). Negative values add saturation."));
+                }
                 if (regionGrade != null)
                 {
                     materialEditor.ShaderProperty(regionGrade, new GUIContent("Region Grade",
@@ -97,6 +113,20 @@ namespace LoogaSoft.Lighting.Editor
                         "Emission mask. The HDR color sets the glow color."), glowMap, glowColor);
                     materialEditor.ShaderProperty(glowParams, new GUIContent("Glow",
                         "Intensity (0 is off), world noise scale (1/m), pulse speed, minimum share of the pulse."));
+                    if (glowAlbedoTint != null)
+                    {
+                        materialEditor.ShaderProperty(glowAlbedoTint, new GUIContent("Tinted By Albedo",
+                            "0 keeps the glow color. 1 multiplies the glow by the base map color (before the tint and grade)."));
+                    }
+                });
+            }
+            if (fuzzyShading != null)
+            {
+                Section("Fuzzy Shading", "LoogaFoliage_Fuzzy", false, () =>
+                {
+                    materialEditor.ShaderProperty(fuzzyShading, new GUIContent("Fuzzy Shading",
+                        "X: weight at base map alpha 0. Y: weight at alpha 1. 0 is off. Darker facing surfaces and " +
+                        "a lighter, less saturated rim, as velvet or fuzz."));
                 });
             }
 

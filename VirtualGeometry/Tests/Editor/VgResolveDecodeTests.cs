@@ -38,6 +38,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 scene.Flush();
                 int meshSlot = scene.GetMeshSlot(data);
                 CheckAttributes(shader, scene, data, meshSlot);
+                CheckTriangleInputs(shader, scene, data, meshSlot);
                 CheckTriangles(shader, scene, data, meshSlot);
             }
             finally
@@ -79,6 +80,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 int meshSlot = scene.GetMeshSlot(data);
                 Assert.That(scene.GetMeshOffset(data), Is.GreaterThan(0), "the late mesh lies after the first mesh");
                 CheckAttributes(shader, scene, data, meshSlot);
+                CheckTriangleInputs(shader, scene, data, meshSlot);
                 CheckTriangles(shader, scene, data, meshSlot);
 
                 int pool = scene.MeshPoolWords;
@@ -96,6 +98,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(scene.MeshData.target & GraphicsBuffer.Target.Raw, Is.EqualTo((GraphicsBuffer.Target)0),
                     "the grown pool has no raw view");
                 CheckAttributes(shader, scene, data, meshSlot);
+                CheckTriangleInputs(shader, scene, data, meshSlot);
                 CheckTriangles(shader, scene, data, meshSlot);
             }
             finally
@@ -124,6 +127,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 scene.Flush();
                 int meshSlot = scene.GetMeshSlot(data);
                 CheckAttributes(shader, scene, data, meshSlot);
+                CheckTriangleInputs(shader, scene, data, meshSlot);
                 CheckBricks(shader, scene, data, meshSlot);
             }
             finally
@@ -201,6 +205,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 scene.Add(new VgInstance { Mesh = data, LocalToWorld = Matrix4x4.identity, Materials = materials });
                 scene.Flush();
                 int meshSlot = scene.GetMeshSlot(data);
+                CheckTriangleInputs(shader, scene, data, meshSlot);
                 int clusters = data.Clusters.Length;
                 var bases = new uint[clusters];
                 int vertices = 0;
@@ -301,6 +306,68 @@ namespace LoogaSoft.VirtualGeometry.Tests
                     }
                 }
                 Assert.That(mismatches, Is.Zero, $"{channel} ({encoding}): largest error {largestError}");
+            }
+        }
+
+        // VgReadTriangleInputs (all channels in one pass) against the single channel reads (VgDecodeVertexInputs): each
+        // channel alone and with all others, at each corner, and with three equal corners.
+        private static void CheckTriangleInputs(ComputeShader shader, VgScene scene, VgMeshData data, int meshSlot)
+        {
+            int clusters = data.Clusters.Length;
+            var bases = new uint[clusters];
+            int vertices = 0;
+            for (int cluster = 0; cluster < clusters; cluster++)
+            {
+                bases[cluster] = (uint)vertices;
+                vertices += (int)data.Clusters[cluster].VertexCount;
+            }
+            int single = shader.FindKernel("VgDecodeVertexInputs");
+            int triangle = shader.FindKernel("VgDecodeTriangleInputs");
+            using var baseBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, clusters, 4);
+            using var output = new GraphicsBuffer(GraphicsBuffer.Target.Structured, vertices, 16);
+            using var found = new GraphicsBuffer(GraphicsBuffer.Target.Structured, clusters, 4);
+            baseBuffer.SetData(bases);
+            foreach (int kernel in new[] { single, triangle })
+            {
+                Bind(shader, kernel, scene, meshSlot);
+                shader.SetBuffer(kernel, "_VgTestBase", baseBuffer);
+                shader.SetBuffer(kernel, "_VgTestAttributes", output);
+                shader.SetBuffer(kernel, "_VgTestFound", found);
+            }
+            var expected = new Vector4[vertices];
+            var actual = new Vector4[vertices];
+            var foundBits = new uint[clusters];
+            foreach (VgVertexChannel channel in Enum.GetValues(typeof(VgVertexChannel)))
+            {
+                if (channel == VgVertexChannel.NormalW) continue;
+
+                shader.SetInt("_VgTestChannel", (int)channel);
+                shader.Dispatch(single, clusters, 1, 1);
+                output.GetData(expected);
+                bool exists = Array.Exists(data.Fields, field => field.Channel == channel || (channel >= VgVertexChannel.Uv0 &&
+                    field.Channel >= VgVertexChannel.Uv0 && field.Channel < channel));
+                // The resolve tells a mesh without normals by a zero normal.
+                if (channel == VgVertexChannel.Normal && !exists) Array.Clear(expected, 0, vertices);
+                foreach (int needed in new[] { 1 << (int)channel, 0x7F })
+                {
+                    for (int corner = 0; corner < 4; corner++)
+                    {
+                        shader.SetInt("_VgTestNeeded", needed);
+                        shader.SetInt("_VgTestCorner", corner);
+                        shader.Dispatch(triangle, clusters, 1, 1);
+                        output.GetData(actual);
+                        found.GetData(foundBits);
+                        for (int vertex = 0; vertex < vertices; vertex++)
+                        {
+                            Assert.That((actual[vertex] - expected[vertex]).magnitude,
+                                Is.LessThanOrEqualTo(RoundingTolerance),
+                                $"{channel} of channels {needed:X}, corner {corner}, vertex {vertex}: {actual[vertex]} " +
+                                $"against {expected[vertex]}");
+                        }
+                        Assert.That(foundBits.All(bits => ((bits >> (int)channel) & 1u) != 0u == exists), Is.True,
+                            $"{channel} of channels {needed:X}: found");
+                    }
+                }
             }
         }
 

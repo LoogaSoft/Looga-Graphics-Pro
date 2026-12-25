@@ -13,11 +13,17 @@ namespace LoogaSoft.Instancing
     /// </summary>
     internal sealed class CanopySources : IDisposable
     {
-        /// <summary>A prototype lower than this (prototype space, meters) is below the resolution of the near level.</summary>
-        public const float MinHeight = 1.5f;
+        /// <summary>
+        /// A prototype lower than this at rest (prototype space, meters) is below the resolution of the near level. Bushes of
+        /// a little more than 1 m take part: they cover the ground in large numbers.
+        /// </summary>
+        public const float MinHeight = 1f;
         private const float BucketSize = 32f;
         // Milliseconds of editor profile builds in one frame. One build always runs, so a large prototype finishes.
         private const double BuildBudgetMilliseconds = 8.0;
+        // Realtime seconds between two checks of the prototypes that wait for their textures.
+        private const float WaitingCheckSeconds = 0.5f;
+
         private static readonly ProfilerMarker RefreshMarker = new ProfilerMarker("Canopy Sky Occlusion Sources");
 
         internal struct Instance
@@ -68,9 +74,14 @@ namespace LoogaSoft.Instancing
         private readonly List<Matrix4x4> _transforms = new List<Matrix4x4>();
         private readonly List<GraphicsBuffer> _retired = new List<GraphicsBuffer>();
         private readonly List<string> _missing = new List<string>();
+        // Prototypes without a profile until their alpha textures stream in.
+        private readonly List<InstancePrototype> _waiting = new List<InstancePrototype>();
+        private float _nextWaitingCheck;
         private CanopyProfileLibrary _library;
         private bool _building;
+#pragma warning disable 0414 // Only the editor reads it.
         private bool _libraryChanged;
+#pragma warning restore 0414
         private bool _warnedMissing;
         private Dictionary<ulong, Bounds> _hashes = new Dictionary<ulong, Bounds>();
         private int[] _queryMarks = Array.Empty<int>();
@@ -104,6 +115,7 @@ namespace LoogaSoft.Instancing
             _changedAreas.Clear();
             _hashes.Clear();
             _missing.Clear();
+            _waiting.Clear();
             _hasRefreshed = false;
             _retry = false;
             _building = false;
@@ -134,7 +146,7 @@ namespace LoogaSoft.Instancing
                 _revisions.Clear();
                 foreach (InstanceRenderer renderer in InstanceOcclusion.Renderers)
                 {
-                    if (renderer == null || !renderer.HasCpuPlacements) continue;
+                    if (!TakesPart(renderer)) continue;
                     var revisions = new uint[renderer.PrototypeCount];
                     for (int p = 0; p < revisions.Length; p++)
                     {
@@ -262,13 +274,19 @@ namespace LoogaSoft.Instancing
         }
 
         #region Read
+        private static bool TakesPart(InstanceRenderer renderer)
+        {
+            return renderer != null && renderer.HasCpuPlacements && renderer.OccludesSky;
+        }
+
         private bool HasChanges()
         {
             if (!_hasRefreshed || _retry) return true;
+            if (TakeWaiting()) return true;
             int live = 0;
             foreach (InstanceRenderer renderer in InstanceOcclusion.Renderers)
             {
-                if (renderer == null || !renderer.HasCpuPlacements) continue;
+                if (!TakesPart(renderer)) continue;
                 live++;
                 if (!_revisions.TryGetValue(renderer, out uint[] revisions) ||
                     revisions.Length != renderer.PrototypeCount) return true;
@@ -281,6 +299,28 @@ namespace LoogaSoft.Instancing
             return live != _revisions.Count;
         }
 
+        // The prototypes whose textures streamed in get a build. All together, because each refresh reads all placements.
+        private bool TakeWaiting()
+        {
+            if (_waiting.Count == 0 || Time.realtimeSinceStartup < _nextWaitingCheck) return false;
+
+            _nextWaitingCheck = Time.realtimeSinceStartup + WaitingCheckSeconds;
+            bool ready = true;
+            foreach (InstancePrototype prototype in _waiting)
+            {
+                ready &= CanopyProfileBuilder.RequestInputs(prototype);
+            }
+            if (!ready) return false;
+
+            foreach (InstancePrototype prototype in _waiting)
+            {
+                _profileIndex.Remove(prototype);
+            }
+            _waiting.Clear();
+            Diagnostic = null;
+            return true;
+        }
+
         // Give each prototype its profile index (-1 = none). False when editor builds wait for a later frame.
         private bool ResolveProfiles()
         {
@@ -288,7 +328,7 @@ namespace LoogaSoft.Instancing
             bool complete = true;
             foreach (InstanceRenderer renderer in InstanceOcclusion.Renderers)
             {
-                if (renderer == null || !renderer.HasCpuPlacements) continue;
+                if (!TakesPart(renderer)) continue;
                 for (int p = 0; p < renderer.PrototypeCount; p++)
                 {
                     InstancePrototype prototype = renderer.GetPrototype(p);
@@ -303,7 +343,7 @@ namespace LoogaSoft.Instancing
         // The library profile, else (editor only) a new build. False when the profile waits for a later frame.
         private bool ResolveProfile(InstancePrototype prototype, bool canBuild)
         {
-            if (!CanopyProfileBuilder.HasFoliage(prototype) || prototype.Bounds.size.y < MinHeight)
+            if (!CanopyProfileBuilder.HasFoliage(prototype) || CanopyProfileBuilder.RestBounds(prototype).size.y < MinHeight)
             {
                 _profileIndex.Add(prototype, -1);
                 return true;
@@ -327,6 +367,14 @@ namespace LoogaSoft.Instancing
             }
             if (!canBuild) return false;
 
+            if (!CanopyProfileBuilder.RequestInputs(prototype))
+            {
+                // The field publishes without this plant and takes it when its textures are there (TakeWaiting).
+                Diagnostic = "Canopy profile of '" + source + "' waits for its alpha textures.";
+                _waiting.Add(prototype);
+                _profileIndex.Add(prototype, -1);
+                return true;
+            }
             if (!_building)
             {
                 CanopyProfileBuilder.ResetTimes();
@@ -336,8 +384,8 @@ namespace LoogaSoft.Instancing
             if (profile == null)
             {
                 Diagnostic = "Canopy profile of '" + source + "': " + failure;
-                // A refused editor read succeeds later. Other failures stay.
-                if (failure != null && failure.Contains("refused")) return false;
+                // A refused editor read succeeds later, and a texture can leave again. Other failures stay.
+                if (failure != null && (failure.Contains("refused") || failure.Contains("streaming in"))) return false;
                 _profileIndex.Add(prototype, -1);
                 return true;
             }

@@ -58,6 +58,9 @@ namespace LoogaSoft.Shadows
     /// its static casters of the paged levels only through <see cref="DrawShadowPages"/>, and nothing into the fill
     /// views (persistent views) or level views of those levels. It selects its casters for the fill views in
     /// <see cref="ILoogaShadowCaster.PrepareShadowViews"/> as before.
+    /// In a frame with <see cref="LoogaShadowCasterViews.DynamicPageMarks"/>, the dynamic casters of the level views go into
+    /// the pages too: the caster marks the pages under them while it selects them, and Looga Shadows calls
+    /// <see cref="DrawShadowPages"/> a second time with <see cref="LoogaShadowPageTarget.Dynamic"/>.
     /// </summary>
     public interface ILoogaShadowPageCaster
     {
@@ -96,6 +99,18 @@ namespace LoogaSoft.Shadows
 
         /// <summary>The shadow views of the frame. <see cref="View"/> gives the view of each paged level.</summary>
         public LoogaShadowCasterViews Views { get; private set; }
+
+        /// <summary>
+        /// False: the static casters of the fill views, into the static pages to fill. True: the dynamic casters of the level
+        /// views, into the dynamic pages of the frame (after the merges, which made them from the marked pages).
+        /// </summary>
+        public bool Dynamic { get; private set; }
+
+        /// <summary>
+        /// The pool texel of the first texel of each page that takes this draw (x | y &lt;&lt; 16), or 0xFFFFFFFF, per table slot
+        /// (LoogaPageSlot of LoogaShadowPageRects.hlsl). For compute shaders that write into <see cref="Pool"/>.
+        /// </summary>
+        public GraphicsBuffer WriteLookup { get; private set; }
 
         /// <summary>
         /// The physical page pool (R32_UInt): the stored depth of each texel as the bits of a positive float, so
@@ -145,8 +160,10 @@ namespace LoogaSoft.Shadows
 
         internal void Set(LoogaShadowCasterViews views, RenderTexture pool, int poolPagesPerRow, GraphicsBuffer pageTable,
             GraphicsBuffer pages, int levelCount, int[] firstPage, int[] pageCount, int[] levelViews,
-            GraphicsBuffer gpuCounters)
+            GraphicsBuffer gpuCounters, bool dynamic, GraphicsBuffer writeLookup)
         {
+            Dynamic = dynamic;
+            WriteLookup = writeLookup;
             GpuCounters = gpuCounters;
             Views = views;
             Pool = pool;
@@ -257,10 +274,10 @@ namespace LoogaSoft.Shadows
     /// static caster must draw into the view only when its texel box touches a page to fill. The page of a world
     /// position: tile texel x = dot(RowX.xyz, position) + RowX.w (y with RowY), window page = floor(texel / PageTexels),
     /// global page = FirstPage + window page. The window has WindowPages pages on each axis. The bits of the pages to fill
-    /// are in PageMasks word Word + (global page y and 31), bit (global page x and 31). A page to fill can fill only a rect
-    /// of its texels: <see cref="LoogaShadowCasterViews.PageRects"/> at slot Level * 1024 + (global page y and 31) * 32 +
-    /// (global page x and 31) holds x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 (page texels, end exclusive).
+    /// are in PageMasks from word Word (LoogaPageWord of LoogaShadowPageRects.hlsl with level 0). A page to fill can fill only
+    /// a rect of its texels: <see cref="LoogaShadowCasterViews.PageRects"/> at the table slot of the page (LoogaPageSlot) holds x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 (page texels, end exclusive).
     /// </summary>
+    /// <remarks>A level view has the pages that take dynamic casters in place of the pages to fill (WholePages).</remarks>
     public readonly struct LoogaShadowPageMask
     {
         /// <summary>The texels on each axis of one page.</summary>
@@ -275,14 +292,23 @@ namespace LoogaSoft.Shadows
         /// <summary>The global page of the first window page.</summary>
         public readonly Vector2Int FirstPage;
 
-        /// <summary>The window pages on each axis (at most 32).</summary>
+        /// <summary>The window pages on each axis (at most 64).</summary>
         public readonly int WindowPages;
+
+        /// <summary>
+        /// True: a caster matters on each texel of a page, and the page rects do not count. False: only on the texels that the
+        /// page fills (<see cref="LoogaShadowCasterViews.PageRects"/>).
+        /// </summary>
+        public readonly bool WholePages;
 
         /// <summary>World position to tile texel x (dot with xyz, plus w).</summary>
         public readonly Vector4 RowX;
 
         /// <summary>World position to tile texel y (dot with xyz, plus w).</summary>
         public readonly Vector4 RowY;
+
+        /// <summary>World position to the stored depth of the pages (dot with xyz, plus w).</summary>
+        public readonly Vector4 RowZ;
 
         /// <summary>
         /// The page table frame of the pages to fill. <see cref="LoogaShadowRendererFeature.RefillPages"/> uses it to fill
@@ -294,8 +320,10 @@ namespace LoogaSoft.Shadows
         internal readonly LoogaShadowGpuPages Table;
 
         internal LoogaShadowPageMask(int level, int word, Vector2Int firstPage, int windowPages, Vector4 rowX,
-            Vector4 rowY, LoogaShadowGpuPages table)
+            Vector4 rowY, Vector4 rowZ, LoogaShadowGpuPages table, bool wholePages)
         {
+            RowZ = rowZ;
+            WholePages = wholePages;
             Level = level;
             Word = word;
             FirstPage = firstPage;
@@ -361,6 +389,27 @@ namespace LoogaSoft.Shadows
         public GraphicsBuffer PageRects { get; private set; }
 
         /// <summary>
+        /// Per table slot (LoogaPageSlot of LoogaShadowPageRects.hlsl): the physical page + 1 whose static depth is complete in
+        /// this frame, or 0 (structured buffer of uint). With <see cref="PageBounds"/>, a caster skips its dynamic casters that
+        /// change no texel, because static casters nearer to the light cover them. Null when <see cref="PageMasks"/> is null.
+        /// </summary>
+        public GraphicsBuffer PageOccluders { get; private set; }
+
+        /// <summary>
+        /// The farthest static depth of the tiles of each physical page (structured buffer of float, LoogaPageBoundIndex of
+        /// LoogaShadowPageRects.hlsl).
+        /// </summary>
+        public GraphicsBuffer PageBounds { get; private set; }
+
+        /// <summary>
+        /// Null, or the marks for the pages under the dynamic casters of an <see cref="ILoogaShadowPageCaster"/> (structured
+        /// buffer of uint, LoogaPageWord of LoogaShadowPageRects.hlsl). The caster sets the bit of each page that a selected
+        /// caster of a level view can touch, of the pages in the view's page mask. Those pages get dynamic pages, and the
+        /// caster draws into them when <see cref="LoogaShadowPageTarget.Dynamic"/> is true, not into the level views.
+        /// </summary>
+        public GraphicsBuffer DynamicPageMarks { get; internal set; }
+
+        /// <summary>
         /// Gets the pages to fill of a fill view. False when the view has no page mask: the caster then draws every
         /// caster inside the view's planes.
         /// </summary>
@@ -395,20 +444,26 @@ namespace LoogaSoft.Shadows
             DepthBias = depthBias;
             PageWrites = pageWrites;
             PageMasks = null;
+            DynamicPageMarks = null;
             PageRects = null;
+            PageOccluders = null;
+            PageBounds = null;
             Array.Clear(_hasPageMask, 0, _hasPageMask.Length);
             Count = 0;
             _planeCount = 0;
         }
 
         // The pages to fill of a fill view (a GPU-owned page table).
-        internal void SetPageMask(int view, GraphicsBuffer masks, GraphicsBuffer rects, in LoogaShadowPageMask mask)
+        internal void SetPageMask(int view, GraphicsBuffer masks, GraphicsBuffer rects, GraphicsBuffer occluders,
+            GraphicsBuffer bounds, in LoogaShadowPageMask mask)
         {
             if (view < 0 || view >= Count || masks == null || rects == null)
                 return;
 
             PageMasks = masks;
             PageRects = rects;
+            PageOccluders = occluders;
+            PageBounds = bounds;
             _pageMasks[view] = mask;
             _hasPageMask[view] = true;
         }
@@ -451,12 +506,12 @@ namespace LoogaSoft.Shadows
     public static class LoogaShadowCasters
     {
         private static readonly List<ILoogaShadowCaster> s_Casters = new();
-        private static int s_DrawnLight;
+        private static EntityId s_DrawnLight;
 
         static LoogaShadowCasters()
         {
             // A camera that Looga Shadows does not render must keep the engine path for every light.
-            RenderPipelineManager.beginCameraRendering += (_, _) => s_DrawnLight = 0;
+            RenderPipelineManager.beginCameraRendering += (_, _) => s_DrawnLight = EntityId.None;
         }
 
         internal static List<ILoogaShadowCaster> Casters => s_Casters;
@@ -487,9 +542,9 @@ namespace LoogaSoft.Shadows
         /// True while Looga Shadows draws the registered casters into the shadows of the light for the current camera.
         /// A registered caster then returns no draws for that light in its culling callbacks.
         /// </summary>
-        public static bool DrawsLight(int lightInstanceId)
+        public static bool DrawsLight(EntityId lightInstanceId)
         {
-            return lightInstanceId != 0 && s_DrawnLight == lightInstanceId;
+            return lightInstanceId != EntityId.None && s_DrawnLight == lightInstanceId;
         }
 
         /// <summary>
@@ -512,7 +567,7 @@ namespace LoogaSoft.Shadows
 
         internal static void SetDrawnLight(Light light)
         {
-            s_DrawnLight = s_Casters.Count > 0 && light != null ? light.GetInstanceID() : 0;
+            s_DrawnLight = s_Casters.Count > 0 && light != null ? light.GetEntityId() : EntityId.None;
         }
     }
 }

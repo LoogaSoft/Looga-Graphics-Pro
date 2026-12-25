@@ -1,4 +1,5 @@
 using System;
+using LoogaSoft.Instancing;
 using LoogaSoft.Shadows;
 using Unity.Collections;
 using UnityEngine;
@@ -20,6 +21,10 @@ namespace LoogaSoft.VirtualGeometry
     /// paged levels draw no target: <see cref="DrawShadowPages"/> draws their clusters with the VgShadowPages pass straight
     /// into the static pages, as the scene casters' page writes do. With a GPU-owned page table, a fill view selects only
     /// the instances and clusters above its pages to fill (<see cref="LoogaShadowCasterViews.TryGetPageMask"/>).
+    /// With <see cref="LoogaShadowCasterViews.DynamicPageMarks"/>, the moving casters of the level views go into the pages too:
+    /// the selection marks the pages under the clusters, Looga Shadows gives them dynamic pages, and the second
+    /// <see cref="DrawShadowPages"/> draws there. The small clusters take the software raster straight into the pages
+    /// (VgShadowRasterPages): no bins, no clear and no merge.
     /// Voxel bricks draw their light-facing box faces with the VgShadowBricks pass (VgShadowPagesBricks for the pages):
     /// each texel marches the light ray through the brick (LoogaVgShadowBricks.hlsl), in one draw for every material
     /// bin (occupied voxels are solid, as Unreal Nanite voxels).
@@ -32,6 +37,11 @@ namespace LoogaSoft.VirtualGeometry
 
         // A slot that did not draw for this many frames releases its buffers.
         private const int UnusedSlotFrames = 300;
+        // The smallest hierarchy lists of a view while the shadows of a fast camera can stand still (HoldShadowsWhenFast). When the
+        // camera slows down, the stored pages under a large tree draw again in one frame (Kubera World 2026-12-24: 85,000 candidates).
+        // A list that shrank before loses them for three frames.
+        private const int HoldNodes = 1 << 15;
+        private const int HoldCandidates = 1 << 18;
 
         // The software raster: bins of 32 x 32 texels, one block of 1,024 words per bin in the pool.
         // The clear dispatch has one group for each block: a dispatch has at most 65,535 groups on an axis.
@@ -41,7 +51,19 @@ namespace LoogaSoft.VirtualGeometry
         private const int ArgumentWords = 8;
 
         private static readonly int ListId = Shader.PropertyToID("_VgList");
+        private static readonly int WindShadowFadeId = Shader.PropertyToID("_VgWindShadowFade");
+        private static readonly int PlantShadowFadeId = Shader.PropertyToID("_VgPlantShadowFade");
+        private static readonly int ShadowSplitId = Shader.PropertyToID("_VgShadowSplit");
+        // The plant shadow fade mode of the last views (VgCameraRenderer.PlantShadowMode); -1 before the first.
+        private int _plantShadowMode = -1;
+        private float _plantShadowLead;
+        // The finest texel size of the coarse shadow levels that the last views had.
+        private float _coarseTexel = float.PositiveInfinity;
         private static readonly int BrickIndexedId = Shader.PropertyToID("_VgBrickIndexed");
+        private static readonly int BrickGroupsId = Shader.PropertyToID("_VgBrickGroups");
+        private static readonly int BrickGroupCapacityId = Shader.PropertyToID("_VgBrickGroupCapacity");
+        private static readonly int BrickSetupsId = Shader.PropertyToID("_VgBrickSetups");
+        private static readonly int BrickSetupCapacityId = Shader.PropertyToID("_VgBrickSetupCapacity");
         // The box of a brick: 8 corners (index bits x = 1, y = 2, z = 4), 12 triangles that wind outward (VgBoxCorners of
         // LoogaVgShadowBricks.hlsl). Each of the VgMeshData.MaximumClusterBricks brick slots has its own 8 corners.
         private static readonly int[] BoxCorners =
@@ -79,13 +101,18 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int ViewCountId = Shader.PropertyToID("_VgShadowViewCount");
         private static readonly int CullSignId = Shader.PropertyToID("_VgShadowCullSign");
         private static readonly int MergeTileId = Shader.PropertyToID("_VgShadowMergeTile");
+        private static readonly int PageLookupId = Shader.PropertyToID("_VgShadowPageLookup");
+        private static readonly int PagePoolId = Shader.PropertyToID("_VgShadowPagePool");
+        private static readonly int PageWindowId = Shader.PropertyToID("_VgShadowPageWindow");
         private static readonly int PageWriteLevelId = Shader.PropertyToID("_LoogaPageWriteLevel");
         private static readonly int PageWriteLevelBitsId = Shader.PropertyToID("_LoogaPageWriteLevelBits");
 
         // GPU time of the page writes by kind (inside Looga Shadows Page Casters).
+        private static readonly ProfilingSampler ViewsSampler = new("Looga VG Shadow Views");
         private static readonly ProfilingSampler PageHardwareSampler = new("Looga VG Page Hardware");
         private static readonly ProfilingSampler PageMaskedSampler = new("Looga VG Page Masked");
         private static readonly ProfilingSampler PageBricksSampler = new("Looga VG Page Bricks");
+        private static readonly ProfilingSampler PageSoftwareSampler = new("Looga VG Page Software");
 
         // The masked page pass of a masked material bin (as VgScene.MaskedShadowPassName for the views).
         private const string MaskedPagesPassName = VgMaterials.MaskedPagesPassName;
@@ -102,12 +129,35 @@ namespace LoogaSoft.VirtualGeometry
             public Vector4 CasterBias;
             public bool Persistent;
             public bool Software;
+            // The view draws into the dynamic pages. Its small clusters are in the software list. PageTexel: the global level
+            // texel of its tile texel (0, 0).
+            public bool DynamicPages;
+            public Vector2Int PageTexel;
         }
 
         private readonly ReplayView[] _replay = new ReplayView[MaximumViews];
         private int _replayCount;
         private Vector3 _replayLight;
         private Vector2 _replayDepthBias;
+
+        // The dynamic wind views of a frame whose selections RecordJointViews records: their slots and parameters, and
+        // their index in the joint traversal (-1: no instances to select, AloneJointIndex: selected alone).
+        private const int AloneJointIndex = -2;
+        private readonly VgView.JointHierarchy _joint = new();
+        private readonly int[] _jointSlots = new int[MaximumViews];
+        private readonly int[] _jointIndices = new int[MaximumViews];
+        private readonly bool[] _jointSetups = new bool[MaximumViews];
+        private readonly VgViewParameters[] _jointParameters = new VgViewParameters[MaximumViews];
+        private readonly VgView[] _jointViews = new VgView[VgView.MaximumJointViews];
+        private readonly VgViewParameters[] _jointViewParameters = new VgViewParameters[VgView.MaximumJointViews];
+        private int _jointCount;
+
+        // The fill budget in lists of the maximum capacity. A world load or a jump of the camera fills all cached levels in
+        // one frame, and together they must fit: a level that loses clusters keeps shadows without these casters until a
+        // retry (VgFillRetries). In Kubera World all levels need 4.8 M entries with a high sun and 6.3 M with a sun at 22 degrees.
+        // Two lists (4.2 M) lost the leaf cards of some trees for 10 to 20 seconds, or until the next redraw. An entry has 12
+        // bytes: only the entries that the levels need take memory. Internal for comparisons.
+        internal static int FillBudgetLists = 5;
 
         private readonly VgCameraRenderer _owner;
         private readonly ComputeShader _cullShader;
@@ -126,9 +176,8 @@ namespace LoogaSoft.VirtualGeometry
         // fill of the slot starts at the size that it needed before.
         private readonly VgCapacity[] _slotCapacities = new VgCapacity[MaximumViews];
         // The shared budget of the slots that fill views use (2026-12-09 memory stage M1b, as the fixed Nanite cluster
-        // budget). Their lists keep their size and buffers, so a fill never waits for a grow after a shrink. The budget is
-        // twice the maximum list capacity: after a full refill of all cached levels, the fill slots of Kubera World hold
-        // about 3.1 M list entries.
+        // budget). Their lists keep their size and buffers, so a fill never waits for a grow after a shrink. The size
+        // of the budget: FillBudgetLists.
         private readonly VgCapacityBudget _fillBudget = new("shadow fill cluster lists");
         private readonly int[] _slotFrames = new int[MaximumViews];
         // The slot of each view of this frame, -1 = the view draws nothing.
@@ -138,6 +187,8 @@ namespace LoogaSoft.VirtualGeometry
         private readonly bool[] _viewSoftware = new bool[MaximumViews];
         // The view's clusters go into the static pages (DrawShadowPages), not into the view's target.
         private readonly bool[] _viewPages = new bool[MaximumViews];
+        // The view's clusters go into the dynamic pages (DrawShadowPages with LoogaShadowPageTarget.Dynamic).
+        private readonly bool[] _viewDynamicPages = new bool[MaximumViews];
         private readonly MaterialPropertyBlock _pageProperties = new();
         private bool _warnedMaskedPages;
         private readonly Plane[] _planes = new Plane[MaximumViews * VgView.MaximumPlanes];
@@ -152,6 +203,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _allocateKernel;
         private readonly int _clearKernel;
         private readonly int _rasterKernel;
+        private readonly int _rasterPagesKernel = -1;
         // 2,048 bins (8 MB) to start. The most: all bins of 4 level tiles at 4096 texels (65,536 bins, 256 MB).
         private readonly VgCapacity _poolCapacity = new("shadow raster bins", 2048, 1 << 16, 512);
         private GraphicsBuffer _mask;
@@ -197,6 +249,11 @@ namespace LoogaSoft.VirtualGeometry
                 _clearKernel = _rasterShader.FindKernel("VgShadowClear");
                 _rasterKernel = _rasterShader.FindKernel("VgShadowRaster");
                 _softwareSupported = _mergePass >= 0 && _rasterShader.IsSupported(_rasterKernel);
+                if (_rasterShader.HasKernel("VgShadowRasterPages"))
+                {
+                    int kernel = _rasterShader.FindKernel("VgShadowRasterPages");
+                    _rasterPagesKernel = _rasterShader.IsSupported(kernel) ? kernel : -1;
+                }
             }
         }
 
@@ -260,6 +317,9 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The bins that the level views of the last read frame asked for (asynchronous readback).</summary>
         public int LastPoolBins { get; private set; }
 
+        /// <summary>The ranges in the plant shadow dynamic set in the last views (VgScene.UpdatePlantShadowFade).</summary>
+        public int LastPlantShadowDynamic { get; private set; }
+
         /// <summary>The level tile size of the last frame, in texels (0 before the first frame).</summary>
         public int LastTileSize { get; private set; }
 
@@ -278,15 +338,73 @@ namespace LoogaSoft.VirtualGeometry
             _usedSlots = 0;
             Array.Clear(_viewSoftware, 0, _viewSoftware.Length);
             Array.Clear(_viewPages, 0, _viewPages.Length);
+            Array.Clear(_viewDynamicPages, 0, _viewDynamicPages.Length);
             _replayCount = 0;
             VgScene scene = _owner.Scene;
             if (_shadowPass < 0 || !_owner.DrawsShadowsFor(views.Camera)) return;
             if (scene.Instances == null || scene.MeshData == null || scene.IsEmpty) return;
 
             // The shadow dynamic set of the wind (VgWind.UpdateDynamic) follows the motion only within this distance.
-            scene.Wind.ShadowDistance = views.WindCacheDistance;
+            // With the matched wind distance, the range slots already rest past the distance of the plants, so their shadows need
+            // no fade of their own, except with a shorter shadow distance.
+            float windDistance = VgWind.MatchShadowDistance ? VgWind.ActivePlantShadowDistance : views.WindCacheDistance;
+            bool fadesRanges = !VgWind.MatchShadowDistance || VgWind.UsesPlantShadowDistance;
+            scene.Wind.ShadowDistance = windDistance;
+            // The levels whose receivers within the largest wind distance read them draw the moving plants each frame.
+            LoogaShadowRendererFeature.MatchedWindDistance = VgWind.MatchShadowDistance ? VgWind.LargestShadowDistance : 0f;
+            // The range wind of the shadow casters fades out toward that distance (LoogaVgWindShadowFade.hlsl).
+            Vector3 camera = views.Camera.transform.position;
+            cmd.SetGlobalVector(WindShadowFadeId, new Vector4(camera.x, camera.y, camera.z, fadesRanges ? windDistance : 0f));
             // The ranges with a shadow distance cast only near the camera (VgRangeView.ShadowDistance).
             scene.UpdateRangeShadows(views.Camera.transform.position, Time.renderedFrameCount);
+            // The shadows of the range slots end, or also thin, with the plant fade (LoogaVgPlantFade.hlsl): a mode change
+            // refills all their cached pages, a camera move the pages of the ranges whose fade changed.
+            int plantShadowMode = VgCameraRenderer.PlantShadowMode;
+            cmd.SetGlobalVector(PlantShadowFadeId, new Vector4(camera.x, camera.y, camera.z, plantShadowMode));
+            bool storedFade = plantShadowMode != 0 && VgCameraRenderer.StoredPlantShadowFade;
+            int fadeKey = plantShadowMode | (storedFade ? 4 : 0);
+            float fadeLead = storedFade ? Mathf.Max(0f, VgCameraRenderer.StoredPlantShadowLead) : 0f;
+            if (fadeKey != _plantShadowMode || fadeLead != _plantShadowLead)
+            {
+                if (_plantShadowMode >= 0) scene.ReportPlantShadowRanges();
+                _plantShadowMode = fadeKey;
+                _plantShadowLead = fadeLead;
+            }
+            // The finest texel size of the coarse levels: a range that joins, leaves or moves its split refills only the
+            // levels where it casts. A cached coarse level is not in the views of a frame that does not fill it: keep the size.
+            float coarseTexel = float.PositiveInfinity;
+            for (int view = 0; view < views.Count; view++)
+            {
+                if (views[view].Coarse && views[view].TexelSize > 0f) coarseTexel = Mathf.Min(coarseTexel, views[view].TexelSize);
+            }
+            if (!float.IsPositiveInfinity(coarseTexel)) _coarseTexel = coarseTexel;
+            coarseTexel = _coarseTexel;
+            float refillTexel = float.IsPositiveInfinity(coarseTexel) ? coarseTexel : 0.99f * coarseTexel;
+            scene.UpdateStoredFades(camera, storedFade, VgCameraRenderer.PlantShadowFade == VgPlantShadowFade.Full, refillTexel,
+                fadeLead);
+            // The changes of the plant ranges refill only the levels where they cast (VgScene.PlantRefillTexel).
+            scene.PlantRefillTexel = plantShadowMode != 0 && VgCameraRenderer.PlantRangeRefills ? refillTexel : float.PositiveInfinity;
+            if (plantShadowMode == 0)
+            {
+                scene.ClearPlantShadowFade();
+                LastPlantShadowDynamic = 0;
+                LoogaShadowRendererFeature.DynamicCasterDistance = 0f;
+            }
+            else
+            {
+                LastPlantShadowDynamic = scene.UpdatePlantShadowFade(camera, Time.renderedFrameCount,
+                    VgCameraRenderer.PlantShadowFade == VgPlantShadowFade.Full, refillTexel, out float fadeEnd);
+                // The levels whose receivers within the fade end read them draw the dynamic set each frame (from the next
+                // frame of the levels).
+                LoogaShadowRendererFeature.DynamicCasterDistance = fadeEnd;
+            }
+            // The split of the grass ranges in the dynamic shadow sets (LoogaVgCull.compute ShadowSplitPart): x the margin
+            // (0: off), y the wind shadow distance. With the fade off, grass casts in every level: a split refills them all.
+            bool split = VgCameraRenderer.ShadowSplit;
+            scene.MovingCasterTexel = LoogaShadowRendererFeature.MovingCasterTexel;
+            cmd.SetGlobalVector(ShadowSplitId, new Vector4(split ? VgScene.ShadowSplitMargin : 0f, windDistance, 0f, 0f));
+            scene.UpdateShadowSplits(camera, split, plantShadowMode == 0 ? float.PositiveInfinity : refillTexel,
+                windDistance);
             ReadOnlySpan<Plane> planes = views.Planes;
             planes.Slice(0, Math.Min(planes.Length, _planes.Length)).CopyTo(_planes);
             int frame = Time.renderedFrameCount;
@@ -295,7 +413,10 @@ namespace LoogaSoft.VirtualGeometry
             _replayDepthBias = views.DepthBias;
             LastTileSize = atlas / 2;
             float softwarePixels = Mathf.Min(_owner.ShadowSoftwarePixels, 64f);
-            bool software = _softwareSupported && softwarePixels > 0f;
+            // The level views draw into the dynamic pages: they need no bins.
+            bool dynamicPages = views.DynamicPageMarks != null && _pagesPass >= 0;
+            bool pageSoftware = dynamicPages && _rasterPagesKernel >= 0 && softwarePixels > 0f;
+            bool software = !dynamicPages && _softwareSupported && softwarePixels > 0f;
             if (software)
             {
                 EnsureRasterBuffers(LastTileSize);
@@ -304,11 +425,13 @@ namespace LoogaSoft.VirtualGeometry
             {
                 ReleaseRasterBuffers();
             }
-            cmd.BeginSample("Looga VG Shadow Views");
+            ViewsSampler.Begin(cmd);
             if (software)
             {
                 RecordReset(cmd);
             }
+            bool jointViews = VgCameraRenderer.JointShadowViews;
+            _jointCount = 0;
             for (int view = 0; view < views.Count && view < MaximumViews; view++)
             {
                 LoogaShadowCasterView shadowView = views[view];
@@ -321,18 +444,23 @@ namespace LoogaSoft.VirtualGeometry
                 VgWindCasters windCasters = VgWindCasters.All;
                 if (!shadowView.StaticCasters)
                 {
-                    if (!shadowView.DynamicCasters || shadowView.WindCached || scene.Wind.IsEmpty) continue;
+                    if (!shadowView.DynamicCasters || shadowView.WindCached || scene.Wind.IsEmpty && LastPlantShadowDynamic == 0)
+                        continue;
                     windCasters = VgWindCasters.Only;
                 }
-                else if (!shadowView.WindCached && !scene.Wind.IsEmpty)
+                else if (!shadowView.WindCached && (!scene.Wind.IsEmpty || LastPlantShadowDynamic > 0))
                 {
                     windCasters = VgWindCasters.Without;
                 }
 
                 // The cache rects stay on the hardware raster.
                 bool viewSoftware = software && !shadowView.Persistent;
+                bool hasPageMask = views.TryGetPageMask(view, out LoogaShadowPageMask pageMask);
+                bool viewDynamicPages = dynamicPages && !shadowView.Persistent && hasPageMask;
+                bool softwareList = viewSoftware || viewDynamicPages && pageSoftware;
                 int slotIndex = SelectSlot(shadowView);
                 VgView slot = GetSlot(slotIndex, shadowView.Persistent);
+                if (VgCameraRenderer.HoldShadowsWhenFast) slot.ReserveHierarchyLists(HoldNodes, HoldCandidates);
                 var parameters = new VgViewParameters
                 {
                     Camera = views.Camera,
@@ -340,23 +468,29 @@ namespace LoogaSoft.VirtualGeometry
                     // Orthographic: the projected error is the world error in texels of the view.
                     PixelsPerUnit = 1f / shadowView.TexelSize,
                     Orthographic = true,
-                    ErrorPixels = VgCameraRenderer.GetShadowErrorTexels(_owner.ShadowErrorTexels,
+                    // MovingShadowErrorScale: only the views that draw each frame.
+                    ErrorPixels = VgCameraRenderer.GetShadowErrorTexels(_owner.ShadowErrorTexels *
+                        (windCasters == VgWindCasters.Only ? VgCameraRenderer.MovingShadowErrorScale : 1f),
                         _owner.ShadowErrorLimit, shadowView.TexelSize),
                     // The moving casters draw each frame: their cut is coarser (Unreal clamps the Nanite LOD of close
                     // moving foliage in virtual shadow maps). Cached fills keep the full detail.
                     WindErrorPixels = windCasters == VgWindCasters.Only ? VgCameraRenderer.GetShadowErrorTexels(
                         _owner.ShadowErrorTexels * _owner.WindShadowDetailCap, _owner.ShadowErrorLimit,
                         shadowView.TexelSize) : 0f,
+                    // Their meshes already in voxel clusters cut coarser again (VgCameraRenderer.MovingBrickShadowCoarseness).
+                    WindBrickErrorPixels = windCasters == VgWindCasters.Only ? VgCameraRenderer.GetShadowErrorTexels(
+                        _owner.ShadowErrorTexels, _owner.ShadowErrorLimit, shadowView.TexelSize) *
+                        VgCameraRenderer.MovingBrickShadowCoarseness : 0f,
                     CullingMatrix = Matrix4x4.identity,
                     // The software list takes clusters of at most this many texels: the selection measures the
                     // cluster box with WorldToShadow (atlas texture coordinates) and half the screen size, so the
                     // screen size is twice the atlas.
-                    SoftwarePixels = viewSoftware ? softwarePixels : 0f,
+                    SoftwarePixels = softwareList ? softwarePixels : 0f,
                     SoftwareTriangleArea = _owner.SoftwareTriangleArea,
                     CameraViewProjection = shadowView.WorldToShadow,
                     RasterViewProjection = shadowView.WorldToShadow,
-                    Width = viewSoftware ? 2 * atlas : 1,
-                    Height = viewSoftware ? 2 * atlas : 1,
+                    Width = softwareList ? 2 * atlas : 1,
+                    Height = softwareList ? 2 * atlas : 1,
                     Occlusion = false,
                     ListCapacities = slot.Capacity,
                     ListCapacity = slot.Capacity.List,
@@ -371,11 +505,11 @@ namespace LoogaSoft.VirtualGeometry
                     CoarseCasterPixels = GetCoarseCasterPixels(shadowView.Coarse, windCasters,
                         _owner.CoarseShadowPixels, _owner.CoarseDynamicShadowPixels)
                 };
-                // A fill view of a GPU-owned page table selects only the casters above its pages to fill.
-                LoogaShadowPageMask pageMask = default;
-                bool hasPageMask = shadowView.Persistent && views.TryGetPageMask(view, out pageMask);
+                // With a GPU-owned page table, a fill view selects only the casters above its pages to fill, and a level view
+                // only those above the pages that take dynamic casters.
                 if (hasPageMask)
                 {
+                    parameters.PageMaskWholePages = pageMask.WholePages;
                     parameters.PageMasks = views.PageMasks;
                     parameters.PageRects = views.PageRects;
                     parameters.PageMaskLevel = pageMask.Level;
@@ -388,32 +522,58 @@ namespace LoogaSoft.VirtualGeometry
                 Vector4 rect = shadowView.AtlasRect;
                 Matrix4x4 texel = Matrix4x4.Translate(new Vector3(-rect.x * atlas, -rect.y * atlas, 0f)) *
                     Matrix4x4.Scale(new Vector3(atlas, atlas, 1f)) * shadowView.WorldToShadow;
+                // The normal inset moves a vertex by up to |normal bias| along its normal; 2 texels more for the snap.
+                float texelsPerMetre = new Vector3(texel.m00, texel.m01, texel.m02).magnitude;
+                float markMargin = Mathf.Abs(shadowView.CasterBias.y) * texelsPerMetre + 2f;
+                if (viewDynamicPages)
+                {
+                    // The selection marks the pages under the clusters.
+                    parameters.PageMarks = views.DynamicPageMarks;
+                    parameters.PageMarkMargin = markMargin;
+                    // The clusters that the static pages hide from the light change no texel.
+                    if (VgCameraRenderer.MovingShadowOcclusion)
+                    {
+                        parameters.PageOccluders = views.PageOccluders;
+                        parameters.PageBounds = views.PageBounds;
+                        parameters.PageMaskRowZ = pageMask.RowZ;
+                    }
+                }
                 if (viewSoftware)
                 {
-                    // The selection marks the bins of the software clusters. The normal inset moves a vertex by up to
-                    // |normal bias| along its normal; 2 texels more for the snap.
-                    float texelsPerMetre = new Vector3(texel.m00, texel.m01, texel.m02).magnitude;
+                    // The selection marks the bins of the software clusters.
                     parameters.ShadowMask = _mask;
                     parameters.ShadowMaskWord = view * _maskStride;
                     parameters.ShadowBins = _bins;
-                    parameters.ShadowMarkTile = new Vector4(rect.x * atlas, rect.y * atlas,
-                        Mathf.Abs(shadowView.CasterBias.y) * texelsPerMetre + 2f, LastTileSize - 1);
+                    parameters.ShadowMarkTile = new Vector4(rect.x * atlas, rect.y * atlas, markMargin, LastTileSize - 1);
                     _mergeProperties[view].SetVector(MergeTileId, new Vector4(rect.x * atlas, rect.y * atlas,
                         LastTileSize, view * _binCount * 2));
                 }
-                slot.RecordMain(cmd, scene, parameters);
-                if (scene.BrickMeshCount > 0)
+                // The dynamic wind views and the fill views join their hierarchy traversals after this loop
+                // (RecordJointViews).
+                bool joint = jointViews && (shadowView.Persistent
+                    ? VgCameraRenderer.JointShadowFills && !software
+                    : windCasters == VgWindCasters.Only);
+                if (joint)
                 {
-                    slot.PrepareBrickBins(cmd, scene);
-                    slot.RecordBrickIndexedArguments(cmd);
+                    _jointSlots[_jointCount] = slotIndex;
+                    _jointSetups[_jointCount] = windCasters == VgWindCasters.Only && !shadowView.Persistent;
+                    _jointParameters[_jointCount++] = parameters;
+                }
+                else
+                {
+                    slot.RecordMain(cmd, scene, parameters);
+                    RecordBrickArguments(cmd, scene, slot, windCasters == VgWindCasters.Only && !shadowView.Persistent);
                 }
                 // A fill view's clusters stay in the level cache: a fill that overflowed its lists draws its pages to
                 // fill again (a GPU-owned page table), else its level.
                 slot.RedrawOnOverflow = shadowView.Persistent;
                 slot.ShadowLevel = shadowView.Persistent ? shadowView.Level : -1;
-                slot.HasShadowPages = hasPageMask;
+                slot.HasShadowPages = shadowView.Persistent && hasPageMask;
                 slot.ShadowPages = pageMask;
-                _owner.RequestStatistics(cmd, slot);
+                if (!joint)
+                {
+                    _owner.RequestStatistics(cmd, slot);
+                }
                 _replay[_replayCount++] = new ReplayView
                 {
                     View = view,
@@ -422,14 +582,18 @@ namespace LoogaSoft.VirtualGeometry
                     Texel = texel,
                     CasterBias = shadowView.CasterBias,
                     Persistent = shadowView.Persistent,
-                    Software = viewSoftware
+                    Software = viewSoftware,
+                    DynamicPages = viewDynamicPages,
+                    PageTexel = pageMask.FirstPage * LoogaShadowPageMask.PageTexels
                 };
                 _viewSlots[view] = slotIndex;
                 _viewSoftware[view] = viewSoftware;
                 // A fill view of a page write frame (all levels paged) goes into the static pages.
                 _viewPages[view] = views.PageWrites && shadowView.Persistent && _pagesPass >= 0;
+                _viewDynamicPages[view] = viewDynamicPages;
                 _slotFrames[slotIndex] = frame;
             }
+            RecordJointViews(cmd, scene);
             if (software)
             {
                 RecordAllocate(cmd);
@@ -443,8 +607,147 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 RequestCounter(cmd);
             }
-            cmd.EndSample("Looga VG Shadow Views");
+            ViewsSampler.End(cmd);
+            KeepMovingLists();
             ReleaseUnusedSlots(frame);
+        }
+
+        // The selections of the dynamic wind views and the fill views that PrepareShadowViews collected. Groups of up to
+        // VgView.MaximumJointViews join their hierarchy traversals (VgView.Joint.cs), one dispatch for each level instead of
+        // one for each level of each view (Kubera World 2026-12-19: 104 small dispatches in 0.7 ms, GPU almost idle).
+        private void RecordJointViews(CommandBuffer cmd, VgScene scene)
+        {
+            int count = _jointCount;
+            _jointCount = 0;
+            // The groups share the lists: they must not grow after the first group recorded its dispatches.
+            VgView.ReserveJointLists(_joint, _slots, _jointSlots, count);
+            if (LoogaGpuOverlap.Active && CanStep(scene, count))
+            {
+                RecordSteppedViews(cmd, scene, count);
+                Array.Clear(_jointViews, 0, _jointViews.Length);
+                return;
+            }
+            for (int first = 0; first < count; first += VgView.MaximumJointViews)
+            {
+                RecordJointGroup(cmd, scene, first, Math.Min(VgView.MaximumJointViews, count - first));
+            }
+            Array.Clear(_jointViews, 0, _jointViews.Length);
+        }
+
+        // True when all views of the frame can join a traversal.
+        private bool CanStep(VgScene scene, int count)
+        {
+            if (count < 2) return false;
+
+            for (int index = 0; index < count; index++)
+            {
+                if (!_slots[_jointSlots[index]].SupportsJointTraversal(scene)) return false;
+            }
+            return true;
+        }
+
+        // RecordJointGroup for all views step by step: step n of a view does not need step n of the other views, so the GPU can
+        // run them at the same time. The traversals of the groups share their lists and stay in order.
+        private void RecordSteppedViews(CommandBuffer cmd, VgScene scene, int count)
+        {
+            LoogaGpuOverlap.Begin(cmd);
+            for (int step = 0; step < VgView.JointStartSteps; step++)
+            {
+                if (step > 0) LoogaGpuOverlap.Next(cmd);
+                for (int index = 0; index < count; index++)
+                {
+                    bool selects = _slots[_jointSlots[index]].RecordJointStartStep(cmd, scene, _jointParameters[index], step);
+                    _jointIndices[index] = selects ? 0 : -1;
+                }
+            }
+            LoogaGpuOverlap.End(cmd);
+            for (int first = 0; first < count; first += VgView.MaximumJointViews)
+            {
+                int end = Math.Min(first + VgView.MaximumJointViews, count);
+                int members = 0;
+                for (int index = first; index < end; index++)
+                {
+                    if (_jointIndices[index] < 0) continue;
+
+                    _jointIndices[index] = members;
+                    _jointViews[members] = _slots[_jointSlots[index]];
+                    _jointViewParameters[members++] = _jointParameters[index];
+                }
+                VgView.RecordJointHierarchy(cmd, scene, _joint, _jointViews, _jointViewParameters, members);
+                LoogaGpuOverlap.Begin(cmd);
+                for (int index = first; index < end; index++)
+                {
+                    if (_jointIndices[index] < 0) continue;
+
+                    _slots[_jointSlots[index]].RecordJointCandidates(cmd, scene, _jointParameters[index], _joint,
+                        _jointIndices[index]);
+                }
+                LoogaGpuOverlap.End(cmd);
+            }
+            for (int index = 0; index < count; index++)
+            {
+                _slots[_jointSlots[index]].PrepareJointEnd(cmd, scene, scene.BrickMeshCount > 0, _jointSetups[index]);
+            }
+            LoogaGpuOverlap.Begin(cmd);
+            for (int step = 0; step < VgView.JointEndSteps; step++)
+            {
+                if (step > 0) LoogaGpuOverlap.Next(cmd);
+                for (int index = 0; index < count; index++)
+                {
+                    _slots[_jointSlots[index]].RecordJointEndStep(cmd, scene, _jointParameters[index], _replayLight, step,
+                        _jointIndices[index] >= 0);
+                }
+            }
+            LoogaGpuOverlap.End(cmd);
+            for (int index = 0; index < count; index++)
+            {
+                _owner.RequestStatistics(cmd, _slots[_jointSlots[index]]);
+            }
+        }
+
+        // One group of joint views. A view that cannot join, or that is alone, selects alone.
+        private void RecordJointGroup(CommandBuffer cmd, VgScene scene, int first, int count)
+        {
+            int members = 0;
+            for (int index = first; index < first + count; index++)
+            {
+                VgView slot = _slots[_jointSlots[index]];
+                if (count < 2 || !slot.SupportsJointTraversal(scene))
+                {
+                    slot.RecordMain(cmd, scene, _jointParameters[index]);
+                    _jointIndices[index] = AloneJointIndex;
+                    continue;
+                }
+                if (!slot.RecordJointMainStart(cmd, scene, _jointParameters[index]))
+                {
+                    _jointIndices[index] = -1;
+                    continue;
+                }
+                _jointIndices[index] = members;
+                _jointViews[members] = slot;
+                _jointViewParameters[members++] = _jointParameters[index];
+            }
+            VgView.RecordJointHierarchy(cmd, scene, _joint, _jointViews, _jointViewParameters, members);
+            for (int index = first; index < first + count; index++)
+            {
+                VgView slot = _slots[_jointSlots[index]];
+                if (_jointIndices[index] != AloneJointIndex)
+                {
+                    slot.RecordJointMainEnd(cmd, scene, _jointParameters[index], _joint, _jointIndices[index]);
+                }
+                RecordBrickArguments(cmd, scene, slot, _jointSetups[index]);
+                _owner.RequestStatistics(cmd, slot);
+            }
+        }
+
+        // setups: a dynamic wind view (it draws each frame), whose bricks the wind places once in a compute pass
+        // (VgView.BrickSetups).
+        private void RecordBrickArguments(CommandBuffer cmd, VgScene scene, VgView slot, bool setups)
+        {
+            if (scene.BrickMeshCount == 0) return;
+
+            slot.PrepareBrickBins(cmd, scene);
+            slot.RecordBrickIndexedArguments(cmd, scene, setups, _replayLight);
         }
 
         public void DrawShadowView(RasterCommandBuffer cmd, LoogaShadowCasterViews views, int view,
@@ -453,7 +756,7 @@ namespace LoogaSoft.VirtualGeometry
             if (pass != LoogaShadowCasterPass.Main || view < 0 || view >= MaximumViews) return;
 
             int slotIndex = _viewSlots[view];
-            if (slotIndex < 0 || _viewPages[view]) return;
+            if (slotIndex < 0 || _viewPages[view] || _viewDynamicPages[view]) return;
 
             VgView slot = _slots[slotIndex];
             if (_viewSoftware[view])
@@ -477,8 +780,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 if (SetBrickDraw(slot, _brickProperties))
                 {
-                    cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, _bricksPass,
-                        MeshTopology.Triangles, slot.BrickIndexedArguments, 0, _brickProperties);
+                    DrawIndexedBricks(cmd, slot, _bricksPass);
                 }
                 else
                 {
@@ -543,9 +845,46 @@ namespace LoogaSoft.VirtualGeometry
         internal static bool SetBrickDraw(VgView slot, MaterialPropertyBlock properties)
         {
             bool indexed = slot.BrickIndexedArguments != null;
+            GraphicsBuffer groups = indexed ? slot.BrickGroups : null;
             properties.SetInt(ListId, slot.BrickList(0));
-            properties.SetInt(BrickIndexedId, indexed ? 1 : 0);
+            // 2 = grouped (VgView.BrickGroups), 1 = 128 brick slots for each voxel cluster, 0 = unindexed.
+            properties.SetInt(BrickIndexedId, groups != null ? 2 : indexed ? 1 : 0);
+            s_NoBrickGroups ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, 4) { name = "Looga VG No Brick Groups" };
+            properties.SetBuffer(BrickGroupsId, groups ?? s_NoBrickGroups);
+            properties.SetInt(BrickGroupCapacityId, groups != null ? groups.count : 0);
+            GraphicsBuffer setups = groups != null ? slot.BrickSetups : null;
+            properties.SetBuffer(BrickSetupsId, setups ?? s_NoBrickGroups);
+            properties.SetInt(BrickSetupCapacityId, setups != null ? slot.BrickSetupCapacity : 0);
             return indexed;
+        }
+
+        // The group buffer of draws without groups, also the setup buffer of draws without setups (the shader declares
+        // them).
+        private static GraphicsBuffer s_NoBrickGroups;
+
+        // The indexed brick draw of SetBrickDraw. A grouped draw also records its overflow fallback (VgView.BrickFallbackOffset):
+        // 128 brick slots for each voxel cluster, which draws nothing unless the groups of the frame overflowed. The command
+        // buffer copies the properties at each draw.
+        private void DrawIndexedBricks(CommandBuffer cmd, VgView slot, int pass)
+        {
+            cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, pass, MeshTopology.Triangles,
+                slot.BrickIndexedArguments, 0, _brickProperties);
+            if (slot.BrickGroups == null) return;
+
+            _brickProperties.SetInt(BrickIndexedId, 1);
+            cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, pass, MeshTopology.Triangles,
+                slot.BrickIndexedArguments, VgView.BrickFallbackOffset, _brickProperties);
+        }
+
+        private void DrawIndexedBricks(RasterCommandBuffer cmd, VgView slot, int pass)
+        {
+            cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, pass, MeshTopology.Triangles,
+                slot.BrickIndexedArguments, 0, _brickProperties);
+            if (slot.BrickGroups == null) return;
+
+            _brickProperties.SetInt(BrickIndexedId, 1);
+            cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, pass, MeshTopology.Triangles,
+                slot.BrickIndexedArguments, VgView.BrickFallbackOffset, _brickProperties);
         }
 
         // The masked list of a shadow view (list 4) once for each masked material bin and size region, with the bin
@@ -586,17 +925,26 @@ namespace LoogaSoft.VirtualGeometry
         /// Draws the clusters of this frame's fill views into the static pages of their levels: the hardware lists with
         /// the VgShadowPages pass, the masked list with the VgShadowPagesMasked pass of each masked material bin. Looga
         /// Shadows bound the page write state (pool, lookup of the refilled pages, per-level transforms and bias).
+        /// With <see cref="LoogaShadowPageTarget.Dynamic"/>: the clusters of the level views (moving casters) into the dynamic
+        /// pages, their small clusters with the software raster.
         /// </summary>
         public void DrawShadowPages(CommandBuffer cmd, LoogaShadowPageTarget target)
         {
             if (!target.Views.PageWrites || _pagesPass < 0) return;
 
             VgScene scene = _owner.Scene;
+            bool[] viewPages = target.Dynamic ? _viewDynamicPages : _viewPages;
+            if (target.Dynamic)
+            {
+                RecordPagesRaster(cmd, target);
+            }
+            // The draws keep the nearest depth of each texel, so their order does not matter.
+            LoogaGpuOverlap.Begin(cmd);
             for (int index = 0; index < _replayCount; index++)
             {
                 int view = _replay[index].View;
                 VgView slot = _slots[_replay[index].Slot];
-                if (!_viewPages[view] || slot == null) continue;
+                if (!viewPages[view] || slot == null) continue;
 
                 slot.BindForShadowDraws(cmd, scene);
                 _pageProperties.SetInt(PageWriteLevelId, target.Views[view].Level);
@@ -624,8 +972,7 @@ namespace LoogaSoft.VirtualGeometry
                     using var bricksScope = new ProfilingScope(cmd, PageBricksSampler);
                     if (SetBrickDraw(slot, _brickProperties))
                     {
-                        cmd.DrawProceduralIndirect(BrickIndices(), Matrix4x4.identity, _material, _pagesBricksPass,
-                            MeshTopology.Triangles, slot.BrickIndexedArguments, 0, _brickProperties);
+                        DrawIndexedBricks(cmd, slot, _pagesBricksPass);
                     }
                     else
                     {
@@ -635,6 +982,7 @@ namespace LoogaSoft.VirtualGeometry
                     }
                 }
             }
+            LoogaGpuOverlap.End(cmd);
         }
 
         // A masked material without the page pass casts no shadow into the pages: warn one time.
@@ -660,7 +1008,7 @@ namespace LoogaSoft.VirtualGeometry
         /// Records the level views of the last frame again (the cache rects are left out): the selection and the
         /// software raster with select, and with draw a clear of the depth target, the merge and the caster draws, each
         /// view mapped onto the whole target. Returns the number of level views. The planes of the last frame stay
-        /// valid until the next frame.
+        /// valid until the next frame. Views that drew into the dynamic pages do not count: their pages are gone.
         /// </summary>
         public int RecordLastViews(CommandBuffer cmd, RenderTargetIdentifier depth, bool select, bool draw)
         {
@@ -670,7 +1018,7 @@ namespace LoogaSoft.VirtualGeometry
             for (int index = 0; index < _replayCount; index++)
             {
                 ReplayView view = _replay[index];
-                if (view.Persistent || _slots[view.Slot] == null) continue;
+                if (view.Persistent || view.DynamicPages || _slots[view.Slot] == null) continue;
 
                 count++;
                 anySoftware |= view.Software && _pool != null;
@@ -686,7 +1034,7 @@ namespace LoogaSoft.VirtualGeometry
                 for (int index = 0; index < _replayCount; index++)
                 {
                     ReplayView view = _replay[index];
-                    if (view.Persistent || _slots[view.Slot] == null) continue;
+                    if (view.Persistent || view.DynamicPages || _slots[view.Slot] == null) continue;
 
                     _slots[view.Slot].RecordMain(cmd, scene, view.Parameters);
                 }
@@ -709,7 +1057,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 ReplayView view = _replay[index];
                 VgView slot = _slots[view.Slot];
-                if (view.Persistent || slot == null) continue;
+                if (view.Persistent || view.DynamicPages || slot == null) continue;
 
                 bool software = view.Software && _pool != null;
 
@@ -761,8 +1109,11 @@ namespace LoogaSoft.VirtualGeometry
                 ReleaseSlot(slot);
             }
             ReleaseRasterBuffers();
+            _joint.Dispose();
             _brickIndices?.Release();
             _brickIndices = null;
+            s_NoBrickGroups?.Release();
+            s_NoBrickGroups = null;
         }
 
         #region Software Raster
@@ -807,11 +1158,45 @@ namespace LoogaSoft.VirtualGeometry
         private void RecordRaster(CommandBuffer cmd, VgView slot, int view, Matrix4x4 texel, Vector4 casterBias,
             Vector3 light, Vector2 depthBias)
         {
-            VgScene scene = _owner.Scene;
             ComputeShader shader = _rasterShader;
             SetFrameParameters(cmd);
             cmd.SetComputeIntParam(shader, ViewId, view);
-            cmd.SetComputeIntParam(shader, TileSizeId, _tileSize);
+            cmd.SetComputeBufferParam(shader, _rasterKernel, BinBlocksId, _binBlocks);
+            cmd.SetComputeBufferParam(shader, _rasterKernel, PoolId, _pool);
+            DispatchRaster(cmd, _rasterKernel, slot, texel, casterBias, light, depthBias);
+        }
+
+        // The software raster of the software lists of the level views straight into their dynamic pages.
+        private void RecordPagesRaster(CommandBuffer cmd, LoogaShadowPageTarget target)
+        {
+            if (_rasterPagesKernel < 0) return;
+
+            using var scope = new ProfilingScope(cmd, PageSoftwareSampler);
+            ComputeShader shader = _rasterShader;
+            for (int index = 0; index < _replayCount; index++)
+            {
+                ReplayView view = _replay[index];
+                if (!view.DynamicPages || view.Parameters.SoftwarePixels <= 0f || _slots[view.Slot] == null) continue;
+
+                Ints4[0] = view.PageTexel.x;
+                Ints4[1] = view.PageTexel.y;
+                Ints4[2] = target.Views[view.View].Level;
+                cmd.SetComputeIntParams(shader, PageWindowId, Ints4);
+                cmd.SetComputeBufferParam(shader, _rasterPagesKernel, PageLookupId, target.WriteLookup);
+                cmd.SetComputeTextureParam(shader, _rasterPagesKernel, PagePoolId, target.Pool);
+                DispatchRaster(cmd, _rasterPagesKernel, _slots[view.Slot], view.Texel, view.CasterBias, _replayLight,
+                    _replayDepthBias);
+            }
+        }
+
+        private static readonly int[] Ints4 = new int[4];
+
+        private void DispatchRaster(CommandBuffer cmd, int kernel, VgView slot, Matrix4x4 texel, Vector4 casterBias,
+            Vector3 light, Vector2 depthBias)
+        {
+            VgScene scene = _owner.Scene;
+            ComputeShader shader = _rasterShader;
+            cmd.SetComputeIntParam(shader, TileSizeId, LastTileSize);
             cmd.SetComputeMatrixParam(shader, TexelMatrixId, texel);
             cmd.SetComputeVectorParam(shader, LightId, light);
             cmd.SetComputeVectorParam(shader, CasterBiasId, casterBias);
@@ -823,10 +1208,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(shader, RasterListId, VgView.PassLists - 1);
             // VgFinish writes the software raster dispatch of the main pass at byte 12 of the select arguments.
             cmd.SetComputeIntParam(shader, RasterDispatchOffsetId, 12);
-            BindCluster(cmd, _rasterKernel, slot, scene);
-            cmd.SetComputeBufferParam(shader, _rasterKernel, BinBlocksId, _binBlocks);
-            cmd.SetComputeBufferParam(shader, _rasterKernel, PoolId, _pool);
-            cmd.DispatchCompute(shader, _rasterKernel, slot.SelectArguments, 12);
+            BindCluster(cmd, kernel, slot, scene);
+            cmd.DispatchCompute(shader, kernel, slot.SelectArguments, 12);
         }
 
         private void BindCluster(CommandBuffer cmd, int kernel, VgView slot, VgScene scene)
@@ -949,10 +1332,11 @@ namespace LoogaSoft.VirtualGeometry
             capacity.Maximum = settings.Maximum;
             capacity.Initial = settings.Initial;
             capacity.Minimum = settings.Minimum;
-            _fillBudget.SetLimits(2 * settings.Maximum,
+            _fillBudget.SetLimits(FillBudgetLists * settings.Maximum,
                 2 * Math.Max(settings.Maximum, VgFrameBuffers.MaximumBrickCapacity));
-            if (fill && capacity.ShrinksOverTime)
+            if (fill && capacity.Budget == null)
             {
+                capacity.GrowsAhead = false;
                 _fillBudget.Add(capacity);
             }
             if (_slots[slot] != null) return _slots[slot];
@@ -960,6 +1344,21 @@ namespace LoogaSoft.VirtualGeometry
             _slotBuffers[slot] = new VgFrameBuffers(VgView.PassLists);
             _slots[slot] = new VgView(_slotBuffers[slot], capacity, _cullShader, null, null);
             return _slots[slot];
+        }
+
+        // While the shadows of a fast camera can stand still (HoldShadowsWhenFast), the moving views draw nothing for a long time and
+        // then all their plants again. Their lists keep their size for that moment, and grow before they are full. A smaller list
+        // loses shadows for some frames.
+        private void KeepMovingLists()
+        {
+            bool keeps = VgCameraRenderer.HoldShadowsWhenFast;
+            foreach (VgCapacity capacity in _slotCapacities)
+            {
+                if (capacity == null || capacity.Budget != null) continue;
+
+                capacity.ShrinksOverTime = !keeps;
+                capacity.GrowsAhead = keeps;
+            }
         }
 
         // A slot with a readback that did not complete waits for it. A slot of the fill budget keeps its buffers. It

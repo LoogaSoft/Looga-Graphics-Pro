@@ -34,6 +34,9 @@ Shader "Hidden/Looga/Virtual Geometry Atomic"
             HLSLPROGRAM
             #pragma vertex VgVisibilityVertex
             #pragma fragment VgVisibilityAtomicFragment
+            // Plant fade Dissolve (LoogaVgPlantFade.hlsl, VgCameraRenderer.PlantFade).
+            #pragma multi_compile _ VG_PLANT_DISSOLVE
+            #define VG_POSITION_INTERPOLATION noperspective centroid
 
             #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
 
@@ -41,6 +44,24 @@ Shader "Hidden/Looga/Virtual Geometry Atomic"
             // SetRandomWriteTarget(1).
             RWStructuredBuffer<uint64_t> _VgVisibilityTarget : register(u1);
 
+        #if defined(VG_PLANT_DISSOLVE)
+            // Dissolve: a left out pixel must not write its depth (early depth would write it before the shader leaves
+            // it out, and hide what is behind). It writes the far depth instead, which never passes the depth test, so
+            // the depth buffer keeps its value. The conservative depth output keeps the early depth test (the output is
+            // never nearer than the interpolated depth; reversed Z: never larger).
+            void VgVisibilityAtomicFragment(VgVisibilityVaryings input, out float depth : SV_DepthLessEqual)
+            {
+                uint2 pixel = (uint2)input.positionCS.xy;
+                if (input.fade < 1.0 && VgPlantDissolveSkip(pixel, input.fade))
+                {
+                    depth = 0.0;
+                    return;
+                }
+                depth = input.positionCS.z;
+                uint64_t packed = ((uint64_t)asuint(input.positionCS.z) << 32) | (uint64_t)input.id;
+                InterlockedMax(_VgVisibilityTarget[pixel.y * _VgRasterWidth + pixel.x], packed);
+            }
+        #else
             [earlydepthstencil]
             void VgVisibilityAtomicFragment(VgVisibilityVaryings input)
             {
@@ -48,6 +69,7 @@ Shader "Hidden/Looga/Virtual Geometry Atomic"
                 uint64_t packed = ((uint64_t)asuint(input.positionCS.z) << 32) | (uint64_t)input.id;
                 InterlockedMax(_VgVisibilityTarget[pixel.y * _VgRasterWidth + pixel.x], packed);
             }
+        #endif
             ENDHLSL
         }
 

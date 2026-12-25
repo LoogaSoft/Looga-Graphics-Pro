@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using LoogaSoft.Instancing;
 using LoogaSoft.Shadows;
@@ -14,6 +15,8 @@ namespace LoogaSoft.VirtualGeometry
     {
         private static readonly VgInstancingSink s_Sink = new();
         private static readonly List<LoogaVirtualGeometryFeature> s_Features = new();
+        // One flag for each instance handle of the default scene: this sink added it.
+        private static readonly List<bool> s_Owned = new();
 
         internal static void Attach(LoogaVirtualGeometryFeature feature)
         {
@@ -43,7 +46,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // Looga Shadows draws the registered casters (the virtual geometry shadow caster among them) for one light.
-        public bool DrawsShadows(int lightInstanceId)
+        public bool DrawsShadows(EntityId lightInstanceId)
         {
             if (!LoogaShadowCasters.DrawsLight(lightInstanceId)) return false;
 
@@ -56,7 +59,22 @@ namespace LoogaSoft.VirtualGeometry
 
         public int Add(in VgInstance instance)
         {
-            return VgScene.Default.Add(instance);
+            int handle = VgScene.Default.Add(instance);
+            while (s_Owned.Count <= handle)
+            {
+                s_Owned.Add(false);
+            }
+            s_Owned[handle] = true;
+            return handle;
+        }
+
+        /// <summary>
+        /// True when an instance of <see cref="VgScene.Default"/> comes from Looga Instancing. The ray scene of the global
+        /// illumination takes such an instance from its instance renderer.
+        /// </summary>
+        internal static bool Owns(int handle)
+        {
+            return handle < s_Owned.Count && s_Owned[handle];
         }
 
         public void SetTransform(int handle, Matrix4x4 localToWorld)
@@ -69,8 +87,14 @@ namespace LoogaSoft.VirtualGeometry
             VgScene.Default.SetCustomData(handle, customData);
         }
 
+        public void SetInstanceProperties(int handle, ReadOnlySpan<Vector4> values, int valuesPerSlot)
+        {
+            VgScene.Default.SetInstanceProperties(handle, values, valuesPerSlot);
+        }
+
         public void Remove(int handle)
         {
+            s_Owned[handle] = false;
             VgScene.Default.Remove(handle);
         }
 
@@ -102,6 +126,17 @@ namespace LoogaSoft.VirtualGeometry
         public bool DrawsRange(int handle)
         {
             return VgScene.Default.IsRangeMeshResident(handle);
+        }
+
+        public void RequestNearest(ReadOnlySpan<Vector3> positions)
+        {
+            VgScene.Default.RequestNearest(positions);
+        }
+
+        public InstanceNearestState GetNearest(VgMeshData mesh, uint materialSlots, Vector3 position,
+            out float distance)
+        {
+            return VgScene.Default.GetNearest(mesh, materialSlots, position, out distance);
         }
     }
 }

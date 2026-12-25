@@ -75,6 +75,8 @@ namespace LoogaSoft.Instancing
             internal bool Orthographic;
             // QualitySettings.lodBias / (2 tan(fov / 2)): screen relative height per meter of size at one meter.
             internal float LodScale;
+            // Virtual geometry draws this camera.
+            internal bool VirtualGeometry;
         }
 
         private sealed class UnityMipRequests : IMipRequests
@@ -99,6 +101,11 @@ namespace LoogaSoft.Instancing
         private const float EditorBudget = 1048576f;
         // Seconds between updates that camera cuts start (20 per second at most).
         private const double MinimumCutInterval = 0.05;
+        // Seconds to the next update while a prototype waits for its nearest distance.
+        private const double WaitingInterval = 0.1;
+        // Longest time that a prototype waits for its virtual geometry data. Then it uses the world cells.
+        private const double VirtualGeometryWaitLimit = 2.0;
+        private const int MaximumNearestViews = 8;
         // LOD transitions can fade in slightly before their threshold.
         private const float LodStartMargin = 0.9f;
 
@@ -111,31 +118,69 @@ namespace LoogaSoft.Instancing
         internal static Func<double> Clock = () => Time.realtimeSinceStartupAsDouble;
         internal static float TestKeepSeconds;
 
+        /// <summary>Diagnostics: what decided the wanted mip of each texture. Null (the default) records nothing.</summary>
+        public static Dictionary<Texture2D, TextureMipReason> Reasons;
+
+        /// <summary>
+        /// True (default): plants that virtual geometry draws use the distance of the nearest instance and only their LOD0
+        /// textures. False: they use the world cells and all levels. For comparisons. The value is not saved.
+        /// </summary>
+        public static bool UseNearestInstances = true;
+
+        private static int _qualityMipBias;
         private static TextureStreamingSettings _settings;
         private static double _nextUpdate;
         private static double _lastUpdate;
+        // A prototype of the last update waited for its nearest distance.
+        private static bool _waiting;
         private static float _peakMilliseconds;
         private static bool _oldDiscard;
         private static float _oldBudget;
         private static readonly Dictionary<Camera, (View View, double Time)> Cameras = new();
         private static readonly Dictionary<Camera, (Vector3 Position, double Time)> UpdatedPositions = new();
+        private static readonly Dictionary<Camera, bool> VirtualGeometryCameras = new();
         // The finest mip that each texture had and when the draws last wanted it.
         private static readonly Dictionary<Texture2D, (int Mip, double Time)> Held = new();
+        // The textures of parts that wait for their distance in this update. Their old mip is not a new wish of a draw.
+        private static readonly HashSet<Texture2D> Kept = new();
+        // Diagnostics: the reasons of the held mips.
+        private static readonly Dictionary<Texture2D, TextureMipReason> HeldReasons = new();
         private static readonly List<Texture2D> Released = new();
         private static readonly List<View> Views = new();
         private static Dictionary<Texture2D, int> _requested = new();
         private static Dictionary<Texture2D, int> _wanted = new();
         private static readonly Dictionary<Material, (Texture2D Texture, float Tile)[]> MaterialTextures = new();
-        private static readonly HashSet<int> RecordedMeshes = new();
+        private static readonly HashSet<EntityId> RecordedMeshes = new();
         private static readonly List<int> PropertyIds = new();
         private static readonly HashSet<InstanceRenderer> Alive = new();
         private static readonly Dictionary<Texture2D, int> Pins = new();
         private static float[] _distances = Array.Empty<float>();
+        private static float[] _placementDistances = Array.Empty<float>();
         // CPU sections of an update: the wanted mips of all draws, and the request writes.
         private static readonly Unity.Profiling.ProfilerMarker ComputeMarker = new("Looga.Texture Streaming Compute");
         private static readonly Unity.Profiling.ProfilerMarker ApplyMarker = new("Looga.Texture Streaming Apply");
         private static readonly Unity.Profiling.ProfilerMarker PlacementsMarker = new("Looga.Texture Streaming Placements");
         private static readonly Unity.Profiling.ProfilerMarker PartsMarker = new("Looga.Texture Streaming Parts");
+
+        /// <summary>
+        /// Mips removed from all textures as a graphics option: 1 is half the width and height, also up close. It is not saved.
+        /// Textures that a Unity Renderer or a content read needs finer keep the finer mip.
+        /// </summary>
+        public static int QualityMipBias
+        {
+            get => _qualityMipBias;
+            set
+            {
+                int bias = Mathf.Max(value, 0);
+                if (bias == _qualityMipBias) return;
+
+                _qualityMipBias = bias;
+                // The finer mips of the old level leave the memory at once.
+                Held.Clear();
+                HeldReasons.Clear();
+                _nextUpdate = 0;
+            }
+        }
 
         /// <summary>Statistics of the last update.</summary>
         public static TextureStreamingStats Stats { get; private set; }
@@ -239,8 +284,10 @@ namespace LoogaSoft.Instancing
             _requested.Clear();
             _wanted.Clear();
             Held.Clear();
+            HeldReasons.Clear();
             Cameras.Clear();
             UpdatedPositions.Clear();
+            VirtualGeometryCameras.Clear();
             MaterialTextures.Clear();
             TextureStreamingDistances.Clear();
             QualitySettings.streamingMipmapsMemoryBudget = _oldBudget;
@@ -254,6 +301,7 @@ namespace LoogaSoft.Instancing
             _requested.Clear();
             _wanted.Clear();
             Held.Clear();
+            HeldReasons.Clear();
             TestKeepSeconds = 0f;
             Clock = () => Time.realtimeSinceStartupAsDouble;
             MaterialTextures.Clear();
@@ -262,7 +310,7 @@ namespace LoogaSoft.Instancing
             TextureStreamingDistances.Clear();
         }
 
-        private static void OnSourceAssetsChanged(ICollection<int> instanceIds)
+        private static void OnSourceAssetsChanged(ICollection<EntityId> instanceIds)
         {
             MaterialTextures.Clear();
             RecordedMeshes.Clear();
@@ -316,8 +364,13 @@ namespace LoogaSoft.Instancing
             {
                 Cameras.Remove(old);
                 UpdatedPositions.Remove(old);
+                // A destroyed camera. A camera that only paused keeps its last result.
+                if (!old) VirtualGeometryCameras.Remove(old);
             }
-            if (Views.Count > 0) UpdateRequests(Views);
+            if (Views.Count == 0) return;
+
+            UpdateRequests(Views);
+            if (_waiting) _nextUpdate = Math.Min(_nextUpdate, now + WaitingInterval);
         }
 
         /// <summary>
@@ -350,6 +403,7 @@ namespace LoogaSoft.Instancing
             int withoutDensity;
             using (ComputeMarker.Auto()) withoutDensity = Compute(views, IncludeNonStreamed, _wanted);
             using (ApplyMarker.Auto()) Apply();
+            RequestNearest(views);
             float wanted = 0f, full = 0f;
             foreach (var pair in _requested)
             {
@@ -365,17 +419,44 @@ namespace LoogaSoft.Instancing
                 TextureStreamingDistances.PlacementRebuilds, TextureStreamingDistances.CellRebuilds);
         }
 
+        // Starts the search of the nearest instances for the next update.
+        private static void RequestNearest(IReadOnlyList<View> views)
+        {
+            IInstanceVirtualGeometrySink sink = InstanceVirtualGeometryHost.ActiveSink;
+            if (sink == null) return;
+
+            Span<Vector3> positions = stackalloc Vector3[Mathf.Min(views.Count, MaximumNearestViews)];
+            for (int v = 0; v < positions.Length; v++)
+            {
+                positions[v] = views[v].Position;
+            }
+            sink.RequestNearest(positions);
+        }
+
         // Fills the wanted mip of each texture of the Looga instance draws. Returns the parts without a UV density.
         private static int Compute(IReadOnlyList<View> views, bool includeNonStreamed, Dictionary<Texture2D, int> wanted)
         {
             UvDensityTable table = _settings ? _settings.Densities : null;
             float assumedScale = _settings ? _settings.AssumedMaxScale : 1.5f;
             int bias = _settings ? _settings.MipBias : -1;
-            if (_distances.Length < views.Count) _distances = new float[views.Count];
+            if (_distances.Length < views.Count)
+            {
+                _distances = new float[views.Count];
+                _placementDistances = new float[views.Count];
+            }
 
             wanted.Clear();
+            Kept.Clear();
             Alive.Clear();
+            _waiting = false;
+            // A camera that virtual geometry does not draw needs the coarser levels of all plants.
+            bool virtualGeometry = UseNearestInstances;
+            foreach (View view in views)
+            {
+                virtualGeometry &= view.VirtualGeometry;
+            }
             int withoutDensity = 0;
+            double now = Clock();
             foreach (InstanceRenderer renderer in InstanceOcclusion.Renderers)
             {
                 if (renderer == null || renderer.IsDisposed) continue;
@@ -393,29 +474,109 @@ namespace LoogaSoft.Instancing
                         placements = TextureStreamingDistances.Get(renderer, p, prototype, assumedScale);
                     }
                     if (placements.IsEmpty) continue;
-                    using var parts = PartsMarker.Auto();
+
+                    if (virtualGeometry && renderer.DrawnByVirtualGeometry(p))
+                    {
+                        withoutDensity += AddVirtualParts(renderer, p, prototype, placements, views, table, bias,
+                            includeNonStreamed, wanted);
+                        continue;
+                    }
+                    // The world cells are much nearer than the plants, so they would load all textures of a new cell in full
+                    // size, and the keep time would hold them.
+                    if (virtualGeometry && renderer.WaitsForVirtualGeometry(p, now, VirtualGeometryWaitLimit))
+                    {
+                        _waiting = true;
+                        foreach (InstancePrototype.Part part in prototype.Parts)
+                        {
+                            KeepRequests(part, wanted);
+                        }
+                        continue;
+                    }
 
                     for (int v = 0; v < views.Count; v++)
                     {
                         _distances[v] = TextureStreamingDistances.Nearest(placements, views[v].Position);
                     }
-                    foreach (InstancePrototype.Part part in prototype.Parts)
-                    {
-                        if (!AddPart(prototype, part, placements, views, table, bias, includeNonStreamed, wanted))
-                        {
-                            withoutDensity++;
-                        }
-                    }
+                    withoutDensity += AddParts(prototype, placements.MinScale, placements.MaxScale, views, table, bias,
+                        includeNonStreamed, wanted);
                 }
             }
             TextureStreamingDistances.Prune(Alive);
             return withoutDensity;
         }
 
-        // Adds the wanted mips of the textures of one part. False when the part has no UV density.
-        private static bool AddPart(InstancePrototype prototype, in InstancePrototype.Part part,
+        // Adds the wanted mips of a prototype that virtual geometry draws. Only the LOD0 parts draw, at all distances.
+        // Returns the parts without a UV density.
+        private static int AddVirtualParts(InstanceRenderer renderer, int index, InstancePrototype prototype,
             in TextureStreamingDistances.Placements placements, IReadOnlyList<View> views, UvDensityTable table, int bias,
             bool includeNonStreamed, Dictionary<Texture2D, int> wanted)
+        {
+            using var marker = PartsMarker.Auto();
+            int withoutDensity = 0;
+            // Both distances can be too small and not too large, so the larger one is nearer to the truth.
+            for (int v = 0; v < views.Count; v++)
+            {
+                _placementDistances[v] =
+                    TextureStreamingDistances.NearestAtScaleOne(placements, views[v].Position, prototype.LocalBounds);
+            }
+            for (int source = 0; source < prototype.Parts.Length; source++)
+            {
+                ref readonly InstancePrototype.Part part = ref prototype.Parts[source];
+                if (part.Lod != 0 || part.MeshLevel != 0) continue;
+
+                bool waiting = false;
+                for (int v = 0; v < views.Count; v++)
+                {
+                    InstanceNearestState state =
+                        renderer.GetNearest(index, source, views[v].Position, out float distance);
+                    waiting |= state == InstanceNearestState.Waiting;
+                    _distances[v] = Mathf.Max(distance, _placementDistances[v]);
+                }
+                if (waiting)
+                {
+                    _waiting = true;
+                    KeepRequests(part, wanted);
+                    continue;
+                }
+                // The distances are for the instance scale 1.
+                if (!AddPart(prototype, part, 1f, 1f, views, table, bias, includeNonStreamed, wanted, true)) withoutDensity++;
+            }
+            return withoutDensity;
+        }
+
+        // The textures of a part without a new distance keep their mip.
+        private static void KeepRequests(in InstancePrototype.Part part, Dictionary<Texture2D, int> wanted)
+        {
+            foreach (var (texture, _) in GetMaterialTextures(part.Material))
+            {
+                if (!texture || !_requested.TryGetValue(texture, out int mip)) continue;
+                if (wanted.TryGetValue(texture, out int current) && mip >= current) continue;
+
+                wanted[texture] = mip;
+                Kept.Add(texture);
+            }
+        }
+
+        // Adds the wanted mips of all parts for the distances of the views. Returns the parts without a UV density.
+        private static int AddParts(InstancePrototype prototype, float minScale, float maxScale, IReadOnlyList<View> views,
+            UvDensityTable table, int bias, bool includeNonStreamed, Dictionary<Texture2D, int> wanted)
+        {
+            using var marker = PartsMarker.Auto();
+            int withoutDensity = 0;
+            foreach (InstancePrototype.Part part in prototype.Parts)
+            {
+                if (!AddPart(prototype, part, minScale, maxScale, views, table, bias, includeNonStreamed, wanted, false))
+                {
+                    withoutDensity++;
+                }
+            }
+            return withoutDensity;
+        }
+
+        // Adds the wanted mips of the textures of one part. False when the part has no UV density.
+        private static bool AddPart(InstancePrototype prototype, in InstancePrototype.Part part, float minScale,
+            float maxScale, IReadOnlyList<View> views, UvDensityTable table, int bias, bool includeNonStreamed,
+            Dictionary<Texture2D, int> wanted, bool nearest)
         {
             (Texture2D Texture, float Tile)[] textures = GetMaterialTextures(part.Material);
             if (textures.Length == 0) return true;
@@ -424,29 +585,44 @@ namespace LoogaSoft.Instancing
             if (source == UvDensitySource.Measured) Record(part.Mesh, table);
             Vector3 partScale = part.Local.lossyScale;
             float scale = Mathf.Max(Mathf.Max(Mathf.Abs(partScale.x), Mathf.Abs(partScale.y)), Mathf.Abs(partScale.z)) *
-                Mathf.Max(placements.MaxScale, 0.0001f);
+                Mathf.Max(maxScale, 0.0001f);
             foreach (var (texture, tile) in textures)
             {
                 if (!texture || (!texture.streamingMipmaps && !includeNonStreamed)) continue;
 
                 int best = int.MaxValue;
+                float bestDistance = 0f;
                 for (int v = 0; v < views.Count; v++)
                 {
                     float distance = Mathf.Max(_distances[v],
-                        LodStartDistance(prototype, part.Lod, placements.MinScale, views[v]));
+                        LodStartDistance(prototype, part.Lod, minScale, views[v]));
                     int mip = density > 0f
                         ? WantedMip(Mathf.Max(texture.width, texture.height), texture.mipmapCount,
                             density * scale / tile, distance, views[v], bias)
                         : 0;
-                    if (mip < best) best = mip;
+                    if (mip < best)
+                    {
+                        best = mip;
+                        bestDistance = distance;
+                    }
                 }
+                // After the clamp of the wanted mip, so that near textures get smaller too.
+                best = Mathf.Min(best + _qualityMipBias, texture.mipmapCount - 1);
                 // A Unity Renderer can use the texture too. A request overrides Unity's own level, so keep the finer one.
                 // Unity reports -1 when no Renderer calculated a level.
                 if (texture.streamingMipmaps && texture.calculatedMipmapLevel >= 0)
                 {
                     best = Mathf.Min(best, texture.calculatedMipmapLevel);
                 }
-                if (!wanted.TryGetValue(texture, out int current) || best < current) wanted[texture] = best;
+                if (wanted.TryGetValue(texture, out int current) && best >= current) continue;
+
+                wanted[texture] = best;
+                Kept.Remove(texture);
+                if (Reasons != null)
+                {
+                    Reasons[texture] = new TextureMipReason(best, density, scale, bestDistance, part.Lod, tile,
+                        part.Mesh ? part.Mesh.name : "", part.Material.name, nearest);
+                }
             }
             return density > 0f;
         }
@@ -487,9 +663,20 @@ namespace LoogaSoft.Instancing
                 if (Held.TryGetValue(pair.Key, out var held) && held.Mip < pair.Value && now - held.Time < keep)
                 {
                     _wanted[pair.Key] = held.Mip;
+                    if (Reasons != null && HeldReasons.TryGetValue(pair.Key, out TextureMipReason heldReason))
+                    {
+                        Reasons[pair.Key] = heldReason;
+                    }
                     continue;
                 }
+                // The keep time starts at the last wish of a draw, so a part that waits does not start it again.
+                if (Kept.Contains(pair.Key) && Held.ContainsKey(pair.Key)) continue;
+
                 Held[pair.Key] = (pair.Value, now);
+                if (Reasons != null && Reasons.TryGetValue(pair.Key, out TextureMipReason reason))
+                {
+                    HeldReasons[pair.Key] = reason;
+                }
             }
             Released.Clear();
             foreach (var pair in Held)
@@ -504,7 +691,11 @@ namespace LoogaSoft.Instancing
                     Released.Add(pair.Key);
                 }
             }
-            foreach (Texture2D texture in Released) Held.Remove(texture);
+            foreach (Texture2D texture in Released)
+            {
+                Held.Remove(texture);
+                HeldReasons.Remove(texture);
+            }
         }
 
         // Budget = the memory that the desired mips need, at least the non-streamed textures and the wanted mips, plus
@@ -565,16 +756,30 @@ namespace LoogaSoft.Instancing
             return prototype.LodSize * minScale * view.LodScale * prototype.LodBias / threshold * LodStartMargin;
         }
 
+        /// <summary>
+        /// Keeps whether virtual geometry drew the camera in its last culling. The sink knows it only during a culling,
+        /// and the streaming updates before it.
+        /// </summary>
+        internal static void SetVirtualGeometryCamera(Camera camera, bool drawn)
+        {
+            if (VirtualGeometryCameras.TryGetValue(camera, out bool last) && last == drawn) return;
+
+            VirtualGeometryCameras[camera] = drawn;
+        }
+
         internal static View CreateView(Camera camera)
         {
             float height = Mathf.Max(1, camera.pixelHeight);
+            bool virtualGeometry = InstanceVirtualGeometryHost.ActiveSink != null &&
+                VirtualGeometryCameras.TryGetValue(camera, out bool drawn) && drawn;
             if (camera.orthographic)
             {
                 return new View
                 {
                     Position = camera.transform.position,
                     PixelsPerMeter = height / (2f * Mathf.Max(camera.orthographicSize, 0.001f)),
-                    Orthographic = true
+                    Orthographic = true,
+                    VirtualGeometry = virtualGeometry
                 };
             }
             float tangent = Mathf.Tan(camera.fieldOfView * Mathf.Deg2Rad * 0.5f);
@@ -582,7 +787,8 @@ namespace LoogaSoft.Instancing
             {
                 Position = camera.transform.position,
                 PixelsPerMeter = height / (2f * tangent),
-                LodScale = QualitySettings.lodBias / (2f * tangent)
+                LodScale = QualitySettings.lodBias / (2f * tangent),
+                VirtualGeometry = virtualGeometry
             };
         }
 
@@ -622,7 +828,7 @@ namespace LoogaSoft.Instancing
         // Editor: stores the measured densities of all submeshes of a mesh in the table, once per session.
         private static void Record(Mesh mesh, UvDensityTable table)
         {
-            if (!table || !Application.isEditor || !RecordedMeshes.Add(mesh.GetInstanceID())) return;
+            if (!table || !Application.isEditor || !RecordedMeshes.Add(mesh.GetEntityId())) return;
 
             var values = new float[mesh.subMeshCount];
             for (int i = 0; i < values.Length; i++)

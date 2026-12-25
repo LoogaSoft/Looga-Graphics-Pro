@@ -11,7 +11,11 @@
 #pragma multi_compile _ _LOOGA_TRANSPARENT_SHADOW_PAGES
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+// URP's SampleShadowmap divides by shadowCoord.w in a branch that the main light never takes (w is 0 there), and FXC warns
+// "floating point division by zero" for it (X4008).
+#pragma warning (disable : 4008)
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+#pragma warning (default : 4008)
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaTransparentShadowPages.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaLocalFogVolumes.hlsl"
 

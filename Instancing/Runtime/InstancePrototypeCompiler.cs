@@ -21,13 +21,13 @@ namespace LoogaSoft.Instancing
         private sealed class CacheEntry
         {
             internal InstancePrototype Prototype;
-            internal int[] DependencyIds;
+            internal EntityId[] DependencyIds;
         }
 
         private sealed class Analysis
         {
             internal readonly List<InstancePrototypeDiagnostic> Diagnostics = new List<InstancePrototypeDiagnostic>();
-            internal readonly HashSet<int> DependencyIds = new HashSet<int>();
+            internal readonly HashSet<EntityId> DependencyIds = new HashSet<EntityId>();
             internal Hash128 Revision;
             internal int Renderers;
             internal int Meshes;
@@ -104,7 +104,7 @@ namespace LoogaSoft.Instancing
         public static int InvalidateDependency(Object dependency)
         {
             if (!dependency) return 0;
-            int id = dependency.GetInstanceID();
+            EntityId id = dependency.GetEntityId();
             var remove = new List<Hash128>();
             foreach (var pair in _cache)
             {
@@ -125,7 +125,7 @@ namespace LoogaSoft.Instancing
             var remove = new List<Hash128>();
             foreach (var pair in _cache)
             {
-                foreach (int id in pair.Value.DependencyIds)
+                foreach (EntityId id in pair.Value.DependencyIds)
                 {
                     if (Resources.EntityIdToObject(id)) continue;
                     remove.Add(pair.Key);
@@ -160,10 +160,10 @@ namespace LoogaSoft.Instancing
         /// Occurs in the editor after source assets import. The collection holds the instance IDs of the imported assets.
         /// Live renderers and sets use it to refresh data that the compiler cache does not own.
         /// </summary>
-        public static event Action<ICollection<int>> SourceAssetsChanged;
+        public static event Action<ICollection<EntityId>> SourceAssetsChanged;
 
         // The editor asset postprocessor calls this after it invalidates the cache.
-        internal static void NotifySourceAssetsChanged(ICollection<int> instanceIds)
+        internal static void NotifySourceAssetsChanged(ICollection<EntityId> instanceIds)
         {
             if (instanceIds == null || instanceIds.Count == 0) return;
             SourceAssetsChanged?.Invoke(instanceIds);
@@ -192,7 +192,7 @@ namespace LoogaSoft.Instancing
             var signature = new StringBuilder(1024);
             Append(signature, requiredPasses.GetHashCode());
             AddDependency(analysis, profile);
-            Append(signature, profile ? profile.GetInstanceID() : 0);
+            Append(signature, profile ? profile.GetEntityId() : EntityId.None);
             Append(signature, profile ? profile.BoundsPadding.GetHashCode() : 0);
             Append(signature, profile && profile.SpeedTreeLod ? 1 : 0);
             Append(signature, profile && profile.IsStill(source) ? 1 : 0);
@@ -264,7 +264,7 @@ namespace LoogaSoft.Instancing
                         "Bake additional vertex streams into the source mesh before compilation.");
                 }
                 AddDependency(analysis, mesh);
-                Append(signature, mesh ? mesh.GetInstanceID() : 0);
+                Append(signature, mesh ? mesh.GetEntityId() : EntityId.None);
                 if (mesh)
                 {
                     meshes.Add(mesh);
@@ -284,7 +284,7 @@ namespace LoogaSoft.Instancing
                 {
                     AddDependency(analysis, material);
                     AddDependency(analysis, material ? material.shader : null);
-                    Append(signature, material ? material.GetInstanceID() : 0);
+                    Append(signature, material ? material.GetEntityId() : EntityId.None);
                     Append(signature, material ? material.ComputeCRC() : 0);
                     if (material) materials.Add(material);
                     if (InstanceShaderInspection.GetTag(material, "LoogaInstanceDeformation") == "Vegetation")
@@ -309,7 +309,7 @@ namespace LoogaSoft.Instancing
                 AddDependency(analysis, virtualGeometry.Mesh);
                 Append(signature, virtualGeometry.enabled ? 1 : 0);
                 Append(signature, (int)virtualGeometry.Mode);
-                Append(signature, virtualGeometry.Mesh ? virtualGeometry.Mesh.GetInstanceID() : 0);
+                Append(signature, virtualGeometry.Mesh ? virtualGeometry.Mesh.GetEntityId() : EntityId.None);
                 Append(signature, virtualGeometry.ShadowBiasAlongLight ? 1 : 0);
             }
 #if UNITY_EDITOR
@@ -317,6 +317,7 @@ namespace LoogaSoft.Instancing
             // entry through the mesh dependency.
             Append(signature, LoogaSoft.VirtualGeometry.VgMeshRule.instance.Enabled ? 1 : 0);
             Append(signature, LoogaSoft.VirtualGeometry.VgMeshRule.instance.MinimumTriangles);
+            Append(signature, LoogaSoft.VirtualGeometry.VgMeshRule.instance.CoarsePlantShapes ? 1 : 0);
 #endif
 
             analysis.Meshes = meshes.Count;
@@ -347,14 +348,14 @@ namespace LoogaSoft.Instancing
                 analysis.Diagnostics);
         }
 
-        private static void AddCache(Hash128 revision, InstancePrototype prototype, HashSet<int> dependencies)
+        private static void AddCache(Hash128 revision, InstancePrototype prototype, HashSet<EntityId> dependencies)
         {
             if (_cache.ContainsKey(revision)) return;
             while (_cache.Count >= MaximumCachedPrototypes && _cacheOrder.Count > 0)
             {
                 _cache.Remove(_cacheOrder.Dequeue());
             }
-            var ids = new int[dependencies.Count];
+            var ids = new EntityId[dependencies.Count];
             dependencies.CopyTo(ids);
             _cache.Add(revision, new CacheEntry { Prototype = prototype.WithoutSource(), DependencyIds = ids });
             _cacheOrder.Enqueue(revision);
@@ -362,7 +363,7 @@ namespace LoogaSoft.Instancing
 
         private static void AddDependency(Analysis analysis, Object dependency)
         {
-            if (dependency) analysis.DependencyIds.Add(dependency.GetInstanceID());
+            if (dependency) analysis.DependencyIds.Add(dependency.GetEntityId());
         }
 
         private static void AddError(Analysis analysis, string code, string path, string message)
@@ -414,6 +415,11 @@ namespace LoogaSoft.Instancing
         private static void Append(StringBuilder builder, int value)
         {
             builder.Append(value).Append('|');
+        }
+
+        private static void Append(StringBuilder builder, EntityId value)
+        {
+            builder.Append(value.ToString()).Append('|');
         }
 
         private static void Append(StringBuilder builder, float value)

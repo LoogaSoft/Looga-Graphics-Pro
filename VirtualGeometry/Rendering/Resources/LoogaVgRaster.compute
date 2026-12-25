@@ -23,6 +23,7 @@
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgBrickMarch.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgPlantFade.hlsl"
 
 // The alpha passes of masked triangles (VG_MASKED_SOFTWARE; VgView.BrickAlphaPasses): _VgBrickBin is the material bin
 // of an alpha pass, or a negative value for the pass of every bin without an alpha pass; _VgBrickBinFlags has one bit for
@@ -167,8 +168,9 @@ bool VgAlphaPasses(float2 uv, float mip)
 }
 
 // Writes depth and id of each pixel center that the triangle covers (and, with alpha, passes the alpha test). The
-// vertices are on the 1/256 pixel grid.
-void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, VgTriangleAlpha alpha)
+// vertices are on the 1/256 pixel grid. fade: the plant fade amount of the instance (Dissolve leaves out a part of the
+// pixels, LoogaVgPlantFade.hlsl).
+void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, VgTriangleAlpha alpha, float fade)
 {
     int2 minimum = min(min(vertices[0], vertices[1]), vertices[2]);
     int2 maximum = max(max(vertices[0], vertices[1]), vertices[2]);
@@ -242,6 +244,10 @@ void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, 
                         inverseArea;
                     covered = VgAlphaPasses(uv, alpha.mip);
                 }
+                if (covered && fade < 1.0)
+                {
+                    covered = !VgPlantDissolveSkip(uint2(x, y), fade);
+                }
                 if (covered)
                 {
                     uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
@@ -293,6 +299,9 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint3 visible = _VgVisible.Load3(VgEntryAddress(visibleEntry));
     // The instance and the cluster record load in parallel: the record needs no mesh table entry.
     VgInstanceRecord instance = VgLoadInstance(visible.x);
+    // The dissolve amount of the full size instance, then the size of Grow.
+    float fade = VgPlantFadeMode() == VG_PLANT_FADE_DISSOLVE ? VgPlantFadeAmount(instance, visible.x) : 1.0;
+    VgApplyPlantGrow(instance, visible.x);
     VgClusterRecord cluster = VgLoadCluster(visible.y);
     VgApplyCard(instance, visible.z);
     // The bone palette of a wind instance (inactive for the others and for assembly parts).
@@ -354,7 +363,7 @@ void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // A mirrored instance turns its triangles over. A two-sided instance keeps both faces (sign 0).
     float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgRasterCullSign : _VgRasterCullSign;
     cullSign = (instance.flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
-    RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread, alpha);
+    RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread, alpha, fade);
 }
 
 // Voxel clusters (VgIsBrick, up to VG_MAX_CLUSTER_BRICKS bricks each, as Unreal Nanite): VgRasterBricks runs one group
@@ -403,6 +412,40 @@ RWByteAddressBuffer _VgBrickLargeArgs;
 uint VgLargeBrickCapacity()
 {
     return min(VgListCapacity(_VgRasterList) * VG_LARGE_BRICKS_PER_ENTRY, VG_MAX_LARGE_BRICKS);
+}
+
+// The brick placements that VgRasterBricks writes for the classification and the resolve (LoogaVgWind.hlsl
+// VgPlacedBrickInstance, VgView.BrickPlaces.cs). _VgBrickPlaceCapacity = 0: none.
+RWByteAddressBuffer _VgBrickPlacesWrite;
+RWByteAddressBuffer _VgBrickPlaceBaseWrite;
+uint _VgBrickPlaceCapacity;
+// The first placement of the voxel cluster of the group (VG_NO_BRICK_PLACES: none).
+groupshared uint VgBrickPlaceFirst;
+
+// Takes the placements of the bricks of a voxel cluster of a wind instance and writes the first one for the entry of the
+// visible lists (VG_NO_BRICK_PLACES when the instance has no wind or the placements are full). One thread of the group.
+uint VgTakeBrickPlaces(uint visibleEntry, VgInstanceRecord instance, uint bricks)
+{
+    uint first = VG_NO_BRICK_PLACES;
+    [branch]
+    if (_VgBrickPlaceCapacity != 0u)
+    {
+        [branch]
+        if ((instance.flags & VG_WIND) != 0u)
+        {
+            uint taken;
+            _VgBrickPlacesWrite.InterlockedAdd(0, bricks, taken);
+            first = taken + bricks <= _VgBrickPlaceCapacity ? taken : VG_NO_BRICK_PLACES;
+        }
+        _VgBrickPlaceBaseWrite.Store(visibleEntry * 4u, first);
+    }
+    return first;
+}
+
+// Writes the packed move of one brick (VgWindBrickMovePacked).
+void VgStoreBrickPlace(uint place, uint4 packed)
+{
+    _VgBrickPlacesWrite.Store4(VG_BRICK_PLACE_HEADER_BYTES + place * VG_BRICK_PLACE_BYTES, packed);
 }
 
 // The voxel cluster of a brick list entry. False when it is no voxel cluster.
@@ -490,11 +533,13 @@ void RasterBrickPixels(uint entry, uint brickIndex, uint2 visible, VgInstanceRec
     float edge = VgVoxelEdge(cluster);
     uint width = (uint)_VgRasterSize.x;
     uint id = VgBrickPixelId(_VgRasterBrickPass, entry, brickIndex);
+    float fade = VgPlantFadeMode() == VG_PLANT_FADE_DISSOLVE ? VgPlantFadeAmount(instance, visible.x) : 1.0;
     for (uint index = startIndex; index < extent.x * extent.y; index += stride)
     {
         int2 pixel = first + int2(index % extent.x, index / extent.x);
         uint target = (uint)pixel.y * width + (uint)pixel.x;
         if (asfloat((uint)(_VgRasterTarget[target] >> 32)) > nearDepth) continue;
+        if (fade < 1.0 && VgPlantDissolveSkip((uint2)pixel, fade)) continue;
 
         MarchBrickPixel(pixel, target, (float3x4)instance.worldToObject, brick.origin, brick.mask, edge, id);
     }
@@ -539,7 +584,15 @@ void RasterBricksShared(uint entry, uint thread, uint2 visible, VgInstanceRecord
     uint bricks = VgBrickCount(cluster);
     float edge = VgVoxelEdge(cluster);
     uint width = (uint)_VgRasterSize.x;
-    if (thread == 0u) VgBrickQueueCount = 0u;
+    // The same for the whole group (one instance).
+    float fade = VgPlantFadeMode() == VG_PLANT_FADE_DISSOLVE ? VgPlantFadeAmount(instance, visible.x) : 1.0;
+    if (thread == 0u)
+    {
+        VgBrickQueueCount = 0u;
+        VgBrickPlaceFirst = VgTakeBrickPlaces(VgListStart(_VgRasterList) + entry, instance, bricks);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint placeFirst = VgBrickPlaceFirst;
     for (uint roundStart = 0u; roundStart < bricks; roundStart += VG_BRICK_GROUP)
     {
         uint brickIndex = roundStart + thread;
@@ -547,8 +600,19 @@ void RasterBricksShared(uint entry, uint thread, uint2 visible, VgInstanceRecord
         if (brickIndex < bricks)
         {
             VgBrick brick = VgLoadBrick(cluster, brickIndex);
-            // A brick of a wind instance moves rigidly with its bone.
-            VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
+            // A brick of a wind instance moves rigidly with its bone. The transform is kept for the classification and
+            // the resolve of its pixels.
+            uint4 packed = VgWindBrickMovePacked(VgWindLoadCluster(instance, visible.x, visible.y, 0u), cluster, brick);
+            VgInstanceRecord placed = instance;
+            [branch]
+            if (VgBrickMoves(packed))
+            {
+                VgApplyBrickMove(VgUnpackBrickMove(packed, VgBrickMoveCenter(cluster, brick)), placed);
+            }
+            if (placeFirst != VG_NO_BRICK_PLACES)
+            {
+                VgStoreBrickPlace(placeFirst + brickIndex, packed);
+            }
             int2 first;
             uint2 extent;
             float nearDepth;
@@ -604,7 +668,8 @@ void RasterBricksShared(uint entry, uint thread, uint2 visible, VgInstanceRecord
                 uint4 rect = VgBrickRect[owner];
                 int2 pixel = int2(rect.x & 0xFFFFu, rect.x >> 16) + int2(local % rect.y, local / rect.y);
                 uint target = (uint)pixel.y * width + (uint)pixel.x;
-                if (asfloat((uint)(_VgRasterTarget[target] >> 32)) <= VgBrickOrigin[owner].w)
+                if (asfloat((uint)(_VgRasterTarget[target] >> 32)) <= VgBrickOrigin[owner].w &&
+                    !(fade < 1.0 && VgPlantDissolveSkip((uint2)pixel, fade)))
                 {
                     uint slot;
                     InterlockedAdd(VgBrickQueueCount, 1u, slot);
@@ -679,7 +744,7 @@ void VgRasterLargeBricks(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     if (!LoadBrickCluster(entry, visible, instance, cluster) || brickIndex >= VgBrickCount(cluster)) return;
 
     VgBrick brick = VgLoadBrick(cluster, brickIndex);
-    VgInstanceRecord placed = VgWindBrickInstance(instance, visible.x, visible.y, cluster, brick);
+    VgInstanceRecord placed = VgCameraBrickInstance(instance, visible.x, visible.y, cluster, brick);
     int2 first;
     uint2 extent;
     float nearDepth;

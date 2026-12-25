@@ -1,0 +1,282 @@
+// Passes of the volumetric clouds (LoogaSkyCloudsRenderer).
+#pragma kernel March
+#pragma kernel Resolve
+#pragma kernel Shadow
+#pragma kernel Capture
+#pragma kernel Distance
+#pragma kernel Occlusion
+
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaVolumetricClouds.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaSkyCube.hlsl"
+
+#define CLOUD_CAPTURE_FACES 6.0
+// Alpha of a ray that March skips because the scene hides the clouds.
+#define CLOUD_SKIPPED -1.0
+// View depth in km of the sky in the occlusion map.
+#define CLOUD_SKY_KM 60000.0
+// March skips a ray when the scene is nearer than this part of the distance to the clouds. The land shows clouds in
+// front of it only from 0.9 of the cloud distance (LoogaCloudPicture.hlsl).
+#define CLOUD_HIDDEN_SHARE 0.85
+
+RWTexture2D<float4> _CloudOutput;
+RWTexture2D<float> _CloudDistanceOutput;
+RWTexture2D<float2> _CloudMeanDistanceOutput;
+RWTexture2D<float> _CloudShadowOutput;
+RWTexture2D<float> _CloudOcclusionOutput;
+TEXTURE2D_ARRAY(_CloudCaptureFaces);
+TEXTURE2D(_CloudHistory);
+TEXTURE2D(_CloudNew);
+TEXTURE2D(_CloudNewDistance);
+TEXTURE2D(_CloudMeanDistanceHistory);
+TEXTURE2D_FLOAT(_CloudSceneDepth);
+TEXTURE2D(_CloudOcclusion);
+SAMPLER(sampler_LoogaClouds_linear_clamp);
+// xy = output size, zw = offset of this frame inside its block.
+float4 _CloudOutputSize;
+// x = block size, y = weight of a new value, z = 1 when the history is valid, w = face of the capture.
+float4 _CloudUpdate;
+// Directions from the camera to the far plane corners: bottom left, bottom right, top left, top right.
+float4 _CloudCorners[4];
+// View-projection of the last frame, without the camera jitter.
+float4x4 _CloudLastViewProjection;
+// xyz = world position of the camera, w = unused.
+float4 _CloudCameraPosition;
+// xy = way of the wind since the last frame in m.
+float4 _CloudWindStep;
+// xy = 1 / view depth in km = raw depth * x + y, zw = size of the scene depth texture.
+float4 _CloudDepthParams;
+
+// Direction from the camera with a view depth of 1.
+float3 GetScreenRay(float2 uv)
+{
+    return lerp(lerp(_CloudCorners[0].xyz, _CloudCorners[1].xyz, uv.x),
+        lerp(_CloudCorners[2].xyz, _CloudCorners[3].xyz, uv.x), uv.y);
+}
+
+float3 GetScreenDirection(float2 uv)
+{
+    return normalize(GetScreenRay(uv));
+}
+
+int2 GetLastBlock()
+{
+    return int2(ceil(_CloudOutputSize.xy / _CloudUpdate.x)) - 1;
+}
+
+// One ray for each block of the resolved picture. The ray goes through another pixel of the block in each frame.
+[numthreads(8, 8, 1)]
+void March(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (float2(id.xy) * _CloudUpdate.x + _CloudOutputSize.zw + 0.5) / _CloudOutputSize.xy;
+    if (any(uv > 1.0)) return;
+
+    // The scene must hide the clouds in this block and in the blocks around it: the picture filter reads 2 texels to
+    // each side, and a block is 2 texels wide.
+    int2 lastBlock = GetLastBlock();
+    float sceneKm = 0.0;
+    for (int y = -1; y <= 1; y++)
+    {
+        for (int x = -1; x <= 1; x++)
+        {
+            sceneKm = max(sceneKm, LOAD_TEXTURE2D(_CloudOcclusion, clamp(int2(id.xy) + int2(x, y), 0, lastBlock)).r);
+        }
+    }
+
+    float3 ray = GetScreenRay(uv);
+    float3 direction = normalize(ray);
+    if (sceneKm * length(ray) < GetCloudEntryKm(direction) * CLOUD_HIDDEN_SHARE)
+    {
+        _CloudOutput[id.xy] = float4(0.0, 0.0, 0.0, CLOUD_SKIPPED);
+        _CloudDistanceOutput[id.xy] = CLOUD_FADE_DISTANCE;
+        return;
+    }
+
+    float distanceKm;
+    _CloudOutput[id.xy] = TraceClouds(direction, GetCloudJitter(float2(id.xy), _CloudUpdate.x * _CloudUpdate.x), distanceKm);
+    _CloudDistanceOutput[id.xy] = distanceKm;
+}
+
+// Puts the new rays into the picture of the last frames. That picture moves with the camera and the wind.
+[numthreads(8, 8, 1)]
+void Resolve(uint3 id : SV_DispatchThreadID)
+{
+    float2 size = _CloudOutputSize.xy;
+    if (any(float2(id.xy) >= size)) return;
+
+    float2 uv = (float2(id.xy) + 0.5) / size;
+    uint block = max((uint)_CloudUpdate.x, 1u);
+    int2 cell = int2(id.xy / block);
+    int2 last = GetLastBlock();
+    // Skipped rays (CLOUD_SKIPPED) have no clouds to give.
+    float4 low = 1e6;
+    float4 high = -1e6;
+    float4 sum = 0.0;
+    float valid = 0.0;
+    for (int y = -1; y <= 1; y++)
+    {
+        for (int x = -1; x <= 1; x++)
+        {
+            float4 value = LOAD_TEXTURE2D(_CloudNew, clamp(cell + int2(x, y), 0, last));
+            if (value.a >= 0.0)
+            {
+                low = min(low, value);
+                high = max(high, value);
+                sum += value;
+                valid += 1.0;
+            }
+        }
+    }
+
+    // Bilinear read of the new rays.
+    float2 position = (float2(id.xy) - _CloudOutputSize.zw) / _CloudUpdate.x;
+    int2 corner = int2(floor(position));
+    float2 part = position - float2(corner);
+    float4 fresh = 0.0;
+    float weight = 0.0;
+    for (int index = 0; index < 4; index++)
+    {
+        int2 side = int2(index & 1, index >> 1);
+        float4 value = LOAD_TEXTURE2D(_CloudNew, clamp(corner + side, 0, last));
+        float2 axes = lerp(1.0 - part, part, float2(side));
+        if (value.a >= 0.0)
+        {
+            fresh += value * (axes.x * axes.y);
+            weight += axes.x * axes.y;
+        }
+    }
+    fresh = weight > 1e-3 ? fresh / weight : sum / max(valid, 1.0);
+
+    float4 own = LOAD_TEXTURE2D(_CloudNew, cell);
+    bool traced = all(float2(id.xy % block) == _CloudOutputSize.zw) && own.a >= 0.0;
+    if (traced) fresh = own;
+
+    float distanceKm = LOAD_TEXTURE2D(_CloudNewDistance, cell).r;
+    float3 world = _CloudCameraPosition.xyz + GetScreenDirection(uv) * distanceKm * 1000.0;
+    world.xz -= _CloudWindStep.xy;
+    float4 clip = mul(_CloudLastViewProjection, float4(world, 1.0));
+    float2 lastUv = clip.xy / max(clip.w, 1e-4) * 0.5 + 0.5;
+    bool known = _CloudUpdate.z > 0.5 && clip.w > 0.0 && all(lastUv >= 0.0) && all(lastUv <= 1.0);
+    if (valid < 0.5)
+    {
+        // The scene hides all rays around. The old picture stays, so it is ready when the clouds show again.
+        _CloudOutput[id.xy] = known ? SAMPLE_TEXTURE2D_LOD(_CloudHistory, sampler_LoogaClouds_linear_clamp, lastUv, 0.0) :
+            float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    if (!known)
+    {
+        _CloudOutput[id.xy] = fresh;
+        return;
+    }
+
+    float4 history = SAMPLE_TEXTURE2D_LOD(_CloudHistory, sampler_LoogaClouds_linear_clamp, lastUv, 0.0);
+    float4 range = (high - low) * 0.25 + 1e-4;
+    history = clamp(history, low - range, high + range);
+    _CloudOutput[id.xy] = lerp(history, fresh, traced ? _CloudUpdate.y : _CloudUpdate.y * 0.1);
+}
+
+// Sunlight below the clouds. The map repeats in the space of the clouds: it moves with the wind and a texel never has to
+// move to another place. Each frame updates one texel of each block.
+[numthreads(8, 8, 1)]
+void Shadow(uint3 id : SV_DispatchThreadID)
+{
+    uint2 texel = id.xy * (uint)_CloudUpdate.x + (uint2)_CloudOutputSize.zw;
+    if (any(texel >= (uint2)_CloudOutputSize.xy)) return;
+
+    float width = _CloudShadowMap.x;
+    float2 cloudSpace = (float2(texel) + 0.5) / _CloudOutputSize.xy * width;
+    // The map covers the clouds that shade the land around the camera. With a low sun they are far from the camera.
+    float2 centre = GetCloudSunSlope() * (_CloudLayer.x - _CloudCamera.z + LOOGA_ATMOSPHERE_BOTTOM);
+    float2 fromCamera = centre +
+        (frac((cloudSpace - _CloudCamera.xy - _CloudWind.xy - centre) / width + 0.5) - 0.5) * width;
+    float3 position = float3(fromCamera.x, LOOGA_ATMOSPHERE_BOTTOM + _CloudLayer.x, fromCamera.y);
+    _CloudShadowOutput[texel] = GetCloudSunVisibility(position, _LoogaAtmosphereSunDirection.xyz, _CloudShadowMap.y);
+}
+
+// One small cube face for the ambient light and the reflections. Its texels are wide, so each update takes another place in
+// the texel and mixes it with the updates before. Without this the light flickers when the camera moves.
+[numthreads(8, 8, 1)]
+void Capture(uint3 id : SV_DispatchThreadID)
+{
+    uint face = (uint)_CloudUpdate.w;
+    float update = floor(_CloudCamera.w / CLOUD_CAPTURE_FACES);
+    // Points that fill a square evenly (R2 sequence, Roberts 2018).
+    float2 place = frac(0.5 + fmod(update, 1024.0) * float2(0.75487767, 0.56984029));
+    float3 direction = LoogaCubeDirection(float2(id.xy) + place, face, _CloudOutputSize.x);
+    float distanceKm;
+    float4 color = TraceClouds(direction, GetCloudJitter(float2(id.xy), CLOUD_CAPTURE_FACES), distanceKm);
+    if (_CloudUpdate.z > 0.5)
+    {
+        color = lerp(LOAD_TEXTURE2D_ARRAY(_CloudCaptureFaces, id.xy, face), color, _CloudUpdate.y);
+    }
+    _CloudOutput[id.xy] = color;
+}
+
+// Distance of the clouds for land that is behind or in front of them (LoogaCloudPicture.hlsl). One texel for 2 x 2 rays.
+// The rays have noise, so the distance needs a mean over time. Without it, land close to the clouds flickers.
+// x = opacity, y = opacity / distance in km. _CloudOutputSize: xy = output size, zw = number of rays.
+[numthreads(8, 8, 1)]
+void Distance(uint3 id : SV_DispatchThreadID)
+{
+    float2 size = _CloudOutputSize.xy;
+    if (any(float2(id.xy) >= size)) return;
+
+    int2 last = int2(_CloudOutputSize.zw) - 1;
+    float2 fresh = 0.0;
+    for (int index = 0; index < 4; index++)
+    {
+        int2 ray = min(int2(id.xy) * 2 + int2(index & 1, index >> 1), last);
+        float visible = LOAD_TEXTURE2D(_CloudNew, ray).a;
+        float opacity = visible < 0.0 ? 0.0 : 1.0 - visible;
+        fresh += 0.25 * opacity * float2(1.0, 1.0 / max(LOAD_TEXTURE2D(_CloudNewDistance, ray).r, 0.01));
+    }
+
+    float2 uv = (float2(id.xy) + 0.5) * 2.0 / _CloudOutputSize.zw;
+    float distanceKm = fresh.x > 1e-3 ? fresh.x / fresh.y : CLOUD_FADE_DISTANCE;
+    float3 world = _CloudCameraPosition.xyz + GetScreenDirection(uv) * distanceKm * 1000.0;
+    world.xz -= _CloudWindStep.xy;
+    float4 clip = mul(_CloudLastViewProjection, float4(world, 1.0));
+    float2 lastUv = clip.xy / max(clip.w, 1e-4) * 0.5 + 0.5;
+    bool known = _CloudUpdate.z > 0.5 && clip.w > 0.0 && all(lastUv >= 0.0) && all(lastUv <= 1.0);
+    float2 history = SAMPLE_TEXTURE2D_LOD(_CloudMeanDistanceHistory, sampler_LoogaClouds_linear_clamp, lastUv * _CloudOutputSize.zw * 0.5 / size, 0.0).xy;
+    _CloudMeanDistanceOutput[id.xy] = known ? lerp(history, fresh, 0.06) : fresh;
+}
+
+// Farthest view depth in km of the scene in each block of the March rays. The sky gets CLOUD_SKY_KM.
+[numthreads(8, 8, 1)]
+void Occlusion(uint3 id : SV_DispatchThreadID)
+{
+    if (any(int2(id.xy) > GetLastBlock())) return;
+
+    float2 screen = _CloudDepthParams.zw;
+    float2 first = floor(float2(id.xy) * _CloudUpdate.x / _CloudOutputSize.xy * screen);
+    float2 end = ceil(min(float2(id.xy + 1u) * _CloudUpdate.x, _CloudOutputSize.xy) / _CloudOutputSize.xy * screen);
+    // One read takes 2 x 2 pixels. 8 reads cover a block of 2 picture texels at a quarter of the screen resolution.
+    uint2 count = min((uint2)ceil((end - first) * 0.5), 8u);
+#if UNITY_REVERSED_Z
+    float farthest = 1.0;
+#else
+    float farthest = 0.0;
+#endif
+    for (uint y = 0u; y < count.y; y++)
+    {
+        for (uint x = 0u; x < count.x; x++)
+        {
+            float2 uv = (first + float2(x, y) * 2.0 + 1.0) / screen;
+            float4 raw = GATHER_RED_TEXTURE2D(_CloudSceneDepth, sampler_LoogaClouds_linear_clamp, uv);
+#if UNITY_REVERSED_Z
+            farthest = min(farthest, min(min(raw.x, raw.y), min(raw.z, raw.w)));
+#else
+            farthest = max(farthest, max(max(raw.x, raw.y), max(raw.z, raw.w)));
+#endif
+        }
+    }
+
+#if UNITY_REVERSED_Z
+    bool sky = farthest <= 0.0;
+#else
+    bool sky = farthest >= 1.0;
+#endif
+    _CloudOcclusionOutput[id.xy] = sky ? CLOUD_SKY_KM : 1.0 / max(farthest * _CloudDepthParams.x + _CloudDepthParams.y, 1e-5);
+}

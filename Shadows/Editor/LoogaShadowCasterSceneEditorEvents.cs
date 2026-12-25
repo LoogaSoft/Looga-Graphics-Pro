@@ -27,7 +27,7 @@ namespace LoogaSoft.Shadows.Editor
                     continue;
 
                 stream.GetChangeAssetObjectPropertiesEvent(index, out ChangeAssetObjectPropertiesEventArgs change);
-                if (EditorUtility.EntityIdToObject(change.instanceId) is Material material)
+                if (LoogaSoft.Instancing.EntityIdValues.ChangedObject(change) is Material material)
                 {
                     scene.InvalidateMaterial(material);
                 }

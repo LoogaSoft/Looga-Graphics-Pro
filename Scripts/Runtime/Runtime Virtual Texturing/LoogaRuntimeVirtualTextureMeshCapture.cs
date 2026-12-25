@@ -37,7 +37,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
         private readonly List<Renderer> _renderers = new();
         // The writer bounds of the last discovery, so a new discovery refreshes only added and removed writers.
         private readonly Dictionary<Renderer, Bounds> _previousBounds = new();
-        private int _sceneHandle = int.MinValue;
+        private SceneHandle _sceneHandle = SceneHandle.None;
         private bool _discoveryDirty = true;
         public readonly List<Draw> Draws = new();
         public int DiscoveryCount { get; private set; }
@@ -65,7 +65,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
                 }
                 _largeEntries.Remove(old);
             }
-            if (_sceneHandle == 0 || renderer.gameObject.scene.handle == _sceneHandle)
+            if (_sceneHandle == SceneHandle.None || renderer.gameObject.scene.handle == _sceneHandle)
             {
                 AddRenderer(renderer);
             }
@@ -135,7 +135,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
             _cells.Clear();
             _largeEntries.Clear();
             _renderers.Clear();
-            _sceneHandle = scene.IsValid() ? scene.handle : 0;
+            _sceneHandle = scene.IsValid() ? scene.handle : SceneHandle.None;
             if (scene.IsValid())
             {
                 foreach (GameObject root in scene.GetRootGameObjects())
@@ -149,7 +149,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
             }
             else
             {
-                foreach (Renderer renderer in Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                foreach (Renderer renderer in LoogaSoft.Instancing.UnityObjects.FindAll<Renderer>(FindObjectsInactive.Include))
                 {
                     AddRenderer(renderer);
                 }
@@ -175,7 +175,7 @@ namespace LoogaSoft.Rendering.VirtualTexturing
         public void Prepare(Shader writer, int layerMask, Vector4 region, float minimumHeight,
             float maximumHeight, bool alphaTested, Scene scene, IReadOnlyList<Bounds> updates)
         {
-            if (_discoveryDirty || _sceneHandle != (scene.IsValid() ? scene.handle : 0))
+            if (_discoveryDirty || _sceneHandle != (scene.IsValid() ? scene.handle : SceneHandle.None))
             {
                 Discover(scene);
             }

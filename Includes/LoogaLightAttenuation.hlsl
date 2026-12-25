@@ -35,14 +35,12 @@ float LoogaCurveSampleValue(float4 samplesA, float4 samplesB, int index)
     return component < 4 ? samplesA[min(component, 3)] : samplesB[max(component - 4, 0)];
 }
 
-float LoogaSampleAttenuationCurve(int lightIndex, float normalizedDistance)
+float LoogaSampleAttenuationCurve(float4 samplesA, float4 samplesB, float normalizedDistance)
 {
     float samplePosition = saturate(normalizedDistance) * 7.0;
     int firstSample = min((int)floor(samplePosition), 6);
     int secondSample = firstSample + 1;
     float blend = frac(samplePosition);
-    float4 samplesA = _LoogaAdditionalLightAttenuationCurveA[lightIndex];
-    float4 samplesB = _LoogaAdditionalLightAttenuationCurveB[lightIndex];
     return lerp(
         LoogaCurveSampleValue(samplesA, samplesB, firstSample),
         LoogaCurveSampleValue(samplesA, samplesB, secondSample),
@@ -58,25 +56,17 @@ int GetLoogaAdditionalLightDataIndex(uint loopIndex)
     #endif
 }
 
-float ApplyLoogaLightAttenuation(
+// The falloff of a light in one of the Looga modes. urpAttenuation is the URP value with the spot angle. lightVector goes
+// from the surface to the light. The other values are the shader data of LoogaLightAttenuation.cs.
+float LoogaLightFalloff(
     float urpAttenuation,
-    int lightIndex,
-    float3 positionWS)
+    float3 lightVector,
+    float range,
+    float4 parameters,
+    float4 curveSamplesA,
+    float4 curveSamplesB)
 {
-    if (lightIndex < 0 || lightIndex >= _LoogaAdditionalLightAttenuationCount)
-        return urpAttenuation;
-
-    float4 parameters = _LoogaAdditionalLightAttenuationParameters[lightIndex];
     int mode = (int)round(parameters.x);
-    if (mode == LOOGA_ATTENUATION_URP_DEFAULT)
-        return urpAttenuation;
-
-    float4 positionRange = _LoogaAdditionalLightAttenuationPositionRange[lightIndex];
-    float range = positionRange.w;
-    if (range <= 0.0)
-        return urpAttenuation;
-
-    float3 lightVector = positionRange.xyz - positionWS;
     float distanceSquared = max(dot(lightVector, lightVector), HALF_MIN);
     float distance = sqrt(distanceSquared);
     float normalizedDistance = saturate(distance / range);
@@ -119,7 +109,7 @@ float ApplyLoogaLightAttenuation(
     {
         attenuation = max(
             0.0,
-            LoogaSampleAttenuationCurve(lightIndex, normalizedDistance));
+            LoogaSampleAttenuationCurve(curveSamplesA, curveSamplesB, normalizedDistance));
     }
     else
     {
@@ -127,6 +117,31 @@ float ApplyLoogaLightAttenuation(
     }
 
     return attenuation * angularAttenuation;
+}
+
+float ApplyLoogaLightAttenuation(
+    float urpAttenuation,
+    int lightIndex,
+    float3 positionWS)
+{
+    if (lightIndex < 0 || lightIndex >= _LoogaAdditionalLightAttenuationCount)
+        return urpAttenuation;
+
+    float4 parameters = _LoogaAdditionalLightAttenuationParameters[lightIndex];
+    if ((int)round(parameters.x) == LOOGA_ATTENUATION_URP_DEFAULT)
+        return urpAttenuation;
+
+    float4 positionRange = _LoogaAdditionalLightAttenuationPositionRange[lightIndex];
+    if (positionRange.w <= 0.0)
+        return urpAttenuation;
+
+    return LoogaLightFalloff(
+        urpAttenuation,
+        positionRange.xyz - positionWS,
+        positionRange.w,
+        parameters,
+        _LoogaAdditionalLightAttenuationCurveA[lightIndex],
+        _LoogaAdditionalLightAttenuationCurveB[lightIndex]);
 }
 
 Light GetLoogaAdditionalLight(

@@ -17,6 +17,9 @@
 #define VG_WIND 128u
 // The instance flag of a wind instance in the shadow dynamic set (VgScene.WindDynamicFlag, VgWind.UpdateDynamic).
 #define VG_WIND_DYNAMIC 256u
+// A range that moves between the cached and the dynamic shadow casters (VgScene.ShadowBothFlag): the cached fills and the
+// dynamic views both draw it, so it casts while the cached pages refill.
+#define VG_SHADOW_BOTH 512u
 // Rows of one palette entry (one bone): row 0 the turn axis and push angle, row 1 the side axis and swing angle. The
 // first VG_WIND_HEADER_ENTRIES entries of an instance are its header: row 0 the interaction offset (xy, object space
 // xz), row 1 the wind direction and row 2 the cross-wind direction (object space).
@@ -126,17 +129,29 @@ struct VgWindCluster
     float strength;
 };
 
-// The values of a wind mesh that every vertex of a cluster needs.
-void VgWindLoadMesh(inout VgWindCluster w, VgInstanceRecord instance, uint clusterId, uint windMesh)
+// The values of a wind mesh that every vertex of a cluster needs. findLayout: false for a caller that reads UV1 itself
+// (VgWindDeformAt); then layout stays empty.
+void VgWindLoadMesh(inout VgWindCluster w, VgInstanceRecord instance, uint clusterId, uint windMesh, bool findLayout)
 {
     uint meshRow = windMesh * VG_WIND_MESH_ROWS;
     uint4 row0 = _VgWindMeshes[meshRow];
     uint4 row1 = _VgWindMeshes[meshRow + 1u];
     float4 params = asfloat(_VgWindMeshes[meshRow + 4u]);
     float4 windParams = asfloat(_VgWindMeshes[meshRow + 5u]);
-    VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-    w.layout = VgFindAttribute(instance.mesh, mesh, clusterId - mesh.clusterStart / VG_CLUSTER_WORDS, VG_CHANNEL_UV1);
-    w.active = w.layout.found;
+    if (findLayout)
+    {
+        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
+        w.layout = VgFindAttribute(instance.mesh, mesh, clusterId - mesh.clusterStart / VG_CLUSTER_WORDS,
+            VG_CHANNEL_UV1);
+        w.active = w.layout.found;
+    }
+    else
+    {
+        uint row = instance.mesh * VG_MESH_ENTRY_ROWS;
+        uint channels = VgMeshChannels(_VgMeshTableRows[row + 5u], _VgMeshTableRows[row + 6u],
+            min(_VgMeshTableRows[row + 3u].w & 0xFFu, VG_MAX_FIELDS));
+        w.active = (channels & VG_CHANNEL_BIT(VG_CHANNEL_UV1)) != 0u;
+    }
     w.mapStart = row0.x;
     w.grid = max(row0.yz, 1u);
     w.mapCount = row0.y * row0.z;
@@ -150,7 +165,8 @@ void VgWindLoadMesh(inout VgWindCluster w, VgInstanceRecord instance, uint clust
 
 // The wind of a cluster of an instance. Inactive for an instance without wind, a rest pose instance this frame and an
 // assembly part (card != 0: wind meshes draw as plain meshes).
-VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, uint clusterId, uint card)
+VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, uint clusterId, uint card,
+    bool findLayout)
 {
     VgWindCluster w = (VgWindCluster)0;
     [branch]
@@ -173,7 +189,7 @@ VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, ui
                 [branch]
                 if (cut != VG_WIND_INACTIVE)
                 {
-                    VgWindLoadMesh(w, instance, clusterId, range.x);
+                    VgWindLoadMesh(w, instance, clusterId, range.x, findLayout);
                     uint bones = _VgWindMeshes[range.x * VG_WIND_MESH_ROWS].w;
                     uint slice = min((uint)max(state0.w, 0.0), VG_WIND_SLICES - 1u);
                     w.slices = true;
@@ -194,7 +210,7 @@ VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, ui
             [branch]
             if (state.x != VG_WIND_INACTIVE)
             {
-                VgWindLoadMesh(w, instance, clusterId, state.y);
+                VgWindLoadMesh(w, instance, clusterId, state.y, findLayout);
                 uint header = state.x * VG_WIND_ENTRY_ROWS;
                 w.paletteRow = header + VG_WIND_HEADER_ENTRIES * VG_WIND_ENTRY_ROWS;
                 w.cut = min(state.z, 3u);
@@ -207,16 +223,26 @@ VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, ui
     return w;
 }
 
-// The bone of a cluster vertex (or voxel rank) at the cut of the instance, or VG_WIND_NO_BONE.
-uint VgWindBone(VgWindCluster w, VgClusterRecord cluster, uint local)
+VgWindCluster VgWindLoadCluster(VgInstanceRecord instance, uint instanceSlot, uint clusterId, uint card)
 {
-    float2 uv = VgReadAttribute(cluster, w.layout, local).xy;
+    return VgWindLoadCluster(instance, instanceSlot, clusterId, card, true);
+}
+
+// The bone of a vertex at the cut of the instance from its UV1, or VG_WIND_NO_BONE.
+uint VgWindBoneAt(VgWindCluster w, float2 uv)
+{
     uint2 cell = (uint2)clamp(floor(float2(uv.x, 1.0 - uv.y) * (float2)w.grid), 0.0, (float2)(w.grid - 1u));
     uint element = cell.x + cell.y * w.grid.x;
     if (element >= w.mapCount) return VG_WIND_NO_BONE;
 
     uint2 map = _VgWindMaps[w.mapStart + element];
     return w.cut >= 3u ? map.x & 0xFFFFu : w.cut == 2u ? map.x >> 16 : w.cut == 1u ? map.y & 0xFFFFu : map.y >> 16;
+}
+
+// The bone of a cluster vertex (or voxel rank).
+uint VgWindBone(VgWindCluster w, VgClusterRecord cluster, uint local)
+{
+    return VgWindBoneAt(w, VgReadAttribute(cluster, w.layout, local).xy);
 }
 
 // The joint of a bone: its rest pivot and axis with the turn of its palette entry, and its parent bone (itself for a
@@ -257,42 +283,98 @@ VegetationSkeletonJoint VgWindJoint(VgWindCluster w, uint bone, out uint parent)
     return joint;
 }
 
+// The end of the move of a vertex after the bone turns: the anchor fade from the rest pose and the interaction offset.
+void VgWindFinish(VgWindCluster w, float3 restPosition, float3 restNormal, inout float3 position, inout float3 normal)
+{
+    // Anchor: the skeleton motion fades in from the ground (object space y = 0) up to the anchor height.
+    if (w.anchor > 0.0)
+    {
+        float anchor = smoothstep(0.0, w.anchor, restPosition.y);
+        position = lerp(restPosition, position, anchor);
+        normal = normalize(lerp(restNormal, normal, anchor));
+    }
+    float weight = saturate((position.y - w.windBase) / max(abs(w.windHeight), 0.001));
+    position.xz += w.interaction * weight * weight;
+}
+
 // Moves the rest object-space position and normal of a cluster vertex with the bone palette of its instance, as the
 // mesh wind shader moves the vertex (VegetationSkeletonBendAtTime): the turn of each bone from the vertex's bone up to the
 // root, the anchor fade and the interaction offset. No change without wind.
+// uv1: the UV1 of the vertex. Only for an active wind cluster.
+void VgWindDeformAt(VgWindCluster w, float2 uv1, inout float3 position, inout float3 normal)
+{
+    uint bone = VgWindBoneAt(w, uv1);
+    [branch]
+    if (bone != VG_WIND_NO_BONE)
+    {
+        float3 restPosition = position;
+        float3 restNormal = normal;
+        float3 tangent = 0.0;
+        // At most four levels, as the mesh shader. The fixed count stops a broken parent chain.
+        [unroll]
+        for (uint level = 0u; level < 4u; level++)
+        {
+            uint parent;
+            VegetationSkeletonJoint joint = VgWindJoint(w, bone, parent);
+            VegetationSkeletonTurn(joint, VegetationSkeletonAlong(joint, position, w.power), w.wind, w.across,
+                position, normal, tangent);
+            if (joint.root || parent >= bone) break;
+            bone = parent;
+        }
+        VgWindFinish(w, restPosition, restNormal, position, normal);
+    }
+}
+
+// The three corners of a triangle (the resolve), with the result of VgWindDeformAt for each corner. When the three
+// corners take the same bone (most triangles of a cut, which are about one pixel), one walk of the bone chain loads each
+// joint one time for all three corners (Kubera World 2026-12-19: -0.36 ms of the resolve at 4K). Each corner keeps its own
+// turn, so the corners stay at the positions of the rasters. uvA to uvC: the UV1 of the corners.
+void VgWindDeformTriangle(VgWindCluster w, float2 uvA, float2 uvB, float2 uvC, inout float3 positionA,
+    inout float3 positionB, inout float3 positionC, inout float3 normalA, inout float3 normalB, inout float3 normalC)
+{
+    uint bone = VgWindBoneAt(w, uvA);
+    [branch]
+    if (bone != VgWindBoneAt(w, uvB) || bone != VgWindBoneAt(w, uvC) || bone == VG_WIND_NO_BONE)
+    {
+        VgWindDeformAt(w, uvA, positionA, normalA);
+        VgWindDeformAt(w, uvB, positionB, normalB);
+        VgWindDeformAt(w, uvC, positionC, normalC);
+        return;
+    }
+    float3 restA = positionA;
+    float3 restB = positionB;
+    float3 restC = positionC;
+    float3 restNormalA = normalA;
+    float3 restNormalB = normalB;
+    float3 restNormalC = normalC;
+    float3 tangentA = 0.0;
+    float3 tangentB = 0.0;
+    float3 tangentC = 0.0;
+    [unroll]
+    for (uint level = 0u; level < 4u; level++)
+    {
+        uint parent;
+        VegetationSkeletonJoint joint = VgWindJoint(w, bone, parent);
+        VegetationSkeletonTurn(joint, VegetationSkeletonAlong(joint, positionA, w.power), w.wind, w.across, positionA,
+            normalA, tangentA);
+        VegetationSkeletonTurn(joint, VegetationSkeletonAlong(joint, positionB, w.power), w.wind, w.across, positionB,
+            normalB, tangentB);
+        VegetationSkeletonTurn(joint, VegetationSkeletonAlong(joint, positionC, w.power), w.wind, w.across, positionC,
+            normalC, tangentC);
+        if (joint.root || parent >= bone) break;
+        bone = parent;
+    }
+    VgWindFinish(w, restA, restNormalA, positionA, normalA);
+    VgWindFinish(w, restB, restNormalB, positionB, normalB);
+    VgWindFinish(w, restC, restNormalC, positionC, normalC);
+}
+
 void VgWindDeform(VgWindCluster w, VgClusterRecord cluster, uint local, inout float3 position, inout float3 normal)
 {
     [branch]
     if (w.active)
     {
-        uint bone = VgWindBone(w, cluster, local);
-        [branch]
-        if (bone != VG_WIND_NO_BONE)
-        {
-            float3 restPosition = position;
-            float3 restNormal = normal;
-            float3 tangent = 0.0;
-            // At most four levels, as the mesh shader. The fixed count stops a broken parent chain.
-            [unroll]
-            for (uint level = 0u; level < 4u; level++)
-            {
-                uint parent;
-                VegetationSkeletonJoint joint = VgWindJoint(w, bone, parent);
-                VegetationSkeletonTurn(joint, VegetationSkeletonAlong(joint, position, w.power), w.wind, w.across,
-                    position, normal, tangent);
-                if (joint.root || parent >= bone) break;
-                bone = parent;
-            }
-            // Anchor: the skeleton motion fades in from the ground (object space y = 0) up to the anchor height.
-            if (w.anchor > 0.0)
-            {
-                float anchor = smoothstep(0.0, w.anchor, restPosition.y);
-                position = lerp(restPosition, position, anchor);
-                normal = normalize(lerp(restNormal, normal, anchor));
-            }
-            float weight = saturate((position.y - w.windBase) / max(abs(w.windHeight), 0.001));
-            position.xz += w.interaction * weight * weight;
-        }
+        VgWindDeformAt(w, VgReadAttribute(cluster, w.layout, local).xy, position, normal);
     }
 }
 
@@ -323,11 +405,109 @@ float3x4 VgWindTurnTransform(VegetationSkeletonJoint joint, float along)
     return float3x4(x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z);
 }
 
-// Places a voxel brick of a wind instance: the brick moves rigidly with the bone of its first voxel (as Unreal Nanite,
-// one bone per brick): the turns of its chain taken at the moving brick centre (exact there). The transform goes into
-// both matrices of this instance copy, so the brick raster, its rectangle and the resolve voxel search all use it.
-void VgWindPlaceBrick(VgWindCluster w, VgClusterRecord cluster, VgBrick brick, inout VgInstanceRecord instance)
+// The centre of a voxel brick in object space: the point that the wind turns of the brick are taken at.
+float3 VgBrickMoveCenter(VgClusterRecord cluster, VgBrick brick)
 {
+    return brick.origin + (float)VG_BRICK_SIZE * 0.5 * VgVoxelEdge(cluster);
+}
+
+// The rotation of a rigid transform as a unit quaternion with w >= 0.
+float4 VgQuaternionFromRotation(float3x3 m)
+{
+    float4 q;
+    float trace = m._m00 + m._m11 + m._m22;
+    if (trace > 0.0)
+    {
+        float s = sqrt(trace + 1.0) * 2.0;
+        q = float4((m._m21 - m._m12) / s, (m._m02 - m._m20) / s, (m._m10 - m._m01) / s, 0.25 * s);
+    }
+    else if (m._m00 > m._m11 && m._m00 > m._m22)
+    {
+        float s = sqrt(1.0 + m._m00 - m._m11 - m._m22) * 2.0;
+        q = float4(0.25 * s, (m._m01 + m._m10) / s, (m._m02 + m._m20) / s, (m._m21 - m._m12) / s);
+    }
+    else if (m._m11 > m._m22)
+    {
+        float s = sqrt(1.0 + m._m11 - m._m00 - m._m22) * 2.0;
+        q = float4((m._m01 + m._m10) / s, 0.25 * s, (m._m12 + m._m21) / s, (m._m02 - m._m20) / s);
+    }
+    else
+    {
+        float s = sqrt(1.0 + m._m22 - m._m00 - m._m11) * 2.0;
+        q = float4((m._m02 + m._m20) / s, (m._m12 + m._m21) / s, 0.25 * s, (m._m10 - m._m01) / s);
+    }
+    q = normalize(q);
+    return q.w < 0.0 ? -q : q;
+}
+
+float3x3 VgRotationFromQuaternion(float4 q)
+{
+    float3 q2 = q.xyz * 2.0;
+    float xx = q.x * q2.x;
+    float yy = q.y * q2.y;
+    float zz = q.z * q2.z;
+    float xy = q.x * q2.y;
+    float xz = q.x * q2.z;
+    float yz = q.y * q2.z;
+    float wx = q.w * q2.x;
+    float wy = q.w * q2.y;
+    float wz = q.w * q2.z;
+    return float3x3(1.0 - (yy + zz), xy - wz, xz + wy, xy + wz, 1.0 - (xx + zz), yz - wx, xz - wy, yz + wx,
+        1.0 - (xx + yy));
+}
+
+// The packed move of a brick (16 bytes, VG_BRICK_PLACE_BYTES): x, y = the rotation quaternion (four signed 16-bit values),
+// z, w = the shift of the brick centre (three 21-bit values over +-VG_BRICK_SHIFT_RANGE metres), and bit 31 of w = the
+// brick moves. The shift of the centre keeps the rounding small where the voxels are: the rotation rounds by about 5e-5
+// about the centre (0.03 mm at the corner of a 1.2 m brick), the shift by 0.03 mm.
+#define VG_BRICK_SHIFT_RANGE 64.0
+#define VG_BRICK_SHIFT_STEPS 2097151.0
+
+// True when a packed move moves its brick (VgPackBrickMove).
+bool VgBrickMoves(uint4 packed)
+{
+    return (packed.w >> 31) != 0u;
+}
+
+uint4 VgPackBrickMove(float4x4 move, float3 center)
+{
+    float4 q = VgQuaternionFromRotation((float3x3)move);
+    uint4 code = (uint4)round(saturate(q * 0.5 + 0.5) * 65535.0);
+    float3 shift = mul(move, float4(center, 1.0)).xyz - center;
+    uint3 steps = (uint3)round(saturate(shift / (2.0 * VG_BRICK_SHIFT_RANGE) + 0.5) * VG_BRICK_SHIFT_STEPS);
+    return uint4(code.x | (code.y << 16), code.z | (code.w << 16), steps.x | (steps.y << 21),
+        (steps.y >> 11) | (steps.z << 10) | (1u << 31));
+}
+
+// The rigid transform of a packed move (the identity when the brick does not move).
+float4x4 VgUnpackBrickMove(uint4 packed, float3 center)
+{
+    float4 move0 = float4(1.0, 0.0, 0.0, 0.0);
+    float4 move1 = float4(0.0, 1.0, 0.0, 0.0);
+    float4 move2 = float4(0.0, 0.0, 1.0, 0.0);
+    [branch]
+    if (VgBrickMoves(packed))
+    {
+        uint4 code = uint4(packed.x & 0xFFFFu, packed.x >> 16, packed.y & 0xFFFFu, packed.y >> 16);
+        float3x3 rotation = VgRotationFromQuaternion(normalize((float4)code / 65535.0 * 2.0 - 1.0));
+        uint3 steps = uint3(packed.z & 0x1FFFFFu, (packed.z >> 21) | ((packed.w & 0x3FFu) << 11),
+            (packed.w >> 10) & 0x1FFFFFu);
+        float3 shift = ((float3)steps / VG_BRICK_SHIFT_STEPS - 0.5) * (2.0 * VG_BRICK_SHIFT_RANGE);
+        float3 offset = center + shift - mul(rotation, center);
+        move0 = float4(rotation[0], offset.x);
+        move1 = float4(rotation[1], offset.y);
+        move2 = float4(rotation[2], offset.z);
+    }
+    return float4x4(move0, move1, move2, float4(0.0, 0.0, 0.0, 1.0));
+}
+
+// The rigid transform (object space) of a voxel brick of a wind instance: the brick moves rigidly with the bone of its
+// first voxel (as Unreal Nanite, one bone per brick): the turns of its chain taken at the moving brick centre (exact
+// there). False when the brick does not move: then move is the identity. The shadows place their bricks from it.
+bool VgWindBrickMove(VgWindCluster w, VgClusterRecord cluster, VgBrick brick, out float4x4 move)
+{
+    move = float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    bool moved = false;
     [branch]
     if (w.active)
     {
@@ -335,9 +515,7 @@ void VgWindPlaceBrick(VgWindCluster w, VgClusterRecord cluster, VgBrick brick, i
         [branch]
         if (bone != VG_WIND_NO_BONE)
         {
-            float3 center = brick.origin + (float)VG_BRICK_SIZE * 0.5 * VgVoxelEdge(cluster);
-            float4x4 move = float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-            float3 moving = center;
+            float3 moving = VgBrickMoveCenter(cluster, brick);
             [unroll]
             for (uint level = 0u; level < 4u; level++)
             {
@@ -352,14 +530,47 @@ void VgWindPlaceBrick(VgWindCluster w, VgClusterRecord cluster, VgBrick brick, i
             float weight = saturate((moving.y - w.windBase) / max(abs(w.windHeight), 0.001));
             move._m03 += w.interaction.x * weight * weight;
             move._m23 += w.interaction.y * weight * weight;
-            // The inverse of a rigid transform: the transposed rotation and the turned back translation.
-            float3x3 rotation = transpose((float3x3)move);
-            float3 back = -mul(rotation, float3(move._m03, move._m13, move._m23));
-            float4x4 inverse = float4x4(rotation[0], back.x, rotation[1], back.y, rotation[2], back.z,
-                0.0, 0.0, 0.0, 1.0);
-            instance.objectToWorld = mul(instance.objectToWorld, move);
-            instance.worldToObject = mul(inverse, instance.worldToObject);
+            moved = true;
         }
+    }
+    return moved;
+}
+
+// The packed move of a brick of a camera view (VgWindBrickMove, VgPackBrickMove). Every camera path places the brick from
+// it, so the camera brick raster, the tile classification and the resolve agree to the bit (LoogaVgRaster.compute,
+// VgPlacedBrickInstance). VgBrickMoves is false when the brick does not move.
+uint4 VgWindBrickMovePacked(VgWindCluster w, VgClusterRecord cluster, VgBrick brick)
+{
+    float4x4 move;
+    uint4 packed = uint4(0u, 0u, 0u, 0u);
+    [branch]
+    if (VgWindBrickMove(w, cluster, brick, move))
+    {
+        packed = VgPackBrickMove(move, VgBrickMoveCenter(cluster, brick));
+    }
+    return packed;
+}
+
+// Puts the rigid transform of a brick (VgWindBrickMove) into both matrices of an instance copy.
+void VgApplyBrickMove(float4x4 move, inout VgInstanceRecord instance)
+{
+    // The inverse of a rigid transform: the transposed rotation and the turned back translation.
+    float3x3 rotation = transpose((float3x3)move);
+    float3 back = -mul(rotation, float3(move._m03, move._m13, move._m23));
+    float4x4 inverse = float4x4(rotation[0], back.x, rotation[1], back.y, rotation[2], back.z, 0.0, 0.0, 0.0, 1.0);
+    instance.objectToWorld = mul(instance.objectToWorld, move);
+    instance.worldToObject = mul(inverse, instance.worldToObject);
+}
+
+// Places a voxel brick of a wind instance (VgWindBrickMove). The transform goes into both matrices of this instance copy,
+// so the brick raster, its rectangle and the resolve voxel search all use it.
+void VgWindPlaceBrick(VgWindCluster w, VgClusterRecord cluster, VgBrick brick, inout VgInstanceRecord instance)
+{
+    float4x4 move;
+    [branch]
+    if (VgWindBrickMove(w, cluster, brick, move))
+    {
+        VgApplyBrickMove(move, instance);
     }
 }
 
@@ -369,6 +580,59 @@ VgInstanceRecord VgWindBrickInstance(VgInstanceRecord instance, uint instanceSlo
     VgClusterRecord cluster, VgBrick brick)
 {
     VgWindPlaceBrick(VgWindLoadCluster(instance, instanceSlot, clusterId, 0u), cluster, brick, instance);
+    return instance;
+}
+
+// VgWindBrickInstance for a brick of a camera view: the brick placed from its packed move (VgWindBrickMovePacked).
+VgInstanceRecord VgCameraBrickInstance(VgInstanceRecord instance, uint instanceSlot, uint clusterId,
+    VgClusterRecord cluster, VgBrick brick)
+{
+    uint4 packed = VgWindBrickMovePacked(VgWindLoadCluster(instance, instanceSlot, clusterId, 0u), cluster, brick);
+    [branch]
+    if (VgBrickMoves(packed))
+    {
+        VgApplyBrickMove(VgUnpackBrickMove(packed, VgBrickMoveCenter(cluster, brick)), instance);
+    }
+    return instance;
+}
+
+// The brick placements of the camera brick raster (VgView.BrickPlaces.cs, LoogaVgRaster.compute): the raster places each
+// brick of a wind instance once (VgWindBrickMovePacked), and the classification and the resolve read the packed move
+// instead of placing the brick again for each pixel. Bytes: a header (word 0 = the bricks that the frame asked for), then
+// VG_BRICK_PLACE_BYTES for each brick (VgPackBrickMove). _VgBrickPlaceBase holds the first brick of the voxel cluster
+// for each entry of the visible lists, or VG_NO_BRICK_PLACES. _VgBrickPlacesOn = 0: no placements this frame.
+#define VG_BRICK_PLACE_HEADER_BYTES 16u
+#define VG_BRICK_PLACE_BYTES 16u
+#define VG_NO_BRICK_PLACES 0xFFFFFFFFu
+ByteAddressBuffer _VgBrickPlaces;
+ByteAddressBuffer _VgBrickPlaceBase;
+uint _VgBrickPlacesOn;
+
+// VgWindBrickInstance for a brick pixel of a camera view: entry = VgBrickIdEntry, brickIndex = VgBrickIdBrick. It reads the
+// transform of the brick raster when there is one.
+VgInstanceRecord VgPlacedBrickInstance(VgInstanceRecord instance, uint instanceSlot, uint clusterId,
+    VgClusterRecord cluster, VgBrick brick, uint entry, uint brickIndex)
+{
+    uint first = VG_NO_BRICK_PLACES;
+    [branch]
+    if (_VgBrickPlacesOn != 0u)
+    {
+        first = _VgBrickPlaceBase.Load(entry * 4u);
+    }
+    [branch]
+    if (first != VG_NO_BRICK_PLACES)
+    {
+        uint4 packed = _VgBrickPlaces.Load4(VG_BRICK_PLACE_HEADER_BYTES + (first + brickIndex) * VG_BRICK_PLACE_BYTES);
+        [branch]
+        if (VgBrickMoves(packed))
+        {
+            VgApplyBrickMove(VgUnpackBrickMove(packed, VgBrickMoveCenter(cluster, brick)), instance);
+        }
+    }
+    else
+    {
+        instance = VgCameraBrickInstance(instance, instanceSlot, clusterId, cluster, brick);
+    }
     return instance;
 }
 

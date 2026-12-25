@@ -1,0 +1,19 @@
+{
+  "name": "LoogaSoft.GlobalIllumination.Runtime",
+  "rootNamespace": "LoogaSoft.GlobalIllumination",
+  "references": [
+    "LoogaSoft.Atmosphere.Runtime",
+    "LoogaSoft.Instancing.Runtime",
+    "LoogaSoft.Lighting.Runtime",
+    "LoogaSoft.VirtualGeometry.Runtime",
+    "LoogaSoft.VirtualGeometry.Rendering",
+    "Unity.Burst",
+    "Unity.Collections",
+    "Unity.Mathematics",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime",
+    "Unity.UnifiedRayTracing.Runtime"
+  ],
+  "allowUnsafeCode": true,
+  "autoReferenced": true
+}

@@ -30,7 +30,8 @@ namespace LoogaSoft.PostProcessing
         }
 
         /// <summary>
-        /// Post-process anti-aliasing of the Scene view: None, FXAA or SMAA. TAA selects SMAA.
+        /// Anti-aliasing of the Scene view: None, FXAA, SMAA or TAA. URP runs FXAA and SMAA; TAA is the Looga temporal pass
+        /// (LoogaTemporalAntialiasing), which jitters the Scene view camera and keeps a history for it.
         /// </summary>
         public static AntialiasingMode Mode
         {
@@ -79,7 +80,8 @@ namespace LoogaSoft.PostProcessing
         {
             if (cameraData.cameraType != CameraType.SceneView) return;
 
-            if (_mode != AntialiasingMode.None)
+            // TAA: URP keeps none; the Looga temporal pass resolves the Scene view.
+            if (_mode is AntialiasingMode.FastApproximateAntialiasing or AntialiasingMode.SubpixelMorphologicalAntiAliasing)
             {
                 cameraData.antialiasing = _mode;
                 cameraData.antialiasingQuality = _quality;
@@ -109,8 +111,7 @@ namespace LoogaSoft.PostProcessing
             {
                 AntialiasingMode.FastApproximateAntialiasing => mode,
                 AntialiasingMode.SubpixelMorphologicalAntiAliasing => mode,
-                // The Scene view keeps no camera history, so TAA cannot run there.
-                AntialiasingMode.TemporalAntiAliasing => AntialiasingMode.SubpixelMorphologicalAntiAliasing,
+                AntialiasingMode.TemporalAntiAliasing => mode,
                 _ => AntialiasingMode.None
             };
         }

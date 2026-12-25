@@ -14,6 +14,8 @@ Shader "Hidden/LoogaSoft/Lighting/MasterDeferred"
             #pragma vertex Vert
             #pragma fragment LoogaDeferredLightingFrag
             #define _CLUSTER_LIGHT_LOOP 1
+            // No material has this keyword, so a build leaves the variant out (LoogaExactLightShadows.cs).
+            #pragma shader_feature_fragment _ _LOOGA_EXACT_LIGHT_SHADOWS
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"

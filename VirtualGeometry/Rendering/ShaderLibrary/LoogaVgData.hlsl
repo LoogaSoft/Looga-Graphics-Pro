@@ -727,14 +727,19 @@ uint2 VgListRange(uint list)
 // The global entry of the first entry of a list.
 uint VgListStart(uint list)
 {
+    // One return: FXC warns "use of potentially uninitialized variable" for the early return in some callers (FarCensus).
+    uint start;
     if (VgPerListLayout())
     {
-        uint start = VgListRange(list).x;
-        return list < _VgFirstBrickList ? start : _VgTriangleEntries + start;
+        start = VgListRange(list).x;
+        start = list < _VgFirstBrickList ? start : _VgTriangleEntries + start;
     }
-
-    return VgUniformLists() || list < _VgFirstBrickList ? list * _VgMaxVisible :
-        _VgFirstBrickList * _VgMaxVisible + (list - _VgFirstBrickList) * _VgMaxBricks;
+    else
+    {
+        start = VgUniformLists() || list < _VgFirstBrickList ? list * _VgMaxVisible :
+            _VgFirstBrickList * _VgMaxVisible + (list - _VgFirstBrickList) * _VgMaxBricks;
+    }
+    return start;
 }
 
 // The capacity of a list.
@@ -1267,6 +1272,259 @@ float4 VgReadAttribute(VgClusterRecord cluster, VgAttributeLayout layout, uint l
         value = VgDecodeCodes(codes + layout.minimum, layout);
     }
     return value;
+}
+
+// The values of a vertex channel at the three corners of a triangle. A voxel brick has one voxel as all three.
+struct VgCorners
+{
+    float4 corner0;
+    float4 corner1;
+    float4 corner2;
+};
+
+// The vertex channels of a triangle that VgReadTriangleInputs read.
+struct VgTriangleInputs
+{
+    // The bits (VG_CHANNEL_BIT) of the channels with a value: of the mesh, or for a UV channel of a lower UV channel.
+    uint found;
+    // A mesh without normals gives 0 here.
+    VgCorners normal;
+    VgCorners color;
+    VgCorners uv0;
+    VgCorners uv1;
+    VgCorners uv2;
+    VgCorners uv3;
+};
+
+#define VG_CHANNEL_BIT(channel) (1u << (channel))
+
+// The bits of the channels of a mesh, from its field list (no loads of mesh data).
+uint VgMeshChannels(uint4 fieldsLow, uint4 fieldsHigh, uint fieldCount)
+{
+    uint4 field = uint4(0u, 1u, 2u, 3u);
+    uint4 channels = (field < fieldCount ? 1u << (fieldsLow & 31u) : 0u) |
+        (field + 4u < fieldCount ? 1u << (fieldsHigh & 31u) : 0u);
+    return channels.x | channels.y | channels.z | channels.w;
+}
+
+VgTriangleInputs VgMissingTriangleInputs()
+{
+    VgTriangleInputs inputs = (VgTriangleInputs)0;
+    inputs.color.corner0 = 1.0;
+    inputs.color.corner1 = 1.0;
+    inputs.color.corner2 = 1.0;
+    return inputs;
+}
+
+// 32 bits of the mesh pool from any bit.
+uint VgFetchBits(uint baseWord, uint bit)
+{
+    uint word = baseWord + (bit >> 5);
+    uint shift = bit & 31u;
+    uint low = VgMeshWord(word);
+    uint high = VgMeshWord(word + 1u);
+    return shift == 0u ? low : (low >> shift) | (high << (32u - shift));
+}
+
+// The low count bits (0 to 32) of a value.
+uint VgLowBits(uint value, uint count)
+{
+    return count >= 32u ? value : value & ((1u << count) - 1u);
+}
+
+// The mesh and cluster data that all channels of VgReadTriangleInputs share.
+struct VgInputReader
+{
+    uint4 fieldsLow;
+    uint4 fieldsHigh;
+    uint4 lowStarts;
+    uint4 highStarts;
+    uint present;
+    uint rangeStart;
+    uint bitsBase;
+    uint attributeStart;
+    uint3 vertexBits;
+};
+
+// Where a channel is in the bits of a vertex.
+struct VgInputField
+{
+    bool found;
+    // The channel word of the mesh table.
+    uint packed;
+    uint component;
+    uint4 bits;
+    uint bitOffset;
+};
+
+VgInputField VgFindInputField(VgInputReader reader, uint channel)
+{
+    // A missing UV channel is the nearest lower one.
+    uint lower = channel >= VG_CHANNEL_UV0 ? VG_CHANNEL_BIT(channel + 1u) - VG_CHANNEL_BIT(VG_CHANNEL_UV0) :
+        VG_CHANNEL_BIT(channel);
+    uint sources = reader.present & lower;
+    uint source = firstbithigh(sources);
+    uint4 lowMatch = (reader.fieldsLow & 255u) == source;
+    uint4 highMatch = (reader.fieldsHigh & 255u) == source;
+    VgInputField field;
+    field.found = sources != 0u;
+    field.packed = dot(lowMatch, reader.fieldsLow) + dot(highMatch, reader.fieldsHigh);
+    field.component = dot(lowMatch, reader.lowStarts) + dot(highMatch, reader.highStarts);
+    // The bit counts: one byte for each component. The sum of the bytes before the component is the bit offset. At most 19
+    // components come before UV3, so word is at most 4.
+    uint word = field.component >> 2;
+    uint shift = (field.component & 3u) * 8u;
+    uint4 row = uint4(VgMeshWord(reader.bitsBase), VgMeshWord(reader.bitsBase + 1u), VgMeshWord(reader.bitsBase + 2u),
+        VgMeshWord(reader.bitsBase + 3u));
+    uint low = word < 4u ? row[word & 3u] : VgMeshWord(reader.bitsBase + word);
+    uint high = word < 3u ? row[(word + 1u) & 3u] : VgMeshWord(reader.bitsBase + word + 1u);
+    uint counts = shift == 0u ? low : (low >> shift) | (high << (32u - shift));
+    field.bits = (counts >> uint4(0u, 8u, 16u, 24u)) & 255u;
+    field.bitOffset = VgByteSum(low & ((1u << shift) - 1u));
+    if (word > 0u) field.bitOffset += VgByteSum(row.x);
+    if (word > 1u) field.bitOffset += VgByteSum(row.y);
+    if (word > 2u) field.bitOffset += VgByteSum(row.z);
+    if (word > 3u) field.bitOffset += VgByteSum(row.w);
+    return field;
+}
+
+// A component of a UV channel: ordered half bits, or a fixed or a full float code.
+float VgDecodeUvCode(uint code, uint encoding, float step)
+{
+    float value = f16tof32((code & 0x8000u) != 0u ? code & 0x7FFFu : ~code & 0xFFFFu);
+    if (encoding == VG_ENCODING_FIXED) value = float(asint(code ^ 0x80000000u)) * step;
+    if (encoding == VG_ENCODING_UNORM8) value = float(code) / 255.0;
+    if (encoding == VG_ENCODING_FLOAT) value = asfloat((code & 0x80000000u) != 0u ? code & 0x7FFFFFFFu : ~code);
+    return value;
+}
+
+// Reads the needed channels (VG_CHANNEL_BIT) of three vertices of a cluster. The values are those of VgFindVertexInput and
+// VgReadAttribute (a missing UV channel is the nearest lower UV channel). The normal w channel is not part of it. Each
+// channel has its own decoder, as each Nanite attribute has one format: VgMeshBuilder stores every normal as two octahedral
+// codes and every color as four 8-bit codes, so only the UV channels test their encoding. The codes of a normal or of a
+// color fit 32 bits. single: the three corners are one vertex (a voxel), so one vertex is read.
+VgTriangleInputs VgReadTriangleInputs(uint meshSlot, VgMeshEntry mesh, uint clusterIndex, VgClusterRecord cluster,
+    uint3 locals, uint needed, bool single)
+{
+    VgTriangleInputs inputs = VgMissingTriangleInputs();
+    uint4 index = uint4(0u, 1u, 2u, 3u);
+    uint fieldCount = min(mesh.fieldCount, VG_MAX_FIELDS);
+    VgInputReader reader;
+    // An unused field gets channel 255. The unused fields are after the used ones.
+    uint4 fieldsLow = _VgMeshTableRows[meshSlot * VG_MESH_ENTRY_ROWS + 5u];
+    uint4 fieldsHigh = _VgMeshTableRows[meshSlot * VG_MESH_ENTRY_ROWS + 6u];
+    reader.present = VgMeshChannels(fieldsLow, fieldsHigh, fieldCount);
+    reader.fieldsLow = index < fieldCount ? fieldsLow : 255u;
+    reader.fieldsHigh = index + 4u < fieldCount ? fieldsHigh : 255u;
+    uint4 lowCounts = ((reader.fieldsLow >> 8) & 255u) == VG_ENCODING_OCTAHEDRAL ? 2u : (reader.fieldsLow >> 16) & 255u;
+    uint4 highCounts = ((reader.fieldsHigh >> 8) & 255u) == VG_ENCODING_OCTAHEDRAL ? 2u :
+        (reader.fieldsHigh >> 16) & 255u;
+    reader.lowStarts = uint4(0u, lowCounts.x, lowCounts.x + lowCounts.y, lowCounts.x + lowCounts.y + lowCounts.z);
+    reader.highStarts = uint4(0u, highCounts.x, highCounts.x + highCounts.y,
+        highCounts.x + highCounts.y + highCounts.z) + reader.lowStarts.w + lowCounts.w;
+    reader.rangeStart = mesh.rangeBase + clusterIndex * mesh.rangeStride;
+    reader.bitsBase = reader.rangeStart + mesh.componentCount;
+    reader.attributeStart = cluster.attributeStart;
+    reader.vertexBits = locals * (cluster.packing >> 22);
+    uint corners = single ? 1u : 3u;
+
+    [branch]
+    if ((needed & VG_CHANNEL_BIT(VG_CHANNEL_NORMAL) & reader.present) != 0u)
+    {
+        VgInputField field = VgFindInputField(reader, VG_CHANNEL_NORMAL);
+        uint2 minimum = uint2(VgMeshWord(reader.rangeStart + field.component),
+            VgMeshWord(reader.rangeStart + field.component + 1u));
+        float3 values[3];
+        [unroll]
+        for (uint corner = 0u; corner < 3u; corner++)
+        {
+            values[corner] = values[0];
+            if (corner < corners)
+            {
+                uint codes = VgFetchBits(reader.attributeStart, reader.vertexBits[corner] + field.bitOffset);
+                values[corner] = VgOctahedralDecode(minimum + uint2(VgLowBits(codes, field.bits.x),
+                    VgLowBits(codes >> field.bits.x, field.bits.y)), (int)(field.packed >> 24));
+            }
+        }
+        inputs.found |= VG_CHANNEL_BIT(VG_CHANNEL_NORMAL);
+        inputs.normal.corner0 = float4(values[0], 1.0);
+        inputs.normal.corner1 = float4(values[1], 1.0);
+        inputs.normal.corner2 = float4(values[2], 1.0);
+    }
+    [branch]
+    if ((needed & VG_CHANNEL_BIT(VG_CHANNEL_COLOR) & reader.present) != 0u)
+    {
+        VgInputField field = VgFindInputField(reader, VG_CHANNEL_COLOR);
+        uint first = reader.rangeStart + field.component;
+        uint4 minimum = uint4(VgMeshWord(first), VgMeshWord(first + 1u), VgMeshWord(first + 2u), VgMeshWord(first + 3u));
+        uint4 starts = uint4(0u, field.bits.x, field.bits.x + field.bits.y, field.bits.x + field.bits.y + field.bits.z);
+        float4 values[3];
+        [unroll]
+        for (uint corner = 0u; corner < 3u; corner++)
+        {
+            values[corner] = values[0];
+            if (corner < corners)
+            {
+                uint codes = VgFetchBits(reader.attributeStart, reader.vertexBits[corner] + field.bitOffset);
+                uint4 code = starts < 32u ? (codes >> starts) & ((1u << field.bits) - 1u) : 0u;
+                values[corner] = float4(code + minimum) / 255.0;
+            }
+        }
+        inputs.found |= VG_CHANNEL_BIT(VG_CHANNEL_COLOR);
+        inputs.color.corner0 = values[0];
+        inputs.color.corner1 = values[1];
+        inputs.color.corner2 = values[2];
+    }
+    [unroll]
+    for (uint channel = VG_CHANNEL_UV0; channel <= VG_CHANNEL_UV3; channel++)
+    {
+        [branch]
+        if ((needed & VG_CHANNEL_BIT(channel)) != 0u)
+        {
+            VgInputField field = VgFindInputField(reader, channel);
+            if (field.found)
+            {
+                uint encoding = (field.packed >> 8) & 255u;
+                uint count = (field.packed >> 16) & 255u;
+                int exponent = (int)(field.packed >> 24) - ((field.packed >> 31) != 0u ? 256 : 0);
+                float step = asfloat((uint)(exponent + 127) << 23);
+                uint first = reader.rangeStart + field.component;
+                float4 values[3];
+                values[0] = 0.0;
+                [unroll]
+                for (uint corner = 0u; corner < 3u; corner++)
+                {
+                    values[corner] = values[0];
+                    if (corner < corners)
+                    {
+                        uint bit = reader.vertexBits[corner] + field.bitOffset;
+                        float4 value = float4(0.0, 0.0, 0.0, 1.0);
+                        [unroll]
+                        for (uint part = 0u; part < 4u; part++)
+                        {
+                            if (part < count)
+                            {
+                                uint code = VgLowBits(VgFetchBits(reader.attributeStart, bit), field.bits[part]);
+                                value[part] = VgDecodeUvCode(code + VgMeshWord(first + part), encoding, step);
+                                bit += field.bits[part];
+                            }
+                        }
+                        values[corner] = value;
+                    }
+                }
+                inputs.found |= VG_CHANNEL_BIT(channel);
+                VgCorners triple;
+                triple.corner0 = values[0];
+                triple.corner1 = values[1];
+                triple.corner2 = values[2];
+                if (channel == VG_CHANNEL_UV0) inputs.uv0 = triple;
+                if (channel == VG_CHANNEL_UV1) inputs.uv1 = triple;
+                if (channel == VG_CHANNEL_UV2) inputs.uv2 = triple;
+                if (channel == VG_CHANNEL_UV3) inputs.uv3 = triple;
+            }
+        }
+    }
+    return inputs;
 }
 
 // True for an instance record of a rigid assembly (VG_CARD_RIGID).

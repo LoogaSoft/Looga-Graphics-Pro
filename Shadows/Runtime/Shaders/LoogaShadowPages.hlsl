@@ -1,23 +1,15 @@
 // Virtual shadow pages of the Looga Shadows clipmap levels (phase 1a: marking and a coverage check).
 // Pages lie on a fixed light-space grid of LOOGA_PAGE_TEXELS texels per level. The texel-snapped level window moves
 // over this grid, so a page keeps its global coordinates while the camera moves. A level keeps its marks in a
-// toroidal table of LOOGA_PAGE_TABLE_SIZE x LOOGA_PAGE_TABLE_SIZE bits: one word per table row, one bit per column.
+// toroidal table of LOOGA_PAGE_TABLE_SIZE x LOOGA_PAGE_TABLE_SIZE bits (LoogaShadowPageRects.hlsl has the layout).
 #ifndef LOOGA_SHADOW_PAGES_INCLUDED
 #define LOOGA_SHADOW_PAGES_INCLUDED
 
-#define LOOGA_PAGE_TEXELS 128
-#define LOOGA_PAGE_TEXEL_SHIFT 7
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
+
 // A physical page in the pool holds one more column and row (the apron): the first column and row of the next pages.
 #define LOOGA_PAGE_STRIDE (LOOGA_PAGE_TEXELS + 1)
-#define LOOGA_PAGE_TABLE_SIZE 32
-#define LOOGA_PAGE_LEVEL_WORDS 32
-// The most clipmap levels (LoogaShadowPageStatistics.LevelCount). Per-level arrays have this length; a frame uses
-// _LoogaClipmapCount of them.
-#ifndef LOOGA_SHADOW_LEVEL_CAPACITY
-#define LOOGA_SHADOW_LEVEL_CAPACITY 10
-#endif
 #define LOOGA_PAGE_LEVEL_COUNT LOOGA_SHADOW_LEVEL_CAPACITY
-#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
 // xy: global texel of the level's local texel (0, 0). The values are whole numbers. z: 1 when the level has pages this
 // frame (a level without pages draws all its casters into its atlas tile, for example in the frame of a level jump).
@@ -32,24 +24,6 @@ int2 LoogaGlobalTexel(int level, int2 localTexel)
 int2 LoogaGlobalPage(int2 globalTexel)
 {
     return globalTexel >> LOOGA_PAGE_TEXEL_SHIFT;
-}
-
-uint LoogaPageWord(int level, int2 globalPage)
-{
-    return (uint)level * LOOGA_PAGE_LEVEL_WORDS + ((uint)globalPage.y & (LOOGA_PAGE_TABLE_SIZE - 1));
-}
-
-uint LoogaPageBit(int2 globalPage)
-{
-    return 1u << ((uint)globalPage.x & (LOOGA_PAGE_TABLE_SIZE - 1));
-}
-
-// Bits of the columns firstColumn to firstColumn + count - 1 of a table row, with toroidal wrap. count < 32.
-uint LoogaPageRowMask(int firstColumn, int count)
-{
-    uint ones = (1u << (uint)count) - 1u;
-    uint shift = (uint)firstColumn & (LOOGA_PAGE_TABLE_SIZE - 1);
-    return shift == 0u ? ones : (ones << shift) | (ones >> (LOOGA_PAGE_TABLE_SIZE - shift));
 }
 
 // A page table entry is 0 for no physical page. Otherwise it holds the pool texel of the physical page's first texel
@@ -86,9 +60,7 @@ uint LoogaPropagatePageEntry(uint entry, int levelDifference)
 // The table index of a global page of a level (toroidal, row-major).
 uint LoogaPageTableIndex(int level, int2 globalPage)
 {
-    return (uint)level * LOOGA_PAGE_TABLE_SIZE * LOOGA_PAGE_TABLE_SIZE +
-        ((uint)globalPage.y & (LOOGA_PAGE_TABLE_SIZE - 1)) * LOOGA_PAGE_TABLE_SIZE +
-        ((uint)globalPage.x & (LOOGA_PAGE_TABLE_SIZE - 1));
+    return LoogaPageSlot((uint)level, globalPage);
 }
 
 #if defined(_LOOGA_PAGE_CHECK)
@@ -108,7 +80,7 @@ int _LoogaPageCheckMode;
 #endif
 
 #if defined(_LOOGA_SHADOW_PAGES)
-// Page table: per level 32 x 32 entries in toroidal order (row-major), see LoogaEncodePageEntry.
+// Page table: per level 64 x 64 entries in toroidal order (row-major), see LoogaEncodePageEntry.
 StructuredBuffer<uint> _LoogaPageTable;
 // Physical pages: square grid of 129 x 129 texel pages (128 x 128 and the apron), stored shadow depth as R32 uint
 // bits, so GPU casters can write them with InterlockedMax (positive floats order like their bits). Integer textures
@@ -444,7 +416,7 @@ float LoogaSamplePagedComparison(float2 atlasUv, float comparisonDepth, int leve
 #endif
 
 #if defined(_LOOGA_PAGE_CHECK)
-// Marks of the pages that the resolve reads, at word level * 32 + table row.
+// Marks of the pages that the resolve reads (LoogaPageWord).
 StructuredBuffer<uint> _LoogaPageMarks;
 
 // The minimum marks follow the resolve marks (LoogaShadowPageMark.compute).

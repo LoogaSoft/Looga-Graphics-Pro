@@ -26,7 +26,7 @@ namespace LoogaSoft.Instancing.SpeedTreeInterop
             _ids[0] = renderer.GetEntityId();
 #else
             _ids = new NativeArray<int>(1, Allocator.Persistent);
-            _ids[0] = renderer.GetInstanceID();
+            _ids[0] = renderer.GetEntityId();
 #endif
         }
 

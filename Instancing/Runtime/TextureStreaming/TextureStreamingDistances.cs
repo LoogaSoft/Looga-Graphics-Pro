@@ -118,6 +118,16 @@ namespace LoogaSoft.Instancing
             return Mathf.Sqrt(best);
         }
 
+        /// <summary>
+        /// Smallest possible distance from a point to an instance, divided by its scale. World cells hold instances by
+        /// their origin, so the size of the prototype counts too.
+        /// </summary>
+        internal static float NearestAtScaleOne(in Placements placements, Vector3 point, Bounds local)
+        {
+            float distance = Nearest(placements, point) / Mathf.Max(placements.MaxScale, 0.0001f);
+            return placements.Exact ? distance : Mathf.Max(0f, distance - local.center.magnitude - local.extents.magnitude);
+        }
+
         /// <summary>Forgets cached placements of renderers that no longer exist.</summary>
         internal static void Prune(HashSet<InstanceRenderer> alive)
         {

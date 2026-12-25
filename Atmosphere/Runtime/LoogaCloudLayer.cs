@@ -109,22 +109,24 @@ namespace LoogaSoft.Atmosphere
         /// </summary>
         public int MapVersion => _version;
 
+        private static LoogaSkyCloudSettings Sky => LoogaSkyState.Current.Clouds;
+
         public Texture2D CloudMap => _cloudMap;
         public int Seed => _seed;
         public float Altitude => _altitude;
         public float TileSize => _tileSize;
-        public float Coverage => _coverage;
-        public float Softness => _softness;
+        public float Coverage => Sky.coverage.Or(_coverage);
+        public float Softness => Sky.softness.Or(_softness);
         public float DetailStrength => _detailStrength;
         public int DetailScale => _detailScale;
-        public float Opacity => _opacity;
+        public float Opacity => Sky.opacity.Or(_opacity);
         public float Thickness => _thickness;
-        public float DensityPerKm => _densityPerKm;
+        public float DensityPerKm => Sky.densityPerKm.Or(_densityPerKm);
         public int LightingSteps => _lightingSteps;
         public float Albedo => _albedo;
         public float MultipleScattering => _multipleScattering;
         public float ForwardScattering => _forwardScattering;
-        public Color Tint => _tint;
+        public Color Tint => Sky.tint.Or(_tint);
         public float HorizonFade => _horizonFade;
 
         /// <summary>
@@ -158,6 +160,16 @@ namespace LoogaSoft.Atmosphere
             NotifyChanged();
         }
         #endregion
+
+        /// <summary>Copies the values of this component into profile settings.</summary>
+        internal void CopyTo(LoogaSkyCloudSettings settings)
+        {
+            settings.coverage.Set(_coverage);
+            settings.softness.Set(_softness);
+            settings.opacity.Set(_opacity);
+            settings.densityPerKm.Set(_densityPerKm);
+            settings.tint.Set(_tint);
+        }
 
         private void NotifyChanged()
         {

@@ -1,0 +1,12 @@
+{
+  "name": "LoogaSoft.LightSwarm.Runtime",
+  "rootNamespace": "LoogaSoft.LightSwarm",
+  "references": [
+    "LoogaSoft.GlobalIllumination.Runtime",
+    "LoogaSoft.Lighting.Runtime",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "allowUnsafeCode": false,
+  "autoReferenced": true
+}

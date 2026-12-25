@@ -13,6 +13,7 @@ namespace LoogaSoft.PostProcessing
     /// to the image, so URP post-processing and its color grading see the exposed image, as in Unreal. Bloom runs
     /// before URP post-processing in linear HDR. Tonemapping, with local exposure, runs after URP
     /// post-processing.
+    /// When no effect needs URP post-processing, one pass does the bloom composite and the tonemapping (LoogaCombinedPost).
     /// Each pass runs only when the blended volume settings enable it and the camera has post-processing on.
     /// In the editor, the feature also applies the per-user Scene view anti-aliasing settings.
     /// </summary>
@@ -26,6 +27,10 @@ namespace LoogaSoft.PostProcessing
         private const string ExposureComputeName = "LoogaExposure";
         private const string BloomCompositeShaderPath = "Hidden/LoogaSoft/BloomComposite";
         private const string TonemapShaderPath = "Hidden/LoogaSoft/Tonemapper";
+
+        [Tooltip("Game cameras with TAA use the Looga temporal antialiasing in place of the TAA of URP: a longer history, calmer " +
+            "and sharper leaves and grass.")]
+        [SerializeField] private bool _temporalAntialiasing = true;
 
         // The feature keeps references to its shaders so that player builds include them.
         [SerializeField, HideInInspector] private ComputeShader _bloomCompute;
@@ -42,18 +47,22 @@ namespace LoogaSoft.PostProcessing
         private LoogaExposurePass _exposurePass;
         private LoogaBloomPass _bloomPass;
         private LoogaTonemapPass _tonemapPass;
+        private LoogaTemporalAntialiasingPass _temporalPass;
+        private bool _listens;
 
         #region Built-in
 #if UNITY_EDITOR
         private void OnValidate()
         {
             AssignEditorAssets();
+            LoogaTemporalAntialiasing.FeatureSetting = _temporalAntialiasing;
         }
 #endif
         #endregion
 
         public override void Create()
         {
+            LoogaTemporalAntialiasing.FeatureSetting = _temporalAntialiasing;
 #if UNITY_EDITOR
             AssignEditorAssets();
 #endif
@@ -61,13 +70,22 @@ namespace LoogaSoft.PostProcessing
             _exposurePass ??= new LoogaExposurePass();
             _bloomPass ??= new LoogaBloomPass();
             _tonemapPass ??= new LoogaTonemapPass();
+            if (_listens) return;
+
+            _listens = true;
+            RenderPipelineManager.beginCameraRendering += LoogaTemporalAntialiasing.BeginCamera;
+            RenderPipelineManager.endCameraRendering += LoogaTemporalAntialiasing.EndCamera;
         }
 
         public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
         {
+            // Another feature that was disposed can have cleared it.
+            LoogaTemporalAntialiasing.FeatureSetting = _temporalAntialiasing;
             CameraType cameraType = renderingData.cameraData.cameraType;
             if (cameraType != CameraType.Game && cameraType != CameraType.SceneView) return;
 #if UNITY_EDITOR
+            // Set again below when the temporal pass resolves this Scene view.
+            if (cameraType == CameraType.SceneView) LoogaTemporalAntialiasing.SetSceneResolved(renderingData.cameraData.camera, false);
             // URP reads the anti-aliasing mode and the MSAA samples after the features add their passes.
             LoogaSceneViewAntialiasing.Apply(renderer, ref renderingData.cameraData);
 #endif
@@ -86,13 +104,27 @@ namespace LoogaSoft.PostProcessing
             _exposurePass.Setup(SystemInfo.supportsComputeShaders ? _exposureCompute : null, settings,
                 renderingData.cameraData.camera);
             renderer.EnqueuePass(_exposurePass);
+            bool temporal = false;
+            if (LoogaTemporalAntialiasing.Replaces(renderingData.cameraData.camera, out _))
+            {
+                _temporalPass ??= new LoogaTemporalAntialiasingPass();
+                temporal = _temporalPass.Setup(_exposurePass.GetBuffer(renderingData.cameraData.camera), renderingData.cameraData.camera);
+                if (temporal) renderer.EnqueuePass(_temporalPass);
+            }
+#if UNITY_EDITOR
+            // A Scene view jitters only while the pass resolves it.
+            if (cameraType == CameraType.SceneView && temporal) LoogaTemporalAntialiasing.SetSceneResolved(renderingData.cameraData.camera, true);
+#endif
+
+            // The tonemap pass draws the effects of URP that it knows, so it must run. After this line postProcessEnabled can be false.
+            bool combined = tonemap && LoogaCombinedPost.TryTakeOver(ref renderingData.cameraData, temporal);
 
             // The bloom composite also applies the exposure before URP post-processing, so it runs without bloom too.
             if (EnsureMaterial(ref _bloomCompositeMaterial, ref _bloomCompositeShader, BloomCompositeShaderPath))
             {
                 _bloomPass ??= new LoogaBloomPass();
                 _bloomPass.Setup(bloom ? _bloomKernels : null, bloom && settings.IsFFTBloom() ? EnsureBloomFFT() : null,
-                    _bloomCompositeMaterial, settings);
+                    _bloomCompositeMaterial, settings, combined);
                 renderer.EnqueuePass(_bloomPass);
             }
 
@@ -100,7 +132,7 @@ namespace LoogaSoft.PostProcessing
             {
                 _tonemapPass ??= new LoogaTonemapPass();
                 _tonemapPass.Setup(_tonemapMaterial, settings,
-                    SystemInfo.supportsComputeShaders ? _localExposureCompute : null);
+                    SystemInfo.supportsComputeShaders ? _localExposureCompute : null, combined);
                 renderer.EnqueuePass(_tonemapPass);
             }
         }
@@ -129,6 +161,16 @@ namespace LoogaSoft.PostProcessing
             _bloomPass?.Dispose();
             _bloomPass = null;
             _tonemapPass = null;
+            _temporalPass?.Dispose();
+            _temporalPass = null;
+            if (_listens)
+            {
+                _listens = false;
+                RenderPipelineManager.beginCameraRendering -= LoogaTemporalAntialiasing.BeginCamera;
+                RenderPipelineManager.endCameraRendering -= LoogaTemporalAntialiasing.EndCamera;
+                LoogaTemporalAntialiasing.Restore();
+                LoogaTemporalAntialiasing.FeatureSetting = false;
+            }
             base.Dispose(disposing);
         }
 

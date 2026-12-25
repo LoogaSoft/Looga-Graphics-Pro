@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unity.Collections;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -28,7 +29,8 @@ namespace LoogaSoft.Shadows
         private const int TableSize = LoogaShadowPageStatistics.TableSize;
         private const int PageTexels = LoogaShadowPageStatistics.PageTexels;
         private const int Slots = LevelCount * TableSize * TableSize;
-        private const int MaskWords = LevelCount * TableSize;
+        private const int MaskRows = LevelCount * TableSize;
+        private const int MaskWords = LevelCount * LoogaShadowPageStatistics.LevelWords;
         private const int PageStride = PageTexels + 1;
         private const int GroupSize = 64;
 
@@ -37,6 +39,12 @@ namespace LoogaSoft.Shadows
 
         // The coarsest levels that always keep their whole window (U-D16).
         internal const int AlwaysResidentLevels = 4;
+
+        /// <summary>
+        /// The resident pages on each axis of an always resident level, in the middle of its window: the window of a level
+        /// with 2,048 texels. A level with more texels keeps the others only while a receiver needs them.
+        /// </summary>
+        internal const int ResidentWindowPages = 16;
         // An unwanted page stays for these frames while the pool has room.
         private const int KeepFrames = 32;
         // The feedback calls a page clean when it was wanted in these last frames. The page then stays until the feedback
@@ -57,7 +65,7 @@ namespace LoogaSoft.Shadows
         // Layouts of LoogaShadowPageTable.compute.
         private const int MaskSections = 4;
         private const int CounterWords = 256;
-        private const int MergeWords = LevelCount + 3;
+        private const int MergeWords = LevelCount + 4;
         private const int FeedbackCounters = 2 * MaskWords;
         private const int FeedbackMerge = FeedbackCounters + CounterWords;
         private const int FeedbackWords = FeedbackMerge + MergeWords;
@@ -70,9 +78,13 @@ namespace LoogaSoft.Shadows
         private const int CountResident = 10;
         private const int CountWanted = 11;
         private const int CountRefilled = 12;
+        private const int CountStale = 13;
         private const int ArgsMerge = LevelCount * 3;
         private const int ArgsApron = ArgsMerge + LevelCount * LevelCount * 3;
-        private const int ArgsWords = ArgsApron + 3;
+        private const int ArgsBounds = ArgsApron + 3;
+        private const int ArgsWords = ArgsBounds + 3;
+        // LOOGA_PAGE_BOUND_VALUES of LoogaShadowPageRects.hlsl.
+        private const int PageBoundValues = 85;
         private const int WindowFree = 1;
         private const int WindowRefill = 2;
         // The changed rects of a level that a page with only changed casters fills (partial fill); more rects fill whole
@@ -106,9 +118,13 @@ namespace LoogaSoft.Shadows
         private static readonly int StaticLookupId = Shader.PropertyToID("_LoogaGpuPageStaticLookup");
         private static readonly int DynamicLookupId = Shader.PropertyToID("_LoogaGpuPageDynamicLookup");
         private static readonly int FeedbackId = Shader.PropertyToID("_LoogaGpuPageFeedback");
+        private static readonly int OccludersId = Shader.PropertyToID("_LoogaGpuPageOccluders");
+        private static readonly int BoundsId = Shader.PropertyToID("_LoogaGpuPageBounds");
+        private static readonly int FilledId = Shader.PropertyToID("_LoogaGpuPageFilled");
+        private static readonly int DepthsId = Shader.PropertyToID("_LoogaGpuPageDepths");
+        private static readonly ProfilingSampler BoundsSampler = new("Looga Shadows Page Bounds");
         private static readonly ProfilingSampler AllocateSampler = new("Looga Shadows Page Allocate");
         private static readonly ProfilingSampler FeedbackSampler = new("Looga Shadows Page Feedback");
-        private static readonly uint[] AllWords = CreateAllWords();
 
         /// <summary>The compute shader and its kernels.</summary>
         internal sealed class Kernels
@@ -124,6 +140,7 @@ namespace LoogaSoft.Shadows
             public readonly int Lists;
             public readonly int Tables;
             public readonly int Feedback;
+            public readonly int Bounds;
 
             public Kernels(ComputeShader shader)
             {
@@ -138,6 +155,7 @@ namespace LoogaSoft.Shadows
                 Lists = shader.FindKernel("LoogaPagesLists");
                 Tables = shader.FindKernel("LoogaPagesTables");
                 Feedback = shader.FindKernel("LoogaPagesFeedback");
+                Bounds = shader.FindKernel("LoogaPagesBounds");
             }
         }
 
@@ -148,13 +166,16 @@ namespace LoogaSoft.Shadows
             public int Frame = -1;
             public bool Recorded;
             public readonly Vector2Int[] FirstPage = new Vector2Int[LevelCount];
-            public readonly uint[] Changed = new uint[MaskWords];
-            public readonly uint[] Planned = new uint[MaskWords];
+            public readonly ulong[] Changed = new ulong[MaskRows];
+            public readonly ulong[] Planned = new ulong[MaskRows];
         }
 
         private readonly Kernels _kernels;
+        private readonly LoogaShadowReach.Pressure _pressure = new();
         private readonly int _levelCount;
         private readonly int _windowPages;
+        // The pages between the border of the window and the resident pages of an always resident level.
+        private readonly int _residentInset;
         private readonly FrameRecord[] _records = new FrameRecord[History];
         private readonly Queue<int> _pendingFeedback = new();
         private readonly Action<AsyncGPUReadbackRequest> _onFeedback;
@@ -201,8 +222,8 @@ namespace LoogaSoft.Shadows
         private readonly GraphicsBuffer _feedbackBuffer;
 
         /// <summary>
-        /// The page masks, toroidal words as the marks (per level 32 words): the pages that take dynamic casters, then the
-        /// pages that the static casters fill in this frame.
+        /// The page masks, in the layout of the marks: the pages that take dynamic casters, then the pages that the static
+        /// casters fill in this frame.
         /// </summary>
         public GraphicsBuffer Masks { get; }
 
@@ -222,12 +243,23 @@ namespace LoogaSoft.Shadows
         public GraphicsBuffer FillRegions { get; }
 
         /// <summary>
-        /// Per table slot (level * 1024 + (global page y and 31) * 32 + (global page x and 31)): the texels of the slot's
-        /// page that the static casters fill in this frame, x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 in page
+        /// Per table slot (LoogaPageSlot of LoogaShadowPageRects.hlsl): the texels of the slot's page that the static casters fill in this frame, x0 | y0 &lt;&lt; 8 | x1 &lt;&lt; 16 | y1 &lt;&lt; 24 in page
         /// texels, end exclusive. A new or refilled page fills all its texels; a page with only changed casters fills the
         /// changed rects. Valid for the pages to fill of the frame (the fill section of <see cref="Masks"/>).
         /// </summary>
         public GraphicsBuffer PageRects { get; }
+
+        /// <summary>
+        /// Per table slot: the physical page + 1 whose stored depth is that of the static casters of this frame, or 0. Its
+        /// <see cref="PageBounds"/> can hide dynamic casters.
+        /// </summary>
+        public GraphicsBuffer Occluders { get; }
+
+        /// <summary>
+        /// The depth bounds of the static pages: per physical page the farthest depth of tiles of 16, 32, 64 and 128 texels
+        /// (LoogaPageBoundIndex of LoogaShadowPageRects.hlsl).
+        /// </summary>
+        public GraphicsBuffer PageBounds { get; }
 
         /// <summary>The pages that merge dynamic casters, per level (level texel xy, table index, physical page).</summary>
         public GraphicsBuffer List { get; }
@@ -250,11 +282,29 @@ namespace LoogaSoft.Shadows
         public int WantedPages { get; private set; }
         public int DeniedPages { get; private set; }
         public int LatePages { get; private set; }
+        // The late pages that are resident and wait for their fill (they show their old texels with ShowStalePages).
+        public int StalePages { get; private set; }
         public int FillPages { get; private set; }
         public int ListedPages { get; private set; }
         public int DynamicPages { get; private set; }
         public int FallbackPages { get; private set; }
         public int DroppedPages { get; private set; }
+
+        /// <summary>The steps that shorten the reach of the levels until the pages fit the pool (<see cref="LoogaShadowReach"/>).</summary>
+        public int PressureSteps => _pressure.Steps;
+
+        /// <summary>
+        /// The frames since a feedback last reported an engine caster in the probe target (a large number when none did). 0
+        /// before the first feedback: nothing is known.
+        /// </summary>
+        public int FramesSinceEngineCasters => _engineCasterFrame switch
+        {
+            < 0 => _feedbackFrame < 0 ? 0 : int.MaxValue,
+            _ => _frame - _engineCasterFrame
+        };
+
+        // The frame of the last engine caster, or -1.
+        private int _engineCasterFrame = -1;
 
         /// <summary>Age in frames of the newest feedback; -1: none.</summary>
         public int FeedbackAge => _feedbackFrame >= 0 ? _frame - _feedbackFrame : -1;
@@ -283,6 +333,12 @@ namespace LoogaSoft.Shadows
         public static int MarkMargin { get; set; }
 
         /// <summary>
+        /// True (default): a resident page that must draw again but is not planned keeps showing its old texels until it fills.
+        /// False: it reads the coarser level (comparisons).
+        /// </summary>
+        public static bool ShowStalePages { get; set; } = true;
+
+        /// <summary>
         /// Creates the table of a camera. rowPages: physical pages of a pool row. The pool gets the whole rows that the
         /// budget holds.
         /// </summary>
@@ -291,6 +347,7 @@ namespace LoogaSoft.Shadows
             _kernels = kernels;
             _levelCount = levelCount;
             _windowPages = windowPages;
+            _residentInset = Mathf.Max(windowPages - ResidentWindowPages, 0) / 2;
             RowPages = rowPages;
             BudgetPages = budgetPages;
             Pages = Mathf.Max(budgetPages / rowPages, 1) * rowPages;
@@ -311,6 +368,9 @@ namespace LoogaSoft.Shadows
             FillRegions = Create("Fill Regions", Pages, 4 * sizeof(uint));
             PageRects = Create("Page Rects", Slots, sizeof(uint));
             List = Create("List", Pages, 4 * sizeof(uint));
+            Occluders = Create("Occluders", Slots, sizeof(uint));
+            Occluders.SetData(new uint[Slots]);
+            PageBounds = Create("Bounds", Pages * PageBoundValues, sizeof(float));
             StaticLookup = Create("Static Lookup", Slots, sizeof(uint));
             DynamicLookup = Create("Dynamic Lookup", Slots, sizeof(uint));
             Arguments = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.IndirectArguments,
@@ -343,6 +403,8 @@ namespace LoogaSoft.Shadows
             FreePages.Release();
             Fills.Release();
             List.Release();
+            Occluders.Release();
+            PageBounds.Release();
             StaticLookup.Release();
             DynamicLookup.Release();
             Arguments.Release();
@@ -394,11 +456,11 @@ namespace LoogaSoft.Shadows
             _reachPages[level] = reachPages * 1.42f + 0.71f + MarkMargin;
             _firstPage[level] = firstPage;
             _flags[level] = (free ? WindowFree : 0) | (refill ? WindowRefill : 0) | (_carries ? _flags[level] : 0);
-            _cameraPages[level] = cameraPage;
+            _cameraPages[level] = new Vector4(cameraPage.x, cameraPage.y, _residentInset, 0f);
             FrameRecord record = _records[_frame & (History - 1)];
             record.FirstPage[level] = firstPage;
             if (free || refill)
-                Array.Copy(AllWords, 0, record.Changed, level * TableSize, TableSize);
+                Array.Fill(record.Changed, ulong.MaxValue, level * TableSize, TableSize);
         }
 
         // The receivers of the frame are inside the camera's view. On the light plane, the view is the sector between the
@@ -448,15 +510,38 @@ namespace LoogaSoft.Shadows
 
         private static float Cross(Vector2 a, Vector2 b) => a.x * b.y - a.y * b.x;
 
-        // True when the view of the camera can read a page of the level: the page with the sample reach meets the sector.
-        private bool IsInSector(int level, int pageX, int pageY)
+        // The table columns of a page row that the view of the camera can read: the pages that meet the sector with the sample
+        // reach. The two edges of the sector cut the row into one run of window columns.
+        private ulong SectorColumns(int level, int pageY)
         {
-            if (!_hasSector)
-                return true;
+            int first = _firstPage[level].x;
+            var origin = new Vector2(first + 0.5f - _cameraPages[level].x, pageY + 0.5f - _cameraPages[level].y);
+            float low = 0f;
+            float high = _windowPages - 1;
+            ClipRow(_sectorNormalA, origin, _reachPages[level], ref low, ref high);
+            ClipRow(_sectorNormalB, origin, _reachPages[level], ref low, ref high);
+            // The run grows by the rounding error.
+            int from = Mathf.CeilToInt(low - 0.001f);
+            int to = Mathf.FloorToInt(high + 0.001f);
+            return to >= from ? LoogaShadowPageRows.Range(first + from, to - from + 1) : 0ul;
+        }
 
-            var offset = new Vector2(pageX + 0.5f - _cameraPages[level].x, pageY + 0.5f - _cameraPages[level].y);
-            float reach = _reachPages[level];
-            return Vector2.Dot(_sectorNormalA, offset) >= -reach && Vector2.Dot(_sectorNormalB, offset) >= -reach;
+        // Keeps the columns c of a row with dot(normal, origin + (c, 0)) >= -reach.
+        private static void ClipRow(Vector2 normal, Vector2 origin, float reach, ref float low, ref float high)
+        {
+            float distance = Vector2.Dot(normal, origin) + reach;
+            if (Mathf.Abs(normal.x) < 1e-6f)
+            {
+                if (distance < 0f)
+                    high = low - 1f;
+                return;
+            }
+
+            float edge = -distance / normal.x;
+            if (normal.x > 0f)
+                low = Mathf.Max(low, edge);
+            else
+                high = Mathf.Min(high, edge);
         }
 
         /// <summary>
@@ -476,11 +561,11 @@ namespace LoogaSoft.Shadows
 
             FrameRecord refill = TakeRefill(level, ref refillAll);
             FrameRecord record = _records[_frame & (History - 1)];
-            int word = level * TableSize;
+            int line = level * TableSize;
             if (refillAll)
             {
                 _flags[level] |= WindowRefill;
-                Array.Copy(AllWords, 0, record.Changed, word, TableSize);
+                Array.Fill(record.Changed, ulong.MaxValue, line, TableSize);
             }
             else if (changedRects.Length > 0)
             {
@@ -491,7 +576,6 @@ namespace LoogaSoft.Shadows
             {
                 AddChanged(level, changed, record.Changed);
             }
-
             // A page whose only change is in this frame's rects fills only their texels. A carried frame, a new grid or
             // a refill fills whole pages.
             bool partial = !refillAll && !all && !_carries && (_flags[level] & (WindowFree | WindowRefill)) == 0;
@@ -504,69 +588,67 @@ namespace LoogaSoft.Shadows
             {
                 FrameRecord previous = _records[_previousFrame & (History - 1)];
                 for (int row = 0; row < TableSize; row++)
-                    record.Changed[word + row] |= previous.Changed[word + row];
+                    record.Changed[line + row] |= previous.Changed[line + row];
             }
 
+            // The rows of the changed pages, then those of the planned pages.
+            Span<ulong> cpuRows = LoogaShadowPageRows.Of(_cpuWords);
+            ReadOnlySpan<ulong> feedbackRows = LoogaShadowPageRows.Of(_feedback);
+            record.Changed.AsSpan(line, TableSize).CopyTo(cpuRows.Slice(line, TableSize));
             Vector2Int first = _firstPage[level];
-            uint columns = RowMask(first.x);
-            Array.Copy(record.Changed, word, _cpuWords, word, TableSize);
+            ulong columns = LoogaShadowPageRows.Range(first.x, _windowPages);
+            int residentPages = _windowPages - 2 * _residentInset;
+            ulong residentColumns = LoogaShadowPageRows.Range(first.x + _residentInset, residentPages);
             bool hasFeedback = _feedbackFrame >= 0 && _frame - _feedbackFrame <= MaximumFeedbackAge;
             bool resident = level >= _levelCount - AlwaysResidentLevels;
-            bool window = all || _moving || !hasFeedback || resident;
-            // The always resident levels fill their whole window. Without feedback, all pages are new.
-            bool sector = window && !all && !resident && _hasSector;
-            bool usesClean = !all && (resident || !_moving || _feedback[FeedbackCounters + CountAgeLimit] >= StableAge);
+            // Without feedback, all pages are new.
+            bool window = all || _moving || !hasFeedback;
+            bool sector = window && !all && _hasSector;
+            bool usesClean = !all && (!_moving || _feedback[FeedbackCounters + CountAgeLimit] >= StableAge);
             Vector2Int feedbackFirst = hasFeedback ? _records[_feedbackFrame & (History - 1)].FirstPage[level] : first;
-            uint feedbackColumns = RowMask(feedbackFirst.x);
+            ulong sharedColumns = SharedColumns(first.x, feedbackFirst.x);
             int minX = _windowPages, minY = _windowPages, maxX = -1, maxY = -1;
             for (int row = 0; row < _windowPages; row++)
             {
                 int pageY = first.y + row;
-                int cell = word + (pageY & (TableSize - 1));
-                uint planned = columns;
+                int cell = line + (pageY & (TableSize - 1));
+                ulong wanted = 0ul;
+                ulong clean = 0ul;
                 if (hasFeedback && pageY >= feedbackFirst.y && pageY < feedbackFirst.y + _windowPages)
                 {
-                    // The feedback of an older window holds only the pages of that window.
-                    uint wanted = _feedback[cell] & feedbackColumns;
-                    uint clean = _feedback[MaskWords + cell] & feedbackColumns;
-                    for (int frame = _feedbackFrame + 1; frame <= _frame && clean != 0u; frame++)
+                    // The feedback of an older window holds only the pages of that window. A bit must be of a page that both
+                    // windows hold: the windows share no other page in a cell.
+                    wanted = feedbackRows[cell] & sharedColumns;
+                    clean = feedbackRows[MaskRows + cell] & sharedColumns;
+                    for (int frame = _feedbackFrame + 1; frame <= _frame && clean != 0ul; frame++)
                         clean &= ~_records[frame & (History - 1)].Changed[cell];
-                    // A clean bit must be of a page that both windows hold: the windows share no other page in a cell.
-                    clean &= SharedColumns(first.x, feedbackFirst.x);
-                    wanted &= SharedColumns(first.x, feedbackFirst.x);
-                    planned &= (window ? uint.MaxValue : wanted) & (usesClean ? ~clean : uint.MaxValue);
                 }
-                else if (!window)
-                {
-                    planned = 0u;
-                }
+
+                ulong planned = (window ? columns : wanted) & (usesClean ? ~clean : ulong.MaxValue);
 
                 // The refill plans the pages that the earlier frame planned. Only its fill pages fill (IsRefilled).
                 Vector2Int refillFirst = refill != null ? refill.FirstPage[level] : default;
                 if (refill != null && pageY >= refillFirst.y && pageY < refillFirst.y + _windowPages)
                     planned |= refill.Planned[cell] & SharedColumns(first.x, refillFirst.x);
 
-                for (int column = 0; sector && column < _windowPages; column++)
-                {
-                    if (!IsInSector(level, first.x + column, pageY))
-                        planned &= ~(1u << ((first.x + column) & (TableSize - 1)));
-                }
+                if (sector)
+                    planned &= SectorColumns(level, pageY);
 
-                if (planned == 0u)
+                // The always resident levels fill their resident pages, also outside the view. Those pages never go, so the
+                // feedback always knows the clean ones.
+                if (resident && row >= _residentInset && row < _residentInset + residentPages)
+                    planned |= residentColumns & (all ? ulong.MaxValue : ~clean);
+
+                if (planned == 0ul)
                     continue;
 
-                _cpuWords[MaskWords + cell] = planned;
+                cpuRows[MaskRows + cell] = planned;
+                ulong local = LoogaShadowPageRows.RotateRight(planned, first.x);
+                minX = Mathf.Min(minX, math.tzcnt(local));
+                maxX = Mathf.Max(maxX, 63 - math.lzcnt(local));
                 minY = Mathf.Min(minY, row);
                 maxY = row;
-                for (int column = 0; column < _windowPages; column++)
-                {
-                    if ((planned >> ((first.x + column) & (TableSize - 1)) & 1u) == 0u)
-                        continue;
-
-                    minX = Mathf.Min(minX, column);
-                    maxX = Mathf.Max(maxX, column);
-                    PlannedPages++;
-                }
+                PlannedPages += math.countbits(local);
             }
 
             return maxX < 0
@@ -586,26 +668,19 @@ namespace LoogaSoft.Shadows
                 _feedbackFrame < 0 || _frame - _feedbackFrame > MaximumFeedbackAge || _refills[level].x > 0f)
                 return false;
 
-            int word = level * TableSize;
-            for (int row = 0; row < TableSize; row++)
+            Span<ulong> cpuRows = LoogaShadowPageRows.Of(_cpuWords);
+            foreach (ulong changed in cpuRows.Slice(level * TableSize, TableSize))
             {
-                if (_cpuWords[word + row] != 0u)
+                if (changed != 0ul)
                     return false;
             }
 
-            for (int row = 0; row < TableSize; row++)
-                PlannedPages -= CountBits(_cpuWords[MaskWords + word + row]);
-            Array.Clear(_cpuWords, MaskWords + word, TableSize);
+            Span<ulong> plannedRows = cpuRows.Slice(MaskRows + level * TableSize, TableSize);
+            foreach (ulong planned in plannedRows)
+                PlannedPages -= math.countbits(planned);
+            plannedRows.Clear();
             _deferredFrames[level] = _frame;
             return true;
-        }
-
-        private static int CountBits(uint bits)
-        {
-            int count = 0;
-            for (; bits != 0u; bits &= bits - 1u)
-                count++;
-            return count;
         }
 
         private static int[] CreateFrames()
@@ -616,38 +691,23 @@ namespace LoogaSoft.Shadows
         }
 
         /// <summary>The planned pages of a level as window rows (bit = window column).</summary>
-        public void GetPlannedRows(int level, uint[] rows)
+        public void GetPlannedRows(int level, ulong[] rows)
         {
             Array.Clear(rows, 0, rows.Length);
             Vector2Int first = _firstPage[level];
-            int shift = first.x & (TableSize - 1);
+            ReadOnlySpan<ulong> planned = LoogaShadowPageRows.Of(_cpuWords).Slice(MaskRows + level * TableSize, TableSize);
             for (int row = 0; row < _windowPages && row < rows.Length; row++)
-            {
-                uint planned = _cpuWords[MaskWords + level * TableSize + ((first.y + row) & (TableSize - 1))];
-                rows[row] = shift == 0 ? planned : (planned >> shift) | (planned << (TableSize - shift));
-            }
+                rows[row] = LoogaShadowPageRows.RotateRight(planned[(first.y + row) & (TableSize - 1)], first.x);
         }
 
         /// <summary>The first global page of a level's window.</summary>
         public Vector2Int GetFirstPage(int level) => _firstPage[level];
 
-        // The toroidal column bits of a window that starts at a global column.
-        private uint RowMask(int firstColumn)
-        {
-            uint ones = _windowPages >= TableSize ? uint.MaxValue : (1u << _windowPages) - 1u;
-            int shift = firstColumn & (TableSize - 1);
-            return shift == 0 ? ones : (ones << shift) | (ones >> (TableSize - shift));
-        }
-
-        // The toroidal columns that two windows share as the same global column.
-        private uint SharedColumns(int first, int other)
+        // The table columns that two windows share as the same global column.
+        private ulong SharedColumns(int first, int other)
         {
             int begin = Mathf.Max(first, other);
-            int end = Mathf.Min(first, other) + _windowPages;
-            uint mask = 0u;
-            for (int column = begin; column < end; column++)
-                mask |= 1u << (column & (TableSize - 1));
-            return mask;
+            return LoogaShadowPageRows.Range(begin, Mathf.Min(first, other) + _windowPages - begin);
         }
 
         // The changed rects of a level for the partial fills, in level texels of the window. With more than
@@ -681,18 +741,16 @@ namespace LoogaSoft.Shadows
         }
 
         // Marks the window pages under a rect of level texels.
-        private void AddChanged(int level, RectInt changed, uint[] words)
+        private void AddChanged(int level, RectInt changed, ulong[] rows)
         {
             int firstX = Mathf.Clamp(changed.xMin / PageTexels, 0, _windowPages - 1);
             int lastX = Mathf.Clamp((changed.xMax - 1) / PageTexels, 0, _windowPages - 1);
             int firstY = Mathf.Clamp(changed.yMin / PageTexels, 0, _windowPages - 1);
             int lastY = Mathf.Clamp((changed.yMax - 1) / PageTexels, 0, _windowPages - 1);
             Vector2Int first = _firstPage[level];
-            uint bits = 0u;
-            for (int column = firstX; column <= lastX; column++)
-                bits |= 1u << ((first.x + column) & (TableSize - 1));
+            ulong bits = LoogaShadowPageRows.Range(first.x + firstX, lastX - firstX + 1);
             for (int row = firstY; row <= lastY; row++)
-                words[level * TableSize + ((first.y + row) & (TableSize - 1))] |= bits;
+                rows[level * TableSize + ((first.y + row) & (TableSize - 1))] |= bits;
         }
         #endregion
 
@@ -798,12 +856,13 @@ namespace LoogaSoft.Shadows
             cmd.SetComputeVectorParam(shader, PoolId, new Vector4(RowPages, Pages, _hasMerged ? 1f : 0f,
                 Mathf.Max(_levelCount - AlwaysResidentLevels, 0)));
             // The fill history section of this frame (+ 1), and the page refills of the frame.
-            cmd.SetComputeVectorParam(shader, RulesId, new Vector4(MarkMargin, (_frame & (History - 1)) + 1, 0f, 0f));
+            cmd.SetComputeVectorParam(shader, RulesId, new Vector4(MarkMargin, (_frame & (History - 1)) + 1,
+                ShowStalePages ? 1f : 0f, 0f));
             cmd.SetComputeVectorArrayParam(shader, RefillsId, _refills);
             _hasMerged = true;
             _recorded = true;
             FrameRecord record = _records[_frame & (History - 1)];
-            Array.Copy(_cpuWords, MaskWords, record.Planned, 0, MaskWords);
+            LoogaShadowPageRows.Of(_cpuWords).Slice(MaskRows).CopyTo(record.Planned);
             record.Recorded = true;
             _refillsRecorded = false;
             for (int level = 0; level < LevelCount; level++)
@@ -877,9 +936,26 @@ namespace LoogaSoft.Shadows
             cmd.SetComputeBufferParam(shader, kernel, EntriesId, entries);
             cmd.SetComputeBufferParam(shader, kernel, StaticLookupId, StaticLookup);
             cmd.SetComputeBufferParam(shader, kernel, DynamicLookupId, DynamicLookup);
+            cmd.SetComputeBufferParam(shader, kernel, OccludersId, Occluders);
             cmd.SetComputeBufferParam(shader, kernel, CountersId, Counters);
             cmd.SetComputeBufferParam(shader, kernel, FeedbackId, _feedbackBuffer);
             cmd.DispatchCompute(shader, kernel, SlotGroups, 1, 1);
+        }
+
+        /// <summary>
+        /// Finds the depth bounds of the pages that the static casters filled in this frame. Call after all static draws and
+        /// copies of the frame. pool: the page pool.
+        /// </summary>
+        public void RecordBounds(CommandBuffer cmd, Texture pool)
+        {
+            using var scope = new ProfilingScope(cmd, BoundsSampler);
+            ComputeShader shader = _kernels.Shader;
+            int kernel = _kernels.Bounds;
+            cmd.SetComputeVectorParam(shader, PoolId, new Vector4(RowPages, Pages, 0f, 0f));
+            cmd.SetComputeBufferParam(shader, kernel, FilledId, Fills);
+            cmd.SetComputeTextureParam(shader, kernel, DepthsId, pool);
+            cmd.SetComputeBufferParam(shader, kernel, BoundsId, PageBounds);
+            cmd.DispatchCompute(shader, kernel, Arguments, ArgsBounds * sizeof(uint));
         }
 
         /// <summary>Byte offset of the arguments of a level's fill copies (8 x 8 texel groups, one layer per page).</summary>
@@ -929,6 +1005,7 @@ namespace LoogaSoft.Shadows
             _feedbackFrame = frame;
             DeniedPages = (int)_feedback[FeedbackCounters + CountDenied];
             LatePages = (int)_feedback[FeedbackCounters + CountLate];
+            StalePages = (int)_feedback[FeedbackCounters + CountStale];
             FillPages = (int)_feedback[FeedbackCounters + CountFills];
             ListedPages = (int)_feedback[FeedbackCounters + CountListed];
             WantedPages = (int)_feedback[FeedbackCounters + CountWanted];
@@ -944,6 +1021,12 @@ namespace LoogaSoft.Shadows
                 DynamicPages += (int)_feedback[FeedbackMerge + 1 + level];
             FallbackPages = (int)_feedback[FeedbackMerge + 1 + LevelCount];
             DroppedPages = (int)_feedback[FeedbackMerge + 2 + LevelCount];
+            // The dynamic pages that the frame asked for, with the room of LoogaPagesBudget for new ones.
+            int dynamicPages = (DynamicPages + FallbackPages + DroppedPages) * 5 / 4 + 16 * _levelCount;
+            if (LoogaShadowRendererFeature.AdaptiveReach) _pressure.Update(frame, _frame, WantedPages + dynamicPages, Pages);
+            else _pressure.Reset();
+            if (_feedback[FeedbackMerge + 3 + LevelCount] != 0u)
+                _engineCasterFrame = frame;
         }
         #endregion
 
@@ -953,13 +1036,6 @@ namespace LoogaSoft.Shadows
             {
                 name = "Looga Shadow GPU Pages " + name
             };
-        }
-
-        private static uint[] CreateAllWords()
-        {
-            var words = new uint[TableSize];
-            Array.Fill(words, uint.MaxValue);
-            return words;
         }
     }
 }

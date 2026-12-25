@@ -1,0 +1,17 @@
+#pragma kernel Add
+
+RWStructuredBuffer<uint> _Values;
+uint _From;
+uint _To;
+uint _Rounds;
+
+// Adds 1 to a value many times, so a job without a wait would read a value that is not ready.
+[numthreads(64, 1, 1)]
+void Add(uint3 id : SV_DispatchThreadID)
+{
+    uint value = _Values[_From + id.x];
+    uint noise = id.x;
+    [loop]
+    for (uint round = 0u; round < _Rounds; round++) noise = noise * 1664525u + 1013904223u;
+    _Values[_To + id.x] = value + 1u + (noise == 0xffffffffu && _Rounds == 0u ? 1u : 0u);
+}

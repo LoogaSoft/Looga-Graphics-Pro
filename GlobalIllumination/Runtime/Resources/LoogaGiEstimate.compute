@@ -1,0 +1,400 @@
+// The patch update of the Looga GI cache: rays from each patch, the light at their hits, and the temporal accumulation.
+// The accumulation and the requests are adapted from the surface cache of Unity's Core Render Pipeline package
+// (com.unity.render-pipelines.core 17.7), Unity Companion License. See Third Party Notices.md.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal ps5 switch2
+#pragma extended_structured_buffer_bindings
+
+#define UNIFIED_RT_GROUP_SIZE_X 32
+#define UNIFIED_RT_GROUP_SIZE_Y 1
+#define UNIFIED_RT_GROUP_SIZE_Z 1
+
+// The software kernel has the names that IRayTracingShader expects.
+#pragma kernel MainRayGenShader Estimate=MainRayGenShader UNIFIED_RT_BACKEND_COMPUTE
+#pragma kernel ComputeIndirectDispatchDims UNIFIED_RT_BACKEND_COMPUTE
+#if !defined(SHADER_API_METAL)
+#pragma kernel EstimateHardware Estimate=EstimateHardware UNIFIED_RT_BACKEND_HARDWARE
+#endif
+#pragma require inlineraytracing : UNIFIED_RT_BACKEND_HARDWARE
+
+#define PATCH_UTIL_USE_RW_PATCH_IRRADIANCE_BUFFER
+
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiCommon.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/Sampling/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/Sampling/QuasiRandom.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/Bindings.hlsl"
+#if defined(UNIFIED_RT_BACKEND_COMPUTE)
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiRayQuerySoftware.hlsl"
+#endif
+#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/TraceRayInline.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiPatches.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiRequests.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiRayScene.hlsl"
+
+// Keep in sync with LoogaGiSystem.LightData.
+struct GiLight
+{
+    float3 position;
+    float range;
+    // The light color times pi, as an irradiance at 1 m.
+    float3 color;
+    float spotScale;
+    float3 direction;
+    float spotOffset;
+};
+
+// Keep in sync with LoogaGiSystem.MaximumLights.
+#define GI_MAX_LIGHTS 256u
+#define GI_MAX_SAMPLES 64u
+// The first frame of a new patch has this many times the rays of its next frames.
+#define GI_FIRST_FRAME 4u
+// The part of the light that goes through a leaf.
+#define GI_LEAF_TRANSMISSION 0.5
+
+RWStructuredBuffer<SphericalHarmonics::RGBL1> _PatchIrradiances;
+RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
+RWStructuredBuffer<PatchAllocationRequest> _PatchAllocationRequests;
+RWStructuredBuffer<uint> _PatchAllocationRequestCount;
+StructuredBuffer<uint> _PatchCellIndices;
+StructuredBuffer<PatchUtil::PatchGeometry> _PatchGeometries;
+StructuredBuffer<uint> _CellPatchIndices;
+StructuredBuffer<int3> _VolumeCascadeOffsets;
+StructuredBuffer<GiLight> _GiLights;
+// The sky reflection of URP. The Looga sky light writes it too.
+TextureCube<float4> _GlossyEnvironmentCubeMap;
+float4 _GlossyEnvironmentCubeMap_HDR;
+SamplerState sampler_LinearClamp;
+UNIFIED_RT_DECLARE_ACCEL_STRUCT(_GiAccel);
+
+uint _FrameIdx;
+uint _VolumeSpatialResolution;
+uint _VolumeCascadeCount;
+float _VolumeVoxelMinSize;
+float3 _VolumeTargetPos;
+uint _SampleCount;
+uint _WarmUpSampleMultiplier;
+// 1 = the light through leaves is on.
+int _LoogaGiLeafLight;
+float _ShortHysteresis;
+float _LongHysteresis;
+uint _GiLightCount;
+float _GiRayLength;
+float _GiSkyMip;
+float3 _GiSunDirection;
+float3 _GiSunIrradiance;
+// The largest distance between a surface and its simplified mesh in the ray scene.
+float _GiProxyError;
+// The strength of the light from materials that glow.
+float _GiEmissionScale;
+// The ambient light as Unity SH rows (L0 and L1), for hits outside the volume.
+float4 _GiAmbientR;
+float4 _GiAmbientG;
+float4 _GiAmbientB;
+
+UnifiedRT::Hit GiTrace(uint thread, uint local, UnifiedRT::RayTracingAccelStruct accel, float3 origin, float3 direction,
+    float length, bool any)
+{
+    UnifiedRT::Ray ray;
+    ray.origin = origin;
+    ray.direction = direction;
+    ray.tMin = 0.0;
+    ray.tMax = length;
+    const uint flags = UnifiedRT::kRayFlagForceOpaque |
+        (any ? UnifiedRT::kRayFlagAcceptFirstHitAndEndSearch : UnifiedRT::kRayFlagNone);
+    return UnifiedRT::TraceRayInline(thread, local, accel, 0xFFu, ray, flags);
+}
+
+// A ray origin away from the surface. The far part of the world needs a larger offset than the near part.
+float3 GiOrigin(float3 position, float3 normal)
+{
+    const float3 size = abs(position - _VolumeTargetPos);
+    return position + normal * (0.01 + 0.0005 * max(size.x, max(size.y, size.z)));
+}
+
+// The part of an irradiance that a surface sends back to the ray. A leaf also passes light from its other side.
+float GiFacing(GiSurface surface, float3 toLight)
+{
+    const float facing = dot(surface.normal, toLight);
+    return facing > 0.0 ? facing : (surface.leaf ? -facing * GI_LEAF_TRANSMISSION : 0.0);
+}
+
+float3 GiSunLight(uint thread, uint local, UnifiedRT::RayTracingAccelStruct accel, GiSurface surface)
+{
+    const float facing = GiFacing(surface, _GiSunDirection);
+    float3 light = 0.0;
+    if (facing > 0.0 && any(_GiSunIrradiance > 0.0))
+    {
+        const float side = dot(surface.normal, _GiSunDirection) >= 0.0 ? 1.0 : -1.0;
+        const float3 origin = GiOrigin(surface.position, surface.normal * side);
+        if (!GiTrace(thread, local, accel, origin, _GiSunDirection, _GiRayLength, true).IsValid())
+        {
+            light = _GiSunIrradiance * facing;
+        }
+    }
+    return light;
+}
+
+// The irradiance from one light, without a shadow.
+float3 GiLightAt(GiLight light, GiSurface surface, out float3 toLight, out float distance)
+{
+    const float3 offset = light.position - surface.position;
+    const float squared = max(dot(offset, offset), 0.0001);
+    distance = sqrt(squared);
+    toLight = offset / distance;
+    const float ratio = squared / max(light.range * light.range, 0.0001);
+    const float window = saturate(1.0 - ratio * ratio);
+    const float spot = saturate(dot(light.direction, -toLight) * light.spotScale + light.spotOffset);
+    return light.color * (window * window * spot * spot * GiFacing(surface, toLight) / max(squared, 0.01));
+}
+
+// One light for each hit. A light with more effect at the hit has a larger chance, so one shadow ray is sufficient.
+float3 GiPlacedLights(uint thread, uint local, UnifiedRT::RayTracingAccelStruct accel, GiSurface surface, float random)
+{
+    float weightSum = 0.0;
+    float chosenWeight = 0.0;
+    float3 chosen = 0.0;
+    float3 chosenDirection = float3(0.0, 1.0, 0.0);
+    float chosenDistance = 0.0;
+    const uint count = min(_GiLightCount, GI_MAX_LIGHTS);
+    for (uint index = 0; index < count; index++)
+    {
+        float3 toLight;
+        float distance;
+        const float3 irradiance = GiLightAt(_GiLights[index], surface, toLight, distance);
+        const float weight = Luminance(irradiance);
+        if (weight <= 0.0)
+            continue;
+
+        weightSum += weight;
+        const float chance = weight / weightSum;
+        if (random < chance)
+        {
+            random /= chance;
+            chosen = irradiance;
+            chosenWeight = weight;
+            chosenDirection = toLight;
+            chosenDistance = distance;
+        }
+        else
+        {
+            random = (random - chance) / max(1.0 - chance, 1e-6);
+        }
+    }
+
+    float3 light = 0.0;
+    if (chosenWeight > 0.0)
+    {
+        const float side = dot(surface.normal, chosenDirection) >= 0.0 ? 1.0 : -1.0;
+        const float3 origin = GiOrigin(surface.position, surface.normal * side);
+        // The light source can be inside its lamp mesh, so the shadow ray stops before it.
+        const float length = max(chosenDistance - 0.25, 0.01);
+        if (!GiTrace(thread, local, accel, origin, chosenDirection, length, true).IsValid())
+        {
+            light = chosen * (weightSum / chosenWeight);
+        }
+    }
+    return light;
+}
+
+PatchUtil::VolumeParamSet GiVolume()
+{
+    PatchUtil::VolumeParamSet volume;
+    volume.spatialResolution = _VolumeSpatialResolution;
+    volume.voxelMinSize = _VolumeVoxelMinSize;
+    volume.targetPos = _VolumeTargetPos;
+    volume.cascadeOffsets = _VolumeCascadeOffsets;
+    volume.cascadeCount = _VolumeCascadeCount;
+    volume.patchWarping = true;
+    return volume;
+}
+
+// The stored light at a hit (the later bounces). A hit without a patch asks for one, so the next frames have the light of
+// surfaces that the camera does not see.
+float3 GiStoredLight(GiSurface surface, PatchUtil::VolumeParamSet volume, bool mayRequest)
+{
+    float3 light = 0.0;
+    const PatchUtil::PatchIndexLookupResult result =
+        PatchUtil::LookupPatchIndex(volume, _CellPatchIndices, surface.position, surface.normal);
+    UNITY_BRANCH
+    if (PatchUtil::HasValidPatchIndex(result))
+    {
+        const uint patch = PatchUtil::GetPatchIndex(result);
+        light = max(0.0, SphericalHarmonics::Eval(_PatchIrradiances[patch], surface.normal));
+        PatchUtil::PatchRequestState state = _PatchStatistics[patch].requestState;
+        if (mayRequest && PatchUtil::GetRank(state) == 1u)
+        {
+            PatchUtil::SetHeartbeat(state, _FrameIdx);
+            _PatchStatistics[patch].requestState = state;
+        }
+    }
+    else if (result.patchIdxOrCode == PatchUtil::patchIndexLookupCodeOutsideVolume)
+    {
+        const float4 normal = float4(surface.normal, 1.0);
+        light = max(0.0, float3(dot(_GiAmbientR, normal), dot(_GiAmbientG, normal), dot(_GiAmbientB, normal))) * PI;
+    }
+    else if (mayRequest)
+    {
+        uint request;
+        InterlockedAdd(_PatchAllocationRequestCount[0], 1u, request);
+        if (request < PatchAllocationRequestMax)
+        {
+            PatchAllocationRequest item;
+            item.position = surface.position;
+            item.normal = surface.normal;
+            _PatchAllocationRequests[request] = item;
+        }
+    }
+    return light;
+}
+
+void GiStore(uint patch, PatchUtil::PatchStatisticsSet old, SphericalHarmonics::RGBL1 estimate, uint updates)
+{
+    SphericalHarmonics::CosineConvolve(estimate);
+    const uint oldCount = PatchUtil::GetUpdateCount(old.irradianceState);
+    const uint newCount = min(oldCount + updates, PatchUtil::updateMax);
+    const SphericalHarmonics::RGBL1 oldIrradiance = _PatchIrradiances[patch];
+
+    const float average = float(oldCount) / float(oldCount + updates);
+    const float shortWeight = oldCount == 0u ? 0.0 : min(average, _ShortHysteresis);
+    const float3 mean = lerp(estimate.l0, old.mean, shortWeight);
+    const float3 varianceSample = (estimate.l0 - mean) * (estimate.l0 - old.mean);
+    const float3 variance = lerp(varianceSample, old.variance, _ShortHysteresis);
+
+    // A stable patch keeps its light for a long time. A change larger than the noise gets the short time.
+    const float3 drift = abs(mean - oldIrradiance.l0) / max(sqrt(max(variance, 0.0)), 1e-6);
+    float3 weight = lerp((float3)_LongHysteresis, (float3)_ShortHysteresis, smoothstep(0.0, 1.0, drift * 0.25));
+    if (oldCount != PatchUtil::updateMax)
+        weight = average;
+
+    _PatchIrradiances[patch] = SphericalHarmonics::Lerp(estimate, oldIrradiance, weight);
+    _PatchStatistics[patch].mean = mean;
+    _PatchStatistics[patch].variance = variance;
+    PatchUtil::IrradianceState state = old.irradianceState;
+    PatchUtil::SetUpdateCount(state, newCount);
+    _PatchStatistics[patch].irradianceState = state;
+}
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, UNIFIED_RT_GROUP_SIZE_Y, UNIFIED_RT_GROUP_SIZE_Z)]
+void Estimate(uint patch : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (patch >= patchCapacity || _PatchCellIndices[patch] == PatchUtil::invalidCellIndex)
+        return;
+
+    UnifiedRT::RayTracingAccelStruct accel = UNIFIED_RT_GET_ACCEL_STRUCT(_GiAccel);
+    const PatchUtil::PatchGeometry geometry = _PatchGeometries[patch];
+    const PatchUtil::PatchStatisticsSet statistics = _PatchStatistics[patch];
+    const PatchUtil::VolumeParamSet volume = GiVolume();
+    // Only a patch that the camera sees asks for the patches at its hits.
+    const bool mayRequest = PatchUtil::GetRank(statistics.requestState) == 0u;
+    // A new patch that the camera sees gets more rays until its mean has the full count.
+    const uint count = PatchUtil::GetUpdateCount(statistics.irradianceState);
+    const bool isNew = mayRequest && count < PatchUtil::updateMax;
+    const uint updates = isNew ? max(_WarmUpSampleMultiplier, 1u) * (count == 0u ? GI_FIRST_FRAME : 1u) : 1u;
+    // Light goes through a leaf, so a leaf patch sends every second ray to its back. The other patches hold only the light of their front.
+    const bool isLeaf = _LoogaGiLeafLight != 0 && PatchUtil::IsLeaf(statistics.requestState);
+    const uint samples = min(max(_SampleCount, isLeaf ? 2u : 1u) * updates, GI_MAX_SAMPLES);
+
+    QrngKronecker2D rng;
+    // The frames of a new patch take the points one after the other, without a repeat.
+    rng.Init(uint2(patch, 0u), _SampleCount * (isNew ? count : _FrameIdx));
+
+    SphericalHarmonics::RGBL1 sum = (SphericalHarmonics::RGBL1)0;
+    SphericalHarmonics::RGBL1 backSum = (SphericalHarmonics::RGBL1)0;
+    uint valid = 0u;
+    uint backValid = 0u;
+    for (uint index = 0u; index < samples; index++)
+    {
+        const bool isBack = isLeaf && (index & 1u) != 0u;
+        const float3 side = isBack ? -geometry.normal : geometry.normal;
+        const float3 origin = GiOrigin(geometry.position, side);
+        const float3 direction = UniformHemisphereSample(rng.GetSample(0), geometry.normal) * (isBack ? -1.0 : 1.0);
+        const float random = rng.GetSample(1).x;
+        rng.NextSample();
+
+        UnifiedRT::Ray ray;
+        ray.origin = origin;
+        ray.direction = direction;
+        ray.tMin = 0.0;
+        ray.tMax = _GiRayLength;
+        UnifiedRT::Hit hit = UnifiedRT::TraceRayInline(patch, local, accel, 0xFFu, ray,
+            UnifiedRT::kRayFlagForceOpaque);
+        GiSurface surface = (GiSurface)0;
+        if (hit.IsValid())
+        {
+            surface = GiLoadSurface(hit, ray);
+            // The patch is below the simplified mesh of its own surface: the ray goes on from the outside of that mesh.
+            if (surface.inside && hit.hitDistance < _GiProxyError)
+            {
+                ray.origin = GiOrigin(surface.position, -surface.normal);
+                hit = UnifiedRT::TraceRayInline(patch, local, accel, 0xFFu, ray, UnifiedRT::kRayFlagForceOpaque);
+                if (hit.IsValid())
+                    surface = GiLoadSurface(hit, ray);
+            }
+        }
+
+        float3 radiance;
+        if (hit.IsValid())
+        {
+            // The patch is inside an object. Its rays have no information, so they do not make the patch dark.
+            if (surface.inside)
+                continue;
+
+            float3 light = GiSunLight(patch, local, accel, surface);
+            if (_GiLightCount != 0u)
+                light += GiPlacedLights(patch, local, accel, surface, random);
+            light += GiStoredLight(surface, volume, mayRequest);
+            radiance = light * surface.albedo * INV_PI + surface.emission * _GiEmissionScale;
+        }
+        else
+        {
+            radiance = DecodeHDREnvironment(
+                _GlossyEnvironmentCubeMap.SampleLevel(sampler_LinearClamp, direction, _GiSkyMip),
+                _GlossyEnvironmentCubeMap_HDR);
+        }
+
+        SphericalHarmonics::RGBL1 light;
+        light.l0 = radiance * SphericalHarmonics::y0;
+        light.l1s[0] = radiance * (SphericalHarmonics::y1Constant * direction.y);
+        light.l1s[1] = radiance * (SphericalHarmonics::y1Constant * direction.z);
+        light.l1s[2] = radiance * (SphericalHarmonics::y1Constant * direction.x);
+        if (isBack)
+        {
+            backValid++;
+            SphericalHarmonics::AddMut(backSum, light);
+        }
+        else
+        {
+            valid++;
+            SphericalHarmonics::AddMut(sum, light);
+        }
+    }
+
+    if (valid != 0u)
+    {
+        SphericalHarmonics::MulMut(sum, TWO_PI / float(valid));
+        if (backValid != 0u)
+        {
+            SphericalHarmonics::MulAddMut(sum, TWO_PI / float(backValid), backSum);
+        }
+        else if (isLeaf)
+        {
+            // The back is inside an object, so nothing is known about its light: both sides take the light of the front.
+            sum.l0 *= 2.0;
+            sum.l1s[0] = sum.l1s[1] = sum.l1s[2] = 0.0;
+        }
+        GiStore(patch, statistics, sum, updates);
+    }
+}
+
+#if defined(UNIFIED_RT_BACKEND_COMPUTE)
+StructuredBuffer<uint> _UnifiedRT_DispatchDims;
+RWStructuredBuffer<uint> _UnifiedRT_DispatchDimsInWorkgroups;
+
+[numthreads(3, 1, 1)]
+void ComputeIndirectDispatchDims(uint index : SV_DispatchThreadID)
+{
+    const uint3 size = uint3(UNIFIED_RT_GROUP_SIZE_X, UNIFIED_RT_GROUP_SIZE_Y, UNIFIED_RT_GROUP_SIZE_Z);
+    _UnifiedRT_DispatchDimsInWorkgroups[index] = (_UnifiedRT_DispatchDims[index] + size[index] - 1u) / size[index];
+}
+#endif

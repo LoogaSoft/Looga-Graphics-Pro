@@ -20,13 +20,14 @@
 // Include this file after Core.hlsl and before the vertex function: it redefines the macros above.
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
 // The physical page pool: the stored depth of each texel as the bits of a positive float (R32_UInt).
 RWTexture2D<uint> _LoogaPageWritePool : register(u1);
-// Per level, 32 x 32 pages with the toroidal index of the page table (global page modulo 32): the pool texel of the
-// page's first texel (x | y << 16), or 0xFFFFFFFF for a page that takes no writes.
+// Per table slot (LoogaPageSlot): the pool texel of the page's first texel (x | y << 16), or 0xFFFFFFFF for a page that takes
+// no writes.
 StructuredBuffer<uint> _LoogaPageWriteLookup;
-#define LOOGA_PAGE_WRITE_LEVELS 10
+#define LOOGA_PAGE_WRITE_LEVELS LOOGA_SHADOW_LEVEL_CAPACITY
 
 // Per level: the view projection, and xy = the shadow bias of the casters, zw = the global level texel of level tile texel
 // (0, 0) (whole numbers in floats, exact below 2^24). Global constants: a constant buffer of its own cost 0.05 to 0.17 ms more
@@ -39,8 +40,8 @@ int _LoogaPageWriteLevelBits;
 // The hardware depth bias of the hardware raster: x = constant, y = slope-scaled (SetGlobalDepthBias).
 float2 _LoogaPageWriteDepthBias;
 
-#define LOOGA_PAGE_WRITE_PAGE_TEXELS 128
-#define LOOGA_PAGE_WRITE_TABLE 32
+#define LOOGA_PAGE_WRITE_PAGE_TEXELS LOOGA_PAGE_TEXELS
+#define LOOGA_PAGE_WRITE_TABLE LOOGA_PAGE_TABLE_SIZE
 #define LOOGA_PAGE_WRITE_NO_PAGE 0xFFFFFFFFu
 #define LOOGA_PAGE_WRITE_LEVEL_SHIFT 20
 #define LOOGA_PAGE_WRITE_LEVEL_MASK 15u
@@ -129,11 +130,9 @@ float LoogaShadowPageWriteBias(float depth)
 void LoogaShadowPageWrite(float4 positionCS, float bias)
 {
     int2 globalTexel = LoogaPageWriteGlobalTexel(positionCS);
-    // Arithmetic shift and mask: floor division for negative global texels too. The level tile has at most 32 pages per
-    // axis, so no two of its pages share an entry.
-    uint2 page = (uint2)((globalTexel >> 7) & (LOOGA_PAGE_WRITE_TABLE - 1));
-    uint entry = _LoogaPageWriteLookup[
-        (LoogaPageWriteLevel * LOOGA_PAGE_WRITE_TABLE + page.y) * LOOGA_PAGE_WRITE_TABLE + page.x];
+    // Arithmetic shift: floor division for negative global texels too. The level tile has at most 64 pages per axis, so no
+    // two of its pages share an entry.
+    uint entry = _LoogaPageWriteLookup[LoogaPageSlot(LoogaPageWriteLevel, globalTexel >> LOOGA_PAGE_TEXEL_SHIFT)];
     if (entry == LOOGA_PAGE_WRITE_NO_PAGE)
         return;
 
@@ -155,9 +154,7 @@ bool LoogaShadowPageWriteBegin(float4 positionCS, out uint2 texel, out uint dept
 {
     float bias = LoogaShadowPageWriteBias(positionCS.z);
     int2 globalTexel = LoogaPageWriteGlobalTexel(positionCS);
-    uint2 page = (uint2)((globalTexel >> 7) & (LOOGA_PAGE_WRITE_TABLE - 1));
-    uint entry = _LoogaPageWriteLookup[
-        (LoogaPageWriteLevel * LOOGA_PAGE_WRITE_TABLE + page.y) * LOOGA_PAGE_WRITE_TABLE + page.x];
+    uint entry = _LoogaPageWriteLookup[LoogaPageSlot(LoogaPageWriteLevel, globalTexel >> LOOGA_PAGE_TEXEL_SHIFT)];
     texel = uint2(entry & 0xFFFFu, entry >> 16) + (uint2)(globalTexel & (LOOGA_PAGE_WRITE_PAGE_TEXELS - 1));
     bool visible = false;
 #if UNITY_REVERSED_Z

@@ -19,6 +19,184 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private static readonly int[] Parents = { 0, 0, 0, 1, 3, 2, 0 };
         private static readonly int[] Levels = { 0, 1, 1, 2, 3, 2, 1 };
 
+        private bool _matched;
+        private bool _restShadows;
+        private bool _writesShadowPoses;
+        private float _holdMotion;
+        private float _holdMoving;
+
+        // The tests of the pose and of the old shadow distance: the plants move at any distance.
+        [SetUp]
+        public void KeepTheWindAtAnyDistance()
+        {
+            _matched = VgWind.MatchShadowDistance;
+            VgWind.MatchShadowDistance = false;
+            _restShadows = VgWind.RestShadows;
+            _writesShadowPoses = VgWind.WritesShadowPoses;
+            VgWind.RestShadows = false;
+            _holdMotion = VgWind.HoldMotion;
+            _holdMoving = VgWind.HoldMoving;
+            VgWind.HoldMotion = 1f;
+            VgWind.HoldMoving = 1f;
+        }
+
+        [TearDown]
+        public void RestoreTheWindDistance()
+        {
+            VgWind.MatchShadowDistance = _matched;
+            VgWind.RestShadows = _restShadows;
+            VgWind.WritesShadowPoses = _writesShadowPoses;
+            VgWind.HoldMotion = _holdMotion;
+            VgWind.HoldMoving = _holdMoving;
+        }
+
+        // The hold of a fast camera (VgShadowHold): the trees and the ranges leave the shadow dynamic set and come back. Each change
+        // reports the plant one time, and a plant that leaves stays in both shadow kinds for some frames. The plants keep
+        // swaying.
+        [Test]
+        public void HeldShadowsLeaveTheDynamicSetAndComeBack()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material))
+            {
+                Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+            }
+            var field = new FieldGlobals();
+            VgRangeTests.StoreOwner owner = null;
+            float pose = VgWind.ShadowPoseDistance, plants = VgWind.PlantDistance;
+            try
+            {
+                VgWind.MatchShadowDistance = true;
+                VgWind.WritesShadowPoses = true;
+                VgWind.PlantDistance = 40f;
+                VgWind.ShadowPoseDistance = 20f;
+                field.SetTestField();
+                VgMeshData data = BuildWindMesh();
+                Matrix4x4[] places = SlicePivots(new[] { 1f, 6f, 11f });
+                foreach (bool restShadows in new[] { true, false })
+                {
+                    VgWind.RestShadows = restShadows;
+                    VgWind.HoldMotion = 1f;
+                    VgWind.HoldMoving = 1f;
+                    var reports = new List<Bounds>();
+                    using var scene = new VgScene { ChangeSink = reports.Add, MeshUploadBytesPerFrame = int.MaxValue };
+                    owner = VgRangeTests.AllocateStore(places);
+                    int range = scene.AddRange(WindRange(data, material, owner, places));
+                    int tree = scene.Add(new VgInstance
+                    {
+                        Mesh = data, Materials = new[] { material }, CastShadows = true, LocalToWorld = Matrix4x4.identity
+                    });
+                    scene.Flush();
+                    VgWind wind = scene.Wind;
+                    wind.ShadowDistance = 20f;
+                    var camera = new Vector3(0f, 1f, -6f);
+                    int frame = 100;
+                    wind.UpdateDynamic(scene, camera, 0f, frame);
+                    const uint sways = VgScene.WindFlag | VgScene.WindDynamicFlag;
+                    Assert.That(Dynamic(scene, tree), $"the tree starts in the set, rest shadows {restShadows}");
+                    Assert.That(Flags(scene, range) & sways, Is.EqualTo(sways), "the range starts in the set");
+                    scene.Flush();
+
+                    reports.Clear();
+                    VgWind.HoldMotion = 0f;
+                    VgWind.HoldMoving = 0f;
+                    for (int step = 0; step < 4; step++) wind.UpdateDynamic(scene, camera, 0f, ++frame);
+                    Assert.That(Dynamic(scene, tree), Is.False, "the held tree is in the stored shadows");
+                    Assert.That(Flags(scene, range) & sways, Is.EqualTo(VgScene.WindFlag), "the held range still sways");
+                    Assert.That(Flags(scene, range) & VgScene.ShadowBothFlag, Is.EqualTo(VgScene.ShadowBothFlag),
+                        "no frame without the shadow of the range");
+                    Assert.That(scene.GetRecord(tree)[26] & VgScene.ShadowBothFlag, Is.EqualTo(VgScene.ShadowBothFlag),
+                        "no frame without the shadow of the tree");
+                    scene.Flush();
+                    Assert.That(reports, Has.Count.EqualTo(2), "one report for the tree and one for the range");
+                    Assert.That(VgWind.UsesShadowPoses, "the pixels take the shadow of the rest pose");
+
+                    reports.Clear();
+                    for (int step = 0; step < 20; step++) wind.UpdateDynamic(scene, camera + Vector3.right * step, 0f, ++frame);
+                    scene.Flush();
+                    Assert.That(reports, Is.Empty, "a moving camera changes nothing while the shadows are held");
+
+                    VgWind.HoldMoving = 1f;
+                    wind.UpdateDynamic(scene, camera, 0f, ++frame);
+                    Assert.That(Dynamic(scene, tree), "the tree comes back");
+                    Assert.That(Flags(scene, range) & sways, Is.EqualTo(sways), "the range comes back");
+                    scene.Flush();
+                    Assert.That(reports, Has.Count.EqualTo(2), "one report for each on the way back");
+                    InstanceStore.Free(owner);
+                    owner = null;
+                }
+            }
+            finally
+            {
+                VgWind.ShadowPoseDistance = pose;
+                VgWind.PlantDistance = plants;
+                field.Restore();
+                if (owner != null) InstanceStore.Free(owner);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        // The rest shadows: only the shadows of trees near the camera move, never that of a giant. A camera that does not write the
+        // shadow poses keeps the moving shadows.
+        [Test]
+        public void RestShadowsMoveOnlyNearTheCamera()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material))
+            {
+                Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+            }
+            var field = new FieldGlobals();
+            float pose = VgWind.ShadowPoseDistance, plants = VgWind.PlantDistance, trees = VgWind.TreeDistance;
+            float giants = VgWind.GiantDistance;
+            try
+            {
+                VgWind.MatchShadowDistance = true;
+                VgWind.RestShadows = true;
+                VgWind.ShadowPoseDistance = 40f;
+                VgWind.PlantDistance = 40f;
+                VgWind.TreeDistance = 180f;
+                VgWind.GiantDistance = 60f;
+                field.SetTestField();
+                VgMeshData data = BuildWindMesh();
+                float tree = 10f / data.Sphere.w, giant = 60f / data.Sphere.w;
+                (float Distance, float Scale, bool Rests, bool Moves)[] cases =
+                {
+                    (30f, tree, true, true), (100f, tree, false, true), (20f, giant, false, true)
+                };
+                foreach (bool writes in new[] { true, false })
+                {
+                    VgWind.WritesShadowPoses = writes;
+                    using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+                    var slots = new int[cases.Length];
+                    for (int index = 0; index < cases.Length; index++)
+                    {
+                        slots[index] = scene.Add(new VgInstance
+                        {
+                            Mesh = data, Materials = new[] { material }, CastShadows = true,
+                            LocalToWorld = Matrix4x4.TRS(new Vector3(cases[index].Distance, 0f, 0f), Quaternion.identity,
+                                Vector3.one * cases[index].Scale)
+                        });
+                    }
+                    scene.Wind.UpdateDynamic(scene, Vector3.zero, 0f);
+                    for (int index = 0; index < cases.Length; index++)
+                    {
+                        Assert.That(Dynamic(scene, slots[index]), Is.EqualTo(writes ? cases[index].Rests : cases[index].Moves),
+                            $"writes {writes}, distance {cases[index].Distance}, scale {cases[index].Scale}");
+                    }
+                }
+            }
+            finally
+            {
+                VgWind.ShadowPoseDistance = pose;
+                VgWind.PlantDistance = plants;
+                VgWind.TreeDistance = trees;
+                VgWind.GiantDistance = giants;
+                field.Restore();
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
         [Test]
         public void BonesAreLevelOrderedWithAncestorsAtEachCut()
         {
@@ -183,6 +361,292 @@ namespace LoogaSoft.VirtualGeometry.Tests
             finally
             {
                 Shader.SetGlobalVector(fieldDirection, field);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        // The matched wind distance: a plant moves within it and rests past it, and the shadow dynamic set holds the plants that
+        // the wind compute moves (a cached shadow of a plant that moves would not match its leaves).
+        [Test]
+        public void PlantsAndTheirShadowsStopAtTheSameDistance()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material))
+            {
+                Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+            }
+            var field = new FieldGlobals();
+            float plants = VgWind.PlantDistance, trees = VgWind.TreeDistance, giants = VgWind.GiantDistance;
+            try
+            {
+                VgWind.MatchShadowDistance = true;
+                VgWind.PlantDistance = 40f;
+                VgWind.TreeDistance = 60f;
+                VgWind.GiantDistance = 50f;
+                field.SetTestField();
+                VgMeshData data = BuildWindMesh();
+                float radius = data.Sphere.w;
+                // A plant with a radius of 1 m ends at 40 m, one of 10 m at 60 m (200 m without the largest distance).
+                float small = 1f / radius, large = 10f / radius, giant = 60f / radius;
+                (float Distance, float Scale, bool Moves)[] cases =
+                {
+                    (10f, small, true), (39f, small, true), (41f, small, false), (300f, small, false),
+                    (30f, large, true), (59f, large, true), (61f, large, false),
+                    // A giant (a radius of 60 m) has its own distance.
+                    (49f, giant, true), (51f, giant, false)
+                };
+                using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+                var slots = new uint[cases.Length];
+                for (int index = 0; index < cases.Length; index++)
+                {
+                    // The center of the sphere at the distance from the camera at the origin.
+                    Vector3 center = (Vector3)data.Sphere * cases[index].Scale;
+                    slots[index] = (uint)scene.Add(new VgInstance
+                    {
+                        Mesh = data, Materials = new[] { material }, CastShadows = true,
+                        LocalToWorld = Matrix4x4.TRS(new Vector3(cases[index].Distance, 0f, 0f) - center, Quaternion.identity,
+                            Vector3.one * cases[index].Scale)
+                    });
+                }
+                scene.Flush();
+                // An orthographic camera (0 pixels per radian): the 1 pixel rule stops no level.
+                Vector4[] positions = WindPositions(scene, data, slots, Vector3.zero, 0f, out Vector3[] rest);
+                for (int index = 0; index < cases.Length; index++)
+                {
+                    float move = 0f;
+                    for (int vertex = 0; vertex < rest.Length; vertex++)
+                    {
+                        if (float.IsNaN(rest[vertex].x)) continue;
+                        move = Mathf.Max(move, Vector3.Distance(rest[vertex], positions[index * rest.Length + vertex]));
+                    }
+                    string name = $"{cases[index].Distance} m, scale {cases[index].Scale}: move {move}";
+                    Assert.That(move > 0f, Is.EqualTo(cases[index].Moves), name);
+                    Assert.That((scene.GetRecord((int)slots[index])[26] & VgScene.WindDynamicFlag) != 0u,
+                        Is.EqualTo(cases[index].Moves), "dynamic shadow, " + name);
+                }
+            }
+            finally
+            {
+                VgWind.PlantDistance = plants;
+                VgWind.TreeDistance = trees;
+                VgWind.GiantDistance = giants;
+                field.Restore();
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        // A giant tree counts as near only beside its moving crown: the part boxes at its foot have almost no arm.
+        [Test]
+        public void PartsShowWhereATallTreeMoves()
+        {
+            // A trunk of 100 m and a branch of 20 m at 80 m height, as rows of VgWind.WindMesh.Rest.
+            var rest = new[]
+            {
+                new Vector4(0f, 0f, 0f, 100f), new Vector4(0f, 1f, 0f, 0f), new Vector4(0f, 0f, 1f, 0f),
+                new Vector4(0f, 80f, 0f, 20f), new Vector4(1f, 0f, 0f, 0f), new Vector4(1f, 0f, 0f, 0f)
+            };
+
+            VgWind.MovingPart[] parts = VgWind.BuildParts(rest, new Vector4(1f, 0.3f, 2f, 0f));
+
+            float foot = 0f;
+            Vector4 crown = Vector4.zero;
+            foreach (VgWind.MovingPart part in parts)
+            {
+                if (part.Box.min.y < 20f) foot = Mathf.Max(foot, part.Arms.x);
+                if (part.Box.max.x > 19f) crown = part.Arms;
+            }
+            Assert.That(foot, Is.LessThan(1.5f), "the foot of the trunk hardly moves");
+            Assert.That(crown.x, Is.GreaterThan(50f), "the branch moves with the trunk");
+            Assert.That(crown.y, Is.EqualTo(20f).Within(0.01f), "the branch tip moves at its own length");
+        }
+
+        // The layer of an object shares a word with the flags: it must not look like a plant that moves, and a plant that starts and
+        // stops to move must keep its layer.
+        [Test]
+        public void ALayerIsNotAWindFlag()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material)) Assert.Ignore("no LoogaSoft/Foliage shader");
+            VgRangeTests.StoreOwner owner = null;
+            try
+            {
+                const uint movingFlags = VgScene.WindDynamicFlag | VgScene.ShadowBothFlag;
+                VgMeshData data = BuildWindMesh();
+                Matrix4x4[] transforms = SlicePivots(new[] { 1f });
+                owner = VgRangeTests.AllocateStore(transforms);
+                using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+                var handles = new int[32];
+                var ranges = new int[32];
+                for (int layer = 0; layer < handles.Length; layer++)
+                {
+                    VgInstance instance = Instance(data, material, new Vector3(4f * layer, 0f, 0f));
+                    instance.Layer = layer;
+                    handles[layer] = scene.Add(instance);
+                    VgRange range = WindRange(data, material, owner, transforms);
+                    range.Layer = layer;
+                    ranges[layer] = scene.AddRange(range);
+                }
+                scene.Flush();
+
+                var words = new uint[handles.Length * VgScene.RangeWords];
+                scene.RangeRows.GetData(words, 0, 0, words.Length);
+                for (int layer = 0; layer < handles.Length; layer++)
+                {
+                    Assert.That(scene.GetRecord(handles[layer])[26] & movingFlags, Is.Zero, "instance at rest, layer " + layer);
+                    Assert.That(words[ranges[layer] * VgScene.RangeWords + 2] & movingFlags, Is.Zero, "range at rest, layer " + layer);
+                    CheckLayer(scene, handles[layer], layer);
+                    scene.SetWindDynamic(handles[layer], true, 0f, 1);
+                    CheckLayer(scene, handles[layer], layer);
+                    scene.SetWindDynamic(handles[layer], false, 0f, 2);
+                    CheckLayer(scene, handles[layer], layer);
+                }
+            }
+            finally
+            {
+                if (owner != null) InstanceStore.Free(owner);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        // The upload releases the mesh data of the scene. New materials after it must keep the wind, and the same wind material must
+        // keep its wind mesh.
+        [Test]
+        public void MaterialsCanChangeAfterTheUpload()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material)) Assert.Ignore("no LoogaSoft/Foliage shader");
+            // A copy of the test material does not keep the keyword.
+            var other = new Material(material) { name = "other wind" };
+            other.EnableKeyword(VgMaterials.WindSkeletonKeyword);
+            var still = new Material(material);
+            still.DisableKeyword(VgMaterials.WindSkeletonKeyword);
+            try
+            {
+                VgMeshData data = BuildWindMesh();
+                using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+                int handle = scene.Add(Instance(data, material, Vector3.zero));
+                scene.Flush();
+                Assert.That(scene.Wind.MeshCount, Is.EqualTo(1), "a wind instance");
+                int[] prefix = WindPrefix(scene);
+
+                scene.SetMaterials(handle, new[] { material });
+                CheckWind(scene, handle, material);
+                Assert.That(WindPrefix(scene), Is.SameAs(prefix), "the same material keeps the wind mesh");
+
+                scene.SetMaterials(handle, new[] { other });
+                CheckWind(scene, handle, other);
+                Assert.That(WindPrefix(scene), Is.EqualTo(prefix), "the bones of the other material");
+
+                // No wind instance holds the data now: the caller must give the mesh.
+                scene.SetMaterials(handle, new[] { still });
+                Assert.That(scene.Wind.MeshCount, Is.Zero, "no wind");
+                using (var log = new VgExpectedLog(LogType.Warning, "released the mesh data"))
+                {
+                    scene.SetMaterials(handle, new[] { material });
+                    log.AssertLogged();
+                }
+                Assert.That(scene.GetRecord(handle)[26] & VgScene.WindFlag, Is.Zero, "the rest pose without the mesh");
+                scene.SetMaterials(handle, new[] { material }, data);
+                CheckWind(scene, handle, material);
+                Assert.Throws<System.ArgumentException>(
+                    () => scene.SetMaterials(handle, new[] { material }, VgSceneTests.MakeMesh(2, 1f)), "another mesh");
+            }
+            finally
+            {
+                Object.DestroyImmediate(still);
+                Object.DestroyImmediate(other);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        private static int[] WindPrefix(VgScene scene)
+        {
+            foreach ((VgMeshData _, Material _, int _, int[] prefix) in scene.Wind.Meshes) return prefix;
+            return null;
+        }
+
+        private static void CheckWind(VgScene scene, int handle, Material expected)
+        {
+            scene.Flush();
+            Assert.That(scene.GetRecord(handle)[26] & VgScene.WindFlag, Is.Not.Zero, "wind flag");
+            Assert.That(scene.GetMaterialSet((int)scene.GetRecord(handle)[25])[0], Is.SameAs(expected));
+            Assert.That(scene.Wind.MeshCount, Is.EqualTo(1), "one wind mesh");
+            foreach ((VgMeshData _, Material material, int _, int[] _) in scene.Wind.Meshes)
+            {
+                Assert.That(material, Is.SameAs(expected), "the wind mesh has the new material");
+            }
+        }
+
+        private static void CheckLayer(VgScene scene, int handle, int expected)
+        {
+            Assert.That(scene.TryGetRayInstance(handle, out _, out _, out int layer), Is.True, "resident");
+            Assert.That(layer, Is.EqualTo(expected));
+        }
+
+        // The motion vectors need the angles of each bone in the last frame: the pass writes them next to the angles of this
+        // frame. They must equal the angles of a pass at that time, for a wind instance and for the slices of a range.
+        [Test]
+        public void PreviousAnglesAreThoseOfTheLastFrame()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material))
+            {
+                Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+            }
+            var field = new FieldGlobals();
+            VgRangeTests.StoreOwner owner = null;
+            try
+            {
+                field.SetTestField();
+                // The wind follows the given time, not a held time.
+                material.SetFloat("_WindTime", -1f);
+                VgMeshData data = BuildWindMesh();
+                Matrix4x4[] transforms = SlicePivots(new[] { 1f });
+                using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+                scene.Add(Instance(data, material, Vector3.zero));
+                owner = VgRangeTests.AllocateStore(transforms);
+                scene.AddRange(WindRange(data, material, owner, transforms));
+                scene.Flush();
+
+                void Record(float time, float? previousTime)
+                {
+                    using var cmd = new CommandBuffer { name = "VgWindTests" };
+                    scene.Wind.Record(cmd, scene, Vector3.zero, 0f, time, previousTime);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                }
+
+                const int header = 2;
+                const int bones = 6;
+                Record(10f, 9f);
+                var previousTurns = new Vector2[header + bones];
+                var previousSlices = new Vector2[VgWind.Slices * bones];
+                scene.Wind.PreviousTurns.GetData(previousTurns);
+                scene.Wind.PreviousSlices.GetData(previousSlices);
+                var now = new Vector4[(header + bones) * 2];
+                scene.Wind.Palette.GetData(now);
+                Record(9f, null);
+                var before = new Vector4[(header + bones) * 2];
+                var slicesBefore = new Vector2[VgWind.Slices * bones];
+                scene.Wind.Palette.GetData(before);
+                scene.Wind.SliceAngles.GetData(slicesBefore);
+
+                float largestMove = 0f;
+                for (int entry = header; entry < header + bones; entry++)
+                {
+                    Assert.That(previousTurns[entry].x, Is.EqualTo(before[entry * 2].w).Within(1e-5f), $"push of bone {entry - header}");
+                    Assert.That(previousTurns[entry].y, Is.EqualTo(before[entry * 2 + 1].w).Within(1e-5f), $"swing of bone {entry - header}");
+                    largestMove = Mathf.Max(largestMove, Mathf.Abs(now[entry * 2].w - previousTurns[entry].x));
+                }
+                Assert.That(largestMove, Is.GreaterThan(0.001f), "the wind moves between the two times");
+                for (int entry = 0; entry < slicesBefore.Length; entry++)
+                {
+                    Assert.That((previousSlices[entry] - slicesBefore[entry]).magnitude, Is.LessThan(1e-5f), $"slice entry {entry}");
+                }
+            }
+            finally
+            {
+                field.Restore();
+                if (owner != null) InstanceStore.Free(owner);
                 Object.DestroyImmediate(material);
                 Object.DestroyImmediate(texture);
             }
@@ -362,6 +826,14 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(Flags(scene, nearHandle) & (VgScene.WindFlag | VgScene.WindDynamicFlag), Is.Zero,
                     "the near range is at rest");
                 Assert.That(wind.MovingSlotCount, Is.Zero, "the state entries are free");
+                // Until the cached pages have it, the range also stays in the dynamic views (no frame without its shadow).
+                Assert.That(Flags(scene, nearHandle) & VgScene.ShadowBothFlag, Is.EqualTo(VgScene.ShadowBothFlag),
+                    "the range that left draws in both shadow kinds");
+                scene.StepWindLeaves(Time.renderedFrameCount + 10 + VgScene.WindLeaveFrames - 1);
+                Assert.That(Flags(scene, nearHandle) & VgScene.ShadowBothFlag, Is.EqualTo(VgScene.ShadowBothFlag),
+                    "the overlap lasts WindLeaveFrames");
+                scene.StepWindLeaves(Time.renderedFrameCount + 10 + VgScene.WindLeaveFrames);
+                Assert.That(Flags(scene, nearHandle) & VgScene.ShadowBothFlag, Is.Zero, "the overlap ends");
             }
             finally
             {
@@ -558,7 +1030,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
         // The wind field globals (VegetationWindField.hlsl): a test field and the restore of the values before it.
         private sealed class FieldGlobals
         {
-            private static readonly string[] Vectors = { "_LoogaFieldDirection", "_LoogaFieldGust", "_LoogaFieldWave" };
+            private static readonly string[] Vectors =
+            {
+                "_LoogaFieldDirection", "_LoogaFieldGust", "_LoogaFieldWave", "_LoogaFieldPreviousDirection",
+                "_LoogaFieldPreviousGust", "_LoogaFieldPreviousWave"
+            };
             private readonly Vector4[] _vectors = new Vector4[Vectors.Length];
             // VegetationWindField sets the volume count as an integer. VegetationInteractor sets the interaction count
             // as an int.
@@ -577,9 +1053,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
             // and no interaction.
             public void SetTestField()
             {
-                Shader.SetGlobalVector("_LoogaFieldDirection", new Vector4(1f, 0f, 0.5f, 1f));
-                Shader.SetGlobalVector("_LoogaFieldGust", new Vector4(0.8f, 0f, 0f, 0f));
-                Shader.SetGlobalVector("_LoogaFieldWave", new Vector4(1f, 0.3f, 0f, 0f));
+                foreach (string frame in new[] { "", "Previous" })
+                {
+                    Shader.SetGlobalVector($"_LoogaField{frame}Direction", new Vector4(1f, 0f, 0.5f, 1f));
+                    Shader.SetGlobalVector($"_LoogaField{frame}Gust", new Vector4(0.8f, 0f, 0f, 0f));
+                    Shader.SetGlobalVector($"_LoogaField{frame}Wave", new Vector4(1f, 0.3f, 0f, 0f));
+                }
                 Shader.SetGlobalInteger("_LoogaFieldVolumeCount", 0);
                 Shader.SetGlobalInt("_LoogaInteractionCount", 0);
             }

@@ -36,7 +36,7 @@ namespace LoogaSoft.Instancing.Tests
             {
                 var light = host.AddComponent<Light>();
                 InstanceShadowSplits.SetTexelSizes(light, new[] { 0.1f, 0.5f, 2f }, 0, 0, 0b100, new[] { 0f, -3f, 68f });
-                Assert.That(InstanceShadowSplits.TryGetTexelSizes(light.GetInstanceID(), 3, out _, out _, out _,
+                Assert.That(InstanceShadowSplits.TryGetTexelSizes(light.GetEntityId(), 3, out _, out _, out _,
                     out int windCachedSplits, out float[] distances), Is.True);
                 Assert.That(windCachedSplits, Is.EqualTo(0b100));
                 // Negative distances are published as zero.
@@ -44,7 +44,7 @@ namespace LoogaSoft.Instancing.Tests
                 Assert.That(distances[1], Is.EqualTo(0f));
                 Assert.That(distances[2], Is.EqualTo(68f));
                 InstanceShadowSplits.SetTexelSizes(light, new[] { 0.1f, 0.5f, 2f });
-                InstanceShadowSplits.TryGetTexelSizes(light.GetInstanceID(), 3, out _, out _, out _, out _, out distances);
+                InstanceShadowSplits.TryGetTexelSizes(light.GetEntityId(), 3, out _, out _, out _, out _, out distances);
                 Assert.That(distances[2], Is.EqualTo(0f));
                 InstanceShadowSplits.Clear(light);
             }

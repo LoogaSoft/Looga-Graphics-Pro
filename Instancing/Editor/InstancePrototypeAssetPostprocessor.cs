@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEditor;
+using EntityId = UnityEngine.EntityId;
 using Object = UnityEngine.Object;
 
 namespace LoogaSoft.Instancing.Editor
@@ -14,7 +15,7 @@ namespace LoogaSoft.Instancing.Editor
         private static void OnPostprocessAllAssets(string[] importedAssets, string[] deletedAssets,
             string[] movedAssets, string[] movedFromAssetPaths)
         {
-            var changed = new HashSet<int>();
+            var changed = new HashSet<EntityId>();
             Invalidate(importedAssets, changed);
             Invalidate(movedAssets, changed);
             if (deletedAssets.Length > 0)
@@ -25,7 +26,7 @@ namespace LoogaSoft.Instancing.Editor
             InstancePrototypeCompiler.NotifySourceAssetsChanged(changed);
         }
 
-        private static void Invalidate(string[] paths, HashSet<int> changed)
+        private static void Invalidate(string[] paths, HashSet<EntityId> changed)
         {
             foreach (string path in paths)
             {
@@ -46,7 +47,7 @@ namespace LoogaSoft.Instancing.Editor
                 {
                     if (!asset) continue;
                     InstancePrototypeCompiler.InvalidateDependency(asset);
-                    changed.Add(asset.GetInstanceID());
+                    changed.Add(asset.GetEntityId());
                 }
             }
         }

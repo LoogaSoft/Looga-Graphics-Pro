@@ -93,21 +93,21 @@ namespace LoogaSoft.Shadows.Editor
                 {
                     case ObjectChangeKind.CreateGameObjectHierarchy:
                         stream.GetCreateGameObjectHierarchyEvent(index, out CreateGameObjectHierarchyEventArgs created);
-                        AddHierarchy(source, EditorUtility.EntityIdToObject(created.instanceId) as GameObject, true);
+                        AddHierarchy(source, LoogaSoft.Instancing.EntityIdValues.ChangedObject(created) as GameObject, true);
                         break;
                     case ObjectChangeKind.ChangeGameObjectStructureHierarchy:
                         stream.GetChangeGameObjectStructureHierarchyEvent(index,
                             out ChangeGameObjectStructureHierarchyEventArgs hierarchy);
-                        AddHierarchy(source, EditorUtility.EntityIdToObject(hierarchy.instanceId) as GameObject, false);
+                        AddHierarchy(source, LoogaSoft.Instancing.EntityIdValues.ChangedObject(hierarchy) as GameObject, false);
                         break;
                     case ObjectChangeKind.ChangeGameObjectStructure:
                         stream.GetChangeGameObjectStructureEvent(index, out ChangeGameObjectStructureEventArgs structure);
-                        AddHierarchy(source, EditorUtility.EntityIdToObject(structure.instanceId) as GameObject, false);
+                        AddHierarchy(source, LoogaSoft.Instancing.EntityIdValues.ChangedObject(structure) as GameObject, false);
                         break;
                     case ObjectChangeKind.ChangeGameObjectOrComponentProperties:
                         stream.GetChangeGameObjectOrComponentPropertiesEvent(index,
                             out ChangeGameObjectOrComponentPropertiesEventArgs properties);
-                        OnPropertiesChanged(source, EditorUtility.EntityIdToObject(properties.instanceId));
+                        OnPropertiesChanged(source, LoogaSoft.Instancing.EntityIdValues.ChangedObject(properties));
                         break;
                 }
             }

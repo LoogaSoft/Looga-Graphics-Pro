@@ -182,6 +182,37 @@ namespace LoogaSoft.Lighting.Tests
             Assert.That(LoogaBloomKernels.GetStandardRadius(40, 5, 1f), Is.EqualTo(new Vector2(31f, 31f)));
         }
 
+        [TestCase(1920, 0)]
+        [TestCase(120, 4)]
+        [TestCase(7, 0)]
+        public void GaussianTapsGiveTheWeightsOfTheirTexels(int levelWidth, int level)
+        {
+            const float scale = 0.5f;
+            Vector2 radius = LoogaBloomKernels.GetStandardRadius(levelWidth, level, 1f);
+            var taps = new Vector4[LoogaBloomKernels.MaxGaussianTaps];
+            Vector2 center = LoogaBloomKernels.GetGaussianTaps(radius, scale, taps);
+            // A bilinear sample gives its weight to the two texels around it.
+            var texels = new float[34];
+            texels[0] = center.y;
+            for (int tap = 0; tap < (int)center.x; tap++)
+            {
+                int near = (int)taps[tap].x;
+                float share = taps[tap].x - near;
+                texels[near] += taps[tap].y * (1f - share);
+                texels[near + 1] += taps[tap].y * share;
+            }
+
+            float sum = texels[0];
+            for (int texel = 1; texel < texels.Length; texel++)
+            {
+                sum += 2f * texels[texel];
+                float distance = texel / radius.x;
+                float expected = texel <= (int)radius.y ? texels[0] * Mathf.Exp(-16.7f * distance * distance) : 0f;
+                Assert.That(texels[texel], Is.EqualTo(expected).Within(1e-5f), "texel " + texel);
+            }
+            Assert.That(sum, Is.EqualTo(scale).Within(1e-4f));
+        }
+
         private static Color[] Fill(Color color)
         {
             var pixels = new Color[SourceWidth * SourceHeight];

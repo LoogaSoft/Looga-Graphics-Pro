@@ -1,7 +1,9 @@
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace LoogaSoft.Instancing.Editor
 {
@@ -18,8 +20,11 @@ namespace LoogaSoft.Instancing.Editor
             // Texture streaming calls this while it renders. Asset work waits until the editor is idle.
             TextureStreaming.DensitiesChanged = table => EditorApplication.delayCall += () => Save(table);
             AssemblyReloadEvents.beforeAssemblyReload += TextureStreaming.End;
-            // The asset database can be unavailable while the domain loads.
+            // The asset database can be unavailable while the domain loads. An editor in the background does not run its
+            // delayed calls, but it can still render (captures), so the first render also starts the streaming. Without it
+            // the leaves stay at low mips.
             EditorApplication.delayCall += Start;
+            RenderPipelineManager.beginContextRendering += StartAtFirstRender;
         }
 
         public int callbackOrder => 0;
@@ -33,8 +38,14 @@ namespace LoogaSoft.Instancing.Editor
             }
         }
 
+        private static void StartAtFirstRender(ScriptableRenderContext context, List<Camera> cameras)
+        {
+            Start();
+        }
+
         private static void Start()
         {
+            RenderPipelineManager.beginContextRendering -= StartAtFirstRender;
             TextureStreaming.Begin(Resources.Load<TextureStreamingSettings>(TextureStreamingSettings.ResourceName));
         }
 

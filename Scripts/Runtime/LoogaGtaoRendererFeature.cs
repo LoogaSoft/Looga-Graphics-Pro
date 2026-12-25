@@ -1,4 +1,5 @@
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.Universal;
@@ -61,6 +62,35 @@ namespace LoogaSoft.Lighting
                  "full resolution result.")]
         public bool halfResolution;
 
+        /// <summary>Temporary ambient occlusion quality of a graphics option.</summary>
+        public struct QualityLevel
+        {
+            /// <summary>False turns the effect off.</summary>
+            public bool Enabled;
+            /// <summary>True calculates the effect at half resolution.</summary>
+            public bool HalfResolution;
+            /// <summary>The largest slice count. 0 keeps the count of the feature.</summary>
+            public int MaximumSlices;
+            /// <summary>The largest step count. 0 keeps the count of the feature.</summary>
+            public int MaximumSteps;
+        }
+
+        /// <summary>
+        /// Replaces the resolution and limits the sample counts of all features while it is set. It is not saved. Null uses
+        /// the values of the feature.
+        /// </summary>
+        public static QualityLevel? QualityOverride { get; set; }
+
+        private bool IsEnabled => enable && QualityOverride is not { Enabled: false };
+        private bool UsesHalfResolution => QualityOverride?.HalfResolution ?? halfResolution;
+        private int Slices => Limit(sliceCount, QualityOverride?.MaximumSlices ?? 0);
+        private int Steps => Limit(stepCount, QualityOverride?.MaximumSteps ?? 0);
+
+        private static int Limit(int value, int maximum)
+        {
+            return maximum > 0 ? Mathf.Min(value, maximum) : value;
+        }
+
         [HideInInspector]
         public ComputeShader gtaoCompute;
 
@@ -68,6 +98,7 @@ namespace LoogaSoft.Lighting
         public ComputeShader blurCompute;
 
         private LoogaGtaoPass _pass;
+        private LoogaNearFieldPass _nearFieldPass;
 
         private static readonly int GtaoEnabledId = Shader.PropertyToID("_LoogaGTBNEnabled");
         private static readonly int DebugModeId = Shader.PropertyToID("_LoogaGTBNDebugMode");
@@ -127,7 +158,7 @@ namespace LoogaSoft.Lighting
             if (!supportedCamera)
                 return;
 
-            if (!isActive || !enable ||
+            if (!isActive || !IsEnabled ||
                 !IsDeferredPlusRenderer(renderer) ||
                 gtaoCompute == null || blurCompute == null)
             {
@@ -140,6 +171,28 @@ namespace LoogaSoft.Lighting
             Shader.SetGlobalFloat(DirectStrengthId, directLightStrength);
             Shader.SetGlobalFloat(IndirectStrengthId, indirectLightStrength);
             Shader.SetGlobalInteger(BentNormalsEnabledId, generateBentNormals ? 1 : 0);
+
+            if (NearField)
+            {
+                _nearFieldPass ??= new LoogaNearFieldPass();
+                if (_nearFieldPass.Setup(new LoogaNearFieldPass.Settings
+                    {
+                        Radius = radius,
+                        MinimumPixels = MinRadiusPixels,
+                        MaximumPixels = MaxRadiusPixels,
+                        Slices = Slices,
+                        Steps = Limit(NearFieldSteps, QualityOverride?.MaximumSteps ?? 0),
+                        Scale = UsesHalfResolution ? 2 : 1,
+                        IndirectStrength = indirectLightStrength,
+                        PublishesDirection = generateBentNormals,
+                        HasOctahedralNormals = UsesAccurateGBufferNormals(renderer),
+                        IsAsync = UsesAsyncCompute
+                    }))
+                {
+                    renderer.EnqueuePass(_nearFieldPass);
+                    return;
+                }
+            }
 
             _pass ??= new LoogaGtaoPass();
             _pass.Setup(
@@ -154,6 +207,7 @@ namespace LoogaSoft.Lighting
         {
             DisableGlobals();
             _pass = null;
+            _nearFieldPass = null;
             base.Dispose(disposing);
         }
 
@@ -176,6 +230,38 @@ namespace LoogaSoft.Lighting
             return UrpRendererProperties.IsDeferredPlus(renderer);
         }
 
+        /// <summary>
+        /// Computes the occlusion on the async compute queue while the GPU draws the shadow maps. The result is the same.
+        /// It works only in a player: the Unity editor runs async compute on the graphics queue, where it has no gain.
+        /// </summary>
+        public static bool AsyncCompute { get; set; } = true;
+
+        private static bool UsesAsyncCompute => AsyncCompute && !Application.isEditor && SystemInfo.supportsAsyncCompute;
+
+        // Before Looga GI, which reads the result (LoogaOcclusionData). With async compute: one step after the virtual geometry resolve
+        // (AfterRenderingGbuffer), which writes normals. Looga GI and the shadow passes come one step later.
+        internal static RenderPassEvent GetEvent(bool isAsync)
+        {
+            return isAsync ? RenderPassEvent.AfterRenderingGbuffer + 1 : RenderPassEvent.BeforeRenderingDeferredLights - 3;
+        }
+
+        /// <summary>
+        /// True (default): at half resolution, a prepare kernel stores the depth and the view-space normal of each half
+        /// resolution texel once, and the slice samples read this small texture instead of the full resolution depth and
+        /// G-buffer normal (graphics option "AO Reduced Samples"). False: each sample reads the full resolution textures
+        /// (comparisons).
+        /// </summary>
+        public static bool ReducedSamples { get; set; } = true;
+
+        /// <summary>
+        /// True: the near field replaces GTAO. It finds the part of the light that nearby surfaces block, and also the light that they
+        /// reflect in the last picture, which the global illumination adds (graphics option "Near Field"). False: GTAO (comparisons).
+        /// </summary>
+        public static bool NearField { get; set; } = true;
+
+        /// <summary>The samples of the near field on each side of a slice.</summary>
+        public static int NearFieldSteps { get; set; } = 4;
+
         private sealed class LoogaGtaoPass : ScriptableRenderPass
         {
             private ComputeShader _gtaoCompute;
@@ -187,16 +273,21 @@ namespace LoogaSoft.Lighting
             private int _blurHorizontalKernel;
             private int _blurVerticalKernel;
             private int _upsampleKernel;
+            private int _prepareSamplesKernel;
 
             private static readonly int GtaoTextureId = Shader.PropertyToID("_GTBNTexture");
             private static readonly int FullSizeId = Shader.PropertyToID("_GTBNFullSize");
             private static readonly int ResolutionScaleId = Shader.PropertyToID("_GTBNResolutionScale");
             private static readonly int GBufferNormalsAreOctId = Shader.PropertyToID("_LoogaGBufferNormalsAreOct");
             private static readonly int BentNormalsEnabledId = Shader.PropertyToID("_LoogaBentNormalsEnabled");
+            private static readonly int ReducedSamplesId = Shader.PropertyToID("_LoogaGtaoReducedSamples");
+            private static readonly int SamplesId = Shader.PropertyToID("_LoogaGtaoSamples");
+            private static readonly int SamplesTargetId = Shader.PropertyToID("_RW_GtaoSamples");
+            private static readonly int DepthTextureId = Shader.PropertyToID("_LoogaGtaoDepthTexture");
 
             public LoogaGtaoPass()
             {
-                renderPassEvent = RenderPassEvent.BeforeRenderingDeferredLights - 1;
+                renderPassEvent = GetEvent(false);
             }
 
             public void Setup(
@@ -214,6 +305,8 @@ namespace LoogaSoft.Lighting
                 _blurHorizontalKernel = _blurCompute.FindKernel("BlurHorizontal");
                 _blurVerticalKernel = _blurCompute.FindKernel("BlurVertical");
                 _upsampleKernel = _blurCompute.FindKernel("Upsample");
+                _prepareSamplesKernel = _gtaoCompute.HasKernel("PrepareSamples") ? _gtaoCompute.FindKernel("PrepareSamples") : -1;
+                renderPassEvent = GetEvent(UsesAsyncCompute);
             }
 
             public override void RecordRenderGraph(
@@ -227,14 +320,16 @@ namespace LoogaSoft.Lighting
                 UniversalCameraData cameraData = frameData.Get<UniversalCameraData>();
 
                 RenderTextureDescriptor descriptor = cameraData.cameraTargetDescriptor;
-                descriptor.colorFormat = RenderTextureFormat.ARGBHalf;
+                // A direction and a visibility from 0 to 1: 8 bits for each, as the ambient occlusion and the bent normal of
+                // Unreal. Half floats take twice the memory (63 MB at 4K).
+                descriptor.graphicsFormat = GraphicsFormat.R8G8B8A8_UNorm;
                 descriptor.depthBufferBits = 0;
                 descriptor.enableRandomWrite = true;
                 int fullWidth = descriptor.width;
                 int fullHeight = descriptor.height;
 
                 // Half resolution computes and blurs on a grid of 2x2 blocks, then upsamples into the shared target.
-                int resolutionScale = _feature.halfResolution ? 2 : 1;
+                int resolutionScale = _feature.UsesHalfResolution ? 2 : 1;
                 RenderTextureDescriptor workDescriptor = descriptor;
                 workDescriptor.width = (fullWidth + resolutionScale - 1) / resolutionScale;
                 workDescriptor.height = (fullHeight + resolutionScale - 1) / resolutionScale;
@@ -258,15 +353,30 @@ namespace LoogaSoft.Lighting
                         enableRandomWrite = true
                     });
 
+                // The reduced samples (ReducedSamples) at half resolution; a 1 x 1 texture keeps the kernel input bound.
+                bool reducedSamples = ReducedSamples && resolutionScale == 2 && _prepareSamplesKernel >= 0;
+                int samplesWidth = reducedSamples ? workDescriptor.width : 1;
+                int samplesHeight = reducedSamples ? workDescriptor.height : 1;
+                TextureHandle samples = renderGraph.CreateTexture(
+                    new TextureDesc(samplesWidth, samplesHeight)
+                    {
+                        name = "Looga GTAO Samples",
+                        format = GraphicsFormat.R32G32_UInt,
+                        enableRandomWrite = true
+                    });
+
                 using IComputeRenderGraphBuilder builder = renderGraph.AddComputePass<PassData>(
                     "Compute Looga GTAO",
                     out PassData passData);
 
+                builder.EnableAsyncCompute(UsesAsyncCompute);
                 passData.depthTexture = resourceData.activeDepthTexture;
                 passData.normalsTexture = resourceData.gBuffer[2];
                 passData.gtaoTarget = gtaoTarget;
                 passData.workTarget = workTarget;
                 passData.blurPingPong = blurPingPong;
+                passData.samples = samples;
+                passData.reducedSamples = reducedSamples;
 
                 Matrix4x4 view = cameraData.camera.worldToCameraMatrix;
                 Matrix4x4 projection = cameraData.camera.projectionMatrix;
@@ -287,7 +397,14 @@ namespace LoogaSoft.Lighting
                 if (resolutionScale != 1)
                     builder.UseTexture(passData.workTarget, AccessFlags.ReadWrite);
                 builder.UseTexture(passData.blurPingPong, AccessFlags.ReadWrite);
+                builder.UseTexture(passData.samples, AccessFlags.ReadWrite);
                 builder.SetGlobalTextureAfterPass(gtaoTarget, GtaoTextureId);
+                if (_feature.generateBentNormals)
+                {
+                    LoogaOcclusionData occlusion = frameData.GetOrCreate<LoogaOcclusionData>();
+                    occlusion.Texture = gtaoTarget;
+                    occlusion.IndirectStrength = _feature.indirectLightStrength;
+                }
                 builder.AllowGlobalStateModification(true);
 
                 Matrix4x4 inverseProjection = projection.inverse;
@@ -341,8 +458,8 @@ namespace LoogaSoft.Lighting
                         new Vector4(
                             _feature.radius,
                             MaxRadiusPixels,
-                            _feature.sliceCount,
-                            _feature.stepCount));
+                            _feature.Slices,
+                            _feature.Steps));
                     commandBuffer.SetComputeVectorParam(
                         _gtaoCompute,
                         "_GTBNParams2",
@@ -389,6 +506,20 @@ namespace LoogaSoft.Lighting
                         _gtaoKernel,
                         "_RW_GTBNTarget",
                         data.workTarget);
+                    commandBuffer.SetComputeIntParam(_gtaoCompute, ReducedSamplesId, data.reducedSamples ? 1 : 0);
+                    commandBuffer.SetComputeTextureParam(_gtaoCompute, _gtaoKernel, SamplesId, data.samples);
+                    if (data.reducedSamples)
+                    {
+                        if (data.depthTexture.IsValid())
+                        {
+                            commandBuffer.SetComputeTextureParam(_gtaoCompute, _prepareSamplesKernel, DepthTextureId,
+                                data.depthTexture);
+                        }
+                        commandBuffer.SetComputeTextureParam(_gtaoCompute, _prepareSamplesKernel, SamplesTargetId,
+                            data.samples);
+                        commandBuffer.DispatchCompute(_gtaoCompute, _prepareSamplesKernel, threadGroupsX, threadGroupsY,
+                            1);
+                    }
                     commandBuffer.DispatchCompute(
                         _gtaoCompute,
                         _gtaoKernel,
@@ -476,6 +607,8 @@ namespace LoogaSoft.Lighting
                 // The GTAO and blur target. It is gtaoTarget at full resolution.
                 public TextureHandle workTarget;
                 public TextureHandle blurPingPong;
+                public TextureHandle samples;
+                public bool reducedSamples;
                 public Vector4 bottomLeftCorner;
                 public Vector4 xExtent;
                 public Vector4 yExtent;

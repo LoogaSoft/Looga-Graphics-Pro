@@ -36,6 +36,8 @@ namespace LoogaSoft.Instancing
             internal readonly VgMeshData Mesh;
             internal readonly Material[] Materials;
             internal readonly Matrix4x4 Local;
+            // The largest axis scale of Local.
+            internal readonly float LocalScale;
             internal readonly bool CastShadows;
             internal readonly bool ShadowBiasAlongLight;
             internal readonly uint RenderingLayers;
@@ -47,6 +49,8 @@ namespace LoogaSoft.Instancing
                 Mesh = mesh;
                 Materials = materials;
                 Local = local;
+                Vector3 scale = local.lossyScale;
+                LocalScale = Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z));
                 CastShadows = castShadows;
                 ShadowBiasAlongLight = shadowBiasAlongLight;
                 RenderingLayers = renderingLayers;
@@ -77,6 +81,33 @@ namespace LoogaSoft.Instancing
             public Material[] Materials;
             public bool CastShadows;
             public uint RenderingLayers;
+        }
+
+        // The virtual geometry parts that can draw each entry of Parts, and the parts that they belong to.
+        private int[][] _virtualPartsOfPart;
+        private VirtualGeometryPart[] _virtualPartsSource;
+
+        /// <summary>
+        /// The virtual geometry parts that draw a LOD0 part: the same local transform and material. More than one when
+        /// meshes share both.
+        /// </summary>
+        internal int[] GetVirtualGeometryParts(int part)
+        {
+            if (!ReferenceEquals(_virtualPartsSource, VirtualGeometry))
+            {
+                _virtualPartsSource = VirtualGeometry;
+                _virtualPartsOfPart = new int[Parts.Length][];
+            }
+            int[] found = _virtualPartsOfPart[part];
+            if (found != null) return found;
+
+            var indices = new List<int>();
+            for (int index = 0; index < VirtualGeometry.Length; index++)
+            {
+                if (VirtualGeometry[index].Local == Parts[part].Local &&
+                    Array.IndexOf(VirtualGeometry[index].Materials, Parts[part].Material) >= 0) indices.Add(index);
+            }
+            return _virtualPartsOfPart[part] = indices.ToArray();
         }
 
         /// <summary>The virtual geometry parts of the prototype (one for each LOD0 mesh renderer), or null.</summary>
@@ -124,12 +155,18 @@ namespace LoogaSoft.Instancing
             target.VirtualGeometry = VirtualGeometry;
             target.VirtualGeometryIssue = VirtualGeometryIssue;
             target.VirtualGeometryIssueIsWarning = VirtualGeometryIssueIsWarning;
+#if UNITY_EDITOR
+            target._settingsVersion = _settingsVersion;
+#endif
         }
 
         // The route of a new prototype: the InstanceVirtualGeometry component when the root has one, else the automatic
         // data. A component problem keeps the meshes with a warning. An automatic fallback keeps the meshes quietly.
         private void ApplySourceVirtualGeometry(GameObject source)
         {
+#if UNITY_EDITOR
+            _settingsVersion = VgMeshes.SettingsVersion;
+#endif
             InstanceVirtualGeometry settings = null;
             bool component = source.TryGetComponent(out settings) && settings.enabled;
             if (component && settings.Mode == InstanceVirtualGeometryMode.Off)
@@ -175,6 +212,32 @@ namespace LoogaSoft.Instancing
             ApplySourceVirtualGeometry(Source);
             return VirtualGeometry != null;
         }
+
+#if UNITY_EDITOR
+        // The VgMeshes.SettingsVersion of the automatic data.
+        private int _settingsVersion;
+
+        /// <summary>
+        /// Takes the automatic data again after a build setting of the project rule changed
+        /// (<see cref="VgMeshes.SettingsChanged"/>). While the new data waits in the background queue, the prototype keeps
+        /// its data and a later call tries again.
+        /// </summary>
+        internal void UpdateVirtualGeometry()
+        {
+            if (_settingsVersion == VgMeshes.SettingsVersion || VirtualGeometry == null || VirtualGeometry[0].Asset) return;
+            if (!TryCreateVirtualGeometry(null, VirtualGeometry[0].ShadowBiasAlongLight, out VirtualGeometryPart[] parts,
+                out _)) return;
+
+            _settingsVersion = VgMeshes.SettingsVersion;
+            for (int part = 0; part < parts.Length; part++)
+            {
+                if (parts[part].Mesh.SourceHash == VirtualGeometry[part].Mesh.SourceHash) continue;
+
+                VirtualGeometry = parts;
+                return;
+            }
+        }
+#endif
 
         // Checks the LOD0 renderers, their materials and motion first, so a mesh that cannot draw through virtual
         // geometry never builds automatic data.

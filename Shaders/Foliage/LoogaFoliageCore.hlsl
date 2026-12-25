@@ -28,6 +28,11 @@ CBUFFER_START(UnityPerMaterial)
     // Shared
     float4 _BaseColor;
     float _Saturation;
+    // Hue shift (LoogaFoliageHueShift): x radians around the gray axis, y times the color before the turn added, z the
+    // length of each axis component (0 = unit axis), w the spread in radians of each plant from x.
+    float4 _HueShift;
+    // Desaturation of the base map before the tint (Rec. 601 luma, as Unreal and Amplify desaturate nodes). 0 = none.
+    float _BaseMapDesaturation;
     float _AlphaClip;
     float _Cutoff;
     float _BumpScale;
@@ -74,6 +79,10 @@ CBUFFER_START(UnityPerMaterial)
     // Glow (LOOGA_FOLIAGE_GLOW): HDR color; intensity, world noise scale (1/m), pulse speed, minimum share
     float4 _GlowColor;
     float4 _GlowParams;
+    // Glow tinted by albedo: 0 keeps the glow color, 1 multiplies the glow by the surface albedo.
+    float _GlowAlbedoTint;
+    // Fuzzy shading (LoogaFoliageFuzzy): the weight at base map alpha 0 and at alpha 1. Zero weights skip it.
+    float4 _FuzzyShading;
 
     // Color Variation
     float _GlobalGridScale;
@@ -98,6 +107,102 @@ CBUFFER_START(UnityPerMaterial)
 CBUFFER_END
 
 #include "VegetationDeformation.hlsl"
+
+// LOOGA_FOLIAGE_EFFECTORS (LoogaSoft/Foliage): the color grade and glow values are per-instance values for Looga
+// Instancing material effectors ([LoogaEffectorTarget]). The list is the same as the shader tag VgInstanceProperties.
+// The declaration comes after VegetationDeformation.hlsl, so the wind keeps the material value of _LoogaInstanceData.
+#if defined(LOOGA_FOLIAGE_EFFECTORS) && defined(UNITY_DOTS_INSTANCING_ENABLED) && !defined(LOOGA_FOLIAGE_DOTS_DECLARED)
+// Mesh passes: one DOTS instancing block with the canopy crown and region grade values of LoogaFoliageCommon.hlsl and
+// the effector values, so LoogaFoliageCommon.hlsl declares none (LOOGA_FOLIAGE_DOTS_DECLARED).
+UNITY_DOTS_INSTANCING_START(MaterialPropertyMetadata)
+#if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
+    UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrown)
+    UNITY_DOTS_INSTANCED_PROP(float4, _CanopyCrownSize)
+#endif
+#if defined(LOOGA_FOLIAGE_GRADE)
+    UNITY_DOTS_INSTANCED_PROP(float4, _LoogaInstanceData)
+#endif
+    UNITY_DOTS_INSTANCED_PROP(float4, _BaseColor)
+    UNITY_DOTS_INSTANCED_PROP(float, _Saturation)
+    UNITY_DOTS_INSTANCED_PROP(float4, _HueShift)
+    UNITY_DOTS_INSTANCED_PROP(float4, _GlowColor)
+    UNITY_DOTS_INSTANCED_PROP(float4, _GlowParams)
+    UNITY_DOTS_INSTANCED_PROP(float, _GlowAlbedoTint)
+    UNITY_DOTS_INSTANCED_PROP(float, _BaseMapDesaturation)
+UNITY_DOTS_INSTANCING_END(MaterialPropertyMetadata)
+#if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
+// As LoogaFoliageCommon.hlsl: the crown is written once for each batch, without the per-instance bit.
+#ifndef LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT
+#define LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(type, var) (UNITY_DOTS_INSTANCED_METADATA_NAME(type, var) != 0u ? \
+    LoadDOTSInstancedData_##type(UNITY_DOTS_INSTANCED_METADATA_NAME(type, var)) : (var))
+#endif
+#define _CanopyCrown LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrown)
+#define _CanopyCrownSize LOOGA_DOTS_BATCH_PROP_WITH_DEFAULT(float4, _CanopyCrownSize)
+#endif
+#if defined(LOOGA_FOLIAGE_GRADE)
+#define _LoogaInstanceData UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _LoogaInstanceData)
+#endif
+#define _BaseColor UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _BaseColor)
+#define _Saturation UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float, _Saturation)
+#define _HueShift UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _HueShift)
+#define _GlowColor UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _GlowColor)
+#define _GlowParams UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float4, _GlowParams)
+#define _GlowAlbedoTint UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float, _GlowAlbedoTint)
+#define _BaseMapDesaturation UNITY_ACCESS_DOTS_INSTANCED_PROP_WITH_DEFAULT(float, _BaseMapDesaturation)
+#define LOOGA_FOLIAGE_DOTS_DECLARED 1
+#endif
+
+#if defined(LOOGA_FOLIAGE_EFFECTORS) && defined(LOOGA_FOLIAGE_VG_RESOLVE)
+// Virtual geometry has no DOTS instancing: the values come from the per-instance block of the instance
+// (LoogaVgInstanceProperties.hlsl), in the order of the tag VgInstanceProperties. LoogaFoliageVgShade loads them for
+// each pixel. An instance without a block keeps the material values.
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgInstanceProperties.hlsl"
+#define LOOGA_FOLIAGE_EFFECTOR_COUNT 7u
+static bool LoogaFoliageVgHasEffectors;
+static float4 LoogaFoliageVgEffectors[8];
+
+void LoogaFoliageLoadVgEffectors(uint instanceSlot, uint materialSlot)
+{
+    // A block shorter than the property list leaves the other values at 0.
+    [unroll]
+    for (uint index = 0u; index < 8u; index++)
+    {
+        LoogaFoliageVgEffectors[index] = 0.0;
+    }
+    LoogaFoliageVgHasEffectors = VgLoadInstanceProperties(instanceSlot, materialSlot, LOOGA_FOLIAGE_EFFECTOR_COUNT,
+        LoogaFoliageVgEffectors);
+}
+
+#define _BaseColor (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[0] : _BaseColor)
+#define _Saturation (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[1].x : _Saturation)
+#define _HueShift (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[2] : _HueShift)
+#define _GlowColor (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[3] : _GlowColor)
+#define _GlowParams (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[4] : _GlowParams)
+#define _GlowAlbedoTint (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[5].x : _GlowAlbedoTint)
+#define _BaseMapDesaturation (LoogaFoliageVgHasEffectors ? LoogaFoliageVgEffectors[6].x : _BaseMapDesaturation)
+#endif
+
+// The color turns around the gray axis by _HueShift.x radians (the axis-angle matrix of the Amplify RotateAroundAxis
+// node: C v + (1 - C) a (a . v) + S (a x v)), and _HueShift.y times the color before the turn is added (the form of the
+// Davis3D plant graphs). Each axis component is _HueShift.z (0 = unit axis, a true rotation). Each plant turns
+// _HueShift.w times its variation (-1 to 1) more, as the per-instance random of the Davis3D graphs. An effector that sets
+// _HueShift also sets the spread. (0, 0, 0, 0) keeps the color.
+half3 LoogaFoliageHueShift(half3 color, half variation)
+{
+    float4 shift = _HueShift;
+    half3 result = color;
+    UNITY_BRANCH if (shift.x != 0.0 || shift.y != 0.0 || shift.w != 0.0)
+    {
+        float3 axis = (shift.z > 0.0 ? shift.z : 0.57735027).xxx;
+        float3 value = (float3)color;
+        float angle = shift.x + shift.w * variation;
+        float s = sin(angle);
+        float c = cos(angle);
+        float3 turned = value * c + cross(axis, value) * s + axis * dot(axis, value) * (1.0 - c);
+        result = (half3)max(turned + value * shift.y, 0.0);
+    }
+    return result;
+}
 
 // Hue, saturation and value offsets of the color variation. They depend only on the position, so the vertex stage
 // computes them (LOOGA_FOLIAGE_COLOR_VARIATION). The pixel stage applies them to the base map color.
@@ -124,7 +229,9 @@ float3 LoogaFoliageColorVariation(float3 positionWS)
 #if defined(LOOGA_FOLIAGE_GLOW)
 // Light that the glow map (R) gives off: the HDR glow color times the intensity. One slow world-space noise pulse,
 // which drifts up with time, moves the glow between the minimum share and the full value. Intensity 0 skips it.
-half3 LoogaFoliageGlow(float2 uv, float3 positionWS)
+// _GlowAlbedoTint multiplies the glow by the base map color (before the tint and the grade), so the glow takes the color
+// of the leaf texture, as the Davis3D plant graphs multiply the glow by the diffuse texture.
+half3 LoogaFoliageGlow(float2 uv, float3 positionWS, half3 baseMapColor)
 {
     half3 glow = half3(0.0h, 0.0h, 0.0h);
     UNITY_BRANCH if (_GlowParams.x > 0.0)
@@ -132,10 +239,13 @@ half3 LoogaFoliageGlow(float2 uv, float3 positionWS)
         half mask = LOOGA_FOLIAGE_SAMPLE(_GlowMap, sampler_BaseMap, uv, 1.0).r;
         float pulse = ValueNoise3D(positionWS * _GlowParams.y - float3(0.0, _Time.y * _GlowParams.z, 0.0));
         glow = (half3)(_GlowColor.rgb * (_GlowParams.x * mask * lerp(saturate(_GlowParams.w), 1.0, pulse)));
+        glow *= lerp(half3(1.0h, 1.0h, 1.0h), baseMapColor, (half)saturate(_GlowAlbedoTint));
     }
     return glow;
 }
-#define LOOGA_FOLIAGE_EMISSION(surface, input, bakedGI) LoogaFoliageGlow(input.uv, input.positionWS)
+// The base map color of the pixel (LoogaFoliageGetSurface sets it before the lit passes read the emission).
+static half3 LoogaFoliageBaseMapColor;
+#define LOOGA_FOLIAGE_EMISSION(surface, input, bakedGI) LoogaFoliageGlow(input.uv, input.positionWS, LoogaFoliageBaseMapColor)
 #endif
 
 #include "LoogaFoliageCommon.hlsl"
@@ -208,11 +318,33 @@ half3 GetVariedColor(half3 baseColor, float3 positionWS)
     return ApplyHSVVariation(baseColor, LoogaFoliageColorVariation(positionWS));
 }
 
+// Fuzzy shading, as the Unreal FuzzyShading material function: a surface that faces the camera gets darker, and a
+// grazing surface turns to a half-desaturated rim. The weight goes from _FuzzyShading.x at base map alpha 0 to
+// _FuzzyShading.y at alpha 1. The vertex normal is used, and both faces read the same, as on two-sided plants.
+half3 LoogaFoliageFuzzy(half3 color, half alpha, float3 normalWS, float3 positionWS)
+{
+    half weight = (half)lerp(_FuzzyShading.x, _FuzzyShading.y, alpha);
+    half3 result = color;
+    UNITY_BRANCH if (weight > 0.0h)
+    {
+        half facing = (half)saturate(abs(dot(normalize(normalWS), GetWorldSpaceNormalizeViewDir(positionWS))));
+        half rim = saturate(PositivePow(1.0h - facing, 6.0h) * 0.8h);
+        half3 rimColor = lerp(color, dot(color, half3(0.299h, 0.587h, 0.114h)).xxx, 0.5h);
+        half3 fuzzy = lerp((1.0h - facing * 0.8h) * color, rimColor, rim);
+        result = lerp(color, fuzzy, weight);
+    }
+    return result;
+}
+
 // --- SURFACE (LoogaFoliageCommon.hlsl contract) ---
 LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
 {
     half4 albedo = LOOGA_FOLIAGE_SAMPLE(_BaseMap, sampler_BaseMap, input.uv, 1.0);
     if (_AlphaClip > 0.5) LOOGA_FOLIAGE_CLIP(albedo.a - _Cutoff);
+#if defined(LOOGA_FOLIAGE_GLOW)
+    LoogaFoliageBaseMapColor = albedo.rgb;
+#endif
+    albedo.rgb = lerp(albedo.rgb, dot(albedo.rgb, half3(0.299h, 0.587h, 0.114h)).xxx, (half)_BaseMapDesaturation);
 
     LoogaFoliageSurface surface;
     // The region grade recolors the base map and the tint separately, as the SeedMesh adapter does.
@@ -223,6 +355,12 @@ LoogaFoliageSurface LoogaFoliageGetSurface(FoliageVaryings input)
     half3 color = albedo.rgb * (half3)_BaseColor.rgb;
 #endif
     color = lerp(dot(color, half3(0.2126h, 0.7152h, 0.0722h)), color, (half)_Saturation);
+#if defined(LOOGA_FOLIAGE_LEAF_VARIATION)
+    color = LoogaFoliageHueShift(color, (half)input.leafVariation.y);
+#else
+    color = LoogaFoliageHueShift(color, 0.0h);
+#endif
+    color = LoogaFoliageFuzzy(color, albedo.a, input.normalWS, input.positionWS);
     surface.albedo = ApplyHSVVariation(color, input.colorVariation);
 #if defined(LOOGA_FOLIAGE_LEAF_VARIATION)
     surface.albedo = LoogaFoliageVaryLeaf(surface.albedo, input.leafVariation);

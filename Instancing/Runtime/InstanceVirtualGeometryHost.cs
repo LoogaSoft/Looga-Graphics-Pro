@@ -18,7 +18,7 @@ namespace LoogaSoft.Instancing
         /// <summary>
         /// True when the sink draws the shadows of its instances for this light in the frame of the current camera.
         /// </summary>
-        bool DrawsShadows(int lightInstanceId);
+        bool DrawsShadows(EntityId lightInstanceId);
 
         /// <summary>Adds an instance and returns its handle.</summary>
         int Add(in VgInstance instance);
@@ -31,6 +31,15 @@ namespace LoogaSoft.Instancing
         /// shaders with the tag LoogaInstanceAppearance = Data (_LoogaInstanceData).
         /// </summary>
         void SetCustomData(int handle, Vector4 customData);
+
+        /// <summary>
+        /// Gives an instance its per-instance material values (Looga Instancing material effectors): for each material
+        /// slot of its mesh, valuesPerSlot float4s in the order of the shader tag VgInstanceProperties. An empty span
+        /// removes them. A sink without per-instance values ignores the call.
+        /// </summary>
+        void SetInstanceProperties(int handle, ReadOnlySpan<Vector4> values, int valuesPerSlot)
+        {
+        }
 
         /// <summary>Removes an instance.</summary>
         void Remove(int handle);
@@ -58,6 +67,34 @@ namespace LoogaSoft.Instancing
 
         /// <summary>True when the sink draws the range (its data is on the GPU), as <see cref="Draws"/>.</summary>
         bool DrawsRange(int handle);
+
+        /// <summary>
+        /// Starts the search of the nearest instance of each mesh to the positions, for the texture streaming. The result
+        /// comes some frames later. A sink without the search ignores the call.
+        /// </summary>
+        void RequestNearest(ReadOnlySpan<Vector3> positions)
+        {
+        }
+
+        /// <summary>
+        /// The distance from a position to the nearest instance of a mesh of the last search, divided by the scale of the
+        /// instance. Only the geometry of the material slots counts (one bit each) when the sink can tell them apart. The distance is never larger than the real one at the time of the search.
+        /// </summary>
+        InstanceNearestState GetNearest(VgMeshData mesh, uint materialSlots, Vector3 position, out float distance)
+        {
+            distance = 0f;
+            return InstanceNearestState.Unavailable;
+        }
+    }
+
+    /// <summary>The result of <see cref="IInstanceVirtualGeometrySink.GetNearest"/>.</summary>
+    public enum InstanceNearestState
+    {
+        /// <summary>The sink cannot search.</summary>
+        Unavailable,
+        /// <summary>The next result will have the distance (a new mesh or a camera cut).</summary>
+        Waiting,
+        Known
     }
 
     /// <summary>

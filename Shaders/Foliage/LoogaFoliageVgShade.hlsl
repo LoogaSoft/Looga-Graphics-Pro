@@ -10,6 +10,8 @@
 // - The canopy crown is the material value: virtual geometry has no per-part crown of Looga Instancing (Looga Instancing
 //   keeps materials that need it on meshes).
 // - The per-instance data (_LoogaInstanceData of the region grade) is the instance custom data (VgInstance.CustomData).
+// - The per-instance effector values (LOOGA_FOLIAGE_EFFECTORS) come from the property block of the instance
+//   (VgScene.SetInstanceProperties) instead of DOTS instancing.
 // - No wind: Looga Instancing keeps deforming prototypes on meshes.
 // - The ground blend (LoogaFoliageGround) measures the root height from the pivot of the virtual geometry instance.
 // - A thin leaf writes the GBuffer1 G mark instead of the SSSSProfile marker (LoogaFoliageGBuffer.hlsl).
@@ -38,41 +40,44 @@ struct LoogaFoliageVgCorner
     float4 color;
 };
 
-// A vertex input of one corner, with the rules of VgResolveAttribute (a missing channel gets its default).
-float4 LoogaFoliageVgCornerInput(VgResolvePixel p, VgAttributeLayout layout, uint channel, uint local)
+// True when the material reads baked crown normals (UV3).
+bool LoogaFoliageVgReadsCrown()
 {
-    float4 value;
-    [branch]
-    if (p.card != 0u)
-    {
-        value = VgResolveCardInput(p, channel, local);
-    }
-    else
-    {
-        value = layout.found ? VgReadAttribute(p.cluster, layout, local) :
-            VgMissingVertexInput(p.meshSlot, p.mesh, p.clusterIndex, channel);
-    }
-    return value;
+#if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
+    return _CrownNormals > 0.0 && _CrownNormalsBaked > 0.5;
+#else
+    return false;
+#endif
 }
 
-LoogaFoliageVgCorner LoogaFoliageVgLoadCorner(VgResolvePixel p, uint local, float3 positionWS, float3 pivotWS,
-    VgAttributeLayout colorLayout, VgAttributeLayout crownLayout)
+// Call it before VgLoadResolvePixel: the vertex channels of the foliage shaders.
+void LoogaFoliageVgSelectChannels()
+{
+    VgResolveChannels = VG_CHANNEL_BIT(VG_CHANNEL_NORMAL) | VG_CHANNEL_BIT(VG_CHANNEL_COLOR) |
+        VG_CHANNEL_BIT(VG_CHANNEL_UV0) | (LoogaFoliageVgReadsCrown() ? VG_CHANNEL_BIT(VG_CHANNEL_UV3) : 0u);
+}
+
+LoogaFoliageVgCorner LoogaFoliageVgLoadCorner(VgResolvePixel p, float3 positionOS, float3 positionWS, float3 pivotWS,
+    float4 color, float3 crownOS)
 {
     LoogaFoliageVgCorner corner = (LoogaFoliageVgCorner)0;
-    float3 positionOS = VgResolvePositionOS(p, local);
-    corner.color = LoogaFoliageVgCornerInput(p, colorLayout, VG_CHANNEL_COLOR, local);
+    corner.color = color;
 #if defined(LOOGA_FOLIAGE_CANOPY_DEPTH)
     corner.canopyDepth = LoogaFoliageCanopyDepth(corner.color, positionOS);
     // The crown direction only counts with crown normals (LoogaFoliageCrownNormal).
     UNITY_BRANCH if (_CrownNormals > 0.0)
     {
-        float3 bakedOS = _CrownNormalsBaked > 0.5 ?
-            LoogaFoliageVgCornerInput(p, crownLayout, VG_CHANNEL_UV3, local).xyz : float3(0.0, 0.0, 0.0);
+        float3 bakedOS = _CrownNormalsBaked > 0.5 ? crownOS : float3(0.0, 0.0, 0.0);
         corner.crownNormalWS = LoogaFoliageCrownNormalAt(positionOS, bakedOS, (float3x3)p.instance.worldToObject);
     }
 #endif
 #if defined(LOOGA_FOLIAGE_LEAF_VARIATION)
-    corner.leafVariation = LoogaFoliageLeafVariationAt(positionOS, pivotWS);
+    // The values only count with a leaf variation or a hue spread.
+    [branch]
+    if (any(_LeafVariation.xyz != 0.0) || _HueShift.w != 0.0)
+    {
+        corner.leafVariation = LoogaFoliageLeafVariationAt(positionOS, pivotWS);
+    }
 #endif
 #if defined(LOOGA_FOLIAGE_COLOR_VARIATION)
     corner.colorVariation = LoogaFoliageColorVariation(positionWS);
@@ -80,26 +85,60 @@ LoogaFoliageVgCorner LoogaFoliageVgLoadCorner(VgResolvePixel p, uint local, floa
     return corner;
 }
 
+// A triangle under this size in pixels takes the corner values of its nearest corner. The corner values (canopy depth,
+// crown direction, leaf and color variation) change little over so few pixels, and they cost three noise lookups.
+#define LOOGA_FOLIAGE_SMALL_TRIANGLE 8.0
+
+// True when one pixel step changes a weight by more than 1 / size: the triangle is smaller than that in one direction.
+bool LoogaFoliageVgIsSmall(VgResolvePixel p)
+{
+    float3 change = abs(p.weightsDx) + abs(p.weightsDy);
+    return max(change.x, max(change.y, change.z)) * LOOGA_FOLIAGE_SMALL_TRIANGLE > 1.0;
+}
+
 // The G-buffer values of one virtual geometry pixel (VgLoadResolvePixel returned true). pixel: the pixel center.
 LoogaGBufferOutput LoogaFoliageVgShade(VgResolvePixel p, float2 pixel)
 {
+#if defined(LOOGA_FOLIAGE_EFFECTORS)
+    LoogaFoliageLoadVgEffectors(p.instanceSlot, p.materialSlot);
+#endif
     float depth = p.depth;
-    VgAttribute uv = VgResolveAttribute(p, VG_CHANNEL_UV0);
+    VgAttribute uv = VgResolveInput(p, VG_CHANNEL_UV0);
     VgAttribute normal = VgResolveNormal(p);
     float3 pivotWS = p.instance.objectToWorld._m03_m13_m23;
 
     // The values of the three corners, interpolated as the mesh varyings.
-    VgAttributeLayout colorLayout = VgFindVertexInput(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_COLOR);
-    VgAttributeLayout crownLayout = VgFindVertexInput(p.meshSlot, p.mesh, p.clusterIndex, VG_CHANNEL_UV3);
-    // A brick pixel has one voxel as all three corners (weights 1, 0, 0): its corner values are read once.
-    LoogaFoliageVgCorner c0 = LoogaFoliageVgLoadCorner(p, p.locals.x, p.cornerWS0, pivotWS, colorLayout, crownLayout);
+    // A brick pixel has one voxel as all three corners (weights 1, 0, 0): its corner values are computed once.
+    // So are those of the nearest corner of a small triangle.
+    bool oneCorner = VgResolveIsBrick(p) || LoogaFoliageVgIsSmall(p);
+    float3 firstOS = p.cornerOS0;
+    float3 firstWS = p.cornerWS0;
+    float4 firstColor = p.inputs.color.corner0;
+    float3 firstCrown = p.inputs.uv3.corner0.xyz;
+    if (oneCorner && p.weights.y > p.weights.x && p.weights.y >= p.weights.z)
+    {
+        firstOS = p.cornerOS1;
+        firstWS = p.cornerWS1;
+        firstColor = p.inputs.color.corner1;
+        firstCrown = p.inputs.uv3.corner1.xyz;
+    }
+    else if (oneCorner && p.weights.z > p.weights.x)
+    {
+        firstOS = p.cornerOS2;
+        firstWS = p.cornerWS2;
+        firstColor = p.inputs.color.corner2;
+        firstCrown = p.inputs.uv3.corner2.xyz;
+    }
+    LoogaFoliageVgCorner c0 = LoogaFoliageVgLoadCorner(p, firstOS, firstWS, pivotWS, firstColor, firstCrown);
     LoogaFoliageVgCorner c1 = c0;
     LoogaFoliageVgCorner c2 = c0;
     [branch]
-    if (!VgResolveIsBrick(p))
+    if (!oneCorner)
     {
-        c1 = LoogaFoliageVgLoadCorner(p, p.locals.y, p.cornerWS1, pivotWS, colorLayout, crownLayout);
-        c2 = LoogaFoliageVgLoadCorner(p, p.locals.z, p.cornerWS2, pivotWS, colorLayout, crownLayout);
+        c1 = LoogaFoliageVgLoadCorner(p, p.cornerOS1, p.cornerWS1, pivotWS, p.inputs.color.corner1,
+            p.inputs.uv3.corner1.xyz);
+        c2 = LoogaFoliageVgLoadCorner(p, p.cornerOS2, p.cornerWS2, pivotWS, p.inputs.color.corner2,
+            p.inputs.uv3.corner2.xyz);
     }
     float3 w = p.weights;
 
@@ -108,7 +147,7 @@ LoogaGBufferOutput LoogaFoliageVgShade(VgResolvePixel p, float2 pixel)
     input.positionWS = p.positionWS;
     input.uv = uv.value.xy;
     input.normalWS = normal.value.xyz;
-    input.tangentWS = VgResolveTriangleTangent(p, VG_CHANNEL_UV0, input.normalWS);
+    input.tangentWS = VgResolveTriangleTangent(p, input.normalWS);
 #if defined(LOOGA_FOLIAGE_VERTEX_COLOR)
     input.vertexColor = c0.color * w.x + c1.color * w.y + c2.color * w.z;
 #endif

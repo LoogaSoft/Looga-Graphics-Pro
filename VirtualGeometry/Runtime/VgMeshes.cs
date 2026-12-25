@@ -120,6 +120,22 @@ namespace LoogaSoft.VirtualGeometry
         {
             DataBuilt?.Invoke(mesh);
         }
+
+        /// <summary>
+        /// Occurs in the editor after a build setting of the project rule changed (<see cref="VgMeshRule"/>): the data of
+        /// some meshes is no longer current. Users ask <see cref="TryGet(Mesh, Material[], out VgMeshData, out string)"/>
+        /// again and keep their data while new data waits in the background queue.
+        /// </summary>
+        public static event System.Action SettingsChanged;
+
+        /// <summary>Goes up with each <see cref="SettingsChanged"/>.</summary>
+        public static int SettingsVersion { get; private set; }
+
+        internal static void NotifySettingsChanged()
+        {
+            SettingsVersion++;
+            SettingsChanged?.Invoke();
+        }
 #endif
 
         #region Tables

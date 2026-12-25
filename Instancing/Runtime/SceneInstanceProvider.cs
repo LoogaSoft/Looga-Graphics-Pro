@@ -17,12 +17,17 @@ namespace LoogaSoft.Instancing
         [SerializeField, Tooltip("Check every source each frame for movement and for hierarchy, material and LOD " +
             "changes. Turn off for static sources whose owner reconfigures the provider after each change.")]
         private bool _trackSourceChanges = true;
+        [SerializeField, Tooltip("The plants of the sources darken the sky light below and in them (canopy sky " +
+            "occlusion). Turn off for a mesh that holds many plants, for example the vines of a whole wall.")]
+        private bool _occludesSky = true;
         private readonly List<InstancePrototype> _prototypes = new List<InstancePrototype>();
         private readonly List<Entry> _entries = new List<Entry>();
         // The deep source check (Changed) reads the LOD group (LODGroup.GetLODs allocates) and every part of an entry.
         // It checks one entry per frame in turn, and every entry after an editor change (s_EditorChanges).
         private int _nextDeepCheck;
+#pragma warning disable 0414 // Only the editor reads it.
         private long _seenEditorChanges = -1;
+#pragma warning restore 0414
 #if UNITY_EDITOR
         private static long s_EditorChanges;
         private static bool s_EditorChangesWatched;
@@ -64,6 +69,15 @@ namespace LoogaSoft.Instancing
         {
             get => _trackSourceChanges;
             set => _trackSourceChanges = value;
+        }
+        /// <summary>
+        /// The plants of the sources darken the sky light below and in them (<see cref="InstanceRenderer.OccludesSky"/>).
+        /// The next Configure or Rebuild uses a new value.
+        /// </summary>
+        public bool OccludesSky
+        {
+            get => _occludesSky;
+            set => _occludesSky = value;
         }
         /// <summary>Current mixed Looga/native ownership for configured active scene roots.</summary>
         public InstanceSourceAdapterStatus SourceStatus
@@ -277,7 +291,10 @@ namespace LoogaSoft.Instancing
                     if (!_renderers.TryGetValue(root.layer, out var renderer))
                     {
                         renderer = new InstanceRenderer(layer: root.layer, worldSourceId: _worldSourceId + ":layer:" + root.layer,
-                            worldContentKind: InstanceWorldContentKind.SceneObject) { MaxDistance = _maxDistance };
+                            worldContentKind: InstanceWorldContentKind.SceneObject)
+                        {
+                            MaxDistance = _maxDistance, OccludesSky = _occludesSky
+                        };
                         _renderers.Add(root.layer, renderer);
                     }
                     int index = renderer.Register(prototype);
@@ -379,7 +396,10 @@ namespace LoogaSoft.Instancing
                 throw new NotSupportedException("Prefab editing keeps native rendering.");
             }
 #endif
-            if (!root.scene.IsValid() || !root.scene.isLoaded)
+            // A hidden object that a generator makes (HideFlags.DontSave) is in no scene. A prefab asset is in no scene too,
+            // but it does not have the flag.
+            bool generated = !root.scene.IsValid() && (root.hideFlags & HideFlags.DontSave) == HideFlags.DontSave;
+            if (!generated && !root.scene.isLoaded)
             {
                 throw new NotSupportedException("Use a loaded scene object.");
             }
@@ -402,7 +422,10 @@ namespace LoogaSoft.Instancing
                 {
                     throw new NotSupportedException("All parts of a root must use the same layer.");
                 }
+                // Unity 6.7 deprecates Enlighten realtime GI, but renderers can still use it.
+#pragma warning disable CS0618
                 if (source.isPartOfStaticBatch || source.realtimeLightmapIndex >= 0 && source.realtimeLightmapIndex < 65534)
+#pragma warning restore CS0618
                 {
                     throw new NotSupportedException("Static batches and realtime lightmaps need a separate source adapter.");
                 }

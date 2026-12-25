@@ -1,0 +1,428 @@
+// LightSwarm: the grid of lights, the choice of the lights for each pixel, and the shading (LightSwarmPass.cs).
+#pragma only_renderers d3d11 xboxseries vulkan ps5
+
+#pragma kernel BuildGrid
+#pragma kernel PickLights
+#pragma kernel ShadeSamples
+#pragma kernel AverageFrames
+
+#include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmShading.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmHistory.hlsl"
+
+// Keep in sync with LightSwarmPass.
+#define GRID_GROUP 8u
+#define SCREEN_GROUP 8u
+// The first slice ends near this distance, in meters. The slices then grow evenly to 1,024 m.
+#define SLICE_NEAR 0.5
+#define SLICE_SCALE (float(SWARM_SLICES) / 11.0)
+#define CELL_COUNT_BITS 12u
+#define CELL_COUNT_MASK 0xFFFu
+// Half resolution pixels of one grid tile on one side, and of one thread.
+#define TILE_PIXELS (SWARM_TILE_SIZE / 2u)
+#define THREAD_PIXELS (TILE_PIXELS / GRID_GROUP)
+#define MAX_LIGHT_STEPS (SWARM_MAX_LIGHTS / (GRID_GROUP * GRID_GROUP))
+// Samples from another surface lose their weight fast. The value is from Unreal.
+#define PLANE_SHARPNESS 5000.0
+
+float4x4 _SwarmClipToView;
+uint2 _SwarmTiles;
+uint _SwarmCellLightCapacity;
+// Unreal: r.MegaLights.MaxShadingWeight. It limits single bright pixels.
+float _SwarmMaximumWeight;
+// Unreal: r.MegaLights.MaxShadingWeightForHiddenLight.
+float _SwarmMaximumHiddenWeight;
+// Unreal: r.MegaLights.GuideByHistory.LightHiddenWeight. x: this place has a history. y: it has none.
+float2 _SwarmHiddenChance;
+uint _SwarmAveragedFrames;
+
+// The first light in _SwarmCellLights and the number of lights.
+RWStructuredBuffer<uint> _SwarmCellsOut;
+RWStructuredBuffer<uint> _SwarmCellLightsOut;
+RWStructuredBuffer<uint> _SwarmCellLightCount;
+StructuredBuffer<uint> _SwarmCells;
+StructuredBuffer<uint> _SwarmCellLights;
+RWTexture2D<uint4> _SwarmSamplesOut;
+Texture2D<uint4> _SwarmSamples;
+// One bit for each sample. 1 = the light reaches the surface.
+Texture2D<uint> _SwarmVisibility;
+RWTexture2D<float3> _SwarmDiffuseOut;
+RWTexture2D<float3> _SwarmSpecularOut;
+// How complete the light of one frame is, near 1 = no filter needed. 0 = no fitting samples. 1 = no light reaches the pixel.
+RWTexture2D<float> _SwarmCertaintyOut;
+Texture2D<float3> _SwarmDiffuse;
+Texture2D<float3> _SwarmSpecular;
+RWTexture2D<float4> _SwarmDiffuseMean;
+RWTexture2D<float4> _SwarmSpecularMean;
+
+uint SliceOf(float viewDepth)
+{
+    return (uint)clamp(log2(max(viewDepth, SLICE_NEAR) / SLICE_NEAR) * SLICE_SCALE, 0.0, float(SWARM_SLICES - 1u));
+}
+
+float SliceStart(uint slice)
+{
+    return slice == 0u ? 0.0 : SLICE_NEAR * exp2(float(slice) / SLICE_SCALE);
+}
+
+float SliceEnd(uint slice)
+{
+    return slice >= SWARM_SLICES - 1u ? 1.0e6 : SliceStart(slice + 1u);
+}
+
+#pragma region Grid
+groupshared uint g_UsedSlices;
+groupshared uint g_Counts[SWARM_SLICES];
+groupshared uint g_Starts[SWARM_SLICES];
+groupshared uint g_Written[SWARM_SLICES];
+
+// The view position at a depth of 1 m.
+float2 ViewRay(float2 pixel)
+{
+    const float3 position = ComputeViewSpacePosition(pixel / float2(_SwarmScreenSize), 0.5, _SwarmClipToView);
+    return position.xy / position.z;
+}
+
+bool TouchesCell(float3 center, float range, uint slice, float2 rayMinimum, float2 rayMaximum)
+{
+    const float start = SliceStart(slice);
+    const float end = SliceEnd(slice);
+    const float3 low = float3(min(rayMinimum * start, rayMinimum * end), start);
+    const float3 high = float3(max(rayMaximum * start, rayMaximum * end), end);
+    const float3 offset = center - clamp(center, low, high);
+    return dot(offset, offset) < range * range;
+}
+
+// The used slices that a light touches, one bit for each slice.
+uint TouchedSlices(SwarmLight light, uint used, float2 rayMinimum, float2 rayMaximum)
+{
+    float3 center = mul(_SwarmWorldToView, float4(light.position, 1.0)).xyz;
+    center.z = -center.z;
+    uint touched = 0u;
+    if (center.z + light.range > 0.0)
+    {
+        const uint first = SliceOf(center.z - light.range);
+        const uint last = SliceOf(center.z + light.range);
+        for (uint slice = first; slice <= min(last, SWARM_SLICES - 1u); slice++)
+        {
+            if (((used >> slice) & 1u) != 0u && TouchesCell(center, light.range, slice, rayMinimum, rayMaximum))
+                touched |= 1u << slice;
+        }
+    }
+    return touched;
+}
+
+// One group for each tile of the screen. Only the cells that hold a picked pixel get lights, so the lists stay short.
+[numthreads(GRID_GROUP, GRID_GROUP, 1)]
+void BuildGrid(uint3 tile : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    if (index < SWARM_SLICES)
+    {
+        g_Counts[index] = 0u;
+        g_Starts[index] = 0u;
+        g_Written[index] = 0u;
+    }
+    if (index == 0u)
+        g_UsedSlices = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint2 halfSize = SwarmHalfSize();
+    const uint2 firstPixel = tile.xy * TILE_PIXELS + thread.xy * THREAD_PIXELS;
+    uint used = 0u;
+    for (uint y = 0u; y < THREAD_PIXELS; y++)
+    {
+        for (uint x = 0u; x < THREAD_PIXELS; x++)
+        {
+            const uint2 halfPixel = firstPixel + uint2(x, y);
+            if (any(halfPixel >= halfSize))
+                continue;
+
+            const uint2 pixel = SwarmPixel(halfPixel);
+            const float depth = _SwarmDepth[pixel];
+            if (SwarmHasSurface(depth))
+                used |= 1u << SliceOf(SwarmViewDepth(SwarmPosition(pixel, depth)));
+        }
+    }
+    InterlockedOr(g_UsedSlices, used);
+    GroupMemoryBarrierWithGroupSync();
+
+    used = g_UsedSlices;
+    const float2 corner = ViewRay(float2(tile.xy * SWARM_TILE_SIZE));
+    const float2 opposite = ViewRay(float2((tile.xy + 1u) * SWARM_TILE_SIZE));
+    const float2 rayMinimum = min(corner, opposite);
+    const float2 rayMaximum = max(corner, opposite);
+    const uint lights = min(_SwarmLightCount, SWARM_MAX_LIGHTS);
+    uint block;
+    uint slice;
+    for (block = 0u; block < MAX_LIGHT_STEPS; block++)
+    {
+        const uint light = block * GRID_GROUP * GRID_GROUP + index;
+        if (light >= lights || used == 0u)
+            break;
+
+        const uint touched = TouchedSlices(_SwarmLights[light], used, rayMinimum, rayMaximum);
+        for (slice = 0u; slice < SWARM_SLICES; slice++)
+        {
+            if (((touched >> slice) & 1u) != 0u)
+                InterlockedAdd(g_Counts[slice], 1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index == 0u)
+    {
+        uint total = 0u;
+        for (slice = 0u; slice < SWARM_SLICES; slice++)
+        {
+            total += g_Counts[slice];
+        }
+        uint start = 0u;
+        if (total != 0u)
+            InterlockedAdd(_SwarmCellLightCount[0], total, start);
+        const uint cell = (tile.y * _SwarmTiles.x + tile.x) * SWARM_SLICES;
+        for (slice = 0u; slice < SWARM_SLICES; slice++)
+        {
+            // A full list drops the lights of the last tiles.
+            const uint space = _SwarmCellLightCapacity - min(start, _SwarmCellLightCapacity);
+            const uint count = min(min(g_Counts[slice], space), CELL_COUNT_MASK);
+            g_Counts[slice] = count;
+            g_Starts[slice] = start;
+            _SwarmCellsOut[cell + slice] = count == 0u ? 0u : (start << CELL_COUNT_BITS) | count;
+            start += count;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (block = 0u; block < MAX_LIGHT_STEPS; block++)
+    {
+        const uint light = block * GRID_GROUP * GRID_GROUP + index;
+        if (light >= lights || used == 0u)
+            break;
+
+        const uint touched = TouchedSlices(_SwarmLights[light], used, rayMinimum, rayMaximum);
+        for (slice = 0u; slice < SWARM_SLICES; slice++)
+        {
+            if (((touched >> slice) & 1u) != 0u)
+            {
+                uint place;
+                InterlockedAdd(g_Written[slice], 1u, place);
+                if (place < g_Counts[slice])
+                    _SwarmCellLightsOut[g_Starts[slice] + place] = light;
+            }
+        }
+    }
+}
+#pragma endregion
+
+// Samples of one light share one ray, because the lights are points. The first of them has the weight of all.
+uint PackChoice(uint index, uint4 chosen, float4 weights, bool4 used, bool4 expected, float share,
+    bool receivesShadows)
+{
+    const bool4 same = chosen == chosen[index] && used;
+    const bool4 earlier = same && uint4(0u, 1u, 2u, 3u) < index;
+    if (!used[index] || any(earlier))
+        return 0u;
+
+    SwarmSample swarmSample;
+    swarmSample.light = chosen[index];
+    swarmSample.weight = share / weights[index];
+    swarmSample.expected = expected[index];
+    swarmSample.picks = (uint)dot(float4(same), 1.0);
+    swarmSample.lit = !receivesShadows || (_SwarmLights[chosen[index]].flags & SWARM_LIGHT_SHADOWS) == 0u;
+    return SwarmPack(swarmSample);
+}
+
+// Each light has a chance that follows its brightness on this surface. The logarithm keeps samples for weaker lights where
+// a strong light is behind a wall. The method is AddLightSample and GetLocalLightTargetPDF of Unreal.
+[numthreads(SCREEN_GROUP, SCREEN_GROUP, 1)]
+void PickLights(uint2 halfPixel : SV_DispatchThreadID)
+{
+    if (any(halfPixel >= SwarmHalfSize()))
+        return;
+
+    const uint2 pixel = SwarmPixel(halfPixel);
+    const float depth = _SwarmDepth[pixel];
+    const uint wanted = clamp(_SwarmSampleCount, 1u, SWARM_MAX_SAMPLES);
+    uint4 result = 0u;
+    uint cell = 0u;
+    float3 position = 0.0;
+    if (SwarmHasSurface(depth))
+    {
+        position = SwarmPosition(pixel, depth);
+        const uint2 tile = pixel / SWARM_TILE_SIZE;
+        cell = _SwarmCells[(tile.y * _SwarmTiles.x + tile.x) * SWARM_SLICES + SliceOf(SwarmViewDepth(position))];
+    }
+    const uint count = cell & CELL_COUNT_MASK;
+    if (count != 0u)
+    {
+        const uint first = cell >> CELL_COUNT_BITS;
+        const SwarmSurface surface = SwarmLoadSurface(pixel, depth);
+        const float random = SwarmNoise(halfPixel, 0.61803399);
+        float4 randoms = saturate((random + float4(0.0, 1.0, 2.0, 3.0)) / float(wanted));
+        uint4 chosen = SWARM_MAX_LIGHTS;
+        float4 chosenWeights = 0.0;
+        bool4 expected = true;
+        bool hasPlace;
+        const uint4 seen = SwarmSeenLights(pixel, halfPixel, position, surface.normal, hasPlace);
+        const float hiddenChance = hasPlace ? _SwarmHiddenChance.x : _SwarmHiddenChance.y;
+        float sum = 0.0;
+        for (uint place = 0u; place < count; place++)
+        {
+            const uint lightIndex = _SwarmCellLights[first + place];
+            const SwarmLight light = _SwarmLights[lightIndex];
+            const float3 offset = light.position - position;
+            if (dot(offset, offset) >= light.range * light.range)
+                continue;
+
+            float3 direction;
+            const float3 radiance = SwarmRadiance(light, position, direction);
+            const float brightness = SwarmBrightness(SwarmLighting(surface, surface.diffuse, direction, radiance));
+            float weight = log2(1.0 + brightness * SwarmFade(brightness));
+            if (!(weight > 0.0))
+                continue;
+
+            // A light that was too weak for a sample in the last frame is not a hidden light.
+            const bool seenLight = SwarmIsSeen(seen, light.id) || brightness * light.lastPower <= _SwarmMinimumLight;
+            if (!seenLight)
+                weight *= hiddenChance;
+
+            const float kept = sum / (sum + weight);
+            sum += weight;
+            const bool4 keeps = randoms < kept;
+            randoms = clamp(keeps ? randoms / max(kept, 1e-6) : (randoms - kept) / max(1.0 - kept, 1e-6), 0.0, 0.9999);
+            chosen = keeps ? chosen : lightIndex.xxxx;
+            chosenWeights = keeps ? chosenWeights : weight.xxxx;
+            expected = keeps ? expected : seenLight.xxxx;
+        }
+
+        const bool4 used = uint4(0u, 1u, 2u, 3u) < wanted && chosenWeights > 0.0;
+        const float share = sum / float(wanted);
+        result.x = PackChoice(0u, chosen, chosenWeights, used, expected, share, surface.receivesShadows);
+        result.y = PackChoice(1u, chosen, chosenWeights, used, expected, share, surface.receivesShadows);
+        result.z = PackChoice(2u, chosen, chosenWeights, used, expected, share, surface.receivesShadows);
+        result.w = PackChoice(3u, chosen, chosenWeights, used, expected, share, surface.receivesShadows);
+    }
+    _SwarmSamplesOut[halfPixel] = result;
+}
+
+// One of the four nearest half resolution pixels. A pixel on another surface has nearly no chance.
+uint2 ChooseSamples(uint2 pixel, float3 position, float3 normal, float viewDepth, out bool fits)
+{
+    const float2 center = (float2(pixel) + 0.5) * 0.5 - 0.5;
+    const float2 blend = frac(center);
+    const int2 base = int2(floor(center));
+    const int2 last = int2(SwarmHalfSize()) - 1;
+    const float random = SwarmNoise(pixel + 37u, 0.75487767);
+    float sum = 0.0;
+    float nearest = 1.0e30;
+    uint2 chosen = 0u;
+    uint2 fallback = 0u;
+    float left = random;
+    for (uint index = 0u; index < 4u; index++)
+    {
+        const uint2 corner = uint2(index & 1u, index >> 1u);
+        const uint2 halfPixel = uint2(clamp(base + int2(corner), 0, last));
+        const uint2 other = SwarmPixel(halfPixel);
+        const float depth = _SwarmDepth[other];
+        if (!SwarmHasSurface(depth))
+            continue;
+
+        const float away = abs(dot(SwarmPosition(other, depth) - position, normal)) / max(viewDepth, 0.01);
+        if (away < nearest)
+        {
+            nearest = away;
+            fallback = halfPixel;
+        }
+        const float2 share = lerp(1.0 - blend, blend, float2(corner));
+        const float weight = share.x * share.y * exp2(-PLANE_SHARPNESS * away * away);
+        if (weight <= 0.0)
+            continue;
+
+        const float kept = sum / (sum + weight);
+        sum += weight;
+        if (left < kept)
+        {
+            left /= kept;
+        }
+        else
+        {
+            left = (left - kept) / max(1.0 - kept, 1e-6);
+            chosen = halfPixel;
+        }
+        left = clamp(left, 0.0, 0.9999);
+    }
+    // Unreal gives such a pixel no light in this frame. The nearest surface is better than black when there is no history.
+    fits = sum >= 1.0e-4;
+    return fits ? chosen : fallback;
+}
+
+[numthreads(SCREEN_GROUP, SCREEN_GROUP, 1)]
+void ShadeSamples(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= _SwarmScreenSize))
+        return;
+
+    float3 diffuse = 0.0;
+    float3 specular = 0.0;
+    float certainty = 0.0;
+    const float depth = _SwarmDepth[pixel];
+    if (SwarmHasSurface(depth))
+    {
+        const float wanted = float(clamp(_SwarmSampleCount, 1u, SWARM_MAX_SAMPLES));
+        const float3 position = SwarmPosition(pixel, depth);
+        bool fits;
+        const uint2 halfPixel = ChooseSamples(pixel, position, SwarmNormal(pixel), SwarmViewDepth(position), fits);
+        bool anyLight = false;
+        const uint4 packed = _SwarmSamples[halfPixel];
+        const uint visible = _SwarmVisibility[halfPixel];
+        SwarmSurface surface = (SwarmSurface)0;
+        if (visible != 0u)
+            surface = SwarmLoadSurface(pixel, depth);
+        for (uint index = 0u; index < SWARM_MAX_SAMPLES; index++)
+        {
+            if (packed[index] == 0u || ((visible >> index) & 1u) == 0u)
+                continue;
+
+            const SwarmSample swarmSample = SwarmUnpack(packed[index]);
+            const SwarmLight light = _SwarmLights[swarmSample.light];
+            const float3 offset = light.position - surface.position;
+            if (dot(offset, offset) >= light.range * light.range)
+                continue;
+
+            float3 direction;
+            const float3 radiance = SwarmRadiance(light, surface.position, direction);
+            const float3 whole = SwarmLighting(surface, surface.diffuse, direction, radiance);
+            const float3 shine = SwarmLighting(surface, 0.0, direction, radiance);
+            const float limit = (swarmSample.expected ? _SwarmMaximumWeight : _SwarmMaximumHiddenWeight) / wanted;
+            const float weight = min(swarmSample.weight, limit) * float(swarmSample.picks) *
+                SwarmFade(SwarmBrightness(whole));
+            anyLight = true;
+            // The chance of the light. The sum is 1 when one light is all.
+            if (swarmSample.expected)
+                certainty += float(swarmSample.picks) / max(swarmSample.weight * wanted * wanted, 1e-6);
+            diffuse += max(whole - shine, 0.0) * weight;
+            specular += shine * weight;
+        }
+        diffuse /= LoogaLightSwarmDiffuseColor(surface.diffuse);
+        // The first step of 8 bits is for a pixel that fits, but knows little.
+        certainty = !fits ? 0.0 : !any(packed) ? SWARM_NO_LIGHT :
+            anyLight ? clamp(certainty, 1.0 / 255.0, SWARM_FULL_CERTAINTY) : SWARM_FULL_CERTAINTY;
+    }
+    const float random = SwarmNoise(pixel + 71u, 0.61803399);
+    _SwarmDiffuseOut[pixel] = SwarmDither(diffuse, random);
+    _SwarmSpecularOut[pixel] = SwarmDither(specular, random);
+    _SwarmCertaintyOut[pixel] = certainty;
+}
+
+// The mean of many frames for test pictures (LoogaLightSwarm.AverageFrames).
+[numthreads(SCREEN_GROUP, SCREEN_GROUP, 1)]
+void AverageFrames(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= _SwarmScreenSize))
+        return;
+
+    const float share = 1.0 / float(_SwarmAveragedFrames + 1u);
+    const float4 diffuse = float4(_SwarmDiffuse[pixel], 1.0);
+    const float4 specular = float4(_SwarmSpecular[pixel], 1.0);
+    _SwarmDiffuseMean[pixel] = share >= 1.0 ? diffuse : lerp(_SwarmDiffuseMean[pixel], diffuse, share);
+    _SwarmSpecularMean[pixel] = share >= 1.0 ? specular : lerp(_SwarmSpecularMean[pixel], specular, share);
+}

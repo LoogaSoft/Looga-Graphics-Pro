@@ -178,7 +178,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 {
                     using var cmd = new CommandBuffer { name = "VgBrickSelectionTests shadow bricks" };
                     view.PrepareBrickBins(cmd, scene);
-                    if (indexed) Assert.That(view.RecordBrickIndexedArguments(cmd), Is.True, "the indexed arguments kernel");
+                    if (indexed) Assert.That(view.RecordBrickIndexedArguments(cmd, scene), Is.True, "the indexed arguments kernel");
                     view.BindForShadowDraws(cmd, scene);
                     cmd.SetRenderTarget(depth);
                     cmd.ClearRenderTarget(true, false, Color.clear);
@@ -214,9 +214,19 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 // The indexed box draw writes the same caster depths.
                 float[] indexedValues = DrawCasters(true);
                 var arguments = new uint[5];
-                view.BrickIndexedArguments.GetData(arguments);
-                Assert.That(arguments[0], Is.EqualTo(36u * VgMeshData.MaximumClusterBricks), "indices of the brick slots");
-                Assert.That(arguments[1], Is.EqualTo(words[list * 4 + 1]), "voxel clusters of the brick list");
+                view.BrickIndexedArguments.GetData(arguments, 0, 0, 5);
+                uint clusters = words[list * 4 + 1];
+                if (view.BrickGroups != null)
+                {
+                    // Grouped (VgExpandBrickGroups): one instance for each group of 8 bricks of each voxel cluster.
+                    Assert.That(arguments[0], Is.EqualTo(36u * 8u), "indices of a group of 8 bricks");
+                    Assert.That(arguments[1], Is.InRange(clusters, clusters * 16u), "brick groups of the brick list");
+                }
+                else
+                {
+                    Assert.That(arguments[0], Is.EqualTo(36u * VgMeshData.MaximumClusterBricks), "indices of the brick slots");
+                    Assert.That(arguments[1], Is.EqualTo(clusters), "voxel clusters of the brick list");
+                }
                 int different = 0;
                 for (int index = 0; index < values.Length; index++)
                 {

@@ -1,0 +1,226 @@
+// Adapted from the surface cache of Unity's Core Render Pipeline package (com.unity.render-pipelines.core 17.7),
+// Unity Companion License. See Third Party Notices.md.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal glcore ps5 switch2
+#pragma kernel AllocateMain
+
+#define PATCH_UTIL_USE_RW_PATCH_IRRADIANCE_BUFFER
+#define PATCH_UTIL_USE_RW_CELL_PATCH_INDEX_BUFFER
+#define PATCH_UTIL_USE_RW_CELL_ALLOCATION_MARK_BUFFER
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/Sampling/Hashes.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiVectorLogic.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiIrradiance.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiPatches.hlsl"
+
+RWStructuredBuffer<uint> _FreeListCounts;
+StructuredBuffer<uint> _FreeList;
+RWStructuredBuffer<PatchUtil::PatchGeometry> _PatchGeometries;
+RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
+RWStructuredBuffer<SphericalHarmonics::RGBL1> _PatchIrradiances0;
+RWStructuredBuffer<SphericalHarmonics::RGBL1> _PatchIrradiances1;
+RWStructuredBuffer<uint> _CellAllocationMarks;
+RWStructuredBuffer<uint> _CellPatchIndices;
+RWStructuredBuffer<uint> _PatchCellIndices;
+StructuredBuffer<int3> _VolumeCascadeOffsets;
+
+Texture2D<float> _CurrentFullResScreenDepths;
+// The thin leaf mark in a.
+Texture2D<float4> _CurrentFullResScreenFlatNormals;
+Texture2D<float3> _PreviousLowResScreenIrradiancesL0;
+Texture2D<float3> _PreviousLowResScreenIrradiancesL10;
+Texture2D<float3> _PreviousLowResScreenIrradiancesL11;
+Texture2D<float3> _PreviousLowResScreenIrradiancesL12;
+Texture2D<float> _PreviousLowResScreenNdcDepths;
+
+uint _FrameIdx;
+uint _VolumeSpatialResolution;
+float _VolumeVoxelMinSize;
+uint _VolumeCascadeCount;
+float4x4 _CurrentClipToWorldTransforms;
+float4x4 _PreviousClipToWorldTransforms;
+float4x4 _PreviousWorldToClipTransforms;
+float3 _VolumeTargetPos;
+uint2 _LowResScreenSize;
+uint2 _FullResPixelOffset;
+int _PatchWarping;
+
+uint CountLeadingZeroes(uint x)
+{
+    // Note that this assumes firstbithigh(0) = -1.
+    return 31 - firstbithigh(x);
+}
+
+// https://andrew-helmer.github.io/permute/
+// https://graphics.pixar.com/library/MultiJitteredSampling/
+uint RandomPermute(uint idx, uint len, uint seed)
+{
+    const uint mask = 0xFFFFFFFF >> CountLeadingZeroes(len - 1);
+
+    // This max guard is required and it is not clear why.
+    // https://jira.unity3d.com/browse/GFXLIGHT-1616
+    const uint iterMax = 16;
+
+    uint iterCount = 0;
+    do {
+        idx ^= seed;
+        idx *= 0xe170893d;
+        idx ^= seed >> 16;
+        idx ^= (idx & mask) >> 4;
+        idx ^= seed >> 8;
+        idx *= 0x0929eb3f;
+        idx ^= seed >> 23;
+        idx ^= (idx & mask) >> 1;
+        idx *= 1 | seed >> 27;
+        idx *= 0x6935fa69;
+        idx ^= (idx & mask) >> 11;
+        idx *= 0x74dcb303;
+        idx ^= (idx & mask) >> 2;
+        idx *= 0x9e501cc3;
+        idx ^= (idx & mask) >> 2;
+        idx *= 0xc860a3df;
+        idx &= mask;
+        idx ^= idx >> 5;
+
+        iterCount++;
+    } while (idx >= len && iterCount < iterMax);
+
+    return idx;
+}
+
+#define GROUP_SIZE 8
+
+void Allocate(uint2 lowResPixelPos)
+{
+    if (any(lowResPixelPos >= _LowResScreenSize))
+        return;
+
+    const uint lowResThreadPosIndex = lowResPixelPos.y * _LowResScreenSize.x + lowResPixelPos.x;
+    const uint shuffleHash = LowBiasHash32(_FrameIdx, 1); // We pass a seed of 1 to avoid the degenerate zero case.
+    const uint shuffledLowResThreadPosIndex = RandomPermute(lowResThreadPosIndex, _LowResScreenSize.x * _LowResScreenSize.y, shuffleHash);
+    lowResPixelPos = uint2(shuffledLowResThreadPosIndex % _LowResScreenSize.x, shuffledLowResThreadPosIndex / _LowResScreenSize.x);
+
+    const uint2 fullResPixelPos = lowResPixelPos * lowResScreenScaling + _FullResPixelOffset;
+    uint2 fullResScreenSize;
+    _CurrentFullResScreenDepths.GetDimensions(fullResScreenSize.x, fullResScreenSize.y);
+
+    if (any(fullResPixelPos >= fullResScreenSize))
+        return;
+
+    const float ndcDepth = LoadNdcDepth(_CurrentFullResScreenDepths, fullResPixelPos);
+    if (ndcDepth == invalidNdcDepth)
+        return;
+
+    const float2 rcpFullResScreenSize = rcp(float2(fullResScreenSize));
+
+    const float2 sourceUvPos = PixelPosToUvPos(fullResPixelPos, rcpFullResScreenSize);
+    const float3 sourceWorldPosition = ComputeWorldSpacePosition(sourceUvPos, ndcDepth, _CurrentClipToWorldTransforms);
+    const float4 sourceNormalAndLeaf = _CurrentFullResScreenFlatNormals[fullResPixelPos];
+    const float3 sourceWorldFlatNormal = sourceNormalAndLeaf.xyz;
+
+    PatchUtil::VolumeParamSet volumeParams;
+    volumeParams.targetPos = _VolumeTargetPos;
+    volumeParams.spatialResolution = _VolumeSpatialResolution;
+    volumeParams.voxelMinSize = _VolumeVoxelMinSize;
+    volumeParams.cascadeOffsets = _VolumeCascadeOffsets;
+    volumeParams.cascadeCount = _VolumeCascadeCount;
+    volumeParams.patchWarping = _PatchWarping != 0;
+
+    PatchUtil::VolumePositionResolution patchPosResolution = PatchUtil::ResolveVolumePosition(sourceWorldPosition, volumeParams);
+
+    if (patchPosResolution.isValid())
+    {
+        const uint directionIdx = PatchUtil::GetDirectionIndex(sourceWorldFlatNormal, PatchUtil::volumeAngularResolution);
+        const uint3 positionStorageSpace = PatchUtil::ConvertVolumeSpaceToStorageSpace(patchPosResolution.positionVolumeSpace, _VolumeSpatialResolution, _VolumeCascadeOffsets[patchPosResolution.cascadeIdx]);
+        const uint cellIdx = PatchUtil::GetCellIndex(patchPosResolution.cascadeIdx, positionStorageSpace, directionIdx, _VolumeSpatialResolution, PatchUtil::volumeAngularResolution);
+
+        PatchUtil::PatchIndexResolutionResult resolutionResult = PatchUtil::ResolvePatchIndex(
+            _FreeListCounts,
+            _FreeList,
+            0u,
+            _CellPatchIndices,
+            _PatchCellIndices,
+            _CellAllocationMarks,
+            cellIdx);
+
+        // A patch that a leaf used once stays a leaf patch until it is free again. Other surfaces can share its light, but they do not move
+        // it: the rays of its back would start inside them.
+        const bool isLeaf = sourceNormalAndLeaf.w > 0.0f;
+        const bool isFound = resolutionResult.code == PatchUtil::patchIndexResolutionCodeLookup;
+        if (resolutionResult.code != PatchUtil::patchIndexResolutionCodeAllocationFailure &&
+            (!isFound || isLeaf || !PatchUtil::IsLeaf(_PatchStatistics[resolutionResult.patchIdx].requestState)))
+        {
+            PatchUtil::PatchGeometry geo;
+            geo.position = sourceWorldPosition;
+            geo.normal = sourceWorldFlatNormal;
+            _PatchGeometries[resolutionResult.patchIdx] = geo;
+        }
+
+        if (isFound)
+        {
+            // Visible this frame: refresh keep-alive and force rank 0 so bounce-spawned patches can trigger bounce alloc.
+            PatchUtil::PatchRequestState reqState = _PatchStatistics[resolutionResult.patchIdx].requestState;
+            PatchUtil::SetRank(reqState, 0);
+            PatchUtil::SetHeartbeat(reqState, _FrameIdx);
+            if (isLeaf)
+                PatchUtil::SetLeaf(reqState);
+            _PatchStatistics[resolutionResult.patchIdx].requestState = reqState;
+        }
+        else if (resolutionResult.code == PatchUtil::patchIndexResolutionCodeAllocationSuccess)
+        {
+            uint patchUpdateCount = 0;
+            SphericalHarmonics::RGBL1 irradianceSeed = (SphericalHarmonics::RGBL1)0;
+
+            if (_FrameIdx != 0)
+            {
+                // The motion vectors are not ready at this time of the frame, so moving objects have no reprojection.
+                const float2 reprojectedThreadUvPos =
+                    ComputeNormalizedDeviceCoordinates(sourceWorldPosition, _PreviousWorldToClipTransforms);
+                if (all(VECTOR_LOGIC_AND(0.0f < reprojectedThreadUvPos, reprojectedThreadUvPos < 1.0f)))
+                {
+                    const uint2 reprojectedThreadPixelPos = reprojectedThreadUvPos * fullResScreenSize;
+                    const uint2 seedLowResPixelPos = reprojectedThreadPixelPos / lowResScreenScaling;
+                    const float seedNdcDepth = _PreviousLowResScreenNdcDepths[seedLowResPixelPos];
+
+                    if (seedNdcDepth != invalidNdcDepth)
+                    {
+                        const float2 seedFullResUvPos = PixelPosToUvPos(seedLowResPixelPos * lowResScreenScaling, rcpFullResScreenSize);
+                        const float3 seedWorldPosition = ComputeWorldSpacePosition(seedFullResUvPos, seedNdcDepth, _PreviousClipToWorldTransforms);
+                        const float voxelSize = PatchUtil::GetVoxelSize(_VolumeVoxelMinSize, patchPosResolution.cascadeIdx);
+                        const float patchPlaneToSeedPositionDistance = dot(sourceWorldFlatNormal, seedWorldPosition - sourceWorldPosition);
+                        if (abs(patchPlaneToSeedPositionDistance) < voxelSize)
+                        {
+                            irradianceSeed = IrradianceCompression::LoadAndDecompress(
+                                _PreviousLowResScreenIrradiancesL0,
+                                _PreviousLowResScreenIrradiancesL10,
+                                _PreviousLowResScreenIrradiancesL11,
+                                _PreviousLowResScreenIrradiancesL12,
+                                seedLowResPixelPos);
+
+                            if (PatchUtil::IsValid(irradianceSeed))
+                            {
+                                // A start value from the last picture. It can be the light of another surface, so new rays outweigh it soon.
+                                patchUpdateCount = PatchUtil::updateMax / 4;
+                            }
+                        }
+                    }
+                }
+            }
+
+            _PatchIrradiances0[resolutionResult.patchIdx] = irradianceSeed;
+            _PatchIrradiances1[resolutionResult.patchIdx] = irradianceSeed;
+            PatchUtil::PatchStatisticsSet stats = PatchUtil::InitPatchStatistics(irradianceSeed.l0, _FrameIdx, 0);
+            PatchUtil::SetUpdateCount(stats.irradianceState, patchUpdateCount);
+            if (isLeaf)
+                PatchUtil::SetLeaf(stats.requestState);
+            _PatchStatistics[resolutionResult.patchIdx] = stats;
+        }
+    }
+}
+
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void AllocateMain(uint2 lowResPixelPos : SV_DispatchThreadID)
+{
+    Allocate(lowResPixelPos);
+}
+

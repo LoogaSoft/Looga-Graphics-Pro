@@ -1,13 +1,15 @@
 // Looga local exposure. A bilateral grid of log luminance (Chen et al. 2007), as in Unreal Engine's local exposure.
 // LoogaTonemapPass dispatches the kernels in this order:
-// 1. BuildGrid: one group per 32 x 32 pixel tile splats each pixel's log luminance into 32 luminance bins of its
+// 1. BuildGrid (BuildGridWithBloom in the combined pass): one group per 32 x 32 pixel tile splats each pixel's log luminance into 32 luminance bins of its
 //    tile, and writes the tile's mean log luminance.
 // 2. BlurGrid: blurs the grid across neighbouring tiles and bins.
-// 3. BlurLuminance: blurs the tile means with a wide Gaussian.
+// 3. BlurLuminanceRows, BlurLuminance: blur the tile means with a wide Gaussian, first along rows, then along columns.
 // The tonemapper then reads the edge-aware local luminance of each pixel from the grid at its own luminance.
 #pragma kernel BuildGrid
 #pragma kernel BlurGrid
 #pragma kernel BlurLuminance
+#pragma kernel BuildGridWithBloom
+#pragma kernel BlurLuminanceRows
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 
@@ -18,11 +20,14 @@
 #define MAX_BLUR_RADIUS 64
 
 Texture2D<float4> _Source;
+// The bloom at half the size of the source, which BuildGridWithBloom adds.
+Texture2D<float4> _Bloom;
 Texture3D<float2> _Grid;
 RWTexture3D<float2> _GridOutput;
 Texture2D<float2> _TileMeans;
 RWTexture2D<float2> _TileMeansOutput;
 RWTexture2D<float> _BlurredOutput;
+SamplerState sampler_LinearClamp;
 
 // Width, height of the source.
 float4 _SourceSize;
@@ -46,8 +51,7 @@ float NormalizedLogLuminance(float3 color)
     return saturate((log2(luminance) - _LuminanceParams.y + _LuminanceParams.z) / (2.0 * _LuminanceParams.z));
 }
 
-[numthreads(16, 16, 1)]
-void BuildGrid(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+void ClearBins(uint index)
 {
     if (index < BIN_COUNT)
     {
@@ -55,8 +59,43 @@ void BuildGrid(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint i
         gs_Weight[index] = 0;
     }
     GroupMemoryBarrierWithGroupSync();
+}
 
-    // Each thread covers 2 x 2 pixels and splits each pixel between its two nearest bins.
+// Splits a pixel between its two nearest bins.
+void AddPixel(float3 color)
+{
+    float value = NormalizedLogLuminance(color);
+    float binPosition = value * (BIN_COUNT - 1);
+    uint bin = min((uint)binPosition, BIN_COUNT - 2);
+    float upper = binPosition - bin;
+    InterlockedAdd(gs_Sum[bin], (uint)(value * (1.0 - upper) * FIXED_SCALE + 0.5));
+    InterlockedAdd(gs_Weight[bin], (uint)((1.0 - upper) * FIXED_SCALE + 0.5));
+    InterlockedAdd(gs_Sum[bin + 1], (uint)(value * upper * FIXED_SCALE + 0.5));
+    InterlockedAdd(gs_Weight[bin + 1], (uint)(upper * FIXED_SCALE + 0.5));
+}
+
+void WriteTile(uint2 tile, uint index)
+{
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index < BIN_COUNT)
+        _GridOutput[uint3(tile, index)] = float2(gs_Sum[index], gs_Weight[index]) / FIXED_SCALE;
+
+    if (index == 0)
+    {
+        float2 total = 0.0;
+        for (uint bin = 0; bin < BIN_COUNT; bin++)
+            total += float2(gs_Sum[bin], gs_Weight[bin]);
+        _TileMeansOutput[tile] = total / FIXED_SCALE;
+    }
+}
+
+[numthreads(16, 16, 1)]
+void BuildGrid(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    ClearBins(index);
+
+    // Each thread covers 2 x 2 pixels.
     for (uint y = 0; y < 2; y++)
     {
         for (uint x = 0; x < 2; x++)
@@ -65,75 +104,87 @@ void BuildGrid(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint i
             if (any(pixel >= (uint2)_SourceSize.xy))
                 continue;
 
-            float value = NormalizedLogLuminance(_Source[pixel].rgb);
-            float binPosition = value * (BIN_COUNT - 1);
-            uint bin = min((uint)binPosition, BIN_COUNT - 2);
-            float upper = binPosition - bin;
-            InterlockedAdd(gs_Sum[bin], (uint)(value * (1.0 - upper) * FIXED_SCALE + 0.5));
-            InterlockedAdd(gs_Weight[bin], (uint)((1.0 - upper) * FIXED_SCALE + 0.5));
-            InterlockedAdd(gs_Sum[bin + 1], (uint)(value * upper * FIXED_SCALE + 0.5));
-            InterlockedAdd(gs_Weight[bin + 1], (uint)(upper * FIXED_SCALE + 0.5));
+            AddPixel(_Source[pixel].rgb);
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (index < BIN_COUNT)
-        _GridOutput[uint3(group.xy, index)] = float2(gs_Sum[index], gs_Weight[index]) / FIXED_SCALE;
-
-    if (index == 0)
-    {
-        float2 total = 0.0;
-        for (uint bin = 0; bin < BIN_COUNT; bin++)
-            total += float2(gs_Sum[bin], gs_Weight[bin]);
-        _TileMeansOutput[group.xy] = total / FIXED_SCALE;
-    }
+    WriteTile(group.xy, index);
 }
 
-// Binomial 5 x 5 across tiles and 3 across bins. Sums and weights blur together, so their ratio stays a mean.
+// The same tiles from the picture and the bloom that the tonemapper adds. It reads one pixel of each 2 x 2, in turn a different one.
+// Unreal reads its half-size picture here, but the mean of a bright and a dark leaf has a higher log luminance than the two leaves
+// have on average, so foliage would get darker.
+[numthreads(16, 16, 1)]
+void BuildGridWithBloom(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    ClearBins(index);
+
+    uint2 block = group.xy * (TILE_SIZE / 2) + thread;
+    uint2 pixel = block * 2 + uint2((block.x + block.y) & 1, block.y & 1);
+    if (all(pixel < (uint2)_SourceSize.xy))
+        AddPixel(_Source[pixel].rgb + _Bloom[block].rgb);
+    WriteTile(group.xy, index);
+}
+
+// Binomial 5 x 5 across tiles and 3 across bins. Sums and weights blur together, so their ratio stays a mean. One trilinear sample
+// reads the weights 1 and 4 across tiles, or 1 and 1 across bins, so 18 samples give the 75 cells.
 [numthreads(4, 4, 4)]
 void BlurGrid(uint3 cell : SV_DispatchThreadID)
 {
     if (any(cell >= (uint3)_GridSize.xyz))
         return;
 
-    const float spatial[5] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
-    const float luminance[3] = { 1.0, 2.0, 1.0 };
-    int3 maxCell = (int3)_GridSize.xyz - 1;
+    const float weights[3] = { 5.0, 6.0, 5.0 };
+    float3 texel = 1.0 / _GridSize.xyz;
+    float3 uvw = ((float3)cell + 0.5) * texel;
     float2 sum = 0.0;
-    for (int z = -1; z <= 1; z++)
+    for (int z = 0; z < 2; z++)
     {
-        for (int y = -2; y <= 2; y++)
+        for (int y = 0; y < 3; y++)
         {
-            for (int x = -2; x <= 2; x++)
+            for (int x = 0; x < 3; x++)
             {
-                int3 tap = clamp((int3)cell + int3(x, y, z), 0, maxCell);
-                sum += _Grid[tap] * (spatial[x + 2] * spatial[y + 2] * luminance[z + 1]);
+                float3 offset = float3((x - 1) * 1.2, (y - 1) * 1.2, z - 0.5);
+                sum += _Grid.SampleLevel(sampler_LinearClamp, uvw + offset * texel, 0.0) * (weights[x] * weights[y]);
             }
         }
     }
-    _GridOutput[cell] = sum / (16.0 * 16.0 * 4.0);
+    _GridOutput[cell] = sum / (16.0 * 16.0 * 2.0);
 }
 
-// Mean normalized log luminance around each tile, weighted by a Gaussian over the tiles.
+// The sum and the weight of the tile means along one line, weighted by a Gaussian. Tiles outside the screen have no weight.
+float2 GaussianLine(int2 tile, int2 direction)
+{
+    int radius = min((int)_BlurParams.y, MAX_BLUR_RADIUS);
+    float falloff = -0.5 / max(_BlurParams.x * _BlurParams.x, 1e-4);
+    int2 maxTile = (int2)_GridSize.xy - 1;
+    float2 sum = 0.0;
+    for (int offset = -radius; offset <= radius; offset++)
+    {
+        int2 tap = tile + direction * offset;
+        if (any(tap < 0) || any(tap > maxTile))
+            continue;
+        sum += _TileMeans[tap] * exp(offset * offset * falloff);
+    }
+    return sum;
+}
+
+// Mean normalized log luminance around each tile, weighted by a Gaussian over the tiles: the columns of the sums that
+// BlurLuminanceRows wrote.
 [numthreads(8, 8, 1)]
 void BlurLuminance(uint2 tile : SV_DispatchThreadID)
 {
     if (any(tile >= (uint2)_GridSize.xy))
         return;
 
-    int radius = min((int)_BlurParams.y, MAX_BLUR_RADIUS);
-    float falloff = -0.5 / max(_BlurParams.x * _BlurParams.x, 1e-4);
-    int2 maxTile = (int2)_GridSize.xy - 1;
-    float2 sum = 0.0;
-    for (int y = -radius; y <= radius; y++)
-    {
-        for (int x = -radius; x <= radius; x++)
-        {
-            int2 tap = (int2)tile + int2(x, y);
-            if (any(tap < 0) || any(tap > maxTile))
-                continue;
-            sum += _TileMeans[tap] * exp((x * x + y * y) * falloff);
-        }
-    }
+    float2 sum = GaussianLine((int2)tile, int2(0, 1));
     _BlurredOutput[tile] = sum.y > 1e-6 ? sum.x / sum.y : 0.5;
+}
+
+[numthreads(8, 8, 1)]
+void BlurLuminanceRows(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= (uint2)_GridSize.xy))
+        return;
+
+    _TileMeansOutput[tile] = GaussianLine((int2)tile, int2(1, 0));
 }

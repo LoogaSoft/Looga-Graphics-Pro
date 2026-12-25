@@ -115,7 +115,7 @@ namespace LoogaSoft.Lighting.Editor
                 return;
             }
 
-            ReflectionProbe[] probes = FindObjectsByType<ReflectionProbe>(FindObjectsSortMode.None)
+            ReflectionProbe[] probes = LoogaSoft.Instancing.UnityObjects.FindAll<ReflectionProbe>()
                 .Where(probe => probe.enabled && probe.gameObject.activeInHierarchy && probe.gameObject.scene.isLoaded)
                 .OrderByDescending(probe => probe.importance)
                 .Take(32)
@@ -226,7 +226,6 @@ namespace LoogaSoft.Lighting.Editor
             camera.nearClipPlane = probe.nearClipPlane;
             camera.farClipPlane = probe.farClipPlane;
             camera.allowHDR = probe.hdr;
-            camera.useOcclusionCulling = true;
             camera.enabled = false;
             camera.RenderToCubemap(target);
             if (RenderTexture.active == target)

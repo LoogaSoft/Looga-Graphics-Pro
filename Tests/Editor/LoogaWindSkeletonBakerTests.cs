@@ -48,6 +48,35 @@ namespace LoogaSoft.Lighting.Tests
         }
 
         [Test]
+        public void HangingPlantTurnsAtItsTop()
+        {
+            var positions = new List<Vector3>();
+            var triangles = new List<int>();
+            AddQuad(positions, triangles, new Vector3(-0.1f, -0.1f, 0), new Vector3(0.1f, 0.05f, 0.1f));
+            AddQuad(positions, triangles, new Vector3(-0.1f, -4f, 0), new Vector3(0.1f, -3.5f, 0.1f));
+            Mesh mesh = CreateMesh(positions, triangles);
+            try
+            {
+                LoogaWindSkeletonBaker.Skeleton skeleton = LoogaWindSkeletonBaker.BakeHanging(mesh, 4);
+
+                Assert.AreEqual(4, skeleton.Elements.Count);
+                Assert.AreEqual(Vector3.zero, skeleton.Elements[0].Pivot, "The plant stays attached at its origin.");
+                for (int link = 0; link < 4; link++)
+                {
+                    Assert.AreEqual(link, skeleton.Elements[link].Level);
+                    Assert.AreEqual(Mathf.Max(link - 1, 0), skeleton.Elements[link].Parent);
+                    Assert.AreEqual(1f, skeleton.Elements[link].Length, 0.0001f);
+                }
+                Assert.AreEqual(0, skeleton.VertexElements[0], "The top is on the first link.");
+                Assert.AreEqual(3, skeleton.VertexElements[4], "The lowest vertex is on the last link.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Test]
         public void PlantWithoutBarkTurnsEachLeafAtItsBase()
         {
             var positions = new List<Vector3>();
@@ -83,6 +112,58 @@ namespace LoogaSoft.Lighting.Tests
             finally
             {
                 Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Test]
+        public void JoinFloatingLeavesHangsAPetalOnItsFlatStem()
+        {
+            var positions = new List<Vector3>();
+            var triangles = new List<int>();
+            AddStrip(positions, triangles);
+            int petalStart = positions.Count;
+            AddQuad(positions, triangles, new Vector3(0.01f, 0.9f, -0.05f), new Vector3(0.3f, 0.95f, 0.05f));
+            Mesh mesh = CreateMesh(positions, triangles);
+            var kinds = new[] { LoogaWindSkeletonBaker.SubmeshKind.Mixed };
+            try
+            {
+                LoogaWindSkeletonBaker.Skeleton roots = LoogaWindSkeletonBaker.Bake(mesh, kinds);
+                int rootPetal = roots.VertexElements[petalStart];
+                Assert.AreEqual(rootPetal, roots.Elements[rootPetal].Parent, "Off: the flat stem and the petal are roots.");
+
+                LoogaWindSkeletonBaker.Skeleton joined = LoogaWindSkeletonBaker.Bake(mesh, kinds, 0f,
+                    LoogaWindSkeletonBaker.MaxLevel, joinFloatingLeaves: true);
+                int stem = joined.VertexElements[0];
+                int petal = joined.VertexElements[petalStart];
+                Assert.AreNotEqual(stem, petal, "The petal keeps an element of its own.");
+                Assert.AreEqual(stem, joined.Elements[petal].Parent, "The petal hangs on the stem it touches.");
+                Assert.AreEqual(1, joined.Elements[petal].Level);
+
+                LoogaWindSkeletonBaker.Skeleton riding = LoogaWindSkeletonBaker.Bake(mesh, kinds, 0.5f,
+                    LoogaWindSkeletonBaker.MaxLevel, joinFloatingLeaves: true);
+                Assert.AreEqual(riding.VertexElements[0], riding.VertexElements[petalStart],
+                    "A petal shorter than the minimum length rides its stem element.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        // A flat vertical card from y = 0 to y = 1, 2 cm wide, facing +Z: a stem without bark geometry.
+        private static void AddStrip(List<Vector3> positions, List<int> triangles)
+        {
+            const int rows = 11;
+            int start = positions.Count;
+            for (int row = 0; row < rows; row++)
+            {
+                positions.Add(new Vector3(-0.01f, row * 0.1f, 0f));
+                positions.Add(new Vector3(0.01f, row * 0.1f, 0f));
+            }
+            for (int row = 0; row < rows - 1; row++)
+            {
+                int a = start + row * 2;
+                triangles.AddRange(new[] { a, a + 1, a + 2, a + 1, a + 3, a + 2 });
             }
         }
 

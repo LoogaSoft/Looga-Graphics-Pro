@@ -53,6 +53,10 @@ namespace LoogaSoft.Lighting.Editor
         // A mixed island is a leaf when the length of its area weighted normal sum is at least this share of its area.
         // A flat or bent leaf faces one way (0.5 to 1). The normals of a tube or a closed body cancel (near 0).
         private const float LeafFacing = 0.3f;
+        // joinFloatingLeaves: a leaf island joins a lower island when its pivot is this near to it (the larger of the
+        // minimum in meters and the share of the plant height). The vertex rows of a flat stem can be far apart.
+        private const float JoinDistanceMinimum = 0.05f;
+        private const float JoinDistanceShare = 0.1f;
 
         /// <summary>One skeleton element in object space.</summary>
         public struct Element
@@ -89,8 +93,11 @@ namespace LoogaSoft.Lighting.Editor
         /// <param name="maxLevel">The deepest level, 0 to <see cref="MaxLevel"/>. Deeper parts join their parent. The
         /// wind angle of a level is meant for parts of one size: Pivot Painter data of a bush can have two levels
         /// only, and its deeper angles are for small twigs.</param>
+        /// <param name="joinFloatingLeaves">A plant without bark: a leaf island whose pivot is above the plant base joins
+        /// the lower island that it touches (a petal on its flat stem), as a child element or by minLeafLength. Off: each
+        /// island is a root element (fronds of a fern).</param>
         public static Skeleton Bake(Mesh mesh, IReadOnlyList<SubmeshKind> submeshKinds, float minLeafLength = 0,
-            int maxLevel = MaxLevel)
+            int maxLevel = MaxLevel, bool joinFloatingLeaves = false)
         {
             maxLevel = Mathf.Clamp(maxLevel, 0, MaxLevel);
             Vector3[] positions = mesh.vertices;
@@ -147,15 +154,18 @@ namespace LoogaSoft.Lighting.Editor
                 // leaves, one root element at the base, axis up.
                 Bounds bounds = UsedBounds(positions, used);
                 var basePoint = new Vector3(bounds.center.x, bounds.min.y, bounds.center.z);
-                foreach (List<int> island in leaves)
+                if (joinFloatingLeaves)
                 {
-                    int pivotVertex = island[0];
-                    foreach (int v in island)
+                    AddJoinedLeaves(positions, leaves, basePoint, bounds.size.y, minLeafLength, maxLevel, skeleton,
+                        weldElement);
+                }
+                else
+                {
+                    foreach (List<int> island in leaves)
                     {
-                        float distance = (positions[v] - basePoint).sqrMagnitude;
-                        if (distance < (positions[pivotVertex] - basePoint).sqrMagnitude) pivotVertex = v;
+                        AddLeaf(positions, island, NearestVertex(positions, island, basePoint), -1, 0, maxLevel,
+                            skeleton, weldElement);
                     }
-                    AddLeaf(positions, island, pivotVertex, -1, 0, maxLevel, skeleton, weldElement);
                 }
                 if (skeleton.Elements.Count == 0)
                 {
@@ -174,6 +184,39 @@ namespace LoogaSoft.Lighting.Editor
 
             skeleton.VertexElements = new int[count];
             for (int i = 0; i < count; i++) skeleton.VertexElements[i] = Mathf.Max(weldElement[weld[i]], 0);
+            return skeleton;
+        }
+
+        /// <summary>
+        /// Makes the skeleton of a plant that hangs from its origin, for example a vine: a chain of links from the origin
+        /// down to the lowest vertex. The first link turns at the origin, so the plant stays attached. Each vertex takes
+        /// the link at its height. <see cref="Bake(Mesh, IReadOnlyList{bool})"/> makes plants that stand on the ground.
+        /// </summary>
+        /// <param name="mesh">A readable mesh whose origin is the attachment point.</param>
+        /// <param name="links">The number of links, 1 to <see cref="MaxLevel"/> + 1. Each link is one level.</param>
+        public static Skeleton BakeHanging(Mesh mesh, int links)
+        {
+            links = Mathf.Clamp(links, 1, MaxLevel + 1);
+            Vector3[] positions = mesh.vertices;
+            float lowest = 0f;
+            foreach (Vector3 position in positions)
+            {
+                lowest = Mathf.Min(lowest, position.y);
+            }
+            float length = Mathf.Max(-lowest / links, 0.01f);
+            var skeleton = new Skeleton { VertexElements = new int[positions.Length] };
+            for (int link = 0; link < links; link++)
+            {
+                skeleton.Elements.Add(new Element
+                {
+                    Pivot = Vector3.down * (length * link), Axis = Vector3.down, Length = length,
+                    Parent = Mathf.Max(link - 1, 0), Level = link
+                });
+            }
+            for (int i = 0; i < positions.Length; i++)
+            {
+                skeleton.VertexElements[i] = Mathf.Clamp(Mathf.FloorToInt(-positions[i].y / length), 0, links - 1);
+            }
             return skeleton;
         }
 
@@ -542,6 +585,72 @@ namespace LoogaSoft.Lighting.Editor
                 AddLeaf(positions, island, pivotVertex, weldElement[barkVertex], minLeafLength, maxLevel, skeleton,
                     weldElement);
             }
+        }
+
+        // Plants without bark, joinFloatingLeaves: the islands in the order of their pivot height above the base. An island
+        // whose pivot is near the base height is a root. Another island joins an island before it with a vertex near its
+        // pivot: the lowest level wins (a petal hangs on its stem, not on the next petal), then the nearest vertex. Else
+        // it is a root.
+        private static void AddJoinedLeaves(Vector3[] positions, List<List<int>> leaves, Vector3 basePoint, float height,
+            float minLeafLength, int maxLevel, Skeleton skeleton, int[] weldElement)
+        {
+            float joinDistance = Mathf.Max(JoinDistanceMinimum, height * JoinDistanceShare);
+            var pivots = new int[leaves.Count];
+            var order = new int[leaves.Count];
+            for (int i = 0; i < leaves.Count; i++)
+            {
+                pivots[i] = NearestVertex(positions, leaves[i], basePoint);
+                order[i] = i;
+            }
+            System.Array.Sort(order, (a, b) => positions[pivots[a]].y.CompareTo(positions[pivots[b]].y));
+
+            var placed = new List<int>();
+            foreach (int index in order)
+            {
+                List<int> island = leaves[index];
+                Vector3 pivot = positions[pivots[index]];
+                int owner = pivot.y - basePoint.y > joinDistance ? FindOwner(positions, placed, pivot, joinDistance,
+                    skeleton, weldElement) : -1;
+                AddLeaf(positions, island, pivots[index], owner, minLeafLength, maxLevel, skeleton, weldElement);
+                placed.AddRange(island);
+            }
+        }
+
+        // The element of the placed vertex within the distance of the pivot with the lowest level, then the nearest.
+        // -1 when no placed vertex is near.
+        private static int FindOwner(Vector3[] positions, List<int> placed, Vector3 pivot, float distance,
+            Skeleton skeleton, int[] weldElement)
+        {
+            int owner = -1;
+            int ownerLevel = int.MaxValue;
+            float ownerDistance = float.MaxValue;
+            foreach (int v in placed)
+            {
+                float vertexDistance = (positions[v] - pivot).magnitude;
+                if (vertexDistance > distance) continue;
+
+                int level = skeleton.Elements[weldElement[v]].Level;
+                if (level < ownerLevel || (level == ownerLevel && vertexDistance < ownerDistance))
+                {
+                    owner = weldElement[v];
+                    ownerLevel = level;
+                    ownerDistance = vertexDistance;
+                }
+            }
+            return owner;
+        }
+
+        private static int NearestVertex(Vector3[] positions, List<int> vertices, Vector3 point)
+        {
+            int nearest = vertices[0];
+            foreach (int v in vertices)
+            {
+                if ((positions[v] - point).sqrMagnitude < (positions[nearest] - point).sqrMagnitude)
+                {
+                    nearest = v;
+                }
+            }
+            return nearest;
         }
 
         // One leaf island as an element on the owner element (a root when the owner is -1), with its pivot at the pivot

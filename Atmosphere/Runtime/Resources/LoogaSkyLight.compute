@@ -2,13 +2,16 @@
 // projected to second order spherical harmonics for the diffuse ambient, and prefiltered with GGX for the sky
 // reflection. The renderer feature dispatches the kernels in this order:
 // GroundIrradiance, CaptureSky, (mips of the capture), ProjectSH, ReduceSH, PrefilterSpecular for each mip.
+// With volumetric clouds: also Haze after the mips.
 #pragma kernel GroundIrradiance
 #pragma kernel CaptureSky
 #pragma kernel ProjectSH
 #pragma kernel ReduceSH
 #pragma kernel PrefilterSpecular
+#pragma kernel Haze
 
 #include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaSkyComposite.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaSkyCube.hlsl"
 
 // x = capture face size, y = camera height above the planet centre in km, z = 1 for the lit ground, w = test pattern
 // instead of the sky (tests only): 1 = direction x 0.5 + 0.5, 2 = constant 1, 3 = 1 above the horizon, 0 below.
@@ -22,6 +25,8 @@ RWStructuredBuffer<float4> _LoogaSkyLightGroundIrradianceOutput;
 StructuredBuffer<float4> _LoogaSkyLightGroundIrradiance;
 RWTexture2DArray<float4> _LoogaSkyLightCubeOutput;
 TEXTURECUBE(_LoogaSkyLightCapture);
+// The capture before the volumetric clouds.
+TEXTURECUBE(_LoogaSkyLightClear);
 SAMPLER(sampler_LoogaSkyLightCapture_trilinear_clamp);
 RWStructuredBuffer<float4> _LoogaSkyLightShPartials;
 StructuredBuffer<float4> _LoogaSkyLightShPartialsInput;
@@ -34,23 +39,6 @@ uint _LoogaSkyLightShPartialCount;
 float2 LoogaHammersley(uint index, uint count)
 {
     return float2((index + 0.5) / count, reversebits(index) * 2.3283064365386963e-10);
-}
-
-// Direction of a cube texel in the D3D face order (+X, -X, +Y, -Y, +Z, -Z), texel row 0 at the top.
-float3 LoogaCubeTexelDirection(uint3 id, float size)
-{
-    float2 uv = (float2(id.xy) + 0.5) / size * 2.0 - 1.0;
-    float3 direction;
-    switch (id.z)
-    {
-        case 0: direction = float3(1.0, -uv.y, -uv.x); break;
-        case 1: direction = float3(-1.0, -uv.y, uv.x); break;
-        case 2: direction = float3(uv.x, 1.0, uv.y); break;
-        case 3: direction = float3(uv.x, -1.0, -uv.y); break;
-        case 4: direction = float3(uv.x, -uv.y, 1.0); break;
-        default: direction = float3(-uv.x, -uv.y, -1.0); break;
-    }
-    return normalize(direction);
 }
 
 // Solid angle of a cube texel.
@@ -274,4 +262,28 @@ void PrefilterSpecular(uint3 id : SV_DispatchThreadID)
     }
 
     _LoogaSkyLightCubeOutput[id] = float4(sum / max(weightSum, 1e-6), 1.0);
+}
+
+// Colour of the height fog below volumetric clouds. The clear sky by direction: the haze must not show blurred copies of the
+// clouds. The clouds change only its mean colour, so the haze below a closed cloud cover is dark and grey.
+// _LoogaSkyLightPrefilterParams: x = output size, y = mip of the clear sky, w = mip count.
+[numthreads(8, 8, 1)]
+void Haze(uint3 id : SV_DispatchThreadID)
+{
+    float size = _LoogaSkyLightPrefilterParams.x;
+    if (any(id.xy >= (uint2)size) || id.z >= 6u) return;
+
+    float3 cloudy = 0.0;
+    float3 clear = 0.0;
+    float lastMip = _LoogaSkyLightPrefilterParams.w - 1.0;
+    for (uint face = 0u; face < 6u; face++)
+    {
+        float3 middle = LoogaCubeDirection(0.5, face, 1.0);
+        cloudy += SAMPLE_TEXTURECUBE_LOD(_LoogaSkyLightCapture, sampler_LoogaSkyLightCapture_trilinear_clamp, middle, lastMip).rgb;
+        clear += SAMPLE_TEXTURECUBE_LOD(_LoogaSkyLightClear, sampler_LoogaSkyLightCapture_trilinear_clamp, middle, lastMip).rgb;
+    }
+
+    float3 sky = SAMPLE_TEXTURECUBE_LOD(_LoogaSkyLightClear, sampler_LoogaSkyLightCapture_trilinear_clamp,
+        LoogaCubeTexelDirection(id, size), _LoogaSkyLightPrefilterParams.y).rgb;
+    _LoogaSkyLightCubeOutput[id] = float4(sky * min(cloudy / max(clear, 1e-6), 2.0), 1.0);
 }

@@ -15,16 +15,19 @@
 #pragma kernel LoogaPagesLists
 #pragma kernel LoogaPagesTables
 #pragma kernel LoogaPagesFeedback
+#pragma kernel LoogaPagesBounds
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPages.hlsl"
 
 #define LEVELS LOOGA_PAGE_LEVEL_COUNT
 #define TABLE LOOGA_PAGE_TABLE_SIZE
-#define TABLE_MASK (TABLE - 1)
+#define TABLE_MASK LOOGA_PAGE_TABLE_MASK
+#define ROW_WORDS LOOGA_PAGE_ROW_WORDS
+#define LEVEL_WORDS LOOGA_PAGE_LEVEL_WORDS
 #define LEVEL_SLOTS (TABLE * TABLE)
 #define SLOTS (LEVELS * LEVEL_SLOTS)
-#define MASK_WORDS (LEVELS * TABLE)
+#define MASK_WORDS (LEVELS * LEVEL_WORDS)
 #define NO_PAGE 0xFFFFFFFFu
 
 // Sections of the page masks (toroidal words as the marks). The Instancing and terrain culls read the first two.
@@ -62,6 +65,8 @@
 #define COUNT_RESIDENT 10
 #define COUNT_WANTED 11
 #define COUNT_REFILLED 12
+// The resident pages that must draw again but wait for a plan (they are late too): they keep showing their old texels.
+#define COUNT_STALE 13
 #define COUNT_ACTIVE_LEVEL 16
 #define COUNT_LIMIT_LEVEL 32
 #define COUNT_FILL_LEVEL 48
@@ -78,6 +83,8 @@
 // last) the merges, and the aprons of all listed pages.
 #define ARGS_MERGE (LEVELS * 3)
 #define ARGS_APRON (ARGS_MERGE + LEVELS * LEVELS * 3)
+// The depth bounds of all fill pages.
+#define ARGS_BOUNDS (ARGS_APRON + 3)
 
 // Feedback words: wanted pages, clean pages, the counters, the merge counters.
 #define FEEDBACK_CLEAN MASK_WORDS
@@ -90,14 +97,16 @@
 #define WINDOW_FREE 1u
 #define WINDOW_REFILL 2u
 float4 _LoogaGpuPageWindows[LEVELS];
-// Per level: xy = the camera in global pages.
+// Per level: xy = the camera in global pages, z = the pages between the border of the window and its resident pages (an always
+// resident level keeps the pages in the middle of its window).
 float4 _LoogaGpuPageCamera[LEVELS];
 // x: frame, y: frames that an unwanted page stays, z: the most frames since a clean page was wanted, w: level count.
 float4 _LoogaGpuPageFrame;
 // x: pages per pool row, y: physical pages, z: 1 when the last frame's merge counters are valid, w: the first always
 // resident level.
 float4 _LoogaGpuPagePool;
-// x: pages around each mark. y: the fill history section of this frame + 1 (0: no fill history).
+// x: pages around each mark. y: the fill history section of this frame + 1 (0: no fill history). z: 1 when a resident page
+// that waits for its fill shows its old texels (else it reads the coarser level).
 float4 _LoogaGpuPageRules;
 // Per level: a refill of the pages that the level filled in an earlier frame (its caster lists overflowed).
 // x = the fill history section of that frame + 1 (0: no refill), yz = the first global window page of that frame.
@@ -129,6 +138,13 @@ StructuredBuffer<int4> _LoogaGpuPageChangedRects;
 // Per slot: the page texels that the static casters fill (LoogaPageRectTouches). Per fill: the copy region.
 RWStructuredBuffer<uint> _LoogaGpuPageRects;
 RWStructuredBuffer<uint4> _LoogaGpuPageFillRegions;
+// Per table slot: the physical page + 1 whose stored depth is that of this frame's static casters (its depth bounds can hide
+// casters), or 0.
+RWStructuredBuffer<uint> _LoogaGpuPageOccluders;
+// The depth bounds of the physical pages (LoogaShadowPageRects.hlsl).
+RWStructuredBuffer<float> _LoogaGpuPageBounds;
+StructuredBuffer<uint4> _LoogaGpuPageFilled;
+Texture2D<uint> _LoogaGpuPageDepths;
 
 struct Slot
 {
@@ -152,9 +168,9 @@ Slot GetSlot(uint index)
     int2 first = (int2)window.xy;
     slot.page = first + ((cell - first) & TABLE_MASK);
     slot.inWindow = all(slot.page - first < (int)window.z);
-    slot.key = ((uint)(slot.page.x >> 5) & 0xFFFFu) | ((uint)(slot.page.y >> 5) << 16);
-    slot.word = slot.level * TABLE + (uint)cell.y;
-    slot.bit = 1u << (uint)cell.x;
+    slot.key = ((uint)(slot.page.x >> LOOGA_PAGE_TABLE_SHIFT) & 0xFFFFu) | ((uint)(slot.page.y >> LOOGA_PAGE_TABLE_SHIFT) << 16);
+    slot.word = LoogaPageWord(slot.level, cell);
+    slot.bit = LoogaPageBit(cell);
     return slot;
 }
 
@@ -168,12 +184,12 @@ uint PageFrame()
     return (uint)_LoogaGpuPageFrame.x;
 }
 
-// The row of a toroidal word that the level window holds (0: the row is outside).
-uint WindowRowMask(uint level, uint row)
+// The columns of a table row that the level window holds, without inset pages at each border (0: the row is outside).
+uint2 WindowRowMask(uint level, uint row, int inset)
 {
     float4 window = _LoogaGpuPageWindows[level];
-    int2 first = (int2)window.xy;
-    int pages = (int)window.z;
+    int2 first = (int2)window.xy + inset;
+    int pages = (int)window.z - 2 * inset;
     if ((int)(((int)row - first.y) & TABLE_MASK) >= pages) return 0u;
     return LoogaPageRowMask(first.x, pages);
 }
@@ -200,16 +216,6 @@ bool IsRefilled(Slot slot)
     return (_LoogaGpuPageMasks[MASK_HISTORY + (section - 1u) * MASK_WORDS + slot.word] & slot.bit) != 0u;
 }
 
-uint RotateLeft(uint value)
-{
-    return (value << 1) | (value >> 31);
-}
-
-uint RotateRight(uint value)
-{
-    return (value >> 1) | (value << 31);
-}
-
 groupshared uint gs_Wanted[MASK_WORDS];
 groupshared uint gs_Read[MASK_WORDS];
 
@@ -223,20 +229,30 @@ void LoogaPagesWanted(uint row : SV_GroupIndex)
     [loop]
     for (level = 0u; level < LEVELS; level++)
     {
-        uint word = level * TABLE;
-        uint marks = 0u;
-        uint windowMask = level < levelCount ? WindowRowMask(level, row) : 0u;
+        uint2 marks = 0u;
+        bool used = level < levelCount;
+        uint2 windowMask = used ? WindowRowMask(level, row, 0) : 0u;
+        uint2 resident = used && level >= (uint)_LoogaGpuPagePool.w
+            ? WindowRowMask(level, row, (int)_LoogaGpuPageCamera[level].z)
+            : 0u;
         [loop]
         for (int offset = -margin; offset <= margin; offset++)
-            marks |= _LoogaGpuPageMarks[word + (uint)(((int)row + offset) & TABLE_MASK)];
-        uint wide = marks;
+        {
+            uint markWord = LoogaPageRowWord(level, (int)row + offset);
+            marks |= uint2(_LoogaGpuPageMarks[markWord], _LoogaGpuPageMarks[markWord + 1u]);
+        }
+        uint2 wide = marks;
         [loop]
         for (int step = 0; step < margin; step++)
-            wide |= RotateLeft(wide) | RotateRight(wide);
-        // The last level keeps its whole window and takes dynamic casters there (it has no coarser level).
-        uint read = level + 1u == levelCount ? windowMask : wide & windowMask;
-        gs_Read[word + row] = read;
-        gs_Wanted[word + row] = level >= (uint)_LoogaGpuPagePool.w ? windowMask : read;
+            wide |= LoogaRotatePageRow(wide, 1) | LoogaRotatePageRow(wide, -1);
+        // The last level keeps its resident pages and takes dynamic casters there (it has no coarser level).
+        uint2 read = (wide & windowMask) | (level + 1u == levelCount ? resident : 0u);
+        uint2 wanted = read | resident;
+        uint word = LoogaPageRowWord(level, (int)row);
+        gs_Read[word] = read.x;
+        gs_Read[word + 1u] = read.y;
+        gs_Wanted[word] = wanted.x;
+        gs_Wanted[word + 1u] = wanted.y;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -246,25 +262,28 @@ void LoogaPagesWanted(uint row : SV_GroupIndex)
     for (int parentLevel = 1; parentLevel < LEVELS; parentLevel++)
     {
         uint childLevel = (uint)parentLevel - 1u;
-        uint child = (uint)parentLevel < levelCount ? gs_Read[childLevel * TABLE + row] : 0u;
-        if (child != 0u)
+        uint childWord = LoogaPageRowWord(childLevel, (int)row);
+        uint2 child = (uint)parentLevel < levelCount ? uint2(gs_Read[childWord], gs_Read[childWord + 1u]) : 0u;
+        if (any(child != 0u))
         {
-            float4 window = _LoogaGpuPageWindows[childLevel];
-            int2 first = (int2)window.xy;
+            int2 first = (int2)_LoogaGpuPageWindows[childLevel].xy;
             int parentRow = (first.y + (((int)row - first.y) & TABLE_MASK)) >> 1;
-            uint parents = 0u;
+            uint2 parents = 0u;
             [loop]
-            for (int column = 0; column < (int)window.z; column++)
+            for (int column = 0; column < TABLE; column++)
             {
-                int x = first.x + column;
-                if ((child >> ((uint)x & TABLE_MASK) & 1u) != 0u)
-                    parents |= 1u << ((uint)(x >> 1) & TABLE_MASK);
+                if (((column < 32 ? child.x : child.y) >> ((uint)column & 31u) & 1u) == 0u) continue;
+
+                int x = (first.x + ((column - first.x) & TABLE_MASK)) >> 1;
+                parents |= LoogaPageRowMask(x, 1);
             }
 
-            uint targetRow = (uint)parentRow & TABLE_MASK;
-            parents &= WindowRowMask((uint)parentLevel, targetRow);
-            InterlockedOr(gs_Read[parentLevel * TABLE + targetRow], parents);
-            InterlockedOr(gs_Wanted[parentLevel * TABLE + targetRow], parents);
+            parents &= WindowRowMask((uint)parentLevel, (uint)parentRow & TABLE_MASK, 0);
+            uint parentWord = LoogaPageRowWord((uint)parentLevel, parentRow);
+            InterlockedOr(gs_Read[parentWord], parents.x);
+            InterlockedOr(gs_Read[parentWord + 1u], parents.y);
+            InterlockedOr(gs_Wanted[parentWord], parents.x);
+            InterlockedOr(gs_Wanted[parentWord + 1u], parents.y);
         }
 
         GroupMemoryBarrierWithGroupSync();
@@ -272,9 +291,9 @@ void LoogaPagesWanted(uint row : SV_GroupIndex)
 
     uint history = HistoryWord();
     [loop]
-    for (level = 0u; level < LEVELS; level++)
+    for (uint rowWord = 0u; rowWord < LEVELS * ROW_WORDS; rowWord++)
     {
-        uint word = level * TABLE + row;
+        uint word = LoogaPageRowWord(rowWord / ROW_WORDS, (int)row) + rowWord % ROW_WORDS;
         _LoogaGpuPageMasks[MASK_DYNAMIC + word] = 0u;
         _LoogaGpuPageMasks[MASK_FILL + word] = 0u;
         if (history != NO_PAGE) _LoogaGpuPageMasks[history + word] = 0u;
@@ -531,15 +550,20 @@ void LoogaPagesAssign(uint3 id : SV_DispatchThreadID)
     {
         bool dirty = (flags & SLOT_DIRTY) != 0u;
         bool fill = dirty && wanted && planned;
-        bool visible = !dirty || fill;
+        // A page that must draw again keeps its old texels until its fill: a stale shadow for a frame or two shows much
+        // less than the coarser level, which loses the fine casters (grass) in a square of pages. Each physical page
+        // filled once in the frame that assigned it (a new page is always planned).
+        bool stale = dirty && wanted && !planned;
+        bool visible = !dirty || fill || (stale && _LoogaGpuPageRules.z > 0.5);
         if (fill)
         {
             flags |= SLOT_FILL;
             InterlockedAdd(_LoogaGpuPageCounters[COUNT_FILL_LEVEL + slot.level], 1u, unused);
         }
-        else if (dirty && wanted)
+        else if (stale)
         {
             InterlockedAdd(_LoogaGpuPageCounters[COUNT_LATE], 1u, unused);
+            InterlockedAdd(_LoogaGpuPageCounters[COUNT_STALE], 1u, unused);
         }
 
         if (visible) flags |= SLOT_VISIBLE;
@@ -589,6 +613,9 @@ void LoogaPagesOffsets()
     _LoogaGpuPageArgs[ARGS_APRON] = 1u;
     _LoogaGpuPageArgs[ARGS_APRON + 1] = 1u;
     _LoogaGpuPageArgs[ARGS_APRON + 2] = pages;
+    _LoogaGpuPageArgs[ARGS_BOUNDS] = fills;
+    _LoogaGpuPageArgs[ARGS_BOUNDS + 1] = 1u;
+    _LoogaGpuPageArgs[ARGS_BOUNDS + 2] = 1u;
     _LoogaGpuPageCounters[COUNT_FILLS] = fills;
     _LoogaGpuPageCounters[COUNT_LISTED] = pages;
     // The dynamic pages of the frame come after the new static pages in the free list.
@@ -639,6 +666,8 @@ void LoogaPagesTables(uint3 id : SV_DispatchThreadID)
     uint4 state = _LoogaGpuPageSlots[id.x];
     uint entry = 0u;
     uint lookup = NO_PAGE;
+    // A page that must draw again, or that fills in this frame, does not hold the depth of its casters yet.
+    _LoogaGpuPageOccluders[id.x] = (state.w & (SLOT_DIRTY | SLOT_FILL)) == 0u ? state.x : 0u;
     if (state.x != 0u)
     {
         uint page = state.x - 1u;
@@ -677,6 +706,50 @@ void LoogaPagesFeedback(uint3 id : SV_DispatchThreadID)
 {
     if (id.x < COUNT_TOTAL)
         _LoogaGpuPageFeedback[FEEDBACK_COUNTERS + id.x] = _LoogaGpuPageCounters[id.x];
-    if (id.x < LEVELS + 3u)
+    if (id.x < LEVELS + 4u)
         _LoogaGpuPageFeedback[FEEDBACK_MERGE + id.x] = _LoogaGpuPageMerged[id.x];
+}
+
+// After the static casters of the frame: the depth bounds of each page that they filled (LoogaPageBoundIndex).
+#if UNITY_REVERSED_Z
+#define FARTHEST(a, b) min(a, b)
+#else
+#define FARTHEST(a, b) max(a, b)
+#endif
+groupshared float gs_Bounds[LOOGA_PAGE_BOUND_TILES * LOOGA_PAGE_BOUND_TILES];
+
+float FarthestBound(uint2 tile, uint size)
+{
+    uint row = LOOGA_PAGE_BOUND_TILES;
+    float first = FARTHEST(gs_Bounds[tile.y * row + tile.x], gs_Bounds[tile.y * row + tile.x + size]);
+    return FARTHEST(first, FARTHEST(gs_Bounds[(tile.y + size) * row + tile.x], gs_Bounds[(tile.y + size) * row + tile.x + size]));
+}
+
+[numthreads(LOOGA_PAGE_BOUND_TILES, LOOGA_PAGE_BOUND_TILES, 1)]
+void LoogaPagesBounds(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    uint page = _LoogaGpuPageFilled[group.x].w;
+    uint poolPages = max((uint)_LoogaGpuPagePool.x, 1u);
+    uint2 origin = uint2(page % poolPages, page / poolPages) * LOOGA_PAGE_STRIDE + (thread.xy << LOOGA_PAGE_BOUND_SHIFT);
+    float bound = asfloat(_LoogaGpuPageDepths.Load(int3(origin, 0)));
+    [loop]
+    for (uint texel = 1u; texel < 256u; texel++)
+    {
+        bound = FARTHEST(bound, asfloat(_LoogaGpuPageDepths.Load(int3(origin + uint2(texel & 15u, texel >> 4), 0))));
+    }
+    gs_Bounds[index] = bound;
+    _LoogaGpuPageBounds[LoogaPageBoundIndex(page, 0u, thread.xy)] = bound;
+
+    // Each step takes the first tile of each 2 x 2 tiles of the step before, so its values stay in place.
+    [unroll]
+    for (uint step = 1u; step <= LOOGA_PAGE_BOUND_LAST_STEP; step++)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (all((thread.xy & ((1u << step) - 1u)) == 0u))
+        {
+            bound = FarthestBound(thread.xy, 1u << (step - 1u));
+            gs_Bounds[index] = bound;
+            _LoogaGpuPageBounds[LoogaPageBoundIndex(page, step, thread.xy >> step)] = bound;
+        }
+    }
 }

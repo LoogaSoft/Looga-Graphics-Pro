@@ -13,14 +13,21 @@
 //   InterlockedMax of the depth bits).
 // The VgShadowMerge pass of Hidden/Looga/Virtual Geometry then draws one quad for each listed bin into the atlas tile.
 // The raster uses 32-bit atomics only, so it also runs on GPUs without 64-bit atomics.
+// VgShadowRasterPages: the same raster of a level view straight into the shadow pages (LoogaShadowPageTarget.Dynamic), with
+// the page lookup in place of the bins. It needs no other kernel and no merge.
 #pragma kernel VgShadowReset
 #pragma kernel VgShadowAllocate
 #pragma kernel VgShadowClear
 #pragma kernel VgShadowRaster
+#pragma kernel VgShadowRasterPages VG_SHADOW_PAGES
 #pragma use_dxc
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgWindShadowFade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowPose.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgPlantFade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
 #define VG_SHADOW_BIN 32u
 #define VG_SHADOW_BLOCK_WORDS 1024u
@@ -47,6 +54,13 @@ RWByteAddressBuffer _VgShadowArguments;
 RWByteAddressBuffer _VgShadowPool;
 // Word 0: the blocks that the views of this frame asked for.
 RWByteAddressBuffer _VgShadowCounter;
+
+// VgShadowRasterPages: the pool texel of the first texel of each page (x | y << 16) or VG_NO_BLOCK, per table slot
+// (LoogaPageSlot), and the page pool (stored depth bits). _VgShadowPageWindow: xy = the global level texel of tile texel
+// (0, 0), z = the level.
+StructuredBuffer<uint> _VgShadowPageLookup;
+RWTexture2D<uint> _VgShadowPagePool;
+int4 _VgShadowPageWindow;
 
 // The view slot of the raster, the bins on each axis of a tile, the bins of a tile, the mask words of a view, the pool
 // blocks, the view slots of the frame (reset and allocate).
@@ -147,8 +161,9 @@ void VgShadowClear(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 }
 
 // Writes the biased depth of each covered texel center into the block of its bin. The vertices are on the 1/256 texel
-// grid, the depths are stored depths (reversed Z: larger is nearer).
-void RasterShadowTriangle(int2 vertices[3], float depths[3], float cullSign)
+// grid, the depths are stored depths (reversed Z: larger is nearer). fade: the shadow dissolve amount of the plant fade
+// (VgShadowFadeAmount): a fading caster leaves out a part of its texels.
+void RasterShadowTriangle(int2 vertices[3], float depths[3], float cullSign, float fade)
 {
     int2 minimum = min(min(vertices[0], vertices[1]), vertices[2]);
     int2 maximum = max(max(vertices[0], vertices[1]), vertices[2]);
@@ -210,31 +225,61 @@ void RasterShadowTriangle(int2 vertices[3], float depths[3], float cullSign)
         bias[edge] = EdgeBias(edgeStart[edge], edgeEnd[edge]);
     }
     float inverseArea = 1.0 / (float)area;
+#if !defined(VG_SHADOW_PAGES)
     uint blocks = _VgShadowView * _VgShadowBinCount;
+#endif
     for (int y = first.y; y <= last.y; y++)
     {
         int value0 = row[0];
         int value1 = row[1];
         int value2 = row[2];
+    #if defined(VG_SHADOW_PAGES)
+        // The page of the column: a triangle of at most 64 texels crosses at most 2 page columns in a row. Arithmetic shift:
+        // floor division for negative global texels too.
+        int2 globalTexel = int2(first.x, y) + _VgShadowPageWindow.xy;
+        uint block = _VgShadowPageLookup[LoogaPageSlot((uint)_VgShadowPageWindow.z, globalTexel >> LOOGA_PAGE_TEXEL_SHIFT)];
+    #else
         uint binRow = blocks + (uint)y / VG_SHADOW_BIN * _VgShadowBins;
         uint wordRow = ((uint)y % VG_SHADOW_BIN) * VG_SHADOW_BIN;
         // The block of the bin column: a triangle of at most 64 texels crosses at most 3 bin columns in a row.
         uint block = _VgShadowBinBlocks.Load((binRow + (uint)first.x / VG_SHADOW_BIN) * 4u);
+    #endif
         for (int x = first.x; x <= last.x; x++)
         {
+        #if defined(VG_SHADOW_PAGES)
+            globalTexel.x = x + _VgShadowPageWindow.x;
+            if (x != first.x && (globalTexel.x & (LOOGA_PAGE_TEXELS - 1)) == 0)
+            {
+                block = _VgShadowPageLookup[LoogaPageSlot((uint)_VgShadowPageWindow.z,
+                    globalTexel >> LOOGA_PAGE_TEXEL_SHIFT)];
+            }
+        #else
             if (x != first.x && ((uint)x % VG_SHADOW_BIN) == 0u)
             {
                 block = _VgShadowBinBlocks.Load((binRow + (uint)x / VG_SHADOW_BIN) * 4u);
             }
-            if (value0 + bias[0] >= 0 && value1 + bias[1] >= 0 && value2 + bias[2] >= 0)
+        #endif
+        #if defined(VG_SHADOW_PAGES)
+            int2 ditherTexel = globalTexel;
+        #else
+            int2 ditherTexel = int2(x, y);
+        #endif
+            if (value0 + bias[0] >= 0 && value1 + bias[1] >= 0 && value2 + bias[2] >= 0 &&
+                !(fade < 1.0 && VgShadowDissolveSkip(ditherTexel, fade)))
             {
                 float depth = ((float)value0 * depths[0] + (float)value1 * depths[1] + (float)value2 * depths[2]) *
                     inverseArea;
                 // The hardware clips depth outside 0 to 1 before the bias.
                 if (depth > 0.0 && depth <= 1.0 && block != VG_NO_BLOCK)
                 {
+                    uint stored = asuint(max(depth - depthBias, 1.0e-30));
+                #if defined(VG_SHADOW_PAGES)
+                    uint2 poolTexel = uint2(block & 0xFFFFu, block >> 16) + (uint2)(globalTexel & (LOOGA_PAGE_TEXELS - 1));
+                    InterlockedMax(_VgShadowPagePool[poolTexel], stored);
+                #else
                     uint word = block * VG_SHADOW_BLOCK_WORDS + wordRow + (uint)x % VG_SHADOW_BIN;
-                    _VgShadowPool.InterlockedMax(word * 4u, asuint(max(depth - depthBias, 1.0e-30)));
+                    _VgShadowPool.InterlockedMax(word * 4u, stored);
+                #endif
                 }
             }
             value0 += stepX[0];
@@ -251,8 +296,14 @@ groupshared int2 VgSharedVertices[VG_CLUSTER_VERTICES];
 groupshared float VgSharedDepths[VG_CLUSTER_VERTICES];
 groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
 
+#if defined(VG_SHADOW_PAGES)
+#define VG_RASTER_KERNEL VgShadowRasterPages
+#else
+#define VG_RASTER_KERNEL VgShadowRaster
+#endif
+
 [numthreads(128, 1, 1)]
-void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+void VG_RASTER_KERNEL(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint3 visible;
     // The same for the whole group, so no thread misses the barrier.
@@ -283,6 +334,9 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     float3 light = _VgShadowLight.xyz;
     // The bone palette of a wind instance (inactive for the others and for assembly parts).
     VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, card);
+    VgWindShadowFade(wind, instance, visible.x);
+    float poseShare = VgShadowPoseShare(instance, visible.x);
+    float fade = VgShadowFadeAmount(instance, visible.x);
     // A count from cluster data: capped to the shared arrays.
     uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
     for (uint local = thread; local < vertexCount; local += 128u)
@@ -303,7 +357,13 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         {
             normalOS = VgCardNormalOS(card - 1u, record.channels, positionOS);
         }
-        VgWindDeform(wind, cluster, local, positionOS, normalOS);
+        [branch]
+        if (poseShare > 0.0)
+        {
+            float3 restOS = positionOS;
+            VgWindDeform(wind, cluster, local, positionOS, normalOS);
+            if (poseShare < 1.0) positionOS = lerp(restOS, positionOS, poseShare);
+        }
         float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
         float3 biased;
         [branch]
@@ -338,5 +398,5 @@ void VgShadowRaster(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // A mirrored instance turns its triangles over. A two-sided instance keeps both faces (sign 0).
     float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgShadowCullSign : _VgShadowCullSign;
     cullSign = (instance.flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
-    RasterShadowTriangle(vertices, depths, cullSign);
+    RasterShadowTriangle(vertices, depths, cullSign, fade);
 }

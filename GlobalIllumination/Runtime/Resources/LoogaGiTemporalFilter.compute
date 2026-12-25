@@ -1,0 +1,47 @@
+// Adapted from the surface cache of Unity's Core Render Pipeline package (com.unity.render-pipelines.core 17.7),
+// Unity Companion License. See Third Party Notices.md.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal ps5 switch2
+
+#pragma kernel FilterTemporally
+
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiCommon.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiPatches.hlsl"
+
+StructuredBuffer<uint> _PatchCellIndices;
+StructuredBuffer<SphericalHarmonics::RGBL1> _InputPatchIrradiances;
+RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
+RWStructuredBuffer<SphericalHarmonics::RGBL1> _InputOutputPatchIrradiances;
+
+float _TemporalSmoothing;
+
+[numthreads(64, 1, 1)]
+void FilterTemporally(uint patchIdx : SV_DispatchThreadID)
+{
+    if (_PatchCellIndices[patchIdx] == PatchUtil::invalidCellIndex)
+        return;
+
+    PatchUtil::IrradianceState irradianceState = _PatchStatistics[patchIdx].irradianceState;
+
+    SphericalHarmonics::RGBL1 output = (SphericalHarmonics::RGBL1)0;
+    if (PatchUtil::GetUpdateCount(irradianceState) != 0)
+    {
+        float weight;
+        if (!PatchUtil::GetIsTemporalInitialized(irradianceState))
+        {
+            PatchUtil::SetIsTemporalInitialized(irradianceState, true);
+            _PatchStatistics[patchIdx].irradianceState = irradianceState;
+            weight = 0;
+        }
+        else
+        {
+            // The light of a new patch is a mean of all its rays already. A second mean would only show it later.
+            const float age = float(PatchUtil::GetUpdateCount(irradianceState)) / float(PatchUtil::updateMax);
+            weight = lerp(0.9f, 0.95f, _TemporalSmoothing) * saturate(age);
+        }
+        const SphericalHarmonics::RGBL1 newIrradiance = _InputPatchIrradiances[patchIdx];
+        const SphericalHarmonics::RGBL1 oldIrradiance = _InputOutputPatchIrradiances[patchIdx];
+        output = SphericalHarmonics::Lerp(newIrradiance, oldIrradiance, weight);
+    }
+
+    _InputOutputPatchIrradiances[patchIdx] = output;
+}

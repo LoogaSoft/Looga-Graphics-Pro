@@ -31,6 +31,8 @@ namespace LoogaSoft.Atmosphere.Tests
         [SetUp]
         public void SetUp()
         {
+            // An active sky of the open scene must not change the values of the test atmosphere.
+            LoogaSkyState.Current.Evaluate(null, 0f);
             _gameObject = new GameObject("Looga sky atmosphere test") { hideFlags = HideFlags.HideAndDontSave };
             _parameters = _gameObject.AddComponent<LoogaSkyAtmosphere>().GetParameters();
             _compute = Resources.Load<ComputeShader>("LoogaAtmosphereLuts");
@@ -40,6 +42,7 @@ namespace LoogaSoft.Atmosphere.Tests
         public void TearDown()
         {
             UnityEngine.Object.DestroyImmediate(_gameObject);
+            if (LoogaSky.Active != null) LoogaSky.Active.Apply();
         }
 
         [Test]

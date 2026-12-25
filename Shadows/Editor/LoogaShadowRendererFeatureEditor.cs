@@ -18,9 +18,14 @@ namespace LoogaSoft.Shadows.Editor
 
             DrawSection("Performance", "LoogaShadowRendererFeature.Performance", true, () =>
             {
-                EditorGUILayout.PropertyField(
-                    serializedObject.FindProperty("_virtualShadowPages"),
-                    new GUIContent("Virtual Shadow Pages"));
+                SerializedProperty pages = serializedObject.FindProperty("_virtualShadowPages");
+                EditorGUILayout.PropertyField(pages, new GUIContent("Virtual Shadow Pages"));
+                using (new EditorGUI.DisabledScope(!pages.boolValue))
+                {
+                    EditorGUILayout.PropertyField(
+                        serializedObject.FindProperty("_levelResolution"),
+                        new GUIContent("Level Resolution"));
+                }
                 EditorGUILayout.PropertyField(
                     serializedObject.FindProperty("_deferredDepthPrepass"),
                     new GUIContent("Deferred Depth Prepass"));

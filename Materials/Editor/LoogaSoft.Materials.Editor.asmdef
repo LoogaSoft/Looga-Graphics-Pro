@@ -1,0 +1,20 @@
+{
+  "name": "LoogaSoft.Materials.Editor",
+  "rootNamespace": "LoogaSoft.Materials.Editor",
+  "references": [
+    "LoogaSoft.VirtualGeometry.Runtime",
+    "LoogaSoft.Instancing.Runtime",
+    "Unity.RenderPipelines.Core.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

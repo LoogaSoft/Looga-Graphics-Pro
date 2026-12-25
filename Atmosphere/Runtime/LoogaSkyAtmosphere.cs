@@ -199,25 +199,27 @@ namespace LoogaSoft.Atmosphere
         /// </summary>
         public LoogaAtmosphereParameters GetParameters()
         {
+            LoogaSkyAtmosphereSettings sky = LoogaSkyState.Current.Atmosphere;
             Color groundAlbedo = _groundAlbedo.linear;
-            Vector3 mieScattering = ToVector(_mieScattering) * _mieScatteringScale;
-            Vector3 mieAbsorption = ToVector(_mieAbsorption) * _mieAbsorptionScale;
+            Vector3 mieScattering = ToVector(_mieScattering) * sky.mieScatteringScale.Or(_mieScatteringScale);
+            Vector3 mieAbsorption = ToVector(_mieAbsorption) * sky.mieAbsorptionScale.Or(_mieAbsorptionScale);
             return new LoogaAtmosphereParameters
             {
                 BottomRadius = _bottomRadius,
                 TopRadius = _bottomRadius + Mathf.Max(0.1f, _atmosphereHeight),
                 GroundHeight = _groundHeight,
-                RayleighScattering = ToVector(_rayleighScattering) * _rayleighScatteringScale,
+                RayleighScattering = ToVector(sky.rayleighScattering.Or(_rayleighScattering)) *
+                    sky.rayleighScatteringScale.Or(_rayleighScatteringScale),
                 RayleighDensityExpScale = -1f / _rayleighExponentialDistribution,
                 MieScattering = mieScattering,
                 MieExtinction = mieScattering + mieAbsorption,
                 MieDensityExpScale = -1f / _mieExponentialDistribution,
-                MieAnisotropy = _mieAnisotropy,
+                MieAnisotropy = sky.mieAnisotropy.Or(_mieAnisotropy),
                 Absorption = ToVector(_otherAbsorption) * _otherAbsorptionScale,
                 AbsorptionTipAltitude = _absorptionTipAltitude,
                 AbsorptionWidth = _absorptionWidth,
                 GroundAlbedo = new Vector3(groundAlbedo.r, groundAlbedo.g, groundAlbedo.b),
-                MultiScatteringFactor = _multiScatteringFactor,
+                MultiScatteringFactor = sky.multiScatteringFactor.Or(_multiScatteringFactor),
                 TransmittanceSamples = Mathf.Clamp(_transmittanceSamples, 1, LoogaAtmosphereMath.MaxSamples),
                 MultipleScatteringSamples = Mathf.Clamp(_multipleScatteringSamples, 1, LoogaAtmosphereMath.MaxSamples),
                 SkySamplesMin = Mathf.Clamp(_skySamplesMin, 1, LoogaAtmosphereMath.MaxSamples),
@@ -227,13 +229,15 @@ namespace LoogaSoft.Atmosphere
         }
 
         public float AerialPerspectiveStartDepth => _aerialPerspectiveStartDepth;
-        public float AerialPerspectiveViewDistanceScale => _aerialPerspectiveViewDistanceScale;
+        public float AerialPerspectiveViewDistanceScale =>
+            LoogaSkyState.Current.Atmosphere.aerialPerspectiveViewDistanceScale.Or(_aerialPerspectiveViewDistanceScale);
         public float HeightFogContribution => _heightFogContribution;
 
         /// <summary>
         /// Multiplies the sky luminance (linear colour).
         /// </summary>
-        public Vector3 SkyLuminanceFactor => ToVector(_skyLuminanceFactor);
+        public Vector3 SkyLuminanceFactor =>
+            ToVector(LoogaSkyState.Current.Atmosphere.skyLuminanceFactor.Or(_skyLuminanceFactor));
 
         /// <summary>
         /// Returns the sun transmittance at ground level for a direction toward the sun.
@@ -246,6 +250,34 @@ namespace LoogaSoft.Atmosphere
         private static Vector3 ToVector(Color color)
         {
             return new Vector3(color.r, color.g, color.b);
+        }
+        #endregion
+
+        #region Sky Profile
+        /// <summary>Tells the atmosphere and its readers that the sky profile changed the sun or the atmosphere.</summary>
+        internal static void NotifySkyChanged()
+        {
+            if (Active != null)
+            {
+                Active.NotifyChanged();
+            }
+            else
+            {
+                Changed?.Invoke();
+            }
+        }
+
+        /// <summary>Copies the values of this component into profile settings.</summary>
+        internal void CopyTo(LoogaSkyAtmosphereSettings settings)
+        {
+            settings.rayleighScatteringScale.Set(_rayleighScatteringScale);
+            settings.rayleighScattering.Set(_rayleighScattering);
+            settings.mieScatteringScale.Set(_mieScatteringScale);
+            settings.mieAbsorptionScale.Set(_mieAbsorptionScale);
+            settings.mieAnisotropy.Set(_mieAnisotropy);
+            settings.multiScatteringFactor.Set(_multiScatteringFactor);
+            settings.skyLuminanceFactor.Set(_skyLuminanceFactor);
+            settings.aerialPerspectiveViewDistanceScale.Set(_aerialPerspectiveViewDistanceScale);
         }
         #endregion
 

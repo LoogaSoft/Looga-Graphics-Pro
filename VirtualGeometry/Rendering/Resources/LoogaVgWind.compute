@@ -12,6 +12,9 @@
 // Range wind (instance ranges, VgScene.AddRange; Epic Dynamic Wind shape: shared per mesh, chosen per instance):
 // 5. VgWindSlices writes the phase-slice palettes of the wind meshes of the ranges: push and swing of each bone at
 //    strength 1 for VG_WIND_SLICES instance phases (three turns). The cost does not depend on the instance count.
+// With _VgWindMotion, the palettes and slices also hold the angles at the time of the last frame of the camera, for the
+// motion vectors (LoogaVgMotion.hlsl): _VgWindPreviousTurns for each palette entry, _VgWindPreviousSlices for each slice entry, the
+// last interaction offset in header row 0 zw, and the last strength of a range slot in state row 1 z.
 // 6. VgWindRangeStates runs one group for each moving range: for each slot the wind field at its pivot, its slice
 //    coordinate and its cut level (the 1 pixel rule of VgWindSelect).
 #pragma kernel VgWindReset
@@ -45,10 +48,21 @@ RWByteAddressBuffer _VgWindArgs;
 // The camera position (xyz) and its pixels per radian (w; 0 for an orthographic camera: every level moves).
 float4 _VgWindCamera;
 float _VgWindPixels;
+// The wind distances (VgWind.MatchShadowDistance): x the distance of the range slots in meters, y the largest distance of an
+// instance, z the distance for each meter of its radius (at least x), w 1: on, 0: the plants move at any distance.
+float4 _VgWindDistances;
+// The giant trees: x the smallest radius of a giant in meters, y its wind distance.
+float4 _VgWindGiants;
 // The palette capacity in entries.
 uint _VgWindCapacity;
 // The time of the mesh wind shader (_Time.y).
 float _VgWindTime;
+// 1: also write the angles at the time _VgWindPreviousTime (the last frame of this camera). 0: the previous buffers are
+// placeholders.
+uint _VgWindMotion;
+float _VgWindPreviousTime;
+RWStructuredBuffer<float2> _VgWindPreviousTurns;
+RWStructuredBuffer<float2> _VgWindPreviousSlices;
 
 #define VG_WIND_GROUP 64u
 
@@ -66,10 +80,35 @@ void VgWindReset(uint3 id : SV_DispatchThreadID)
     _VgWindCounters.Store4(32u, uint4(0u, 0u, 0u, 0u));
 }
 
+// The part of a wind distance in which the motion goes from full to the rest pose. Keep the same as VgWind.FadeShare.
+#define VG_WIND_FADE_SHARE 0.3
+
+// The share of the motion that is left at a distance from the camera. As the World Position Offset disable distance of
+// Unreal, one distance for the plant and its shadow: past it both rest, so a cached shadow has the pose of its plant.
+float VgWindFadeAt(float distance, float end)
+{
+    return _VgWindDistances.w == 0.0 ? 1.0 : saturate((end - distance) / (end * VG_WIND_FADE_SHARE));
+}
+
+// The same for an instance: from its center, as Unreal (VgWind.IsWithinWindDistance).
+float VgWindInstanceFade(VgInstanceRecord instance)
+{
+    float4 sphere = VgLoadMesh(instance.mesh).sphere;
+    float3 center = mul(instance.objectToWorld, float4(sphere.xyz, 1.0)).xyz;
+    float radius = sphere.w * VgMaximumScale(instance.objectToWorld);
+    float end = radius >= _VgWindGiants.x ? _VgWindGiants.y : clamp(radius * _VgWindDistances.z, _VgWindDistances.x, _VgWindDistances.y);
+    return VgWindFadeAt(distance(center, _VgWindCamera.xyz), end);
+}
+
 float VgWindMaterialTime(float4 direction)
 {
     // _WindTime >= 0 holds the wind still at that time (row 6 z).
     return direction.z >= 0.0 ? direction.z : _VgWindTime;
+}
+
+float VgWindPreviousMaterialTime(float4 direction)
+{
+    return direction.z >= 0.0 ? direction.z : _VgWindPreviousTime;
 }
 
 // The bone levels of a wind instance from this camera.
@@ -118,7 +157,7 @@ VgWindLevels VgWindLoadLevels(uint2 item)
     float strength, lean, baseStrength;
     float2 flow = direction.xy / max(length(direction.xy), 0.001);
     VegetationField(flow, pivot, VgWindMaterialTime(direction), false, strength, lean, baseStrength);
-    return VgWindLevelsAt(instance, meshRow, strength);
+    return VgWindLevelsAt(instance, meshRow, strength * VgWindInstanceFade(instance));
 }
 
 // The deepest level that moves at least threshold pixels (the 1 pixel rule), or -1.
@@ -197,6 +236,8 @@ void VgWindArgs(uint3 id : SV_DispatchThreadID)
 
 groupshared float3 VgWindShared[3];
 groupshared float4 VgWindSharedValues;
+// The values of VgWindSharedValues at the time of the last frame.
+groupshared float4 VgWindSharedPrevious;
 
 // The joint of a rest bone of a wind mesh at this frame (the shared wind field of the instance).
 VegetationSkeletonJoint VgWindRestJoint(uint restStart, uint bone, float time, float4 speedPhase, float3 wind,
@@ -243,8 +284,22 @@ void VgWindPalette(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         float3 wind = float3(flow.x, 0.0, flow.y);
         float3 across = float3(-flow.y, 0.0, flow.x);
         float instancePhase = dot(pivot.xz, float2(0.173, 0.317)) + VgInstanceCustomData(active.x).x * 6.283185;
-        float2 interaction = VegetationInteraction(pivot, false);
-        _VgWindPalette[header] = float4(interaction, 0.0, 0.0);
+        // Push and swing are linear in the strength. The last frame takes the same fade: it changes little in one frame.
+        float fade = VgWindInstanceFade(instance);
+        strength *= fade;
+        float2 interaction = VegetationInteraction(pivot, false) * fade;
+        float2 previousInteraction = interaction;
+        VgWindSharedPrevious = float4(windParams.y, instancePhase, strength, lean);
+        [branch]
+        if (_VgWindMotion != 0u)
+        {
+            float previousStrength, previousLean, previousBase;
+            VegetationField(flow, pivot, VgWindPreviousMaterialTime(direction), true, previousStrength, previousLean,
+                previousBase);
+            VgWindSharedPrevious.zw = float2(previousStrength * fade, previousLean);
+            previousInteraction = VegetationInteraction(pivot, true) * fade;
+        }
+        _VgWindPalette[header] = float4(interaction, previousInteraction);
         _VgWindPalette[header + 1u] = float4(wind, 0.0);
         _VgWindPalette[header + 2u] = float4(across, 0.0);
         _VgWindPalette[header + 3u] = 0.0;
@@ -258,6 +313,8 @@ void VgWindPalette(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     float3 wind = VgWindShared[0];
     float3 across = VgWindShared[1];
     float4 speedPhase = VgWindSharedValues;
+    float4 previousSpeedPhase = VgWindSharedPrevious;
+    float previousTime = VgWindPreviousMaterialTime(direction);
     uint bones = min(active.z, 4096u);
     for (uint bone = thread; bone < bones; bone += VG_WIND_GROUP)
     {
@@ -267,6 +324,13 @@ void VgWindPalette(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         uint row = header + (VG_WIND_HEADER_ENTRIES + bone) * VG_WIND_ENTRY_ROWS;
         _VgWindPalette[row] = float4(joint.turn, joint.push);
         _VgWindPalette[row + 1u] = float4(joint.side, joint.swing);
+        [branch]
+        if (_VgWindMotion != 0u)
+        {
+            VegetationSkeletonJoint previous = VgWindRestJoint(restStart, bone, previousTime, previousSpeedPhase, wind,
+                across, angles, frequency, params, parent);
+            _VgWindPreviousTurns[row / VG_WIND_ENTRY_ROWS] = float2(previous.push, previous.swing);
+        }
     }
 }
 
@@ -320,6 +384,15 @@ void VgWindSlices(uint3 id : SV_DispatchThreadID)
         float4(windParams.y, instancePhase, 1.0, lean), float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), angles,
         frequency, params, parent);
     _VgWindSlices[item.y + id.x] = float2(joint.push, joint.swing);
+    [branch]
+    if (_VgWindMotion != 0u)
+    {
+        // The lean comes from the field settings: the one of this frame is close enough.
+        joint = VgWindRestJoint(restStart, bone, VgWindPreviousMaterialTime(direction),
+            float4(windParams.y, instancePhase, 1.0, lean), float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), angles,
+            frequency, params, parent);
+        _VgWindPreviousSlices[item.y + id.x] = float2(joint.push, joint.swing);
+    }
 }
 
 // The moving ranges: x the range, y the first state row, z the wind mesh, w the slot capacity of the range.
@@ -358,6 +431,9 @@ void VgWindRangeStates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             VgWindWorldToObject = instance.worldToObject;
             float strength, lean, baseStrength;
             float2 flow = VegetationField(materialFlow, pivot, time, false, strength, lean, baseStrength);
+            // From the pivot, as the split of the range between the cached and the dynamic shadows (ShadowSplitPart).
+            float fade = VgWindFadeAt(distance(pivot, _VgWindCamera.xyz), _VgWindDistances.x);
+            strength *= fade;
             int cut = VgWindCut(VgWindLevelsAt(instance, meshRow, strength), _VgWindPixels);
             [branch]
             if (cut >= 0)
@@ -366,7 +442,16 @@ void VgWindRangeStates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
                 // coordinate: the phase modulo the slice period in slice steps.
                 float turns = dot(pivot.xz, float2(0.173, 0.317)) / (VG_WIND_SLICE_STEP * (float)VG_WIND_SLICES);
                 state0 = float4(flow, strength, frac(turns) * (float)VG_WIND_SLICES);
-                state1 = float4(VegetationInteraction(pivot, false), 0.0, asfloat((uint)cut));
+                float previousStrength = strength;
+                [branch]
+                if (_VgWindMotion != 0u)
+                {
+                    float previousLean, previousBase;
+                    VegetationField(materialFlow, pivot, VgWindPreviousMaterialTime(direction), true, previousStrength,
+                        previousLean, previousBase);
+                    previousStrength *= fade;
+                }
+                state1 = float4(VegetationInteraction(pivot, false) * fade, previousStrength, asfloat((uint)cut));
             }
         }
         uint stateRow = (moving.y + local) * VG_WIND_STATE_ROWS;

@@ -1,0 +1,169 @@
+// The shadow filter of the screen-space resolve with fewer filtered pixels (LoogaShadowRendererFeature.PixelsPerShadow). In each 2 x 2 block
+// the pixels of one surface take turns: one filters, and its visibility also goes to the others. A surface = about the same depth, so a
+// shadow never crosses the edge of an object. The denoise then runs for all pixels, as after the pixel pass.
+// The disk samples belong to the block and not to the pixel that filters, so the grain stays the same in each frame.
+#pragma kernel LoogaShareShadows
+#pragma kernel LoogaSharedShadowArguments
+#pragma kernel LoogaFilterSharedShadows
+
+// Doubling levels with a page table that propagates its entries: the other page modes use the pixel pass.
+#define _LOOGA_SHADOW_PAGES_PROPAGATED 1
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/DynamicScalingClamping.hlsl"
+
+TEXTURE2D_X(_LoogaPenumbraTexture);
+float4 _LoogaPenumbraTexture_TexelSize;
+#define LOOGA_PENUMBRA_TEXTURE _LoogaPenumbraTexture
+#define LOOGA_PENUMBRA_TEXEL_SIZE _LoogaPenumbraTexture_TexelSize
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaScreenSpaceShadowFilter.hlsl"
+
+// x: the pixels that one filtered pixel can serve with itself (1, 2 or 4), y: the frame.
+int4 _LoogaShare;
+// The largest difference of the eye depth in one surface, relative to the depth.
+float _LoogaShareDepth;
+// The filtered pixels: the block (x | y << 13), the pixel in the block << 26, the pixels that it serves << 28.
+RWStructuredBuffer<uint> _LoogaSharedPixels;
+RWStructuredBuffer<uint> _LoogaSharedCount;
+RWStructuredBuffer<uint> _LoogaSharedArguments;
+RWTexture2D<float2> _LoogaFilteredShadow;
+
+#define LOOGA_SHARE_THREADS 64
+// The groups in one row of the filter dispatch: one dimension holds at most 65,535 groups.
+#define LOOGA_SHARE_ROW 1024
+
+groupshared uint gs_Counts[LOOGA_SHARE_THREADS];
+
+// The turn of the first filtered pixel of a block. The order goes around the block. The extra step after four frames keeps it apart from
+// the subpixel positions of the jitter, which also repeat after four frames.
+uint LoogaShareStart(uint2 block)
+{
+    uint frame = (uint)_LoogaShare.y;
+    return frame + (frame >> 2) + (((block.x ^ block.y) & 1u) << 1) + (block.y & 1u);
+}
+
+uint2 LoogaShareOffset(uint place)
+{
+    return uint2((place ^ (place >> 1)) & 1u, place >> 1);
+}
+
+// One thread for each block. A group covers 16 x 16 pixels.
+[numthreads(8, 8, 1)]
+void LoogaShareShadows(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    uint2 block = id.xy;
+    uint2 size = (uint2)_LoogaShadowDepthTexture_TexelSize.zw;
+    uint start = LoogaShareStart(block);
+    float depths[4];
+    bool shades[4];
+    uint turn;
+    [unroll]
+    for (turn = 0u; turn < 4u; turn++)
+    {
+        uint2 pixel = block * 2u + LoogaShareOffset((start + turn) & 3u);
+        bool inside = all(pixel < size);
+        float deviceDepth = LOAD_TEXTURE2D_X(_LoogaShadowDepthTexture, min(pixel, size - 1u)).r;
+        shades[turn] = inside && !LoogaIsSky(deviceDepth);
+        depths[turn] = LinearEyeDepth(deviceDepth, _ZBufferParams);
+        if (inside && !shades[turn]) _LoogaFilteredShadow[pixel] = float2(1.0, 0.0);
+    }
+
+    // For each turn: the turn that filters for it, and the pixels that it serves.
+    uint sources[4] = { 0u, 1u, 2u, 3u };
+    uint served[4] = { 1u, 1u, 1u, 1u };
+    [unroll]
+    for (turn = 1u; turn < 4u; turn++)
+    {
+        [unroll]
+        for (uint other = 0u; other < turn; other++)
+        {
+            bool takes = shades[turn] && shades[other] && sources[turn] == turn && sources[other] == other &&
+                served[other] < (uint)_LoogaShare.x &&
+                abs(depths[other] - depths[turn]) <= _LoogaShareDepth * min(depths[other], depths[turn]);
+            sources[turn] = takes ? other : sources[turn];
+            served[other] += takes ? 1u : 0u;
+        }
+    }
+
+    uint entries[4];
+    uint count = 0u;
+    [unroll]
+    for (turn = 0u; turn < 4u; turn++)
+    {
+        uint mask = 0u;
+        [unroll]
+        for (uint user = 0u; user < 4u; user++)
+            mask |= shades[user] && sources[user] == turn ? 1u << ((start + user) & 3u) : 0u;
+        bool filters = shades[turn] && sources[turn] == turn;
+        entries[turn] = filters ? block.x | (block.y << 13) | (((start + turn) & 3u) << 26) | (mask << 28) : 0u;
+        count += filters ? 1u : 0u;
+    }
+
+    // The place of the group's entries in the list, then the place of this thread in the group.
+    gs_Counts[index] = count;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint before = 0u;
+    uint total = 0u;
+    [loop]
+    for (uint thread = 0u; thread < LOOGA_SHARE_THREADS; thread++)
+    {
+        before += thread < index ? gs_Counts[thread] : 0u;
+        total += gs_Counts[thread];
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index == 0u)
+    {
+        uint first;
+        InterlockedAdd(_LoogaSharedCount[0], total, first);
+        gs_Counts[0] = first;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    uint entry = gs_Counts[0] + before;
+    [unroll]
+    for (turn = 0u; turn < 4u; turn++)
+    {
+        if (entries[turn] != 0u)
+        {
+            _LoogaSharedPixels[entry] = entries[turn];
+            entry++;
+        }
+    }
+}
+
+[numthreads(1, 1, 1)]
+void LoogaSharedShadowArguments()
+{
+    uint groups = (_LoogaSharedCount[0] + LOOGA_SHARE_THREADS - 1u) / LOOGA_SHARE_THREADS;
+    _LoogaSharedArguments[0] = min(groups, LOOGA_SHARE_ROW);
+    _LoogaSharedArguments[1] = (groups + LOOGA_SHARE_ROW - 1u) / LOOGA_SHARE_ROW;
+    _LoogaSharedArguments[2] = 1u;
+}
+
+[numthreads(LOOGA_SHARE_THREADS, 1, 1)]
+void LoogaFilterSharedShadows(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint entry = (group.y * LOOGA_SHARE_ROW + group.x) * LOOGA_SHARE_THREADS + thread;
+    if (entry >= _LoogaSharedCount[0])
+        return;
+
+    uint packed = _LoogaSharedPixels[entry];
+    uint2 block = uint2(packed & 0x1FFFu, (packed >> 13) & 0x1FFFu);
+    uint place = (packed >> 26) & 3u;
+    uint2 pixel = block * 2u + LoogaShareOffset(place);
+    // A 4 x 4 pixel tile has 16, 8 or 4 filtered pixels, and they share one large disk.
+    uint pixelsPerShadow = (uint)_LoogaShare.x;
+    uint tile = (((block.x ^ block.y) & 1u) << 1) | (block.y & 1u);
+    uint turn = (place - LoogaShareStart(block)) & 3u;
+    float phase = pixelsPerShadow <= 1u ? LoogaTilePhase(pixel) : pixelsPerShadow == 2u ? (turn >> 1) * 4u + tile : tile;
+    float3 shadow = LoogaRefilterPixel((pixel + 0.5) * _LoogaShadowDepthTexture_TexelSize.xy, phase, 16.0 / pixelsPerShadow);
+    [unroll]
+    for (uint user = 0u; user < 4u; user++)
+    {
+        if (((packed >> (28u + user)) & 1u) != 0u)
+            _LoogaFilteredShadow[block * 2u + LoogaShareOffset(user)] = shadow.xy;
+    }
+}

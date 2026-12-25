@@ -48,6 +48,8 @@ namespace LoogaSoft.VirtualGeometry
         private const long NeverFrame = long.MinValue / 4;
         private const int MinimumPaletteEntries = 1 << 16;
         private const int MaximumPaletteEntries = 1 << 22;
+        // The palette starts at 16 MB. A camera in the dense jungle of Kubera World needs about a tenth of it.
+        private const int InitialPaletteEntries = 1 << 19;
 
         private static readonly int SkeletonId = Shader.PropertyToID("_WindSkeleton");
         private static readonly int GridId = Shader.PropertyToID("_WindSkeletonGrid");
@@ -65,7 +67,116 @@ namespace LoogaSoft.VirtualGeometry
         private const float StrengthMargin = 1.02f;
         // A dynamic instance leaves the set only below this share of the pixel threshold (no flicker at the border).
         private const float LeaveShare = 0.8f;
+        // The shadow of a part follows the wind when the part moves at least this fast for the camera, in radians per second
+        // (about half a degree). A giant tree moves far but slowly, so its shadow stands still except beside its crown.
+        // Internal for comparisons.
+        internal static float MinimumShadowSpeed = 0.01f;
 
+        /// <summary>
+        /// True (default): a plant and its shadow share one wind distance, as the World Position Offset disable distance of
+        /// Unreal. Within it both move, past it both rest, so the leaves do not move through a shadow that stands still. The
+        /// motion fades out over the last part of the distance. False: the plants move at any distance, and their shadows
+        /// only within <see cref="ShadowDistance"/> (comparisons).
+        /// </summary>
+        public static bool MatchShadowDistance { get; set; } = true;
+
+        /// <summary>The wind distance of the grass and small plants (ranges), and the smallest of an instance, in meters.</summary>
+        public static float PlantDistance { get; set; } = 40f;
+
+        /// <summary>
+        /// The largest wind distance of an instance that is not a giant, in meters (the trees of the jungle sample of Unreal:
+        /// 180).
+        /// </summary>
+        public static float TreeDistance { get; set; } = 180f;
+
+        /// <summary>
+        /// The wind distance of the giant trees (<see cref="GiantRadius"/>), in meters from the center. As the disable distance
+        /// of each component in Unreal: their moving shadows cost the most (Kubera World 2026-12-21, forest view at 4K: two
+        /// giants about half of the moving shadows of all trees within 180 m).
+        /// </summary>
+        public static float GiantDistance { get; set; } = 60f;
+
+        // An instance with at least this radius in meters is a giant.
+        private const float GiantRadius = 50f;
+
+        /// <summary>The largest wind distance of any plant, in meters.</summary>
+        internal static float LargestDistance => Mathf.Max(TreeDistance, Mathf.Max(PlantDistance, GiantDistance));
+
+        /// <summary>
+        /// True (default): the shadows of trees past <see cref="ShadowPoseDistance"/> stand still in the rest pose and stay in the cached
+        /// pages, and each pixel of a tree takes the shadow of its place in that pose (LoogaVgShadowPose.hlsl), so the trees sway to
+        /// <see cref="TreeDistance"/> without a shadow that draws each frame. Needs <see cref="MatchShadowDistance"/> and
+        /// <see cref="WritesShadowPoses"/>. False: the shadows of all swaying trees draw each frame.
+        /// </summary>
+        public static bool RestShadows { get; set; } = true;
+
+        /// <summary>
+        /// True while the shading of the present camera writes the way of each pixel to its shadow pose (VgCameraRenderer sets it
+        /// before <see cref="Record"/>). Without it, leaves would move through a shadow that stands still.
+        /// </summary>
+        internal static bool WritesShadowPoses { get; set; }
+
+        /// <summary>The distance in meters, from the pivot, within which the shadow of a tree follows its leaves with <see cref="RestShadows"/>.</summary>
+        public static float ShadowPoseDistance { get; set; } = VgCameraRenderer.DefaultMovingShadowDistance;
+
+        /// <summary>
+        /// The distance in meters within which the shadows of grass and small plants (ranges) follow their leaves with
+        /// <see cref="RestShadows"/>. Between it and <see cref="PlantDistance"/> the leaves sway and take the shadow of their rest pose.
+        /// </summary>
+        public static float PlantShadowDistance { get; set; } = VgCameraRenderer.DefaultMovingShadowDistance;
+
+        internal static bool UsesRestShadows => MatchShadowDistance && RestShadows && WritesShadowPoses;
+
+        /// <summary>
+        /// True when each pixel takes the shadow of its place in the shadow pose. The hold needs it also when the shadows of all
+        /// trees move, and from before its start, so nothing changes at that moment.
+        /// </summary>
+        internal static bool UsesShadowPoses => UsesRestShadows ||
+            MatchShadowDistance && WritesShadowPoses && (VgCameraRenderer.HoldShadowsWhenFast || HoldMotion < 1f);
+
+        /// <summary>
+        /// The share of the wind motion in the shadows of the present camera (<see cref="VgShadowHold.Motion"/>). VgCameraRenderer sets it
+        /// before <see cref="Record"/>.
+        /// </summary>
+        internal static float HoldMotion { get; set; } = 1f;
+
+        /// <summary>
+        /// The share of the patches whose shadows can draw each frame for the present camera (<see cref="VgShadowHold.Moving"/>).
+        /// VgCameraRenderer sets it before <see cref="Record"/>.
+        /// </summary>
+        internal static float HoldMoving { get; set; } = 1f;
+
+        // The patches that the hold moves together, in meters. All plants of a place go in one frame, so its pages draw again once.
+        private const float HoldCellSize = 16f;
+        // The shadow pose distance when the shadows of all trees move: past every plant.
+        private const float NoShadowPoseDistance = 1e5f;
+
+        /// <summary>True when the shadows of the ranges stop before their leaves.</summary>
+        internal static bool UsesPlantShadowDistance => UsesRestShadows && PlantShadowDistance < PlantDistance;
+
+        /// <summary>The largest distance of a range slot whose shadow draws each frame, in meters.</summary>
+        internal static float ActivePlantShadowDistance => UsesPlantShadowDistance ? PlantShadowDistance : PlantDistance;
+
+        /// <summary>The largest distance of a plant whose shadow draws each frame, in meters.</summary>
+        internal static float LargestShadowDistance => UsesRestShadows ? Mathf.Max(ActivePlantShadowDistance, ShadowPoseDistance) : LargestDistance;
+
+        // A giant sways as the other trees when its shadow can stand still.
+        private static float ActiveGiantDistance => UsesRestShadows ? Mathf.Max(TreeDistance, GiantDistance) : GiantDistance;
+
+        // The wind distance of an instance for each meter of its radius, between PlantDistance and TreeDistance: a tree of 10 m
+        // moves to 100 m, a bush of 4 m to 40 m.
+        private const float DistancePerRadius = 20f;
+        // The parts of a skeleton (MovingPart): the cells along the largest side of the skeleton, and the sample spacing
+        // along an element as a share of a cell.
+        private const int PartCells = 24;
+        private const float PartSampleShare = 0.5f;
+        private const int MaximumPartSamples = 16;
+
+        private static readonly int DistancesId = Shader.PropertyToID("_VgWindDistances");
+        private static readonly int ShadowPoseId = Shader.PropertyToID("_VgWindShadowPose");
+        private static readonly int PlantShadowDistanceId = Shader.PropertyToID("_VgWindPlantShadowDistance");
+        private static readonly int ShadowHeldId = Shader.PropertyToID("_VgWindShadowHeld");
+        private static readonly int GiantsId = Shader.PropertyToID("_VgWindGiants");
         private static readonly int InstancesId = Shader.PropertyToID("_VgWindInstances");
         private static readonly int PaletteId = Shader.PropertyToID("_VgWindPalette");
         private static readonly int MeshesId = Shader.PropertyToID("_VgWindMeshes");
@@ -80,6 +191,10 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int PixelsId = Shader.PropertyToID("_VgWindPixels");
         private static readonly int CapacityId = Shader.PropertyToID("_VgWindCapacity");
         private static readonly int TimeId = Shader.PropertyToID("_VgWindTime");
+        private static readonly int MotionId = Shader.PropertyToID("_VgWindMotion");
+        private static readonly int PreviousTimeId = Shader.PropertyToID("_VgWindPreviousTime");
+        private static readonly int PreviousTurnsId = Shader.PropertyToID("_VgWindPreviousTurns");
+        private static readonly int PreviousSlicesId = Shader.PropertyToID("_VgWindPreviousSlices");
         private static readonly int MeshRowsId = Shader.PropertyToID("_VgMeshRows");
         private static readonly int MeshTableRowsId = Shader.PropertyToID("_VgMeshTableRows");
         private static readonly int RangeStatesId = Shader.PropertyToID("_VgWindRangeStates");
@@ -95,6 +210,20 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly string[] FieldArrays8 = { "_LoogaFieldPositions", "_LoogaFieldDirections" };
         private static readonly string[] FieldArrays16 = { "_LoogaInteractionSpheres", "_LoogaInteractionStrengths" };
         private static readonly string[] FieldInts = { "_LoogaFieldVolumeCount", "_LoogaInteractionCount" };
+        // Their values of the last frame, for the motion vectors.
+        private static readonly string[] PreviousFieldVectors =
+        {
+            "_LoogaFieldPreviousDirection", "_LoogaFieldPreviousGust", "_LoogaFieldPreviousWave"
+        };
+        private static readonly string[] PreviousFieldArrays8 = { "_LoogaFieldPreviousPositions", "_LoogaFieldPreviousDirections" };
+        private static readonly string[] PreviousFieldArrays16 =
+        {
+            "_LoogaInteractionPreviousSpheres", "_LoogaInteractionPreviousStrengths"
+        };
+        private static readonly string[] PreviousFieldInts =
+        {
+            "_LoogaFieldPreviousVolumeCount", "_LoogaInteractionPreviousCount"
+        };
 
         /// <summary>The bones and tables of one mesh with one wind material.</summary>
         internal sealed class WindMesh
@@ -110,6 +239,8 @@ namespace LoogaSoft.VirtualGeometry
             public uint[] Map;
             public Vector4[] Rest;
             public Vector4 Reach;
+            // Where the skeleton moves (BuildParts).
+            public MovingPart[] Parts = Array.Empty<MovingPart>();
             // The largest move of a vertex by one level (MaxLevelMove) and by all levels (MaxMove) at the strongest wind,
             // and the interaction offset, in object meters (VgWind.UpdateDynamic).
             public float MaxLevelMove;
@@ -120,6 +251,16 @@ namespace LoogaSoft.VirtualGeometry
             // The ranges that use the mesh, and the first entry of its phase slices (LayoutSlices).
             public int RangeReferences;
             public int SliceStart;
+        }
+
+        /// <summary>
+        /// One cell of a wind skeleton: the object space box of its element samples, and for each level the largest arm, the
+        /// distance in object meters that a sample moves for each radian of the level angle.
+        /// </summary>
+        internal struct MovingPart
+        {
+            public Bounds Box;
+            public Vector4 Arms;
         }
 
         /// <summary>
@@ -240,8 +381,14 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _slices;
         private GraphicsBuffer _sliceMeshes;
         private GraphicsBuffer _moving;
+        // The angles of the last frame (LoogaVgMotion.hlsl). Made for the first camera that needs motion vectors.
+        private GraphicsBuffer _previousTurns;
+        private GraphicsBuffer _previousSlices;
+        private GraphicsBuffer _placeholderTurns;
+        private bool _motion;
         private uint[] _meshWords = Array.Empty<uint>();
         private int _paletteEntries;
+        private int _paletteNeed;
         private bool _readbackPending;
         private int _readbackFrame;
         private bool _disposed;
@@ -322,11 +469,10 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public bool Track(int handle, VgMeshData data, Material[] materials)
         {
-            Untrack(handle);
             Material material = FindWindMaterial(materials);
-            if (material == null) return false;
-
-            WindMesh mesh = Acquire(data, material);
+            // The new wind mesh first: an instance that keeps its wind mesh must not release it and build it again.
+            WindMesh mesh = material != null ? Acquire(data, material) : null;
+            Untrack(handle);
             if (mesh == null) return false;
 
             if (handle >= _instanceMeshes.Length)
@@ -441,8 +587,24 @@ namespace LoogaSoft.VirtualGeometry
             _rangeList.RemoveAt(_rangeList.Count - 1);
         }
 
+        /// <summary>The data of a mesh that a wind mesh holds, or null.</summary>
+        internal VgMeshData FindData(Hash128 hash)
+        {
+            foreach (WindMesh mesh in _meshList)
+            {
+                if (mesh.Data.SourceHash == hash) return mesh.Data;
+            }
+            return null;
+        }
+
         private WindMesh Acquire(VgMeshData data, Material material)
         {
+            if (data == null)
+            {
+                Debug.LogWarning($"Looga Virtual Geometry: '{material.name}' keeps the rest pose on virtual geometry: the scene " +
+                    "released the mesh data after the upload. Give the mesh to VgScene.SetMaterials.");
+                return null;
+            }
             var key = (data, material);
             if (_meshes.TryGetValue(key, out WindMesh mesh))
             {
@@ -600,7 +762,71 @@ namespace LoogaSoft.VirtualGeometry
                 mesh.Rest[bone * RestRows + 2] = new Vector4(Level(element), info.g, root ? 1f : 0f, 0f);
             }
             mesh.Reach = reach;
+            mesh.Parts = BuildParts(mesh.Rest, material.GetVector(ParamsId));
             return null;
+        }
+
+        // Samples each bone from its pivot to its tip and collects the samples in cells. The arm of a level is the distance
+        // of the sample from the pivot of its bone of that level, times the share of the turn at the sample
+        // (VegetationSkeletonAlong), with the anchor of the skeleton (_WindSkeletonParams.w). Internal for the tests.
+        internal static MovingPart[] BuildParts(Vector4[] rest, Vector4 bend)
+        {
+            int bones = rest.Length / RestRows;
+            var skeleton = new Bounds();
+            for (int bone = 0; bone < bones; bone++)
+            {
+                Vector3 pivot = rest[bone * RestRows];
+                if (bone == 0) skeleton = new Bounds(pivot, Vector3.zero);
+                skeleton.Encapsulate(pivot);
+                skeleton.Encapsulate(pivot + (Vector3)rest[bone * RestRows + 1] * rest[bone * RestRows].w);
+            }
+            float cell = Mathf.Max(Mathf.Max(skeleton.size.x, skeleton.size.y, skeleton.size.z) / PartCells, 0.01f);
+            var parts = new Dictionary<Vector3Int, MovingPart>();
+            for (int bone = 0; bone < bones; bone++)
+            {
+                Vector3 pivot = rest[bone * RestRows];
+                Vector3 axis = rest[bone * RestRows + 1];
+                float length = rest[bone * RestRows].w;
+                int samples = Mathf.Clamp(Mathf.CeilToInt(length / (cell * PartSampleShare)), 1, MaximumPartSamples);
+                for (int sample = 1; sample <= samples; sample++)
+                {
+                    Vector3 position = pivot + axis * (length * sample / samples);
+                    Vector4 arms = Arms(rest, bone, position, bend);
+                    var key = Vector3Int.FloorToInt((position - skeleton.min) / cell);
+                    if (parts.TryGetValue(key, out MovingPart part))
+                    {
+                        part.Box.Encapsulate(position);
+                        part.Arms = Vector4.Max(part.Arms, arms);
+                    }
+                    else
+                    {
+                        part = new MovingPart { Box = new Bounds(position, Vector3.zero), Arms = arms };
+                    }
+                    parts[key] = part;
+                }
+            }
+            var result = new MovingPart[parts.Count];
+            parts.Values.CopyTo(result, 0);
+            return result;
+        }
+
+        private static Vector4 Arms(Vector4[] rest, int bone, Vector3 position, Vector4 bend)
+        {
+            Vector4 arms = Vector4.zero;
+            for (int step = 0; step < 4; step++)
+            {
+                Vector4 pivot = rest[bone * RestRows];
+                Vector4 axis = rest[bone * RestRows + 1];
+                Vector4 info = rest[bone * RestRows + 2];
+                Vector3 offset = position - (Vector3)pivot;
+                float along = Mathf.Clamp01(Vector3.Dot(offset, axis) / Mathf.Max(pivot.w * bend.x, 0.01f));
+                arms[Mathf.Clamp((int)info.x, 0, 3)] += offset.magnitude * Mathf.Pow(along, Mathf.Max(bend.z, 0.01f));
+                int parent = (int)axis.w;
+                if (info.z > 0f || parent == bone || parent < 0 || parent * RestRows >= rest.Length) break;
+
+                bone = parent;
+            }
+            return bend.w > 0f ? arms * Mathf.SmoothStep(0f, 1f, position.y / bend.w) : arms;
         }
 
         /// <summary>
@@ -796,17 +1022,49 @@ namespace LoogaSoft.VirtualGeometry
 
         #region Frame
         /// <summary>
+        /// The largest move of a vertex of any wind instance at scale 1 in this frame, in meters: the growth of the instance
+        /// chunk bounds (VgScene.Chunks.cs).
+        /// </summary>
+        internal float LargestGrowth { get; private set; }
+
+        /// <summary>The angles of this and of the last frame, for tests.</summary>
+        internal GraphicsBuffer Palette => _palette;
+        internal GraphicsBuffer SliceAngles => _slices;
+        internal GraphicsBuffer PreviousTurns => _previousTurns;
+        internal GraphicsBuffer PreviousSlices => _previousSlices;
+
+        /// <summary>The time of the mesh wind shader (URP ScriptableRenderer: _Time.y).</summary>
+        public static float CurrentTime => FixedTime ?? (Application.isPlaying ? Time.time : Time.realtimeSinceStartup);
+
+        /// <summary>When set, the time of the wind (comparisons at the same moment of the motion).</summary>
+        internal static float? FixedTime;
+
+        /// <summary>
         /// Writes the bone palette for a camera (before its shadow and camera rasters) and binds the wind buffers for
         /// the virtual geometry shaders. pixelsPerRadian: the screen height over 2 tan(fov / 2); 0 for an orthographic
         /// camera (every level moves).
         /// </summary>
         public void Record(CommandBuffer cmd, VgScene scene, Vector3 camera, float pixelsPerRadian)
         {
+            Record(cmd, scene, camera, pixelsPerRadian, CurrentTime, null);
+        }
+
+        /// <summary>
+        /// The same at a given time. previousTime: the time of the last frame of the camera, when the camera needs motion
+        /// vectors (then the pass also writes the angles at that time), else null.
+        /// </summary>
+        public void Record(CommandBuffer cmd, VgScene scene, Vector3 camera, float pixelsPerRadian, float time,
+            float? previousTime)
+        {
+            _motion = previousTime.HasValue;
             if (_disposed) return;
 
             EnsureShared();
             if (IsEmpty || scene.Instances == null || scene.MeshData == null || !LoadShader())
             {
+                cmd.SetGlobalVector(ShadowPoseId, Vector4.zero);
+                cmd.SetGlobalFloat(PlantShadowDistanceId, 0f);
+                cmd.SetGlobalFloat(ShadowHeldId, 0f);
                 BindGlobals(cmd);
                 return;
             }
@@ -816,8 +1074,17 @@ namespace LoogaSoft.VirtualGeometry
             UploadMeshRows();
             cmd.SetComputeVectorParam(_shader, CameraId, new Vector4(camera.x, camera.y, camera.z, pixelsPerRadian));
             cmd.SetComputeFloatParam(_shader, PixelsId, Mathf.Max(PixelThreshold, 0.01f));
-            // The time of the mesh wind shader (URP ScriptableRenderer: _Time.y).
-            cmd.SetComputeFloatParam(_shader, TimeId, Application.isPlaying ? Time.time : Time.realtimeSinceStartup);
+            cmd.SetComputeVectorParam(_shader, DistancesId,
+                new Vector4(PlantDistance, Mathf.Max(TreeDistance, PlantDistance), DistancePerRadius, MatchShadowDistance ? 1f : 0f));
+            cmd.SetComputeVectorParam(_shader, GiantsId, new Vector4(GiantRadius, ActiveGiantDistance, 0f, 0f));
+            // The casters and the receivers of this camera (LoogaVgShadowPose.hlsl).
+            cmd.SetGlobalVector(ShadowPoseId, new Vector4(camera.x, camera.y, camera.z,
+                UsesRestShadows ? ShadowPoseDistance : UsesShadowPoses ? NoShadowPoseDistance : 0f));
+            cmd.SetGlobalFloat(ShadowHeldId, 1f - HoldMotion);
+            cmd.SetGlobalFloat(PlantShadowDistanceId, UsesPlantShadowDistance ? PlantShadowDistance : 0f);
+            cmd.SetComputeFloatParam(_shader, TimeId, time);
+            cmd.SetComputeFloatParam(_shader, PreviousTimeId, previousTime ?? time);
+            cmd.SetComputeIntParam(_shader, MotionId, _motion ? 1 : 0);
             CopyFieldGlobals(cmd);
             if (_list.Count > 0)
             {
@@ -836,11 +1103,12 @@ namespace LoogaSoft.VirtualGeometry
         {
             EnsureInstances(scene.InstanceHighWater);
             UploadList();
-            // The palette holds every wind instance at full depth, up to the maximum: past it, the threshold step grows
+            // The palette holds the instances that move now, not every wind instance: far ones take no entries, and all
+            // instances at full depth need a hundred times more memory. A frame that needs more takes a larger threshold step
             // (LastThresholdStep), and past the last step the instances that the select reaches last keep their rest pose
-            // (LastOverflow). The size comes from the CPU: an editor without a
-            // player loop never runs the readback callbacks.
-            int required = (int)Math.Min(Math.Max(_entryBound, MinimumPaletteEntries), MaximumPaletteEntries);
+            // (LastOverflow), until the readback of that frame grows the palette (RequestCounters).
+            int bound = (int)Math.Min(Math.Max(_entryBound, MinimumPaletteEntries), MaximumPaletteEntries);
+            int required = Math.Min(bound, Math.Max(_paletteNeed, InitialPaletteEntries));
             if (_palette == null || _paletteEntries < required)
             {
                 _palette?.Dispose();
@@ -850,6 +1118,7 @@ namespace LoogaSoft.VirtualGeometry
                     name = "Looga VG Wind Palette"
                 };
             }
+            if (_motion) EnsurePrevious(ref _previousTurns, _paletteEntries, "Looga VG Wind Previous Turns");
 
             cmd.SetComputeIntParam(_shader, CapacityId, _paletteEntries);
             cmd.SetComputeIntParam(_shader, ListCountId, _list.Count);
@@ -886,6 +1155,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, _paletteKernel, ArgsId, _args);
             cmd.SetComputeBufferParam(_shader, _paletteKernel, InstancesId, _instances);
             cmd.SetComputeBufferParam(_shader, _paletteKernel, PaletteId, _palette);
+            cmd.SetComputeBufferParam(_shader, _paletteKernel, PreviousTurnsId, _motion ? _previousTurns : _placeholderTurns);
             BindStatic(cmd, _shader, _paletteKernel);
             cmd.DispatchCompute(_shader, _paletteKernel, _args, 0);
         }
@@ -901,6 +1171,8 @@ namespace LoogaSoft.VirtualGeometry
             {
                 cmd.SetComputeIntParam(_shader, SliceMeshCountId, _sliceMeshCount);
                 cmd.SetComputeBufferParam(_shader, _slicesKernel, SliceMeshesId, _sliceMeshes);
+                if (_motion) EnsurePrevious(ref _previousSlices, _slices.count, "Looga VG Wind Previous Slices");
+                cmd.SetComputeBufferParam(_shader, _slicesKernel, PreviousSlicesId, _motion ? _previousSlices : _placeholderTurns);
                 BindStatic(cmd, _shader, _slicesKernel);
                 cmd.DispatchCompute(_shader, _slicesKernel, _sliceGroups, _sliceMeshCount, 1);
             }
@@ -917,9 +1189,10 @@ namespace LoogaSoft.VirtualGeometry
         // The shadow dynamic set, as Unreal's World Position Offset disable distance with cache invalidation: a wind
         // instance is in the set while it can move for a camera of this or the last frame, that is while the largest move
         // of one of its levels at the strongest wind covers the pixel threshold (the 1 pixel rule of VgWindSelect with the
-        // strength bound of the field), and while it is within ShadowDistance of that camera (Unreal: the material position
-        // invalidation range): farther shadows keep the frozen motion of their cache. The instances that VgWindSelect moves are a subset: it uses the wind of this frame, the set the
-        // strongest wind. A change reports the instance to the shadow cache (VgScene.SetWindDynamic). Every camera of a
+        // strength bound of the field), and while one of its parts that visibly moves is within ShadowDistance of that
+        // camera (Unreal: the material position invalidation range of the bounds). The bounds of a giant tree hold the
+        // camera over a large area, but its crown moves far above and its trunk beside the camera stands almost still.
+        // Other shadows keep the frozen motion of their cache. A change reports the instance to the shadow cache (VgScene.SetWindDynamic). Every camera of a
         // frame adds to the set. Internal for the tests (CPU only).
         internal void UpdateDynamic(VgScene scene, Vector3 camera, float pixelsPerRadian)
         {
@@ -931,6 +1204,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             bool field = Shader.GetGlobalVector(FieldDirectionId).w != 0f;
             float strength = StrengthMargin * (field ? Mathf.Abs(Shader.GetGlobalVector(FieldGustId).x) : 1f);
+            LargestGrowth = 0f;
             foreach (WindMesh mesh in _meshList)
             {
                 Vector4 angles = mesh.Material ? mesh.Material.GetVector(AngleId) : Vector4.zero;
@@ -944,6 +1218,7 @@ namespace LoogaSoft.VirtualGeometry
                 mesh.MaxMove = move0 + move1 + move2 + move3;
                 mesh.Interaction = mesh.Material && mesh.Material.HasVector(InteractionParamsId) ?
                     Mathf.Max(mesh.Material.GetVector(InteractionParamsId).x, 0f) : 0f;
+                LargestGrowth = Mathf.Max(LargestGrowth, mesh.MaxMove + mesh.Interaction);
             }
             float threshold = Mathf.Max(PixelThreshold, 0.01f);
             // Only an instance in the set or within ShadowDistance can be in the set after this camera; the others keep
@@ -951,7 +1226,7 @@ namespace LoogaSoft.VirtualGeometry
             PlaceUnplaced(scene);
             _candidates.Clear();
             _candidates.AddRange(_dynamicList);
-            AddCellInstances(camera, ShadowDistance);
+            AddCellInstances(camera, MatchShadowDistance ? UsesRestShadows ? ShadowPoseDistance : LargestDistance : ShadowDistance);
             foreach (int handle in _candidates)
             {
                 WindMesh mesh = _instanceMeshes[handle];
@@ -959,19 +1234,113 @@ namespace LoogaSoft.VirtualGeometry
                 // The largest stretch of the instance matrix (rows 0 to 2 of the record, columns 0 to 2).
                 float scale = Mathf.Sqrt(Mathf.Max(Column(record, 0), Mathf.Max(Column(record, 1), Column(record, 2))));
                 float move = mesh.MaxMove * scale;
+                if (MatchShadowDistance)
+                {
+                    if (IsWithinWindDistance(mesh, record, scale, camera, pixelsPerRadian, _dynamic[handle])) _wantedFrames[handle] = frame;
+                    ApplyDynamic(scene, handle, move + mesh.Interaction * scale, frame);
+                    continue;
+                }
                 float distance = Mathf.Max(Mathf.Sqrt(scene.GetWorldBounds(handle).SqrDistance(camera)), 1f);
                 float pixels = pixelsPerRadian > 0f ? pixelsPerRadian * mesh.MaxLevelMove * scale / distance : float.MaxValue;
-                bool near = distance <= ShadowDistance * (_dynamic[handle] ? 1f / LeaveShare : 1f);
-                if (near && pixels >= threshold * (_dynamic[handle] ? LeaveShare : 1f)) _wantedFrames[handle] = frame;
-                bool dynamic = _wantedFrames[handle] != 0 && frame - _wantedFrames[handle] <= 1;
-                if (dynamic == _dynamic[handle]) continue;
-
-                _dynamic[handle] = dynamic;
-                SetInDynamicList(handle, dynamic);
-                DynamicCount += dynamic ? 1 : -1;
-                scene.SetWindDynamic(handle, dynamic, move + mesh.Interaction * scale);
+                float nearDistance = ShadowDistance * (_dynamic[handle] ? 1f / LeaveShare : 1f);
+                if (distance <= nearDistance && pixels >= threshold * (_dynamic[handle] ? LeaveShare : 1f) &&
+                    HasNearMotion(mesh, record, scale, strength, camera, nearDistance,
+                        MinimumShadowSpeed * (_dynamic[handle] ? LeaveShare : 1f)))
+                {
+                    _wantedFrames[handle] = frame;
+                }
+                ApplyDynamic(scene, handle, move + mesh.Interaction * scale, frame);
             }
             UpdateRanges(scene, camera, pixelsPerRadian, threshold, frame);
+            // The instances and ranges that left the set stop drawing in the dynamic views after the cached pages took them.
+            scene.StepWindLeaves(frame);
+        }
+
+        private void ApplyDynamic(VgScene scene, int handle, float reach, int frame)
+        {
+            bool dynamic = _wantedFrames[handle] != 0 && frame - _wantedFrames[handle] <= 1;
+            if (dynamic == _dynamic[handle]) return;
+
+            _dynamic[handle] = dynamic;
+            SetInDynamicList(handle, dynamic);
+            DynamicCount += dynamic ? 1 : -1;
+            scene.SetWindDynamic(handle, dynamic, reach, frame);
+        }
+
+        // True while the wind compute can move the instance for this camera (VgWindInstanceFade and the 1 pixel rule of
+        // VgWindCut at the strongest wind). An instance of the set (dynamic) stays a little longer, at rest.
+        private bool IsWithinWindDistance(WindMesh mesh, ReadOnlySpan<uint> record, float scale, Vector3 camera, float pixelsPerRadian,
+            bool dynamic)
+        {
+            Vector4 sphere = mesh.Data.Sphere;
+            float distance = Mathf.Sqrt(Square(Row(record, 0, sphere) - camera.x) + Square(Row(record, 1, sphere) - camera.y) +
+                Square(Row(record, 2, sphere) - camera.z));
+            if (!IsHoldMoving(Row(record, 0, Vector4.zero), Row(record, 2, Vector4.zero))) return false;
+
+            float radius = sphere.w * scale;
+            float leave = dynamic ? LeaveShare : 1f;
+            if (UsesRestShadows)
+            {
+                // The shadow of a giant always stands still. The distance from the pivot, as VgShadowPoseShare.
+                if (radius >= GiantRadius) return false;
+
+                float pivot = Mathf.Sqrt(Square(Row(record, 0, Vector4.zero) - camera.x) + Square(Row(record, 1, Vector4.zero) - camera.y) +
+                    Square(Row(record, 2, Vector4.zero) - camera.z));
+                if (pivot * leave > ShadowPoseDistance) return false;
+            }
+            float end = radius >= GiantRadius ? GiantDistance :
+                Mathf.Clamp(radius * DistancePerRadius, PlantDistance, Mathf.Max(TreeDistance, PlantDistance));
+            if (distance * leave > end) return false;
+
+            float pixels = pixelsPerRadian > 0f ?
+                pixelsPerRadian * mesh.MaxLevelMove * scale / Mathf.Max(distance - radius, 1f) : float.MaxValue;
+            return pixels >= Mathf.Max(PixelThreshold, 0.01f) * leave;
+        }
+
+        // False while the hold keeps the plants of a place in the stored shadows (VgShadowHold).
+        private static bool IsHoldMoving(float x, float z)
+        {
+            return HoldMoving >= 1f || VgScene.CellShare(new Vector2Int(Mathf.FloorToInt(x / HoldCellSize),
+                Mathf.FloorToInt(z / HoldCellSize))) < HoldMoving;
+        }
+
+        // One coordinate of a point of the instance in world space (rows 0 to 2 of the record).
+        private static float Row(ReadOnlySpan<uint> record, int row, Vector4 point)
+        {
+            return BitConverter.Int32BitsToSingle((int)record[row * 4]) * point.x +
+                BitConverter.Int32BitsToSingle((int)record[row * 4 + 1]) * point.y +
+                BitConverter.Int32BitsToSingle((int)record[row * 4 + 2]) * point.z +
+                BitConverter.Int32BitsToSingle((int)record[row * 4 + 3]);
+        }
+
+        private static float Square(float value) => value * value;
+
+        // True when a part of the instance within the distance of the camera can move at the angular speed (radians per
+        // second) at the strongest wind.
+        private static bool HasNearMotion(WindMesh mesh, ReadOnlySpan<uint> record, float scale, float strength, Vector3 camera,
+            float distance, float angularSpeed)
+        {
+            var objectToWorld = Matrix4x4.identity;
+            for (int row = 0; row < 3; row++)
+            {
+                for (int column = 0; column < 4; column++)
+                {
+                    objectToWorld[row, column] = BitConverter.Int32BitsToSingle((int)record[row * 4 + column]);
+                }
+            }
+            Vector3 local = objectToWorld.inverse.MultiplyPoint3x4(camera);
+            if (!mesh.Material) return false;
+
+            // The angle of a level x its phase speed (VegetationSkeletonJointAt).
+            Vector4 speeds = Vector4.Scale(mesh.Material.GetVector(AngleId), mesh.Material.GetVector(FrequencyId)) *
+                (strength * (1f + Mathf.Abs(mesh.Material.GetVector(ParamsId).y)) * mesh.Material.GetVector(WindParamsId).y);
+            speeds = new Vector4(Mathf.Abs(speeds.x), Mathf.Abs(speeds.y), Mathf.Abs(speeds.z), Mathf.Abs(speeds.w));
+            foreach (MovingPart part in mesh.Parts)
+            {
+                float partDistance = Mathf.Max(Mathf.Sqrt(part.Box.SqrDistance(local)) * scale, 1f);
+                if (partDistance <= distance && Vector4.Dot(speeds, part.Arms) * scale >= angularSpeed * partDistance) return true;
+            }
+            return false;
         }
 
         // The moving and dynamic sets of the ranges, per range by its bounds (about 800 ranges, no grid): a range moves
@@ -992,7 +1361,8 @@ namespace LoogaSoft.VirtualGeometry
                 if (pixels >= threshold * (range.Moving ? LeaveShare : 1f))
                 {
                     range.MovingFrame = frame;
-                    if (distance <= ShadowDistance * (range.Dynamic ? 1f / LeaveShare : 1f)) range.NearFrame = frame;
+                    if (distance <= ShadowDistance * (range.Dynamic ? 1f / LeaveShare : 1f) &&
+                        IsHoldMoving(range.Bounds.center.x, range.Bounds.center.z)) range.NearFrame = frame;
                 }
                 bool moving = frame - range.MovingFrame <= 1;
                 bool dynamic = moving && frame - range.NearFrame <= 1;
@@ -1008,7 +1378,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (wind.Equals(range.Written)) continue;
 
                 range.Written = wind;
-                scene.SetRangeWind(range.Handle, wind);
+                scene.SetRangeWind(range.Handle, wind, frame);
             }
         }
 
@@ -1220,6 +1590,16 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalBuffer(RestId, _rest ?? _placeholderRows);
             cmd.SetGlobalBuffer(RangeStatesId, _rangeStates ?? _placeholderRows);
             cmd.SetGlobalBuffer(SlicesId, _slices ?? _placeholderMaps);
+            cmd.SetGlobalBuffer(PreviousTurnsId, _previousTurns ?? _placeholderTurns);
+            cmd.SetGlobalBuffer(PreviousSlicesId, _previousSlices ?? _placeholderTurns);
+        }
+
+        private static void EnsurePrevious(ref GraphicsBuffer buffer, int entries, string name)
+        {
+            if (buffer != null && buffer.count >= entries) return;
+
+            buffer?.Dispose();
+            buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, entries, 8) { name = name };
         }
 
         private void BindStatic(CommandBuffer cmd, ComputeShader shader, int kernel)
@@ -1244,6 +1624,12 @@ namespace LoogaSoft.VirtualGeometry
             foreach (string name in FieldInts) cmd.SetComputeIntParam(_shader, name, Shader.GetGlobalInt(name));
             foreach (string name in FieldArrays8) CopyArray(cmd, name, 8);
             foreach (string name in FieldArrays16) CopyArray(cmd, name, 16);
+            if (!_motion) return;
+
+            foreach (string name in PreviousFieldVectors) cmd.SetComputeVectorParam(_shader, name, Shader.GetGlobalVector(name));
+            foreach (string name in PreviousFieldInts) cmd.SetComputeIntParam(_shader, name, Shader.GetGlobalInt(name));
+            foreach (string name in PreviousFieldArrays8) CopyArray(cmd, name, 8);
+            foreach (string name in PreviousFieldArrays16) CopyArray(cmd, name, 16);
         }
 
         private readonly Dictionary<int, Vector4[]> _arrays = new();
@@ -1275,6 +1661,11 @@ namespace LoogaSoft.VirtualGeometry
                 LastMovingInstances = (int)words[1];
                 LastOverflow = (int)words[2];
                 LastThresholdStep = (int)words[3];
+                // Past three quarters of the capacity the next frame gets twice the entries.
+                if (LastThresholdStep > 0 || LastOverflow > 0 || LastPaletteEntries > _paletteEntries / 4 * 3)
+                {
+                    _paletteNeed = Math.Min(_paletteEntries * 2, MaximumPaletteEntries);
+                }
             });
         }
 
@@ -1303,6 +1694,8 @@ namespace LoogaSoft.VirtualGeometry
             _placeholderRows.SetData(new uint[] { 0xFFFFFFFFu, 0u, 0u, 0u });
             _placeholderMaps = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8) { name = "Looga VG Wind No Map" };
             _placeholderMaps.SetData(new uint[] { 0xFFFFFFFFu, 0xFFFFFFFFu });
+            _placeholderTurns = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 8) { name = "Looga VG Wind No Turns" };
+            _placeholderTurns.SetData(new uint[2]);
             // Entries, moving, overflow, threshold step, then the entries at each of the 8 threshold steps.
             _counters = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 12, 4) { name = "Looga VG Wind Counters" };
             _counters.SetData(new uint[12]);
@@ -1502,11 +1895,14 @@ namespace LoogaSoft.VirtualGeometry
             _slices?.Dispose();
             _sliceMeshes?.Dispose();
             _moving?.Dispose();
-            _rangeStates = _slices = _sliceMeshes = _moving = null;
+            _previousTurns?.Dispose();
+            _previousSlices?.Dispose();
+            _rangeStates = _slices = _sliceMeshes = _moving = _previousTurns = _previousSlices = null;
             _placeholderRows?.Dispose();
             _placeholderMaps?.Dispose();
+            _placeholderTurns?.Dispose();
             _instances = _palette = _meshRows = _maps = _rest = _counters = _listBuffer = _active = _args = null;
-            _placeholderRows = _placeholderMaps = null;
+            _placeholderRows = _placeholderMaps = _placeholderTurns = null;
         }
     }
 }

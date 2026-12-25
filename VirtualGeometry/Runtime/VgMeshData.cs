@@ -205,9 +205,10 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The parts and cards of an assembly (<see cref="VgMeshBuilder.BuildAssembly"/>), or null for a plain mesh.
-        /// The CPU data only: the renderer does not draw assemblies yet.
+        /// The CPU data only: the renderer does not draw assemblies yet. Not saved: <see cref="VgMeshSerializer"/> does not
+        /// write assemblies, and Unity serialization skips the type.
         /// </summary>
-        public VgAssemblyData Assembly;
+        [NonSerialized] public VgAssemblyData Assembly;
 
         /// <summary>
         /// The resident pages and the page file of player data whose streaming pages are in a file, or null. Paged data

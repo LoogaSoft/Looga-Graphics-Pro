@@ -92,11 +92,17 @@ namespace LoogaSoft.Instancing
         {
             // The sink handles of each slot that the sink holds: one for each virtual geometry part.
             internal readonly Dictionary<int, int[]> VirtualGeometryHandles = new();
+            // The parts of the prototype that the sink holds (the editor can give the prototype other data).
+            internal InstancePrototype.VirtualGeometryPart[] SinkParts;
             // True after the sink refused an instance (for example its material limit). The population then draws its
             // meshes in all views until the sink changes.
             internal bool VirtualGeometryRefused;
             // True after the sink drew the population (its data reached the GPU). Until then the meshes draw.
             internal bool VirtualGeometryDrawn;
+            // True after a cached shadow view drew the meshes: the cached shadows can hold them.
+            internal bool CachedMeshShadows;
+            // When the streaming first saw that the population waits for the sink, or -1.
+            internal double VirtualGeometryWaitStart = -1.0;
             // GPU-resident populations: the sink ranges of each instance range (key RangeRecord.Id), one for each virtual
             // geometry part.
             internal readonly Dictionary<int, int[]> VirtualGeometryRanges = new();
@@ -138,12 +144,78 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        /// <summary>
+        /// True when virtual geometry draws all instances of a prototype. Its coarser levels then never draw.
+        /// </summary>
+        internal bool DrawnByVirtualGeometry(int prototype)
+        {
+            Population population = _populations[prototype];
+            return _virtualGeometrySink != null && HoldsVirtualGeometry(population) && VirtualGeometryDrawn(population);
+        }
+
+        /// <summary>
+        /// True while virtual geometry will draw a prototype but does not have its data yet, for example after a world cell
+        /// loaded. It ends after a time limit, so a prototype that never gets its data does not wait for ever.
+        /// </summary>
+        internal bool WaitsForVirtualGeometry(int prototype, double now, double limit)
+        {
+            Population population = _populations[prototype];
+            if (!UsesSink(population) || HoldsVirtualGeometry(population) && VirtualGeometryDrawn(population))
+            {
+                population.VirtualGeometryWaitStart = -1.0;
+                return false;
+            }
+            if (population.VirtualGeometryWaitStart < 0.0) population.VirtualGeometryWaitStart = now;
+            return now - population.VirtualGeometryWaitStart < limit;
+        }
+
+        /// <summary>
+        /// The distance from a position to the nearest instance of the mesh of a LOD0 part, divided by the instance scale,
+        /// as the sink knows it (<see cref="IInstanceVirtualGeometrySink.GetNearest"/>). Instances of other prototypes with
+        /// the same mesh count too, so the distance can be too small.
+        /// </summary>
+        internal InstanceNearestState GetNearest(int prototype, int source, Vector3 position, out float distance)
+        {
+            distance = 0f;
+            Population population = _populations[prototype];
+            if (_virtualGeometrySink == null || !HoldsVirtualGeometry(population)) return InstanceNearestState.Unavailable;
+
+            float nearest = float.MaxValue;
+            foreach (int index in population.Prototype.GetVirtualGeometryParts(source))
+            {
+                InstancePrototype.VirtualGeometryPart part = population.Prototype.VirtualGeometry[index];
+                InstanceNearestState state = _virtualGeometrySink.GetNearest(part.Mesh,
+                    MaterialSlots(part.Materials, population.Prototype.Parts[source].Material), position,
+                    out float partDistance);
+                if (state != InstanceNearestState.Known) return state;
+
+                // The sink divides by the scale of the part in the world. The caller applies the part scale.
+                nearest = Mathf.Min(nearest, partDistance * part.LocalScale);
+            }
+            if (nearest == float.MaxValue) return InstanceNearestState.Unavailable;
+
+            distance = nearest;
+            return InstanceNearestState.Known;
+        }
+
+        // The slots of a material, one bit each.
+        private static uint MaterialSlots(Material[] materials, Material material)
+        {
+            uint slots = 0u;
+            for (int slot = 0; slot < materials.Length && slot < VgMeshData.MaximumMaterials; slot++)
+            {
+                if (ReferenceEquals(materials[slot], material)) slots |= 1u << slot;
+            }
+            return slots;
+        }
+
         #region Lifetime
         private void InitializeVirtualGeometry()
         {
             InstanceVirtualGeometryHost.Changed += SynchronizeVirtualGeometry;
 #if UNITY_EDITOR
             VgMeshes.DataBuilt += RetryVirtualGeometry;
+            VgMeshes.SettingsChanged += UpdateVirtualGeometryData;
 #endif
             SynchronizeVirtualGeometry();
         }
@@ -153,6 +225,7 @@ namespace LoogaSoft.Instancing
             InstanceVirtualGeometryHost.Changed -= SynchronizeVirtualGeometry;
 #if UNITY_EDITOR
             VgMeshes.DataBuilt -= RetryVirtualGeometry;
+            VgMeshes.SettingsChanged -= UpdateVirtualGeometryData;
 #endif
             ReleaseVirtualGeometry();
         }
@@ -167,7 +240,31 @@ namespace LoogaSoft.Instancing
             foreach (Population population in _populations)
             {
                 if (population.Prototype.RetryVirtualGeometry(mesh)) AddAllVirtualGeometry(population);
+                else UpdateVirtualGeometryData(population);
             }
+        }
+
+        // The project rule changed: the populations take the new data. Data that builds in the background comes with
+        // RetryVirtualGeometry.
+        private void UpdateVirtualGeometryData()
+        {
+            if (_disposed) return;
+
+            foreach (Population population in _populations)
+            {
+                UpdateVirtualGeometryData(population);
+            }
+        }
+
+        // Renderers can share a prototype, so each population compares the parts that the sink holds. The old instances leave
+        // first: the two sets together would need twice the GPU memory. The meshes draw until the new data is on the GPU.
+        private void UpdateVirtualGeometryData(Population population)
+        {
+            population.Prototype.UpdateVirtualGeometry();
+            if (!HoldsVirtualGeometry(population) || population.SinkParts == population.Prototype.VirtualGeometry) return;
+
+            RemoveAllVirtualGeometry(population);
+            AddAllVirtualGeometry(population);
         }
 #endif
 
@@ -289,6 +386,12 @@ namespace LoogaSoft.Instancing
                     RemoveRangeHandles(handles, handles.Length);
                 }
             }
+            ForgetVirtualGeometry(population);
+        }
+
+        // Clears the handles of a population. The caller removes them from the sink.
+        private void ForgetVirtualGeometry(Population population)
+        {
             VirtualGeometryInstanceCount -= population.VirtualGeometryHandles.Count;
             foreach (int id in population.VirtualGeometryRanges.Keys)
             {
@@ -319,8 +422,10 @@ namespace LoogaSoft.Instancing
                     handles[added] = _virtualGeometrySink.Add(parts[added].CreateInstance(population.Transforms[slot],
                         _layer, castShadows, population.AppearanceCustom(slot)));
                 }
+                if (!HoldsVirtualGeometry(population)) population.SinkParts = parts;
                 population.VirtualGeometryHandles.Add(slot, handles);
                 VirtualGeometryInstanceCount++;
+                SetVirtualGeometryEffectors(population, slot);
             }
             catch (ArgumentException exception)
             {
@@ -355,6 +460,22 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        // Gives the sink instances of a slot the effector values of the slot (the shader tag VgInstanceProperties of each
+        // material), as the batches read them from the DOTS instance data. Without effector values the instances keep
+        // the material values.
+        private void SetVirtualGeometryEffectors(Population population, int slot)
+        {
+            if (!population.VirtualGeometryHandles.TryGetValue(slot, out int[] handles)) return;
+
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            for (int part = 0; part < handles.Length; part++)
+            {
+                int perSlot = population.FillVirtualGeometryEffectors(parts[part].Materials, slot,
+                    _virtualGeometryEffectors);
+                _virtualGeometrySink.SetInstanceProperties(handles[part], _virtualGeometryEffectors.ToArray(), perSlot);
+            }
+        }
+
         private void RemoveVirtualGeometry(Population population, int slot)
         {
             if (!population.VirtualGeometryHandles.Remove(slot, out int[] handles)) return;
@@ -371,13 +492,25 @@ namespace LoogaSoft.Instancing
             }
         }
 
-        // A quality change can change the shadow mode, so the population registers again.
+        // A quality change can change the shadow mode, so the population registers again. The new instances come before the old
+        // ones leave: a mesh without instances leaves the GPU and streams its detail again, and the cached shadows would keep
+        // its coarse clusters.
         private void RefreshVirtualGeometry(Population population)
         {
             if (!HoldsVirtualGeometry(population)) return;
 
-            RemoveAllVirtualGeometry(population);
+            var instances = new List<int[]>(population.VirtualGeometryHandles.Values);
+            var ranges = new List<int[]>(population.VirtualGeometryRanges.Values);
+            ForgetVirtualGeometry(population);
             AddAllVirtualGeometry(population);
+            foreach (int[] handles in instances)
+            {
+                RemoveHandles(handles, handles.Length);
+            }
+            foreach (int[] handles in ranges)
+            {
+                RemoveRangeHandles(handles, handles.Length);
+            }
         }
 
         #region Ranges
@@ -394,7 +527,11 @@ namespace LoogaSoft.Instancing
 
             return new VgRangeView
             {
-                ShadowDistance = shadowDistance,
+                // Only a shadow distance shorter than the view distance limits the shadows. Else a range casts at every distance,
+                // as Unreal Nanite casts into the virtual shadow maps: a shadow distance starts and ends the shadows of a whole
+                // range (about 40 x 40 m of grass) at once, which pops, and past the view distance the coarse shadow levels already
+                // skip casters this small.
+                ShadowDistance = shadowDistance > 0f && shadowDistance < distance ? shadowDistance : 0f,
                 Distance = distance,
                 FadeDistance = quality.ViewFadeDistance,
                 FalloffDistance = quality.DensityFalloffDistance < distance ? quality.DensityFalloffDistance : 0f,
@@ -436,6 +573,7 @@ namespace LoogaSoft.Instancing
                         View = RangeView(population)
                     });
                 }
+                if (!HoldsVirtualGeometry(population)) population.SinkParts = parts;
                 population.VirtualGeometryRanges.Add(record.Id, handles);
                 VirtualGeometryInstanceCount += record.Count;
             }
@@ -514,7 +652,7 @@ namespace LoogaSoft.Instancing
         // Called once per cull before the populations are planned.
         // A shadow view (a light cull or a view cull of the light) skips the populations whose shadows virtual geometry
         // draws for the light.
-        private void BeginVirtualGeometryView(bool shadow, int lightInstanceId, Camera camera)
+        private void BeginVirtualGeometryView(bool shadow, EntityId lightInstanceId, Camera camera)
         {
             _virtualGeometryView = false;
             if (_virtualGeometrySink == null || VirtualGeometryInstanceCount == 0 || !camera) return;
@@ -522,6 +660,7 @@ namespace LoogaSoft.Instancing
             _virtualGeometryView = shadow ?
                 _virtualGeometrySink.DrawsCamera(camera) && _virtualGeometrySink.DrawsShadows(lightInstanceId) :
                 _virtualGeometrySink.DrawsCamera(camera);
+            if (!shadow) TextureStreaming.SetVirtualGeometryCamera(camera, _virtualGeometryView);
         }
 
         private bool SkippedForVirtualGeometry(Population population)
@@ -542,7 +681,7 @@ namespace LoogaSoft.Instancing
                 {
                     if (!_virtualGeometrySink.Draws(handle)) return false;
                 }
-                population.VirtualGeometryDrawn = true;
+                BeginVirtualGeometryDraws(population);
                 return true;
             }
             foreach (int[] handles in population.VirtualGeometryRanges.Values)
@@ -551,10 +690,34 @@ namespace LoogaSoft.Instancing
                 {
                     if (!_virtualGeometrySink.DrawsRange(handle)) return false;
                 }
-                population.VirtualGeometryDrawn = true;
+                BeginVirtualGeometryDraws(population);
                 return true;
             }
             return false;
+        }
+
+        // The cached shadows drop the meshes that the population drew before. The sink reports only the shadow levels where
+        // it draws, and the meshes can also be in coarser levels.
+        private void BeginVirtualGeometryDraws(Population population)
+        {
+            population.VirtualGeometryDrawn = true;
+            if (!population.CachedMeshShadows) return;
+
+            population.CachedMeshShadows = false;
+            if (!population.StaticCaster || !population.HasWorldBounds) return;
+
+            IncludeStaticCasterBounds(population.WorldBounds, GetStaticCasterLimits(population));
+            // The next cull publishes the bounds.
+            _staticCasterSignature = 0;
+        }
+
+        // The sink reports the changes of the instances that it draws (VgScene). A second report from here redrew each
+        // changed area again, also in coarser shadow levels where the sink does not draw such small casters. The renderer
+        // reports only while the cached shadows can hold the meshes: before the sink draws them, or for a camera without it.
+        private bool ReportedByVirtualGeometry(Population population)
+        {
+            return _virtualGeometrySink != null && HoldsVirtualGeometry(population) && VirtualGeometryDrawn(population) &&
+                !population.CachedMeshShadows;
         }
         #endregion
     }

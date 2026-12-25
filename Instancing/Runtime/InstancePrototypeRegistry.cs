@@ -220,11 +220,12 @@ namespace LoogaSoft.Instancing
 #endif
             Append(text, value.GetType().AssemblyQualifiedName);
             Append(text, value.name);
-            if (exact) Append(text, value.GetInstanceID());
+            if (exact) Append(text, value.GetEntityId());
         }
 
         private static void Append(StringBuilder text, bool value) => Append(text, value ? 1 : 0);
         private static void Append(StringBuilder text, int value) => text.Append(value).Append('|');
+        private static void Append(StringBuilder text, EntityId value) => text.Append(value.ToString()).Append('|');
         private static void Append(StringBuilder text, ushort value) => Append(text, (int)value);
         private static void Append(StringBuilder text, long value) => text.Append(value).Append('|');
         private static void Append(StringBuilder text, float value) => Append(text, BitConverter.SingleToInt32Bits(value));

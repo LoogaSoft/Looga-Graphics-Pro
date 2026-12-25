@@ -18,8 +18,7 @@ namespace LoogaSoft.Shadows.Editor
 
         static LoogaShadowSceneViewMenu()
         {
-            SceneViewCameraWindow.additionalSettingsGui -= DrawSettings;
-            SceneViewCameraWindow.additionalSettingsGui += DrawSettings;
+            LoogaSoft.Instancing.LoogaSceneViewSettings.Add(DrawSettings);
         }
 
         private static void DrawSettings(SceneView sceneView)

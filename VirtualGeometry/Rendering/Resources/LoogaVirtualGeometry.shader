@@ -37,11 +37,16 @@ Shader "Hidden/Looga/Virtual Geometry"
             HLSLPROGRAM
             #pragma vertex VgVisibilityVertex
             #pragma fragment VgVisibilityFragment
+            // Plant fade Dissolve (LoogaVgPlantFade.hlsl, VgCameraRenderer.PlantFade).
+            #pragma multi_compile _ VG_PLANT_DISSOLVE
 
             #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgVisibility.hlsl"
 
             uint2 VgVisibilityFragment(VgVisibilityVaryings input) : SV_Target
             {
+            #if defined(VG_PLANT_DISSOLVE)
+                if (input.fade < 1.0 && VgPlantDissolveSkip((uint2)input.positionCS.xy, input.fade)) discard;
+            #endif
                 return uint2(input.id, asuint(input.positionCS.z));
             }
             ENDHLSL
@@ -65,13 +70,23 @@ Shader "Hidden/Looga/Virtual Geometry"
             #pragma fragment VgShadowFragment
             #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowCaster.hlsl"
 
-            float4 VgShadowVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) : SV_POSITION
+            struct VgShadowVaryings
             {
-                return VgShadowCasterCorner(vertexId, instanceId);
+                float4 positionCS : SV_POSITION;
+                // The shadow dissolve amount of the plant fade (LoogaVgPlantFade.hlsl VgShadowFadeAmount).
+                nointerpolation float fade : TEXCOORD0;
+            };
+
+            VgShadowVaryings VgShadowVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+            {
+                VgShadowVaryings output;
+                output.positionCS = VgShadowCasterCorner(vertexId, instanceId, output.fade);
+                return output;
             }
 
-            half4 VgShadowFragment() : SV_Target
+            half4 VgShadowFragment(VgShadowVaryings input) : SV_Target
             {
+                if (input.fade < 1.0 && VgShadowDissolveSkip((int2)input.positionCS.xy, input.fade)) discard;
                 return 0;
             }
             ENDHLSL
@@ -95,16 +110,28 @@ Shader "Hidden/Looga/Virtual Geometry"
             #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageWrite.hlsl"
             #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowCaster.hlsl"
 
-            float4 VgShadowPagesVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) : SV_POSITION
+            struct VgShadowPagesVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                // The shadow dissolve amount of the plant fade (LoogaVgPlantFade.hlsl VgShadowFadeAmount).
+                nointerpolation float fade : TEXCOORD0;
+            };
+
+            VgShadowPagesVaryings VgShadowPagesVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
             {
                 LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
-                return VgShadowCasterCorner(vertexId, instanceId);
+                VgShadowPagesVaryings output;
+                output.positionCS = VgShadowCasterCorner(vertexId, instanceId, output.fade);
+                return output;
             }
 
-            void VgShadowPagesFragment(float4 positionCS : SV_POSITION)
+            void VgShadowPagesFragment(VgShadowPagesVaryings input)
             {
                 LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
-                LoogaShadowPageWrite(positionCS, LoogaShadowPageWriteBias(positionCS.z));
+                // The bias first: it uses screen-space derivatives.
+                float bias = LoogaShadowPageWriteBias(input.positionCS.z);
+                if (input.fade < 1.0 && VgShadowDissolveSkip(LoogaPageWriteGlobalTexel(input.positionCS), input.fade)) return;
+                LoogaShadowPageWrite(input.positionCS, bias);
             }
             ENDHLSL
         }
@@ -136,6 +163,7 @@ Shader "Hidden/Looga/Virtual Geometry"
             float VgShadowBricksFragment(VgShadowBrickVaryings input) : SV_Depth
             {
                 float4 positionCS;
+                if (input.fade < 1.0 && VgShadowDissolveSkip((int2)input.positionCS.xy, input.fade)) discard;
                 if (!VgShadowBrickHit(input, positionCS)) discard;
 
                 return positionCS.z / positionCS.w;
@@ -170,6 +198,7 @@ Shader "Hidden/Looga/Virtual Geometry"
             {
                 LoogaPageWriteSetLevel((uint)_LoogaPageWriteLevel);
                 float4 positionCS;
+                if (input.fade < 1.0 && VgShadowDissolveSkip(LoogaPageWriteGlobalTexel(input.positionCS), input.fade)) return;
                 if (!VgShadowBrickHit(input, positionCS)) return;
 
                 float depth = positionCS.z / positionCS.w;
@@ -297,6 +326,36 @@ Shader "Hidden/Looga/Virtual Geometry"
 
                 depth = asfloat(packed.y);
                 return packed;
+            }
+            ENDHLSL
+        }
+
+        // The motion vectors of the pixels of moving wind instances, over the camera motion that URP wrote (VgCameraRenderer
+        // MotionPass). ZTest Equal with the visibility depth skips the pixels that later geometry covers.
+        Pass
+        {
+            Name "VgMotion"
+            ZWrite Off
+            ZTest Equal
+            Cull Off
+            ColorMask RG
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgMotionFragment
+            #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgMotion.hlsl"
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            float4 VgMotionFragment(float4 pixel : SV_POSITION, out float depth : SV_Depth) : SV_Target
+            {
+                float2 motion;
+                if (!VgLoadMotion(pixel.xy, depth, motion)) discard;
+
+                return float4(motion, 0.0, 0.0);
             }
             ENDHLSL
         }
