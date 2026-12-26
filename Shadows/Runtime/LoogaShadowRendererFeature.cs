@@ -2020,6 +2020,10 @@ namespace LoogaSoft.Shadows
                     0f,
                     0f);
 
+                // A level is chosen by the position across the light only, so each level can have receivers at the full
+                // shadow distance along the light. A longer reach away from the light draws casters that shadow nothing.
+                lightSpaceCenter.z += settings.DepthReach - settings.DepthRange * 0.5f;
+
                 // A cached level's depth values depend on the depth of its centre along the light.
                 if (cached)
                 {
@@ -2028,7 +2032,7 @@ namespace LoogaSoft.Shadows
                         level,
                         lightRotation,
                         lightSpaceCenter.z,
-                        settings.DepthRange);
+                        settings.DepthHold);
                 }
 
                 Vector3 center = lightLocalToWorld.MultiplyPoint3x4(lightSpaceCenter);

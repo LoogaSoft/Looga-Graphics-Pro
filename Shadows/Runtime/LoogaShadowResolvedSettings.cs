@@ -4,14 +4,20 @@ namespace LoogaSoft.Shadows
 {
     internal readonly struct LoogaShadowResolvedSettings
     {
-        // Depth box size relative to the shadow distance, with a small margin for the blocker search.
-        private const float ReceiverDepthRangeScale = 2.1f;
+        // The depth box, relative to the shadow distance: the receivers on both sides of the camera (2), the hold on both
+        // sides (2), and casters toward the light (1), with a small margin.
+        private const float DepthRangeScale = 5.25f;
+        private const float DepthReachScale = 2.05f;
 
         public readonly LoogaShadowQuality Quality;
         public readonly bool RenderSceneView;
         public readonly float NearClipmapRadius;
         public readonly float ShadowDistance;
         public readonly float DepthRange;
+        /// <summary>How far the camera can move along the light before a cached level takes a new depth and redraws.</summary>
+        public readonly float DepthHold;
+        /// <summary>How far the depth box reaches from the camera, away from the light.</summary>
+        public readonly float DepthReach;
         public readonly float SourceAngularDiameter;
         public readonly float Softness;
         public readonly float MaximumPenumbra;
@@ -54,9 +60,10 @@ namespace LoogaSoft.Shadows
             NearClipmapRadius = settings.NearClipmapRadius;
             ShadowDistance = settings.ShadowDistance;
             // Every receiver inside the shadow distance lies within one shadow distance of the camera along the
-            // light. A level whose depth box is centred on the camera and twice as deep therefore holds all of
-            // them, whatever the view direction and sun elevation. A smaller box drops receivers out of a level.
-            DepthRange = Mathf.Max(settings.DepthRange, settings.ShadowDistance * ReceiverDepthRangeScale);
+            // light, whatever the view direction and sun elevation. A smaller box drops receivers out of a level.
+            DepthRange = Mathf.Max(settings.DepthRange, settings.ShadowDistance * DepthRangeScale);
+            DepthHold = settings.ShadowDistance;
+            DepthReach = settings.ShadowDistance * DepthReachScale;
             SourceAngularDiameter = settings.SourceAngularDiameter;
             Softness = settings.Softness;
             MaximumPenumbra = settings.MaximumPenumbra;

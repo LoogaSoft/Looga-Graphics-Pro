@@ -47,10 +47,6 @@ namespace LoogaSoft.Shadows
         // Rects whose engine casters a level still owes its cache. More rects merge into one bounding rect.
         internal const int MaximumDebtRects = 4;
 
-        // A level keeps the light-space depth of its centre while the ideal depth stays within this share of
-        // the depth range, because a new depth changes every cached depth value.
-        private const float LightDepthTolerance = 0.1f;
-
         internal readonly struct Key : IEquatable<Key>
         {
             private readonly EntityId _light;
@@ -307,19 +303,17 @@ namespace LoogaSoft.Shadows
         }
 #endif
 
-        // The light-space depth for a cached level's centre: the previous one while it stays close to the
-        // ideal one and the light is unchanged.
-        internal float HoldLightDepth(Camera camera, int level, Quaternion rotation, float idealDepth, float depthRange)
+        // The light-space depth for a cached level's centre. A new depth changes every cached depth value, so the level
+        // redraws. The level keeps the previous depth while the ideal one stays within the limit and the light is
+        // unchanged (Unreal: FVirtualShadowMapCacheEntry::UpdateClipmapLevel).
+        internal float HoldLightDepth(Camera camera, int level, Quaternion rotation, float idealDepth, float limit)
         {
             if (!_cameras.TryGetValue(camera, out CameraState state))
                 return idealDepth;
 
             Level entry = state.Levels[level];
-            if (!entry.HasKey || !entry.Rotation.Equals(rotation) ||
-                Mathf.Abs(idealDepth - entry.LightDepth) > depthRange * LightDepthTolerance)
-            {
+            if (!entry.HasKey || !entry.Rotation.Equals(rotation) || Mathf.Abs(idealDepth - entry.LightDepth) > limit)
                 return idealDepth;
-            }
 
             return entry.LightDepth;
         }

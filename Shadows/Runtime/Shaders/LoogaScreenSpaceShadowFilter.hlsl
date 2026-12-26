@@ -28,6 +28,8 @@ float4 _LoogaShadowLightDirection;
 // x: the samples of the blocker search, y: the samples of the filter, z: 1 to skip the filter in full shadow.
 float4 _LoogaShadowSampleCounts;
 float4 _LoogaShadowBiasData;
+// The least depth difference of a blocker in the search, as a part of the depth range: 4 cm at a shadow distance of 2,500 m.
+#define LOOGA_BLOCKER_DEPTH_BIAS (0.2 / 65535.0)
 float4 _LoogaShadowDistanceData;
 // xy: the direction in pixels. z: 1 = the mean of one 4 x 4 pixel tile (LoogaTilePhase), 0 = a narrow bell.
 float4 _LoogaDenoiseDirection;
@@ -519,7 +521,7 @@ float LoogaFindAverageBlockerDistance(
             worldTexel * atlasUvPerWorldUnit * 0.5;
         float rawDepthPlaneBias =
             dot(abs(receiverDepthGradient), rawTexelHalfExtentUv.xx) +
-            (0.5 / 65535.0);
+            LOOGA_BLOCKER_DEPTH_BIAS;
         bool isBlocker = LoogaIsBlocker(
             storedDepth,
             receiverDepth,

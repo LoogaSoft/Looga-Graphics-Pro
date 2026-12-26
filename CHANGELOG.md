@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The shadows no longer make one very long frame after a long flight. All shadow levels took a new depth and redrew when the camera had
+  moved 21 % of the shadow distance along the light. The depth box of a level is now 5.25 times the shadow distance (before 2.1), so a
+  level keeps its depth until the camera has moved the full shadow distance. Unreal also gives its levels a very deep box
+  (`r.Shadow.Virtual.Clipmap.ZRangeScale`). The shadows look the same. Kubera World in the editor at 4K: the longest frame of the first
+  640 m of the survey flight takes 62 ms, before 227 ms. A frame in flight takes about 0.25 ms more, because the deeper box holds more terrain.
 - The texture streaming update calculates the distances and the wanted mips on a worker thread, as Unreal does
   (`FRenderAssetStreamingMipCalcTask`). The main thread copies the values of the draws before it and writes the requests after it, so the
   requests of a camera cut come one or two frames later in a player. Edit mode still updates in one frame after a cut. The requested mips
