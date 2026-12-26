@@ -278,6 +278,11 @@ namespace LoogaSoft.GraphicsOptions
                 "is drawn already, also in the shadow maps.\nOff: only against other voxels and small triangles, and not in the " +
                 "shadow maps (slower, for comparisons). The picture is the same.",
                 new[] { "Off", "On" }, level => VgCameraRenderer.BrickDepthTest = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.shared-raster-target", Developer, "Shared Plant Target",
+                "Where the small triangles and voxels of plants and rocks are drawn.\nOn (default): into the same texture as the large " +
+                "triangles (needs Direct3D 12 and a GPU with 64-bit texture atomics, else Off).\nOff: into a buffer of their own, then " +
+                "merged (slower, more GPU memory, for comparisons). The picture is the same.",
+                new[] { "Off", "On" }, level => VgCameraRenderer.SharedRasterTarget = level != 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.subsurface-tiles", Developer, "Skin Blur Tiles",
                 "Where the light blur of skin runs.\nOn (default): only in the parts of the screen with skin.\nOff: on the full " +
                 "screen, also without skin (slower, for comparisons). The picture is the same.",

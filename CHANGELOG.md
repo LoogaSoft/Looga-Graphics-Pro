@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The software raster of virtual geometry (small triangles and voxel bricks) writes the visibility texture itself, as the 64-bit
+  visibility texture of Unreal Nanite. Before, it wrote a buffer of its own that a full-screen draw merged into the texture. New developer
+  option Shared Plant Target (`VgCameraRenderer.SharedRasterTarget`, on by default). It needs Direct3D 12 and 64-bit atomics on textures.
+  A small dispatch tests this at the start, and other GPUs keep the buffer. The picture is the same. The buffer (8 bytes per pixel, 66 MB
+  at 4K) is not needed. Kubera World at 4K in the editor (RTX 5080), six places: about 0.13 ms less GPU time.
 - While the shadows of nearby plants stand still, no plant counts as a moving shadow caster (`VgCameraRenderer.StillShadowDistance` 0.01 m,
   before 1 m). Before, the plants within about 11 m of the camera still drew their shadows each frame, and stored shadows drew again when a
   plant came nearer or went away. Unreal also keeps plants without shadow motion in the stored shadows. These near shadows now have the full

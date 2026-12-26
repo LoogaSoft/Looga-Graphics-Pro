@@ -52,6 +52,8 @@ namespace LoogaSoft.VirtualGeometry
         // The hardware raster writes the visibility buffer with 64-bit atomics (the software raster target) instead of a
         // render texture.
         public bool VisibilityBuffer;
+        // The software raster writes the visibility render texture itself (VgCameraRenderer.SharedRasterTarget).
+        public bool SharedRaster;
         // The capacities of each visible cluster list, of the deferred cluster list and of each brick list in this frame.
         // ListCapacities (when set) gives each triangle list its own capacity; else each list has ListCapacity.
         public VgCapacity ListCapacities;
@@ -309,6 +311,9 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int HzbTargetId = Shader.PropertyToID("_VgHzbTarget");
         private static readonly int HzbSizesId = Shader.PropertyToID("_VgHzbSizes");
         private static readonly int RasterTargetId = Shader.PropertyToID("_VgRasterTarget");
+        internal static readonly int RasterTextureId = Shader.PropertyToID("_VgRasterTexture");
+        // LoogaVgRaster.compute: the software raster writes the visibility texture.
+        private const string SharedRasterKeyword = "VG_SHARED_RASTER";
         private static readonly int RasterViewProjId = Shader.PropertyToID("_VgRasterViewProj");
         private static readonly int RasterSizeId = Shader.PropertyToID("_VgRasterSize");
         private static readonly int RasterCullSignId = Shader.PropertyToID("_VgRasterCullSign");
@@ -1390,7 +1395,8 @@ namespace LoogaSoft.VirtualGeometry
         {
             // All views of a renderer use the same raster setting: without the software raster no view needs the target.
             // A software limit of 0 keeps the target: the voxel bricks raster into it also without software clusters.
-            if (!HasSoftwareRaster(view, 0) && !view.VisibilityBuffer)
+            // The shared target needs no buffer (VgCameraRenderer seeds the visibility target).
+            if (view.SharedRaster || (!HasSoftwareRaster(view, 0) && !view.VisibilityBuffer))
             {
                 _frame.ReleaseRasterTarget();
                 return;
@@ -1447,14 +1453,22 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         /// <param name="hardwareDepth">
         /// The depth of the hardware raster of the pass, not bound as a target: bricks behind it cast no rays. A black
-        /// texture turns this test off.
+        /// texture turns this test off. Not used with a shared target, which holds the depth.
+        /// </param>
+        /// <param name="visibility">
+        /// The visibility target with random write access, not bound as a target. Used only with a shared target
+        /// (<see cref="VgViewParameters.SharedRaster"/>).
         /// </param>
         public void RecordRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass,
-            RenderTargetIdentifier hardwareDepth)
+            RenderTargetIdentifier hardwareDepth, RenderTargetIdentifier visibility)
         {
             if (!HasSoftwareRaster(view, pass)) return;
 
-            _frame.EnsureRasterTarget(view.Width * view.Height);
+            if (!view.SharedRaster)
+            {
+                _frame.EnsureRasterTarget(view.Width * view.Height);
+            }
+            SetSharedRaster(cmd, _rasterShader, view.SharedRaster);
             scene.Wind.Bind(cmd, _rasterShader, _rasterKernel);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshRowsId, scene.MeshData);
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshTableRowsId, scene.MeshTable);
@@ -1463,7 +1477,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, DrawArgumentsId, DrawArguments);
             // The kernel reads the row width of its own dispatch (VgDispatchGrid) from the dispatch arguments.
             cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, SelectArgumentsId, SelectArguments);
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, RasterTargetId, _frame.RasterTarget);
+            BindRasterOutput(cmd, view, _rasterKernel, visibility);
             SetListLayout(cmd, _rasterShader);
             cmd.SetComputeIntParam(_rasterShader, RasterListId, pass * PassLists + PassLists - 1);
             cmd.SetComputeMatrixParam(_rasterShader, RasterViewProjId, view.RasterViewProjection);
@@ -1487,8 +1501,35 @@ namespace LoogaSoft.VirtualGeometry
             }
             if (scene.BrickMeshCount > 0)
             {
-                RecordBrickRaster(cmd, scene, view, pass, hardwareDepth);
+                RecordBrickRaster(cmd, scene, view, pass, hardwareDepth, visibility);
             }
+        }
+
+        /// <summary>True when the raster shader has the shared target variant.</summary>
+        internal static bool HasSharedRaster(ComputeShader rasterShader)
+        {
+            return rasterShader.keywordSpace.FindKeyword(SharedRasterKeyword).isValid;
+        }
+
+        /// <summary>Selects the variant of the raster shader for the next dispatches: the shared target or the buffer.</summary>
+        internal static void SetSharedRaster(CommandBuffer cmd, ComputeShader rasterShader, bool shared)
+        {
+            LocalKeyword keyword = rasterShader.keywordSpace.FindKeyword(SharedRasterKeyword);
+            if (keyword.isValid)
+            {
+                cmd.SetKeyword(rasterShader, keyword, shared);
+            }
+        }
+
+        // The output of a software raster kernel: the shared visibility target or the buffer of the merge.
+        private void BindRasterOutput(CommandBuffer cmd, in VgViewParameters view, int kernel, RenderTargetIdentifier visibility)
+        {
+            if (view.SharedRaster)
+            {
+                cmd.SetComputeTextureParam(_rasterShader, kernel, RasterTextureId, visibility);
+                return;
+            }
+            cmd.SetComputeBufferParam(_rasterShader, kernel, RasterTargetId, _frame.RasterTarget);
         }
 
         // Dispatches a software raster kernel once for the bins without an alpha pass (_VgBrickBin = -1), then once for each
@@ -1631,7 +1672,7 @@ namespace LoogaSoft.VirtualGeometry
         // VgRasterLargeBricks draws the large ones with one group each. One raster for every material bin: occupied voxels
         // are solid (as Unreal Nanite voxels, which raster in a fixed-function bin), so bricks have no alpha passes.
         private void RecordBrickRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass,
-            RenderTargetIdentifier hardwareDepth)
+            RenderTargetIdentifier hardwareDepth, RenderTargetIdentifier visibility)
         {
             int capacity = LargeBrickCapacity(BrickCapacity) + 1;
             if (_brickLarge == null || _brickLarge.count != capacity)
@@ -1641,11 +1682,14 @@ namespace LoogaSoft.VirtualGeometry
             }
             _brickLargeArgs ??= new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3,
                 4) { name = "Looga VG Large Brick Dispatch" };
-            BindBrickKernel(cmd, scene, _brickKernel);
-            BindBrickKernel(cmd, scene, _largeBrickKernel);
+            BindBrickKernel(cmd, scene, view, _brickKernel, visibility);
+            BindBrickKernel(cmd, scene, view, _largeBrickKernel, visibility);
             BindBrickPlaces(cmd, pass);
-            cmd.SetComputeTextureParam(_rasterShader, _brickKernel, RasterHardwareDepthId, hardwareDepth);
-            cmd.SetComputeTextureParam(_rasterShader, _largeBrickKernel, RasterHardwareDepthId, hardwareDepth);
+            if (!view.SharedRaster)
+            {
+                cmd.SetComputeTextureParam(_rasterShader, _brickKernel, RasterHardwareDepthId, hardwareDepth);
+                cmd.SetComputeTextureParam(_rasterShader, _largeBrickKernel, RasterHardwareDepthId, hardwareDepth);
+            }
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeId, _brickLarge);
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeArgsId, _brickLargeArgs);
             cmd.SetComputeIntParam(_rasterShader, RasterListId, _frame.BrickList(pass));
@@ -1664,7 +1708,8 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // The buffers of a brick raster kernel.
-        private void BindBrickKernel(CommandBuffer cmd, VgScene scene, int kernel)
+        private void BindBrickKernel(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int kernel,
+            RenderTargetIdentifier visibility)
         {
             scene.Wind.Bind(cmd, _rasterShader, kernel);
             cmd.SetComputeBufferParam(_rasterShader, kernel, MeshRowsId, scene.MeshData);
@@ -1673,7 +1718,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_rasterShader, kernel, VisibleId, _frame.Visible);
             cmd.SetComputeBufferParam(_rasterShader, kernel, DrawArgumentsId, DrawArguments);
             cmd.SetComputeBufferParam(_rasterShader, kernel, SelectArgumentsId, SelectArguments);
-            cmd.SetComputeBufferParam(_rasterShader, kernel, RasterTargetId, _frame.RasterTarget);
+            BindRasterOutput(cmd, view, kernel, visibility);
             cmd.SetComputeBufferParam(_rasterShader, kernel, BrickLargeId, _brickLarge);
             cmd.SetComputeBufferParam(_rasterShader, kernel, BrickLargeArgsId, _brickLargeArgs);
             BindRasterBinsRead(cmd, kernel);

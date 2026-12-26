@@ -325,6 +325,64 @@ Shader "Hidden/Looga/Virtual Geometry"
             ENDHLSL
         }
 
+        // Shared raster target (VgCameraRenderer.SharedRasterTarget): the start value of the visibility target before the
+        // rasters, no id and the depth of the scene so far (for example a depth prepass). The software raster then keeps
+        // only what is nearer.
+        Pass
+        {
+            Name "VgSeedVisibility"
+            ZWrite Off
+            ZTest Always
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgSeedFragment
+
+            Texture2D<float> _VgSeedDepth;
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            uint2 VgSeedFragment(float4 pixel : SV_POSITION) : SV_Target
+            {
+                return uint2(0u, asuint(_VgSeedDepth.Load(int3((int2)pixel.xy, 0))));
+            }
+            ENDHLSL
+        }
+
+        // Shared raster target: the software raster wrote the visibility target itself, so only its depth is missing.
+        Pass
+        {
+            Name "VgSharedDepth"
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgSharedDepthFragment
+
+            Texture2D<uint2> _VgSharedVisibility;
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            float VgSharedDepthFragment(float4 pixel : SV_POSITION) : SV_Depth
+            {
+                uint2 visibility = _VgSharedVisibility.Load(int3((int2)pixel.xy, 0));
+                if (visibility.x == 0u) discard;
+
+                return asfloat(visibility.y);
+            }
+            ENDHLSL
+        }
+
         // The motion vectors of the pixels of moving wind instances, over the camera motion that URP wrote (VgCameraRenderer
         // MotionPass). ZTest Equal with the visibility depth skips the pixels that later geometry covers.
         Pass

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
@@ -129,6 +130,132 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Object.DestroyImmediate(visibility);
                 Object.DestroyImmediate(depth);
             }
+        }
+
+        // The software raster into the visibility target (VgCameraRenderer.SharedRasterTarget) and into its own buffer with
+        // the merge draw give the same picture: from triangles and bricks (near) and from bricks only (far), also with a
+        // depth in the target before the rasters, as from a depth prepass, that hides a part of the crown.
+        [Test]
+        public void TheSharedRasterTargetGivesThePictureOfTheMerge()
+        {
+            VgMeshData data = BuildCrownBricks();
+            var material = new Material(Shader.Find(VgSceneTests.TestShaderName));
+            var cameraObject = new GameObject("VgBrickSelectionTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            var visibility = new RenderTexture(new RenderTextureDescriptor(Size, Size, GraphicsFormat.R32G32_UInt, 0)
+            {
+                enableRandomWrite = true
+            });
+            var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            try
+            {
+                using var scene = new VgScene { ChangeSink = null };
+                using var renderer = new VgCameraRenderer(scene);
+                if (!renderer.IsSupported || !renderer.UsesSharedRaster)
+                {
+                    Assert.Ignore("the shared target needs 64-bit atomics on textures");
+                }
+                scene.Add(new VgInstance { Mesh = data, LocalToWorld = Matrix4x4.identity, Materials = new[] { material } });
+                scene.Flush();
+                Camera camera = MakeCamera(cameraObject);
+                PlaceAtFinestBrick(camera, data, out float brickDistance);
+                foreach (float distance in new[] { 8f, brickDistance })
+                {
+                    if (distance < brickDistance)
+                    {
+                        camera.transform.SetPositionAndRotation(new Vector3(0f, 0f, -distance), Quaternion.identity);
+                    }
+                    else
+                    {
+                        PlaceAtFinestBrick(camera, data, out _);
+                    }
+                    ulong[] open = Draw(renderer, camera, visibility, depth, 0f, true);
+                    float middle = MiddleDepth(open);
+                    Assert.That(middle, Is.GreaterThan(0f), $"the crown draws pixels at {distance} m");
+                    AssertSamePicture(Draw(renderer, camera, visibility, depth, 0f, false), open, $"{distance} m");
+
+                    ulong[] hidden = Draw(renderer, camera, visibility, depth, middle, true);
+                    AssertSamePicture(Draw(renderer, camera, visibility, depth, middle, false), hidden,
+                        $"{distance} m behind a depth");
+                    Assert.That(Pixels(hidden), Is.GreaterThan(0).And.LessThan(Pixels(open)), "the depth hides a part");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(material);
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+            }
+        }
+
+        // The visibility values of the main pass (low word id, high word depth bits) with a start depth in the target.
+        private static ulong[] Draw(VgCameraRenderer renderer, Camera camera, RenderTexture visibility, RenderTexture depth,
+            float startDepth, bool shared)
+        {
+            using var cmd = new CommandBuffer { name = "VgBrickSelectionTests shared raster" };
+            cmd.SetRenderTarget(visibility, depth);
+            // The clear depth is the non-reversed value: Unity converts it for reversed Z.
+            cmd.ClearRenderTarget(RTClearFlags.ColorDepth, Color.clear, 1f - startDepth, 0);
+            renderer.RecordStandalone(cmd, camera, Size, Size, visibility, depth, VgStandaloneSteps.MainSelection |
+                VgStandaloneSteps.RasterClear | VgStandaloneSteps.HardwareBins | VgStandaloneSteps.SoftwareRaster |
+                VgStandaloneSteps.Merge, shared);
+            var readShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(VgResolveDecodeTests.TestShaderPath);
+            using var copy = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Size * Size, 8);
+            int kernel = readShader.FindKernel("VgReadVisibility");
+            cmd.SetComputeTextureParam(readShader, kernel, "_VgTestVisibility", visibility);
+            cmd.SetComputeBufferParam(readShader, kernel, "_VgTestVisibilityOut", copy);
+            cmd.SetComputeIntParam(readShader, "_VgTestDepthWidth", Size);
+            cmd.SetComputeIntParam(readShader, "_VgTestDepthCount", Size * Size);
+            cmd.DispatchCompute(readShader, kernel, (Size * Size + 63) / 64, 1, 1);
+            Graphics.ExecuteCommandBuffer(cmd);
+            var image = new ulong[Size * Size];
+            copy.GetData(image);
+            // A pixel without an id holds the start depth with a shared target: it is empty for every reader.
+            for (int pixel = 0; pixel < image.Length; pixel++)
+            {
+                if ((uint)image[pixel] == 0u)
+                {
+                    image[pixel] = 0ul;
+                }
+            }
+            return image;
+        }
+
+        private static float MiddleDepth(ulong[] image)
+        {
+            var depths = new List<uint>();
+            foreach (ulong value in image)
+            {
+                if (value != 0ul) depths.Add((uint)(value >> 32));
+            }
+            depths.Sort();
+            return depths.Count == 0 ? 0f : BitConverter.Int32BitsToSingle((int)depths[depths.Count / 2]);
+        }
+
+        private static int Pixels(ulong[] image)
+        {
+            int count = 0;
+            foreach (ulong value in image)
+            {
+                if (value != 0ul) count++;
+            }
+            return count;
+        }
+
+        private static void AssertSamePicture(ulong[] merged, ulong[] shared, string view)
+        {
+            int depths = 0;
+            int ids = 0;
+            for (int pixel = 0; pixel < merged.Length; pixel++)
+            {
+                if (merged[pixel] >> 32 != shared[pixel] >> 32) depths++;
+                else if (merged[pixel] != shared[pixel]) ids++;
+            }
+            Assert.That(depths, Is.Zero, $"pixels with another depth, {view}");
+            // Two surfaces with the same depth: the draw order chooses with the merge, the larger id with a shared target.
+            Assert.That(ids, Is.LessThanOrEqualTo(Pixels(merged) / 1000), $"pixels with another surface of the same depth, {view}");
         }
 
         // The brick shadow caster (pass VgShadowBricks, LoogaVgShadowBricks.hlsl): the bricks of the crown, drawn along a

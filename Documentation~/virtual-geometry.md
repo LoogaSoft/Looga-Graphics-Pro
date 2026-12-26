@@ -17,7 +17,7 @@ Assemblies: `LoogaSoft.VirtualGeometry.Runtime` (mesh data, builder, asset), `Lo
 | Graphics API | Direct3D 12: verified. Direct3D 11: not supported (no raw + structured buffers, no raw draw arguments). Vulkan: verified, software and hardware raster. Metal: not verified. |
 | GPU vendor | NVIDIA verified (RTX 5080). AMD and Intel: not verified. |
 | XR | Not supported (reported). |
-| Software raster | Needs 64-bit buffer atomics. Without them, all clusters take the hardware raster. |
+| Software raster | Needs 64-bit buffer atomics. Without them, all clusters take the hardware raster. With 64-bit texture atomics (Direct3D 12) it writes the visibility texture directly (`VgCameraRenderer.SharedRasterTarget`), else a buffer that is merged. |
 | Building data | Windows x64 editors and players only: the simplifier is a native plugin (meshoptimizer, see below). Data built in a Windows editor draws on every supported platform. Elsewhere a build reports the reason (support report "builds data", importer error, `ClusterDagBuilder.IsSupported`). |
 
 The **support report** (`VgSupport.Get`, shown in the feature inspector) gives the graphics API, compute support, the

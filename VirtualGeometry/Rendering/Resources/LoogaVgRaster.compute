@@ -7,6 +7,9 @@
 // top-left rule. For each covered pixel center, the thread writes InterlockedMax64(depth << 32 | id) into a 64-bit
 // buffer (reversed Z: a larger depth is nearer). The id is the id of the hardware visibility raster. The VgMerge pass
 // copies the buffer into the visibility target and the depth, with the depth test against the hardware raster.
+// With VG_SHARED_RASTER (VgCameraRenderer.SharedRasterTarget) the target is the visibility texture itself, as the 64-bit
+// visibility texture of Unreal Nanite (OutVisBuffer64): it already holds the hardware raster and the depth of the scene
+// before it (VgSeedVisibility), so there is no clear, no second depth read, and the VgSharedDepth pass writes only the depth.
 #pragma kernel VgRasterClear
 #pragma kernel VgRasterClusters
 #pragma kernel VgRasterBricks
@@ -16,9 +19,16 @@
 #pragma kernel VgRasterBinCount
 #pragma kernel VgRasterBinPrefix
 #pragma kernel VgRasterBinScatter
+#pragma kernel VgRasterTextureProbe
 #pragma use_dxc
 #pragma require int64
 #pragma require int64bufferatomics
+#pragma multi_compile_local _ VG_SHARED_RASTER
+
+// 64-bit atomics on a texture: Direct3D 12 only (VgCameraRenderer tests them on the GPU with VgRasterTextureProbe).
+#if defined(VG_SHARED_RASTER) && !defined(SHADER_API_VULKAN) && !defined(SHADER_API_METAL)
+    #define VG_RASTER_TEXTURE
+#endif
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
@@ -43,7 +53,11 @@ ByteAddressBuffer _VgSelectArguments;
 uint _VgRasterDispatchOffset;
 // One 64-bit value for each pixel: low word = id, high word = device depth bits. Zero = empty. A structured buffer: DXC
 // makes invalid SPIR-V for InterlockedMax64 on a byte address buffer.
+#if defined(VG_RASTER_TEXTURE)
+RWTexture2D<uint64_t> _VgRasterTexture;
+#else
 RWStructuredBuffer<uint64_t> _VgRasterTarget;
+#endif
 
 // The jittered GPU view projection of the camera, the same matrix as the hardware raster.
 float4x4 _VgRasterViewProj;
@@ -87,6 +101,17 @@ uint _VgRasterBinSet;
 uint _VgRasterBinCount;
 // xy = first entry and capacity of set 0, zw = of set 1.
 uint4 _VgRasterBinRegions;
+
+// Writes id and depth to a pixel (target: its index in the buffer) when no nearer surface is there.
+void VgWriteRaster(uint2 pixel, uint target, float depth, uint id)
+{
+    uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
+#if defined(VG_RASTER_TEXTURE)
+    InterlockedMax(_VgRasterTexture[pixel], packed);
+#else
+    InterlockedMax(_VgRasterTarget[target], packed);
+#endif
+}
 
 // The first word of the raster bin of a set.
 uint VgRasterBinWord(uint set, uint rasterBin)
@@ -147,8 +172,10 @@ void VgRasterClear(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= _VgRasterPairs) return;
 
+#if !defined(VG_RASTER_TEXTURE)
     _VgRasterTarget[id.x * 2u] = 0u;
     _VgRasterTarget[id.x * 2u + 1u] = 0u;
+#endif
 }
 
 // The alpha test of a masked triangle (VG_MASKED_SOFTWARE): the UV0 of its corners (with the _ST of the alpha texture)
@@ -250,8 +277,7 @@ void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, 
                 }
                 if (covered)
                 {
-                    uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
-                    InterlockedMax(_VgRasterTarget[y * width + x], packed);
+                    VgWriteRaster(uint2(x, y), y * width + x, depth, id);
                 }
             }
             value0 += stepX[0];
@@ -495,14 +521,20 @@ bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick
 }
 
 // The depth of the hardware raster of the pass (reversed Z), or a black texture without the depth test (a texel outside
-// a texture reads 0, the far plane).
+// a texture reads 0, the far plane). The shared target holds that depth itself.
+#if !defined(VG_RASTER_TEXTURE)
 Texture2D<float> _VgRasterHardwareDepth;
+#endif
 
 // True when the hardware raster or the software raster already drew a nearer surface at a pixel than a brick (nearDepth:
 // the nearest depth of its box). Unreal Nanite has both rasters in one buffer.
 bool VgBrickPixelHidden(int2 pixel, uint target, float nearDepth)
 {
+#if defined(VG_RASTER_TEXTURE)
+    return asfloat((uint)(_VgRasterTexture[(uint2)pixel] >> 32)) > nearDepth;
+#else
     return max(asfloat((uint)(_VgRasterTarget[target] >> 32)), _VgRasterHardwareDepth[(uint2)pixel]) > nearDepth;
+#endif
 }
 
 // Casts the ray of one pixel (target = its index in the raster target) through a brick (its origin and voxel mask, the
@@ -529,8 +561,7 @@ void MarchBrickPixel(int2 pixel, uint target, float3x4 worldToObject, float3 ori
     float depth = clip.z / clip.w;
     if (depth > 0.0 && depth <= 1.0)
     {
-        uint64_t packed = ((uint64_t)asuint(depth) << 32) | (uint64_t)id;
-        InterlockedMax(_VgRasterTarget[target], packed);
+        VgWriteRaster((uint2)pixel, target, depth, id);
     }
 }
 
@@ -875,4 +906,21 @@ void VgRasterBinScatter(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             _VgRasterBinEntries.Store((regionFirst + _VgRasterBins.Load((word + 4u) * 4u) + slot) * 4u, entry);
         }
     }
+}
+
+// One thread: a test of 64-bit atomics on a texture. _VgRasterBins gets 7 and 3 when they work (the larger value stays).
+[numthreads(1, 1, 1)]
+void VgRasterTextureProbe(uint3 id : SV_DispatchThreadID)
+{
+#if defined(VG_RASTER_TEXTURE)
+    _VgRasterTexture[uint2(0, 0)] = 0u;
+    DeviceMemoryBarrier();
+    VgWriteRaster(uint2(0, 0), 0u, asfloat(3u), 7u);
+    VgWriteRaster(uint2(0, 0), 0u, asfloat(2u), 9u);
+    DeviceMemoryBarrier();
+    uint64_t value = _VgRasterTexture[uint2(0, 0)];
+    _VgRasterBins.Store2(0u, uint2((uint)value, (uint)(value >> 32)));
+#else
+    _VgRasterBins.Store2(0u, uint2(0u, 0u));
+#endif
 }

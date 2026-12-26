@@ -212,6 +212,8 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int MaterialBinsId = Shader.PropertyToID("_VgMaterialBins");
         private static readonly int DebugViewId = Shader.PropertyToID("_VgDebugView");
         private static readonly int VisibilityBufferId = Shader.PropertyToID("_VgVisibilityBuffer");
+        private static readonly int SeedDepthId = Shader.PropertyToID("_VgSeedDepth");
+        private static readonly int SharedVisibilityId = Shader.PropertyToID("_VgSharedVisibility");
         private static readonly int VisibilityWidthId = Shader.PropertyToID("_VgVisibilityWidth");
         private static readonly int VisibilityFromBufferId = Shader.PropertyToID("_VgVisibilityFromBuffer");
         private static readonly int ResolveModeId = Shader.PropertyToID("_VgResolveMode");
@@ -249,6 +251,11 @@ namespace LoogaSoft.VirtualGeometry
         private Camera _queuedCamera;
         private int _queuedFrame = -1;
         private bool _forceHardwareRaster;
+        private readonly bool _sharedRasterSupported;
+        private readonly int _seedPass = -1;
+        private readonly int _sharedDepthPass = -1;
+        // The result of TextureAtomicsWork, the same for all renderers.
+        private static bool? s_TextureAtomics;
         private static bool s_ReportedHardwareRaster;
 
         /// <summary>Creates a renderer of a scene (default: <see cref="VgScene.Default"/>).</summary>
@@ -271,7 +278,11 @@ namespace LoogaSoft.VirtualGeometry
             if (shader != null)
             {
                 _material = CoreUtils.CreateEngineMaterial(shader);
+                _seedPass = _material.FindPass("VgSeedVisibility");
+                _sharedDepthPass = _material.FindPass("VgSharedDepth");
             }
+            _sharedRasterSupported = _softwareRasterSupported && _seedPass >= 0 && _sharedDepthPass >= 0 &&
+                TextureAtomicsWork(_rasterShader);
             Shader atomic = Resources.Load<Shader>("LoogaVirtualGeometryAtomic");
             if (_softwareRasterSupported && atomic != null && atomic.isSupported)
             {
@@ -307,6 +318,47 @@ namespace LoogaSoft.VirtualGeometry
             _motionPass = new MotionPass(this) { renderPassEvent = RenderPassEvent.AfterRenderingSkybox + 5 };
             _shadowCaster = new VgShadowCaster(this, _cullShader, _material);
             RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
+        }
+
+        // Unity does not report 64-bit atomics on textures (AtomicInt64OnTypedResourceSupported), so one small dispatch
+        // tests them.
+        private static bool TextureAtomicsWork(ComputeShader rasterShader)
+        {
+            if (s_TextureAtomics.HasValue) return s_TextureAtomics.Value;
+
+            s_TextureAtomics = false;
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D12 || !rasterShader.HasKernel("VgRasterTextureProbe") ||
+                !VgView.HasSharedRaster(rasterShader))
+            {
+                return false;
+            }
+            var texture = new RenderTexture(new RenderTextureDescriptor(1, 1, GraphicsFormat.R32G32_UInt, 0)
+            {
+                enableRandomWrite = true
+            });
+            using var result = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 2, 4);
+            using var cmd = new CommandBuffer { name = "Looga VG Texture Atomics Test" };
+            try
+            {
+                texture.Create();
+                var words = new uint[2];
+                result.SetData(words);
+                int kernel = rasterShader.FindKernel("VgRasterTextureProbe");
+                VgView.SetSharedRaster(cmd, rasterShader, true);
+                cmd.SetComputeTextureParam(rasterShader, kernel, VgView.RasterTextureId, texture);
+                cmd.SetComputeBufferParam(rasterShader, kernel, "_VgRasterBins", result);
+                cmd.DispatchCompute(rasterShader, kernel, 1, 1, 1);
+                VgView.SetSharedRaster(cmd, rasterShader, false);
+                UnityEngine.Graphics.ExecuteCommandBuffer(cmd);
+                result.GetData(words);
+                s_TextureAtomics = words[0] == 7u && words[1] == 3u;
+            }
+            finally
+            {
+                texture.Release();
+                CoreUtils.Destroy(texture);
+            }
+            return s_TextureAtomics.Value;
         }
 
         /// <summary>
@@ -869,8 +921,16 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>
         /// True (default): voxel bricks behind the hardware raster of their pass cast no rays (as Unreal Nanite, where both
         /// rasters write one buffer), and in the shadow pages bricks behind a stored caster cast none. The picture is the same.
+        /// The camera raster always has the test with a shared target (<see cref="SharedRasterTarget"/>).
         /// </summary>
         public static bool BrickDepthTest { get; set; } = true;
+
+        /// <summary>
+        /// True (default): the software raster writes the visibility render texture of the hardware raster (as the 64-bit
+        /// visibility texture of Unreal Nanite), on Direct3D 12 with a GPU that has 64-bit atomics on textures. False, and on
+        /// all other GPUs: a buffer of its own (8 bytes per pixel) and a merge draw. The picture is the same.
+        /// </summary>
+        public static bool SharedRasterTarget { get; set; } = true;
 
         /// <summary>
         /// True (default): the camera brick raster keeps the wind placement of each brick, and the classification and the
@@ -1034,6 +1094,9 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>True when the visibility of the next frame goes into the visibility buffer.</summary>
         public bool UsesVisibilityBuffer => _atomicMaterial != null && UsesSoftwareRaster && UseVisibilityBuffer &&
             Scene.MaskedBinCount == 0;
+
+        /// <summary>True when the software raster of the next frame writes the visibility render texture.</summary>
+        public bool UsesSharedRaster => SharedRasterTarget && _sharedRasterSupported && UsesSoftwareRaster && !UsesVisibilityBuffer;
 
         /// <summary>The debug view over the camera color.</summary>
         public VgDebugView DebugView { get; set; }
@@ -1555,14 +1618,19 @@ namespace LoogaSoft.VirtualGeometry
         /// (<see cref="UsesVisibilityBuffer"/>) the visibility goes into the visibility buffer, and the visibility target
         /// is not used. Call <see cref="VgScene.Flush"/> first.
         /// </summary>
+        /// <param name="sharedRaster">
+        /// True: the software raster writes the visibility target when the GPU can (<see cref="UsesSharedRaster"/>). The
+        /// visibility target needs random write access then.
+        /// </param>
         internal void RecordStandalone(CommandBuffer cmd, Camera camera, int width, int height,
-            RenderTargetIdentifier visibility, RenderTargetIdentifier depth, VgStandaloneSteps steps)
+            RenderTargetIdentifier visibility, RenderTargetIdentifier depth, VgStandaloneSteps steps, bool sharedRaster = false)
         {
             if (!IsSupported || Scene.Instances == null || Scene.MeshData == null) return;
 
             VgView view = GetView(camera);
             VgViewParameters parameters = ViewParameters(camera, width, height, camera.projectionMatrix,
                 camera.worldToCameraMatrix);
+            parameters.SharedRaster &= sharedRaster;
             SetPlantFade(cmd, camera);
             var pass = new VisibilityPassData
             {
@@ -1610,6 +1678,10 @@ namespace LoogaSoft.VirtualGeometry
             }
             if ((steps & VgStandaloneSteps.RasterClear) != 0)
             {
+                if (parameters.SharedRaster)
+                {
+                    SeedVisibility(cmd, visibility, depth);
+                }
                 view.RecordRasterClear(cmd, parameters);
             }
             DrawPassSteps(cmd, pass, visibility, depth, Scene, _material, 0, steps);
@@ -1905,6 +1977,7 @@ namespace LoogaSoft.VirtualGeometry
                 Height = height,
                 Occlusion = Occlusion,
                 VisibilityBuffer = UsesVisibilityBuffer,
+                SharedRaster = UsesSharedRaster,
                 ListCapacities = _capacity,
                 ListCapacity = _capacity.List,
                 DeferredCapacity = _capacity.Deferred,
@@ -1998,6 +2071,7 @@ namespace LoogaSoft.VirtualGeometry
                     {
                         colorFormat = GraphicsFormat.R32G32_UInt,
                         filterMode = FilterMode.Point,
+                        enableRandomWrite = parameters.SharedRaster,
                         name = "Looga VG Visibility"
                     });
                 VgView view = _owner.GetView(cameraData.camera);
@@ -2059,7 +2133,11 @@ namespace LoogaSoft.VirtualGeometry
                     pass.View.RecordMain(cmd, scene, pass.Parameters);
                 }
                 pass.View.BindForDraws(cmd, scene);
-                if (!buffer)
+                if (pass.Parameters.SharedRaster)
+                {
+                    pass.Owner.SeedVisibility(cmd, visibility, pass.Depth);
+                }
+                else if (!buffer)
                 {
                     cmd.SetRenderTarget(visibility, pass.Depth);
                     cmd.ClearRenderTarget(RTClearFlags.Color, Color.clear, 1f, 0);
@@ -2098,9 +2176,20 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
+        // The start value of a shared visibility target (LoogaVirtualGeometry.shader VgSeedVisibility): the software raster has
+        // no depth test of its own, so the target holds the depth of what the camera drew before.
+        private void SeedVisibility(CommandBuffer cmd, RenderTargetIdentifier visibility, RenderTargetIdentifier depth)
+        {
+            cmd.SetRenderTarget(visibility, RenderBufferLoadAction.DontCare, RenderBufferStoreAction.Store);
+            cmd.SetGlobalTexture(SeedDepthId, depth);
+            cmd.DrawProcedural(Matrix4x4.identity, _material, _seedPass, MeshTopology.Triangles, 3);
+        }
+
         // The hardware bins of a pass, then its software list and the merge. The main pass needs a clear software raster
         // target (VgView.RecordRasterClear). In buffer mode the hardware bins write the visibility buffer (a depth-only
-        // target with the buffer as random write target), and the merge writes only the depth of the software raster.
+        // target with the buffer as random write target), and the merge writes only the depth of the software raster. With a
+        // shared target the software raster writes the visibility target after the hardware bins, then the merge also writes
+        // only the depth.
         private static void DrawPassSteps(CommandBuffer cmd, VisibilityPassData pass, RenderTargetIdentifier visibility,
             RenderTargetIdentifier depth, VgScene scene, Material material, int passIndex, VgStandaloneSteps steps)
         {
@@ -2154,16 +2243,32 @@ namespace LoogaSoft.VirtualGeometry
             }
             if ((steps & VgStandaloneSteps.SoftwareRaster) != 0)
             {
-                bool depthTest = BrickDepthTest && !buffer;
-                if (depthTest)
+                bool shared = pass.Parameters.SharedRaster;
+                bool depthTest = BrickDepthTest && !buffer && !shared;
+                if (shared)
+                {
+                    // The raster writes the visibility target, so it must not stay bound as a target.
+                    cmd.SetRenderTarget(owner._placeholderTexture);
+                }
+                else if (depthTest)
                 {
                     // The raster reads the depth, so the depth must not stay bound as a target.
                     cmd.SetRenderTarget(visibility);
                 }
                 pass.View.RecordRaster(cmd, scene, pass.Parameters, passIndex,
-                    depthTest ? depth : Texture2D.blackTexture);
+                    depthTest ? depth : Texture2D.blackTexture, visibility);
             }
-            if ((steps & VgStandaloneSteps.Merge) != 0 && pass.View.BindRasterTarget(cmd, pass.Parameters, passIndex))
+            if ((steps & VgStandaloneSteps.Merge) != 0 && pass.Parameters.SharedRaster)
+            {
+                if (pass.View.HasSoftwareRaster(pass.Parameters, passIndex))
+                {
+                    cmd.SetRenderTarget(depth);
+                    cmd.SetGlobalTexture(SharedVisibilityId, visibility);
+                    cmd.DrawProceduralIndirect(Matrix4x4.identity, material, owner._sharedDepthPass, MeshTopology.Triangles,
+                        pass.View.DrawArguments, VgView.MergeArgumentsOffset(passIndex));
+                }
+            }
+            else if ((steps & VgStandaloneSteps.Merge) != 0 && pass.View.BindRasterTarget(cmd, pass.Parameters, passIndex))
             {
                 if (buffer)
                 {
