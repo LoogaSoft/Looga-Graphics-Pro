@@ -118,6 +118,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalBuffer(DeformedId, _deformed);
             cmd.SetGlobalBuffer(DeformBaseId, _deformBase);
             cmd.SetGlobalInteger(DeformResolveId, 1);
+            // Without the software lists some moved clusters are not in the store.
+            _storedVertices = VgCameraRenderer.VertexPrepassSoftwareList ? _deformCapacity : 0;
         }
 
         /// <summary>

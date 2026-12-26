@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using UnityEditor;
 using UnityEditor.Build;
@@ -21,7 +22,7 @@ namespace LoogaSoft.VirtualGeometry.Editor
     /// minutes to compile), and the compute shading variants that no material of the project uses.
     /// Increase the callback version with each change of the rules: Unity else reuses the shaders of the last build.
     /// </remarks>
-    [BuildCallbackVersion(3)]
+    [BuildCallbackVersion(5)]
     public sealed class VgShaderStripping : IPreprocessShaders, IPreprocessComputeShaders, IPreprocessBuildWithReport,
         IPostprocessBuildWithReport
     {
@@ -31,8 +32,17 @@ namespace LoogaSoft.VirtualGeometry.Editor
             "LoogaVgCull", "LoogaVgRaster", "LoogaVgClassify", "LoogaVgScene", "LoogaVgShadowRaster"
         };
 
+        // The shaders of VgComputeShading.ManyMaterials.cs. They need the plugin of LoogaBindlessTextures.
+        private static readonly HashSet<string> ManyMaterialComputeShaders = new()
+        {
+            "LoogaFoliageVgShadeMany", "LoogaFoliageVgMaterialRow", "LoogaBarkVgShadeMany", "LoogaBarkVgMaterialRow"
+        };
+
+        private const string TextureListPlugin = "looga_bindless.dll";
+
         private static bool? s_FeatureUsed;
         private static bool? s_ShadesInCompute;
+        private static bool? s_HasTextureList;
         private static VgShadeMaterials s_Materials;
         private static int s_RemovedPixelVariants;
         private static int s_RemovedComputeVariants;
@@ -97,6 +107,7 @@ namespace LoogaSoft.VirtualGeometry.Editor
         {
             s_FeatureUsed = null;
             s_ShadesInCompute = null;
+            s_HasTextureList = null;
             s_Materials = null;
             s_RemovedPixelVariants = 0;
             s_RemovedComputeVariants = 0;
@@ -135,8 +146,15 @@ namespace LoogaSoft.VirtualGeometry.Editor
         /// <summary>Removes the virtual geometry compute shaders and variants that the build does not use.</summary>
         public void OnProcessComputeShader(ComputeShader shader, string kernelName, IList<ShaderCompilerData> data)
         {
+            bool many = ManyMaterialComputeShaders.Contains(shader.name);
+            if (many && !(s_HasTextureList ??= HasTextureList()))
+            {
+                data.Clear();
+                return;
+            }
+
             bool shades = kernelName == VgComputeShading.KernelName;
-            if (!shades && !ComputeShaders.Contains(shader.name)) return;
+            if (!shades && !many && !ComputeShaders.Contains(shader.name)) return;
 
             s_FeatureUsed ??= AnyRendererUsesFeature();
             if (!s_FeatureUsed.Value)
@@ -196,6 +214,14 @@ namespace LoogaSoft.VirtualGeometry.Editor
             return ActiveFeatures().All(feature => feature.ComputeShading) &&
                 PlayerSettings.GetGraphicsAPIs(EditorUserBuildSettings.activeBuildTarget)
                     .All(api => api == GraphicsDeviceType.Direct3D12);
+        }
+
+        // True when the build has the plugin of LoogaBindlessTextures and can use Direct3D 12.
+        private static bool HasTextureList()
+        {
+            BuildTarget target = EditorUserBuildSettings.activeBuildTarget;
+            return PlayerSettings.GetGraphicsAPIs(target).Contains(GraphicsDeviceType.Direct3D12) &&
+                PluginImporter.GetImporters(target).Any(plugin => Path.GetFileName(plugin.assetPath) == TextureListPlugin);
         }
 
         private static string Tag(Shader shader, int subshader, string tag)

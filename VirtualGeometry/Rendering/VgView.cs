@@ -2102,6 +2102,7 @@ namespace LoogaSoft.VirtualGeometry
             _frame.EnsurePixelList(width * height);
             RenderTexture bins = shared ? _shadeBins : _pixelBins;
             PixelListsSampler.Begin(cmd);
+            BindGroupStores(cmd, width * height);
             cmd.SetComputeBufferParam(_classifyShader, _pixelListClearKernel, PixelListDataId, _pixelListData);
             cmd.DispatchCompute(_classifyShader, _pixelListClearKernel, VgScene.MaximumMaterialBins / 64, 1, 1);
 
@@ -2300,6 +2301,7 @@ namespace LoogaSoft.VirtualGeometry
             ReleaseBins(ref _shadowPoses);
             _pixelListData?.Release();
             _pixelListData = null;
+            ReleaseGroupTable();
             _rasterBins?.Release();
             _rasterBins = null;
             _rasterBinArgs?.Release();

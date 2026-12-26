@@ -1,0 +1,29 @@
+// Looga virtual geometry: one compute shading job for many LoogaSoft/Foliage materials (LoogaVgManyMaterials.hlsl, VgComputeShading.ManyMaterials.cs).
+// The keywords and defines are those of LoogaFoliageVgShade.compute: keep them in step. No variants for the oct normals and for assembly
+// meshes: with one of them, each material keeps its own job.
+#pragma kernel VgShadeTiles
+// Shader model 6.6, for ResourceDescriptorHeap.
+#pragma use_dxc
+#pragma require Int64BufferAtomics
+#pragma multi_compile_local _ _USE_BACKLIGHTING
+#pragma multi_compile_local _ _MASKMAP
+#pragma multi_compile_local _ _LOOGA_COVERING
+#pragma multi_compile _ LOOGA_GROUND_CACHE
+#pragma dynamic_branch_local _ _RECEIVE_SHADOWS_OFF
+#pragma dynamic_branch_local _ _SPECULARHIGHLIGHTS_OFF
+#pragma dynamic_branch_local _ _ENVIRONMENTREFLECTIONS_OFF
+// VgComputeShading sets these: small shaders for the triangle and for the voxel pixels, as Unreal Nanite (LoogaVgResolve.hlsl).
+#pragma multi_compile_local _ LOOGA_VG_TRIANGLES LOOGA_VG_VOXELS
+#define LOOGA_VG_MANY_MATERIALS 1
+#define VG_RESOLVE_ASSEMBLY_VARIANTS 1
+#define _MAIN_LIGHT_SHADOWS_CASCADE 1
+#define LOOGA_FOLIAGE_CANOPY_DEPTH 1
+#define LOOGA_FOLIAGE_THIN_LEAF 1
+#define LOOGA_FOLIAGE_GRADE 1
+#define LOOGA_FOLIAGE_LEAF_VARIATION 1
+#define LOOGA_FOLIAGE_GLOW 1
+#define LOOGA_FOLIAGE_EFFECTORS 1
+#define LOOGA_FOLIAGE_VG_RESOLVE 1
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageCore.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageVgShadeKernel.hlsl"

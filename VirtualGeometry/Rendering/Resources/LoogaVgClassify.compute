@@ -213,9 +213,68 @@ RWByteAddressBuffer _VgPixelList;
 groupshared uint VgTileBins[VG_TILE_PIXELS];
 groupshared uint VgTileStarts[VG_TILE_PIXELS];
 
+// Shading jobs of many materials (VgComputeShading.ManyMaterials.cs). As the bindless shading of Unreal Nanite, each material keeps its own
+// pixel list, and a job takes the lists of many materials: all 64 pixels of a shading group have one material. _VgGroupTable has the list
+// of each shading group. As Unreal compiles separate shading shaders for the triangle and the voxel pixels, such a material has a list for
+// each of the two kinds. The small shaders only read the wind that the vertex pre-pass and the brick raster stored. In a frame that asks
+// for more than these stores hold, the job with the full shader takes the lists of that kind.
+// x = 1: on, y = the bits of a pixel bin that only a voxel pixel has, z = the vertices that the vertex pre-pass holds, w = the bricks that
+// the brick raster holds (0 = no store in this frame).
+uint4 _VgGroupLists;
+// The list of the voxel pixels of each bin (bits 0 to 7) and the row of its material values (8 to 15, LoogaVgManyMaterials.hlsl). The other
+// pixels of a bin take the list with the number of the bin.
+uint4 _VgGroupListMap[64];
+// The job of each list: with the full shader (bits 0 to 7) and with its small shader (8 to 15), bit 16 = a list of voxel pixels. A job has
+// the number of its record in _VgBinDispatch. A list that is not in a group is its own job.
+uint4 _VgGroupJobMap[64];
+// Word 0 of each store = the vertices or bricks that the frame asked for (LoogaVgVisibility.hlsl, LoogaVgWind.hlsl).
+ByteAddressBuffer _VgDeformedCount;
+ByteAddressBuffer _VgBrickPlacesCount;
+// The first shading group and the number of groups of each job, the first group of each list, then for each group: list | bin << 8 | row << 16.
+RWByteAddressBuffer _VgGroupTable;
+#define VG_TABLE_JOB_START_WORD 0u
+#define VG_TABLE_JOB_COUNT_WORD 256u
+#define VG_TABLE_LIST_START_WORD 512u
+#define VG_TABLE_GROUPS_WORD 768u
+
+groupshared uint VgListGroups[VG_MAX_BINS];
+groupshared uint VgListJobs[VG_MAX_BINS];
+
+// The list + 1 of a pixel bin (VgPixelBins, VgShadeBins), or 0.
+uint VgGroupList(uint code)
+{
+    uint bin = code & 511u;
+    // Bin 0 has no pixels: the index only stays in the array.
+    uint entry = max(bin, 1u) - 1u;
+    bool voxel = (code & _VgGroupLists.y) != 0u;
+    return bin != 0u && voxel ? (_VgGroupListMap[min(entry >> 2, 63u)][entry & 3u] & 255u) + 1u : bin;
+}
+
+// The job that shades a list in this frame.
+uint VgListJob(uint list)
+{
+    uint jobs = _VgGroupJobMap[list >> 2][list & 3u];
+    bool voxel = (jobs >> 16) != 0u;
+    uint capacity = voxel ? _VgGroupLists.w : _VgGroupLists.z;
+    uint asked = voxel ? _VgBrickPlacesCount.Load(0) : _VgDeformedCount.Load(0);
+    bool stored = capacity != 0u && asked <= capacity;
+    return (stored ? jobs >> 8 : jobs) & 255u;
+}
+
 uint VgLoadPixelBin(uint2 pixel)
 {
     return all(pixel < _VgClassifySize.xy) ? _VgPixelBinsRead.Load(int3(pixel, 0)) & 511u : 0u;
+}
+
+// The pixel list + 1 of a pixel (0 = none): its bin, or the list of the voxel pixels of its bin.
+uint VgLoadPixelList(uint2 pixel, out uint bin)
+{
+    uint code = all(pixel < _VgClassifySize.xy) ? _VgPixelBinsRead.Load(int3(pixel, 0)) : 0u;
+    bin = code & 511u;
+    uint list = bin;
+    [branch]
+    if (_VgGroupLists.x != 0u) list = VgGroupList(code);
+    return list;
 }
 
 // The pixels of the tile with the bin: x = all, y = those before the pixel, z = the index of the first one.
@@ -247,7 +306,8 @@ void VgPixelListClear(uint3 id : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void VgPixelListCount(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
 {
-    uint binCode = VgLoadPixelBin(id.xy);
+    uint bin;
+    uint binCode = VgLoadPixelList(id.xy, bin);
     VgTileBins[index] = binCode;
     GroupMemoryBarrierWithGroupSync();
     if (binCode == 0u) return;
@@ -263,7 +323,9 @@ void VgPixelListCount(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex
 [numthreads(256, 1, 1)]
 void VgPixelListPrefix(uint index : SV_GroupIndex)
 {
-    uint count = index < _VgClassifyParameters.x ? _VgPixelListData.Load((VG_BIN_COUNT_WORD + index) * 4u) : 0u;
+    // The lists of the voxel pixels have the numbers that no bin has.
+    uint lists = _VgGroupLists.x != 0u ? VG_MAX_BINS : _VgClassifyParameters.x;
+    uint count = index < lists ? _VgPixelListData.Load((VG_BIN_COUNT_WORD + index) * 4u) : 0u;
     VgPrefix[index] = count;
     GroupMemoryBarrierWithGroupSync();
     [unroll]
@@ -274,10 +336,36 @@ void VgPixelListPrefix(uint index : SV_GroupIndex)
         VgPrefix[index] += add;
         GroupMemoryBarrierWithGroupSync();
     }
-    if (index >= _VgClassifyParameters.x) return;
-
-    _VgPixelListData.Store((VG_BIN_START_WORD + index) * 4u, VgPrefix[index] - count);
     uint groups = (count + VG_TILE_PIXELS - 1u) / VG_TILE_PIXELS;
+    if (index < lists) _VgPixelListData.Store((VG_BIN_START_WORD + index) * 4u, VgPrefix[index] - count);
+
+    [branch]
+    if (_VgGroupLists.x != 0u)
+    {
+        // The groups of a job follow each other, list after list.
+        uint job = VgListJob(index);
+        VgListGroups[index] = groups;
+        VgListJobs[index] = job;
+        GroupMemoryBarrierWithGroupSync();
+        uint jobStart = 0u;
+        uint jobGroups = 0u;
+        uint listStart = 0u;
+        [loop]
+        for (uint other = 0u; other < VG_MAX_BINS; other++)
+        {
+            uint otherJob = VgListJobs[other];
+            uint otherGroups = VgListGroups[other];
+            jobStart += otherJob < index ? otherGroups : 0u;
+            jobGroups += otherJob == index ? otherGroups : 0u;
+            listStart += otherJob < job || (otherJob == job && other < index) ? otherGroups : 0u;
+        }
+        _VgGroupTable.Store((VG_TABLE_JOB_START_WORD + index) * 4u, jobStart);
+        _VgGroupTable.Store((VG_TABLE_JOB_COUNT_WORD + index) * 4u, jobGroups);
+        _VgGroupTable.Store((VG_TABLE_LIST_START_WORD + index) * 4u, listStart);
+        groups = jobGroups;
+    }
+    if (index >= lists) return;
+
     uint rows = (groups + VG_SHADE_GROUP_ROW - 1u) / VG_SHADE_GROUP_ROW;
     _VgBinDispatch.Store3(index * 12u, uint3(min(groups, VG_SHADE_GROUP_ROW), rows, 1u));
 }
@@ -286,7 +374,8 @@ void VgPixelListPrefix(uint index : SV_GroupIndex)
 [numthreads(8, 8, 1)]
 void VgPixelListScatter(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
 {
-    uint binCode = VgLoadPixelBin(id.xy);
+    uint bin;
+    uint binCode = VgLoadPixelList(id.xy, bin);
     VgTileBins[index] = binCode;
     GroupMemoryBarrierWithGroupSync();
 
@@ -299,6 +388,16 @@ void VgPixelListScatter(uint3 id : SV_DispatchThreadID, uint index : SV_GroupInd
             uint entry;
             _VgPixelListData.InterlockedAdd((VG_BIN_CURSOR_WORD + binCode - 1u) * 4u, count.x, entry);
             VgTileStarts[index] = _VgPixelListData.Load((VG_BIN_START_WORD + binCode - 1u) * 4u) + entry;
+            // The tile that writes the first pixel of a shading group also writes the table entry of the group. A tile has at most 64 pixels
+            // of a list, so at most one group starts in it.
+            uint first = (entry + VG_TILE_PIXELS - 1u) / VG_TILE_PIXELS;
+            [branch]
+            if (_VgGroupLists.x != 0u && first * VG_TILE_PIXELS < entry + count.x)
+            {
+                uint listStart = _VgGroupTable.Load((VG_TABLE_LIST_START_WORD + binCode - 1u) * 4u);
+                uint row = _VgGroupListMap[(bin - 1u) >> 2 & 63u][(bin - 1u) & 3u] >> 8;
+                _VgGroupTable.Store((VG_TABLE_GROUPS_WORD + listStart + first) * 4u, (binCode - 1u) | ((bin - 1u) << 8) | (row << 16));
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -317,7 +416,9 @@ void VgPixelListScatter(uint3 id : SV_DispatchThreadID, uint index : SV_GroupInd
 // The pixel bins of the pixels that shade. A pixel that takes the values of a neighbor has bin 0 and the neighbor in bits 9
 // (x) and 10 (y): its position = the pixel with these bits of the position flipped. A pixel that shades (bits 0 to 8 not 0) has the pixels
 // of its 2 x 2 block that take its values in bits 12 to 15 (bit 12 + x + 2 y of their place in the block), for the direct
-// G-buffer writes (LoogaFoliageVgShadeTarget.hlsl). The texture has 16 bits.
+// G-buffer writes (LoogaFoliageVgShadeTarget.hlsl). With _VgGroupLists, a voxel pixel that shades also has VG_SHADE_BIN_VOXEL. The texture
+// has 16 bits.
+#define VG_SHADE_BIN_VOXEL 2048u
 RWTexture2D<uint> _VgShadeBins;
 // x = the pixels that one shading can serve, y = the frame, z = 1: a nearer pixel has a larger depth.
 uint4 _VgShare;
@@ -365,6 +466,7 @@ void VgShareShading(uint3 block : SV_DispatchThreadID)
     uint instances[4];
     float depths[4];
     float4 displays[4];
+    uint voxels[4];
     bool contrast = _VgShareContrast.x > 0.0;
     float exposure = contrast && _VgShareContrast.y > 0.0 ? max(_VgPreviousExposure[0].x, 1e-6) : 0.0;
     uint turn;
@@ -381,6 +483,7 @@ void VgShareShading(uint3 block : SV_DispatchThreadID)
         instances[turn] = binCode != 0u ? _VgVisible.Load(VgEntryAddress(entry)) : 0xFFFFFFFFu;
         float depth = asfloat(visibility.y);
         depths[turn] = _VgShare.z != 0u ? depth : 1.0 - depth;
+        voxels[turn] = _VgGroupLists.x != 0u && binCode != 0u && VgIsBrickId(visibility.x) ? VG_SHADE_BIN_VOXEL : 0u;
         displays[turn] = exposure > 0.0 ? VgSharePreviousDisplay(pixel, depth, exposure) : 0.0;
     }
     uint sources[4] = { 0u, 1u, 2u, 3u };
@@ -416,7 +519,7 @@ void VgShareShading(uint3 block : SV_DispatchThreadID)
     [unroll]
     for (turn = 0u; turn < 4u; turn++)
     {
-        uint value = bins[turn] | takers[turn];
+        uint value = bins[turn] | takers[turn] | voxels[turn];
         [unroll]
         for (uint source = 0u; source < turn; source++)
         {

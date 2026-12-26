@@ -201,7 +201,8 @@ LoogaGBufferOutput LoogaFoliageVgShade(VgResolvePixel p, float2 pixel)
         half allLight = (half)(0.25 * (1.0 + phaseCosine));
 #endif
         half spreadLight = aligned * axisLight + (1.0h - aligned) * allLight;
-        output.GBuffer0.rgb *= axisLight > spreadLight ? spreadLight / axisLight : 1.0h;
+        // The margin: with both lights 0, the rounding can make spreadLight a little negative, and the ratio then took all color.
+        output.GBuffer0.rgb *= axisLight > max(spreadLight, 1e-3h) ? spreadLight / axisLight : 1.0h;
     }
     return output;
 }

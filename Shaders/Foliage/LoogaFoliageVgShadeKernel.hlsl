@@ -24,11 +24,30 @@ uint4 _VgShadeSize;
 // The pixel count and the first pixel of each bin, and the pixels of all bins (x | y << 16).
 ByteAddressBuffer _VgPixelListData;
 ByteAddressBuffer _VgPixelList;
+#if defined(LOOGA_VG_MANY_MATERIALS)
+// The groups of the jobs of many materials (LoogaVgClassify.compute).
+ByteAddressBuffer _VgGroupTable;
+#endif
 
 [numthreads(8, 8, 1)]
 void VgShadeTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     uint2 id;
+#if defined(LOOGA_VG_MANY_MATERIALS)
+    // _VgResolveBin is the job. All threads of the group have the same material.
+    uint jobGroup = group.y * 1024u + group.x;
+    if (jobGroup >= _VgGroupTable.Load((256u + _VgResolveBin) * 4u)) return;
+
+    uint tableGroup = _VgGroupTable.Load(_VgResolveBin * 4u) + jobGroup;
+    uint tableEntry = WaveReadLaneFirst(_VgGroupTable.Load((768u + tableGroup) * 4u));
+    uint list = tableEntry & 255u;
+    uint pixelBin = tableEntry >> 8 & 255u;
+    uint entry = (tableGroup - _VgGroupTable.Load((512u + list) * 4u)) * 64u + thread.y * 8u + thread.x;
+    if (entry >= _VgPixelListData.Load(list * 4u)) return;
+
+    uint pixelWord = _VgPixelList.Load((_VgPixelListData.Load((256u + list) * 4u) + entry) * 4u);
+    id = uint2(pixelWord & 0xFFFFu, pixelWord >> 16);
+#else
     [branch]
     if (_VgShadeSize.w != 0u)
     {
@@ -46,8 +65,15 @@ void VgShadeTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             _VgBinTiles.Load((start + group.x) * 4u);
         id = uint2(packed & 0xFFFFu, packed >> 16) * VG_TILE_SIZE + thread.xy;
     }
+#endif
     if (any(id >= _VgShadeSize.xy)) return;
 
+#if defined(LOOGA_VG_MANY_MATERIALS)
+    LoogaVgSelectMaterial(tableEntry >> 16);
+    #define LOOGA_VG_PIXEL_BIN pixelBin
+#else
+    #define LOOGA_VG_PIXEL_BIN _VgResolveBin
+#endif
     float2 pixel = float2(id) + 0.5;
     LOOGA_VG_SHADE_CHANNELS();
     // A pixel of the pixel list is in this bin (VgLoadResolvePixel).
@@ -55,7 +81,7 @@ void VgShadeTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     VgResolvePixel p;
     if (!VgLoadResolvePixel(pixel, p)) return;
 
-    LoogaVgShadeStore(id, LOOGA_VG_SHADE(p, pixel), p.depth, _VgShadeSize.xy, _VgResolveBin);
+    LoogaVgShadeStore(id, LOOGA_VG_SHADE(p, pixel), p.depth, _VgShadeSize.xy, LOOGA_VG_PIXEL_BIN);
     LoogaVgShadeStorePose(id, p, _VgShadeSize.xy);
 }
 

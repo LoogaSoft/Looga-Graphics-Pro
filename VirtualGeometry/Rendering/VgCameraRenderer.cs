@@ -637,6 +637,17 @@ namespace LoogaSoft.VirtualGeometry
         public static bool PackShadingPixels { get; set; } = true;
 
         /// <summary>
+        /// One shading job takes the pixels of all plant materials with the same shader variant, and triangles and voxels get their own,
+        /// smaller shaders (VgComputeShading.ManyMaterials.cs, graphics option "Shared Plant Jobs"). The picture is the same. It needs
+        /// <see cref="PackShadingPixels"/> and the permanent texture list (<see cref="LoogaSoft.Instancing.LoogaBindlessTextures"/>).
+        /// Without them, or when off, each material has its own job. Default on.
+        /// </summary>
+        public static bool ManyMaterialJobs { get; set; } = true;
+
+        /// <summary>The groups of <see cref="ManyMaterialJobs"/> in the last camera, for tests and measurements.</summary>
+        public static string ManyMaterialReport { get; internal set; } = "off";
+
+        /// <summary>
         /// The pixels that share one shading in compute: 1 = each pixel shades, 2 or 4 = the pixels of one surface in a 2 x 2
         /// block (LoogaVgClassify.compute VgShareShading). Edges, depth, lighting and shadows keep each pixel. Only for
         /// cameras with temporal antialiasing, which joins the frames. It needs <see cref="PackShadingPixels"/>. Default 4, with
@@ -1761,6 +1772,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 bool packed = PackShadingPixels;
                 bool shared = packed && sharing.Pixels > 1;
+                view.SetGroupLists(cmd, owner._computeShading.PrepareGroups(scene, packed, out int[] jobs), jobs, shared);
                 if (shared)
                 {
                     view.RecordSharing(cmd, texture, owner._placeholderBuffer, width, height, sharing.Pixels, sharing.Frame,
@@ -2039,6 +2051,7 @@ namespace LoogaSoft.VirtualGeometry
                 // Valid pre-pass buffers for every vertex function, with the positions off until a pre-pass binds them.
                 VgView.UnbindDeform(cmd);
                 VgView.UnbindBrickPlaces(cmd);
+                pass.View.ResetStoredWind();
                 using (new ProfilingScope(cmd, SelectMainSampler))
                 {
                     pass.View.RecordMain(cmd, scene, pass.Parameters);

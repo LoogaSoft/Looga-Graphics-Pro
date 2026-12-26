@@ -1,0 +1,21 @@
+// Looga virtual geometry: writes the values of one LoogaSoft/Foliage material to its row for the shading jobs of many materials
+// (LoogaVgManyMaterials.hlsl). The GPU copies them from the constant buffer, so a row always has the layout of the shader.
+#pragma kernel VgStoreMaterial
+#pragma use_dxc
+#pragma require Int64BufferAtomics
+#define LOOGA_VG_STORE_MATERIAL 1
+#define _MAIN_LIGHT_SHADOWS_CASCADE 1
+#define LOOGA_FOLIAGE_CANOPY_DEPTH 1
+#define LOOGA_FOLIAGE_THIN_LEAF 1
+#define LOOGA_FOLIAGE_GRADE 1
+#define LOOGA_FOLIAGE_LEAF_VARIATION 1
+#define LOOGA_FOLIAGE_GLOW 1
+#define LOOGA_FOLIAGE_EFFECTORS 1
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageCore.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Shaders/Foliage/LoogaFoliageManyMaterials.hlsl"
+
+[numthreads(1, 1, 1)]
+void VgStoreMaterial()
+{
+    LoogaVgStoreMaterialRow();
+}

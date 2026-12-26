@@ -14,7 +14,7 @@ namespace LoogaSoft.VirtualGeometry
     // The kernel writes the G-buffer values to the shade target (20 bytes for each pixel, LoogaFoliageVgShadeTarget.hlsl):
     // URP G-buffer targets have no random write access. The "VgShadeCopy" pass of the material then draws the tiles of the
     // bin as the VgResolve pass does (depth test, stencil) and copies the values into the G-buffer.
-    internal sealed class VgComputeShading
+    internal sealed partial class VgComputeShading
     {
         internal const string ShadeComputeTag = "VgShadeCompute";
         // The globals that the compute form reads and that a feature sets only while it is on: "name:2D name:3D
@@ -286,6 +286,7 @@ namespace LoogaSoft.VirtualGeometry
             System.Array.Clear(_copyMask, 0, _copyMask.Length);
             CopyMaterial = null;
             ShadeSampler.Begin(cmd);
+            RecordGroupInputs(cmd);
             // Each pixel has one job, and a job reads nothing that another one writes.
             LoogaGpuOverlap.Begin(cmd);
             for (int bin = 0; bin < scene.MaterialBinSlots; bin++)
@@ -297,7 +298,25 @@ namespace LoogaSoft.VirtualGeometry
 
                 _copyMask[bin / CopyBinsPerFloat] |= 1 << (bin % CopyBinsPerFloat);
                 if (CopyMaterial == null) CopyMaterial = material;
-                ShadeShader shade = GetShader(material);
+                // RecordGroupJobs shades the pixels of the groups.
+                if (_grouped[bin]) continue;
+
+                RecordJob(GetShader(material), material, bin);
+            }
+            RecordGroupJobs(cmd, view, RecordJob);
+            LoogaGpuOverlap.End(cmd);
+            ShadeSampler.End(cmd);
+            for (int index = 0; index < _copyMask.Length; index++)
+            {
+                _copyBins[index / 4][index % 4] = _copyMask[index];
+            }
+            cmd.SetGlobalVectorArray(CopyBinsId, _copyBins);
+            cmd.SetGlobalTexture(ShadeTargetId, _target);
+            cmd.SetGlobalTexture(ShadeTargetLightingId, _targetLighting);
+
+            // list: the material bin whose pixel list and dispatch the job takes, or the job of a group of materials.
+            void RecordJob(ShadeShader shade, Material material, int list)
+            {
                 ComputeShader compute = shade.Compute;
                 BindMaterial(cmd, shade, material);
                 if (shade.HasAssemblies) cmd.SetKeyword(compute, shade.Assemblies, scene.AssemblyMeshCount > 0);
@@ -305,7 +324,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     cmd.SetComputeVectorParam(compute, probeIds[index], probe[index]);
                 }
-                cmd.SetComputeIntParam(compute, resolveBinId, bin);
+                cmd.SetComputeIntParam(compute, resolveBinId, list);
                 cmd.SetComputeIntParams(compute, ShadeSizeId, _size);
                 cmd.SetComputeBufferParam(compute, shade.Kernel, VgView.PixelListDataId,
                     packed ? view.PixelListData : view.NoPixelList);
@@ -330,22 +349,14 @@ namespace LoogaSoft.VirtualGeometry
                     cmd.SetComputeTextureParam(compute, shade.Kernel, SceneDepthId, Texture2D.blackTexture);
                 }
                 BindOptionalGlobals(cmd, shade);
-                cmd.DispatchCompute(compute, shade.Kernel, view.BinDispatch, (uint)(bin * 12));
+                cmd.DispatchCompute(compute, shade.Kernel, view.BinDispatch, (uint)(list * 12));
             }
-            LoogaGpuOverlap.End(cmd);
-            ShadeSampler.End(cmd);
-            for (int index = 0; index < _copyMask.Length; index++)
-            {
-                _copyBins[index / 4][index % 4] = _copyMask[index];
-            }
-            cmd.SetGlobalVectorArray(CopyBinsId, _copyBins);
-            cmd.SetGlobalTexture(ShadeTargetId, _target);
-            cmd.SetGlobalTexture(ShadeTargetLightingId, _targetLighting);
         }
 
         public void Dispose()
         {
             ReleaseTarget();
+            ReleaseGroups();
             CoreUtils.Destroy(_black3D);
             _black3D = null;
             foreach (Texture texture in _defaultTextures.Values)

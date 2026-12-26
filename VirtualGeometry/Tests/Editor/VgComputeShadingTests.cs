@@ -180,6 +180,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             using var data = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 768, 4);
             using var list = new GraphicsBuffer(GraphicsBuffer.Target.Raw, width * height, 4);
             using var dispatch = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 768, 4);
+            using var table = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 1, 4);
             try
             {
                 upload.SetPixelData(codes, 0);
@@ -190,12 +191,22 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 int down = (height + 7) / 8;
                 shader.SetInts("_VgClassifyParameters", bins, 1, across, 1);
                 shader.SetInts("_VgClassifySize", width, height, across * down, 0);
+                shader.SetInts("_VgGroupLists", 0, 0, 0, 0);
                 foreach (string name in new[] { "VgPixelListClear", "VgPixelListCount", "VgPixelListPrefix", "VgPixelListScatter" })
                 {
                     int kernel = shader.FindKernel(name);
                     shader.SetBuffer(kernel, "_VgPixelListData", data);
-                    if (name is "VgPixelListCount" or "VgPixelListScatter") shader.SetTexture(kernel, "_VgPixelBinsRead", texture);
-                    if (name == "VgPixelListPrefix") shader.SetBuffer(kernel, "_VgBinDispatch", dispatch);
+                    if (name is "VgPixelListCount" or "VgPixelListScatter")
+                    {
+                        shader.SetTexture(kernel, "_VgPixelBinsRead", texture);
+                    }
+                    if (name == "VgPixelListPrefix")
+                    {
+                        shader.SetBuffer(kernel, "_VgBinDispatch", dispatch);
+                        shader.SetBuffer(kernel, "_VgDeformedCount", list);
+                        shader.SetBuffer(kernel, "_VgBrickPlacesCount", list);
+                    }
+                    if (name is "VgPixelListPrefix" or "VgPixelListScatter") shader.SetBuffer(kernel, "_VgGroupTable", table);
                     if (name == "VgPixelListScatter") shader.SetBuffer(kernel, "_VgPixelList", list);
                     bool tiles = name is "VgPixelListCount" or "VgPixelListScatter";
                     shader.Dispatch(kernel, tiles ? across : name == "VgPixelListClear" ? 4 : 1, tiles ? down : 1, 1);
@@ -246,12 +257,14 @@ namespace LoogaSoft.VirtualGeometry.Tests
             var random = new System.Random(7);
             var codes = new ushort[width * height];
             var visibility = new uint[width * height * 2];
-            // The entries of the visible list: the instance, then the cluster. Two clusters of each instance.
-            var entries = new uint[clusters * 2];
+            // The entries of the visible list (VG_TRIANGLE_ENTRY_WORDS): the instance, the cluster and no card. Two clusters of each
+            // instance.
+            const int words = 3;
+            var entries = new uint[clusters * words];
             for (int entry = 0; entry < clusters; entry++)
             {
-                entries[entry * 2] = (uint)(entry / 2);
-                entries[entry * 2 + 1] = (uint)entry;
+                entries[entry * words] = (uint)(entry / 2);
+                entries[entry * words + 1] = (uint)entry;
             }
             for (int index = 0; index < codes.Length; index++)
             {
@@ -279,6 +292,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 pixels.SetData(visibility);
                 int kernel = shader.FindKernel("VgShareShading");
                 shader.SetInts("_VgClassifySize", width, height, 0, 0);
+                shader.SetInts("_VgGroupLists", 0, 0, 0, 0);
                 shader.SetInt("_VgVisibilityFromBuffer", 1);
                 shader.SetInt("_VgVisibilityWidth", width);
                 shader.SetInt("_VgFirstBrickList", 0);
@@ -298,6 +312,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
                     request.WaitForCompletion();
                     ushort[] values = request.GetData<ushort>().ToArray();
                     var served = new int[codes.Length];
+                    // The pixels that take the values of each pixel, as the bits 12 to 15 of its shade bin.
+                    var takers = new int[codes.Length];
                     for (int index = 0; index < values.Length; index++)
                     {
                         int value = values[index];
@@ -308,7 +324,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                         }
                         if ((value & 511) != 0)
                         {
-                            Assert.That(value, Is.EqualTo(codes[index]), "bin at " + index);
+                            Assert.That(value & 0xFFF, Is.EqualTo(codes[index]), "bin at " + index);
                             served[index]++;
                             shaded[index] = true;
                             continue;
@@ -321,7 +337,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
                         Assert.That(Instance(source), Is.EqualTo(Instance(index)), "instance at " + index);
                         Assert.That(visibility[source * 2 + 1], Is.EqualTo(visibility[index * 2 + 1]), "depth at " + index);
                         served[source]++;
+                        takers[source] |= 1 << (12 + (index % width & 1) + 2 * (index / width & 1));
                         shared++;
+                    }
+                    for (int index = 0; index < values.Length; index++)
+                    {
+                        if ((values[index] & 511) != 0) Assert.That(values[index] & 0xF000, Is.EqualTo(takers[index]), "takers of " + index);
                     }
                     Assert.That(Mathf.Max(served), Is.LessThanOrEqualTo(pixelsPerShade), "pixels of one shading");
                 }
@@ -341,7 +362,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Object.DestroyImmediate(upload);
             }
 
-            uint Instance(int index) => entries[((visibility[index * 2] >> 7) - 1u) * 2u];
+            uint Instance(int index) => entries[((visibility[index * 2] >> 7) - 1u) * words];
         }
         #endregion
 

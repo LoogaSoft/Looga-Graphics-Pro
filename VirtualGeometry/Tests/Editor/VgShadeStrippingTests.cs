@@ -40,6 +40,24 @@ namespace LoogaSoft.VirtualGeometry.Tests.Editor
         }
 
         [Test]
+        public void ShadersForManyMaterialsKeepTheVariantsOfTheirMaterials()
+        {
+            var single = Resources.Load<ComputeShader>("LoogaFoliageVgShade");
+            var many = Resources.Load<ComputeShader>("LoogaFoliageVgShadeMany");
+            var materials = new VgShadeMaterials();
+            foreach (string[] keywords in new[]
+                { new string[0], new[] { "_MASKMAP" }, new[] { "_MASKMAP", "_USE_BACKLIGHTING", "_LOOGA_COVERING" } })
+            {
+                bool used = materials.Uses(single, keywords);
+                foreach (string kind in new[] { VgComputeShading.TrianglesKeyword, VgComputeShading.VoxelsKeyword })
+                {
+                    Assert.That(materials.Uses(many, keywords.Append(kind).ToList()), Is.EqualTo(used), string.Join(" ", keywords) + kind);
+                }
+                Assert.That(materials.Uses(many, keywords), Is.EqualTo(used), string.Join(" ", keywords));
+            }
+        }
+
+        [Test]
         public void MaterialTextGivesShaderAndKeywords()
         {
             const string text = "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n" +

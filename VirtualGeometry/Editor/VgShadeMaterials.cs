@@ -22,6 +22,9 @@ namespace LoogaSoft.VirtualGeometry.Editor
         // The keywords of the asset. Invalid keywords are those that the shader did not have at the last save.
         private static readonly Regex Keywords = new(@"m_(?:Valid|Invalid)Keywords:((?:\r?\n  - \S+)+)", RegexOptions.Compiled);
 
+        // The end of the name of a compute form for many materials: it takes the materials of the form without it.
+        private const string ManySuffix = "Many";
+
         // The keyword sets of the materials, by the name of the compute shader.
         private readonly Dictionary<string, List<HashSet<string>>> _materials = new();
 
@@ -56,14 +59,17 @@ namespace LoogaSoft.VirtualGeometry.Editor
         /// <summary>
         /// True when a material has the same state of all material keywords of the compute shader as this variant. Global
         /// keywords and dynamic branch keywords do not count: a dynamic one makes no variant. The keyword for assembly meshes
-        /// does not count either: the scene sets it, so a build keeps both variants.
+        /// does not count either: the scene sets it, so a build keeps both variants. The same applies to the keywords for the
+        /// triangle and the voxel pixels: the renderer sets them.
         /// </summary>
         public bool Uses(ComputeShader shader, ICollection<string> variant)
         {
             List<string> local = shader.keywordSpace.keywords.Where(keyword => !keyword.isOverridable && !keyword.isDynamic &&
-                keyword.name != VgComputeShading.AssembliesKeyword).Select(keyword => keyword.name).ToList();
+                keyword.name is not (VgComputeShading.AssembliesKeyword or VgComputeShading.TrianglesKeyword or
+                    VgComputeShading.VoxelsKeyword)).Select(keyword => keyword.name).ToList();
             List<string> enabled = local.Where(variant.Contains).ToList();
-            if (enabled.Count == 0 || !_materials.TryGetValue(shader.name, out List<HashSet<string>> sets)) return true;
+            string form = shader.name.EndsWith(ManySuffix) ? shader.name[..^ManySuffix.Length] : shader.name;
+            if (enabled.Count == 0 || !_materials.TryGetValue(form, out List<HashSet<string>> sets)) return true;
 
             return sets.Any(set => local.Count(set.Contains) == enabled.Count && enabled.All(set.Contains));
         }

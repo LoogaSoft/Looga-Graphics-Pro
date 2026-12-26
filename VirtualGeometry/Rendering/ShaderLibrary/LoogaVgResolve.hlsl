@@ -24,6 +24,11 @@
 // Assembly meshes: the code of their part pixels (VgResolvePixel.card) makes every pixel slower, also when no mesh has parts,
 // because the shader needs more registers. A shader with the define VG_RESOLVE_ASSEMBLY_VARIANTS has that code only in the
 // variant with the keyword LOOGA_VG_ASSEMBLIES (VgComputeShading sets it). Without the define the code is always there.
+//
+// Kinds: with LOOGA_VG_TRIANGLES or LOOGA_VG_VOXELS the shader takes only triangle or only voxel pixels, as the two shading
+// shaders of Unreal Nanite. Such a shader has no live wind: it reads the corners of the vertex pre-pass or the brick moves of
+// the brick raster, so its pixels must come from a frame where these stores hold everything (LoogaVgClassify.compute
+// VgLoadPixelBin). A cluster or brick without a stored move is then at rest.
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 
@@ -248,6 +253,25 @@ VgTriangleInputs VgReadCardInputs(VgResolvePixel p, uint needed)
     return inputs;
 }
 
+#if defined(LOOGA_VG_VOXELS)
+// VgPlacedBrickInstance for a frame that stored all brick moves: a brick without one is at rest.
+void VgApplyStoredBrickMove(VgClusterRecord cluster, VgBrick brick, uint entry, uint brickIndex,
+    inout VgInstanceRecord instance)
+{
+    uint first = _VgBrickPlaceBase.Load(entry * 4u);
+    [branch]
+    if (first != VG_NO_BRICK_PLACES)
+    {
+        uint4 packed = _VgBrickPlaces.Load4(VG_BRICK_PLACE_HEADER_BYTES + (first + brickIndex) * VG_BRICK_PLACE_BYTES);
+        [branch]
+        if (VgBrickMoves(packed))
+        {
+            VgApplyBrickMove(VgUnpackBrickMove(packed, VgBrickMoveCenter(cluster, brick)), instance);
+        }
+    }
+}
+#endif
+
 // A brick pixel (VgLoadResolvePixel): the voxel (from the pixel ray, VgBrickPixelVoxel) as all three corners, the
 // position from the depth, its steps from the next pixels at the same depth. knownVoxel: voxel + 1 from the tile
 // classification (_VgPixelBins), 0 = find it here; a known voxel also passed the bin test there.
@@ -264,8 +288,12 @@ bool VgLoadBrickPixel(float2 pixel, uint2 visibility, uint knownVoxel, inout VgR
     p.instance = VgLoadInstance(p.instanceSlot);
     VgBrick brick = VgLoadBrick(p.cluster, VgBrickIdBrick(visibility.x));
     // A brick of a wind instance moves rigidly with its bone (as in the brick raster).
+#if defined(LOOGA_VG_VOXELS)
+    VgApplyStoredBrickMove(p.cluster, brick, p.visibleEntry, VgBrickIdBrick(visibility.x), p.instance);
+#else
     p.instance = VgPlacedBrickInstance(p.instance, p.instanceSlot, p.clusterId, p.cluster, brick, p.visibleEntry,
         VgBrickIdBrick(visibility.x));
+#endif
     p.voxelIndex = knownVoxel != 0u ? min(knownVoxel - 1u, VG_BRICK_VOXELS - 1u) :
         VgBrickPixelVoxel(p.instance, p.cluster, brick, (uint2)pixel, p.depth);
     p.voxelCenter = VgVoxelCenter(p.cluster, brick, p.voxelIndex);
@@ -338,7 +366,9 @@ void VgLoadTrianglePixel(float2 pixel, inout VgResolvePixel p)
     }
     else
     {
+#if !defined(LOOGA_VG_TRIANGLES)
         p.wind = VgWindLoadCluster(p.instance, p.instanceSlot, p.clusterId, p.card, false);
+#endif
         [branch]
         if (p.card != 0u)
         {
@@ -419,15 +449,30 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
             visibility = VgLoadVisibility((uint2)pixel);
         }
     }
+    // A small shader leaves out a pixel of the other kind. The pixel lists hold none.
+#if defined(LOOGA_VG_VOXELS)
+    [branch]
+    if (visibility.x != 0u && VgIsBrickId(visibility.x))
+    {
+        loaded = VgLoadBrickPixel(pixel, visibility, binCode >> 9, p);
+    }
+    // A constant, so the compiler leaves out the triangle code of the functions below.
+    p.isBrick = true;
+#else
+    #if defined(LOOGA_VG_TRIANGLES)
+    if (VgIsBrickId(visibility.x)) visibility.x = 0u;
+    #endif
     [branch]
     if (visibility.x != 0u)
     {
+    #if !defined(LOOGA_VG_TRIANGLES)
         [branch]
         if (VgIsBrickId(visibility.x))
         {
             loaded = VgLoadBrickPixel(pixel, visibility, binCode >> 9, p);
         }
         else
+    #endif
         {
             p.visibleEntry = (visibility.x >> 7) - 1u;
             p.clusterTriangle = visibility.x & 127u;
@@ -454,6 +499,7 @@ bool VgLoadResolvePixel(float2 pixel, out VgResolvePixel p)
             }
         }
     }
+#endif
     return loaded;
 }
 

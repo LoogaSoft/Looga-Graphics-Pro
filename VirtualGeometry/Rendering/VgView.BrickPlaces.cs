@@ -81,6 +81,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetGlobalBuffer(BrickPlacesId, _brickPlaces);
             cmd.SetGlobalBuffer(BrickPlaceBaseId, _brickPlaceBase);
             cmd.SetGlobalInteger(BrickPlacesOnId, 1);
+            _storedBricks = _brickPlaceCapacity;
             if (_brickPlacePending || !SystemInfo.supportsAsyncGPUReadback) return;
 
             _brickPlacePending = true;

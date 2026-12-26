@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- New developer option Shared Plant Jobs (`VgCameraRenderer.ManyMaterialJobs`, on by default): one shading job takes the
+  pixels of all leaf or bark materials with the same shader variant. As in the bindless shading of Unreal Nanite, all 64 pixels of a
+  shading group have one material, its values come from a constant buffer, and triangle and voxel pixels get their own, smaller shaders.
+  The textures come from a permanent texture list on the GPU (`LoogaBindlessTextures`, plugin `looga_bindless`). It works on
+  Windows with Direct3D 12, in the editor and in a built game, with the plugin in the project's own folder (import settings: Load on
+  startup, Editor and Windows x64). The editor needs a second start with it. In all other cases, and after any problem, each material has
+  its own job as before, and a build without the plugin leaves the shaders out. Kubera World at 4K (RTX 5080), four views, whole frame:
+  0.28 to 0.37 ms less GPU time and 0.9 to 1.0 ms less CPU time in the editor, 0.25 to 0.55 ms and 0.4 to 0.6 ms in the built game.
 - The compute shading of virtual geometry has the code for assembly parts only while a scene has an assembly mesh (keyword
   `LOOGA_VG_ASSEMBLIES`, set by `VgComputeShading`). Before, that code made every pixel slower, also in scenes without such meshes. Unreal
   also compiles separate shaders for the kinds of Nanite pixels. The picture is the same. A shader outside the package with its own compute

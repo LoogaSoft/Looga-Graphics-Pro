@@ -108,6 +108,11 @@ namespace LoogaSoft.GraphicsOptions
                 "same. It needs Windows and Direct3D 12, and does nothing without them.\nOff: each job waits for the one before it, " +
                 "as in Unity.\nOn (default): a plugin removes these waits (faster). Test it again after each update of Unity.",
                 new[] { "Off", "On" }, level => LoogaGpuOverlap.Enabled = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.many-material-jobs", Developer, "Shared Plant Jobs",
+                "Leaves and bark of different materials shade together in a few large GPU jobs. The picture is the same. It works " +
+                "only on Windows with Direct3D 12, after a start with the plugin looga_bindless.\nOff: each material has its own job.\n" +
+                "On (default): one job for all materials with the same shader variant (faster).",
+                new[] { "Off", "On" }, level => VgCameraRenderer.ManyMaterialJobs = level != 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.shadow-resolution", LoogaQualityGroup.Shadows, "Shadow Resolution",
                 "The texels of each shadow level. More texels give sharper shadows away from the camera.\n" +
                 "8K takes about 0.5 GB more graphics memory than 2K for each camera, and some more time while the camera moves.",
