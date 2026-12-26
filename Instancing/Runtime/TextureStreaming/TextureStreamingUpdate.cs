@@ -1,12 +1,11 @@
-using System;
 using System.Collections.Generic;
 using UnityEngine;
 
 namespace LoogaSoft.Instancing
 {
     /// <summary>
-    /// One texture streaming update: the wanted mip of each texture of the Looga instance draws. The work can continue over
-    /// several frames, as in Unreal (r.Streaming.FramesForFullUpdate).
+    /// One texture streaming update: the wanted mip of each texture of the Looga instance draws. The main thread reads the draws
+    /// over several frames, as in Unreal (r.Streaming.FramesForFullUpdate). A worker thread then calculates the mips.
     /// </summary>
     internal sealed class TextureStreamingUpdate
     {
@@ -15,20 +14,16 @@ namespace LoogaSoft.Instancing
 
         // CPU sections of an update.
         private static readonly Unity.Profiling.ProfilerMarker PlacementsMarker = new("Looga.Texture Streaming Placements");
-        private static readonly Unity.Profiling.ProfilerMarker DistancesMarker = new("Looga.Texture Streaming Distances");
         private static readonly Unity.Profiling.ProfilerMarker PartsMarker = new("Looga.Texture Streaming Parts");
 
         private readonly List<TextureStreaming.View> _views = new();
         private readonly List<InstanceRenderer> _renderers = new();
         private readonly HashSet<InstanceRenderer> _alive = new();
         private readonly HashSet<Texture2D> _kept = new();
+        private readonly TextureStreamingCalculation _calculation = new();
         private Dictionary<Texture2D, int> _wanted;
-        // The distances of the current prototype to the views.
-        private float[] _distances = Array.Empty<float>();
-        private float[] _placementDistances = Array.Empty<float>();
         private UvDensityTable _table;
         private float _assumedScale;
-        private int _bias;
         private bool _includeNonStreamed;
         private bool _virtualGeometry;
         private double _now;
@@ -53,7 +48,6 @@ namespace LoogaSoft.Instancing
             End();
             _table = settings ? settings.Densities : null;
             _assumedScale = settings ? settings.AssumedMaxScale : 1.5f;
-            _bias = settings ? settings.MipBias : -1;
             _includeNonStreamed = includeNonStreamed;
             _now = now;
             _wanted = wanted;
@@ -65,11 +59,7 @@ namespace LoogaSoft.Instancing
             _nextPrototype = 0;
             _views.Clear();
             _views.AddRange(views);
-            if (_distances.Length < _views.Count)
-            {
-                _distances = new float[_views.Count];
-                _placementDistances = new float[_views.Count];
-            }
+            _calculation.Begin(_views, settings ? settings.MipBias : -1, TextureStreaming.QualityMipBias);
             // A camera that virtual geometry does not draw needs the coarser levels of all plants.
             _virtualGeometry = TextureStreaming.UseNearestInstances;
             foreach (TextureStreaming.View view in _views)
@@ -81,9 +71,35 @@ namespace LoogaSoft.Instancing
             IsRunning = true;
         }
 
-        /// <summary>Continues the update for about the given time. At least one step runs.</summary>
+        /// <summary>
+        /// Continues the update for about the given time. At least one step runs. The calculation on the worker thread ends in a
+        /// later frame.
+        /// </summary>
+        /// <param name="wait">True: the calculation runs now, on this thread.</param>
         /// <returns>True when the wanted mips are complete.</returns>
-        internal bool Continue(double milliseconds)
+        internal bool Continue(double milliseconds, bool wait)
+        {
+            if (!_calculation.IsScheduled)
+            {
+                if (!Gather(milliseconds)) return false;
+                if (!wait)
+                {
+                    _calculation.Schedule();
+                    return false;
+                }
+                _calculation.Calculate();
+            }
+            else if (!wait && !_calculation.IsReady)
+            {
+                return false;
+            }
+            _calculation.Complete();
+            TakeResults();
+            return true;
+        }
+
+        // Reads the draws of the renderers. True when it read all of them.
+        private bool Gather(double milliseconds)
         {
             double end = Time.realtimeSinceStartupAsDouble + milliseconds * 0.001;
             while (_nextRenderer < _renderers.Count)
@@ -104,9 +120,27 @@ namespace LoogaSoft.Instancing
             return true;
         }
 
+        private void TakeResults()
+        {
+            for (int index = 0; index < _calculation.TextureCount; index++)
+            {
+                TextureStreamingCalculation.Result result = _calculation.GetResult(index);
+                if (result.Mip == int.MaxValue) continue;
+
+                Texture2D texture = _calculation.GetTexture(index).Texture;
+                _wanted[texture] = result.Mip;
+                if (result.Kept) _kept.Add(texture);
+                if (TextureStreaming.Reasons != null && result.Use >= 0)
+                {
+                    TextureStreaming.Reasons[texture] = _calculation.GetReason(result);
+                }
+            }
+        }
+
         /// <summary>Forgets the renderers of the update. The results stay until the next start.</summary>
         internal void End()
         {
+            _calculation.Clear();
             if (IsRunning && _nextRenderer == _renderers.Count) TextureStreamingDistances.Prune(_alive);
             IsRunning = false;
             _renderers.Clear();
@@ -143,17 +177,11 @@ namespace LoogaSoft.Instancing
                 return;
             }
 
-            using (DistancesMarker.Auto())
-            {
-                for (int v = 0; v < _views.Count; v++)
-                {
-                    _distances[v] = TextureStreamingDistances.Nearest(placements, _views[v].Position);
-                }
-            }
             using var marker = PartsMarker.Auto();
+            _calculation.AddPlacements(placements, prototype.LocalBounds, false);
             foreach (InstancePrototype.Part part in prototype.Parts)
             {
-                AddPart(prototype, part, placements.MinScale, placements.MaxScale, false);
+                AddPart(prototype, part, placements.MinScale, placements.MaxScale, -1);
             }
         }
 
@@ -161,28 +189,22 @@ namespace LoogaSoft.Instancing
         private void AddVirtualParts(InstanceRenderer renderer, int index, InstancePrototype prototype,
             in TextureStreamingDistances.Placements placements)
         {
-            // Both distances can be too small and not too large, so the larger one is nearer to the truth.
-            using (DistancesMarker.Auto())
-            {
-                for (int v = 0; v < _views.Count; v++)
-                {
-                    _placementDistances[v] =
-                        TextureStreamingDistances.NearestAtScaleOne(placements, _views[v].Position, prototype.LocalBounds);
-                }
-            }
             using var marker = PartsMarker.Auto();
+            _calculation.AddPlacements(placements, prototype.LocalBounds, true);
             for (int source = 0; source < prototype.Parts.Length; source++)
             {
                 ref readonly InstancePrototype.Part part = ref prototype.Parts[source];
                 if (part.Lod != 0 || part.MeshLevel != 0) continue;
 
                 bool waiting = false;
+                int nearest = -1;
                 for (int v = 0; v < _views.Count; v++)
                 {
                     InstanceNearestState state =
                         renderer.GetNearest(index, source, _views[v].Position, out float distance);
                     waiting |= state == InstanceNearestState.Waiting;
-                    _distances[v] = Mathf.Max(distance, _placementDistances[v]);
+                    int added = _calculation.AddNearest(distance);
+                    if (v == 0) nearest = added;
                 }
                 if (waiting)
                 {
@@ -191,7 +213,7 @@ namespace LoogaSoft.Instancing
                     continue;
                 }
                 // The distances are for the instance scale 1.
-                AddPart(prototype, part, 1f, 1f, true);
+                AddPart(prototype, part, 1f, 1f, nearest);
             }
         }
 
@@ -201,16 +223,14 @@ namespace LoogaSoft.Instancing
             foreach (var (texture, _) in TextureStreaming.GetMaterialTextures(part.Material))
             {
                 if (!texture || !TextureStreaming.TryGetRequest(texture, out int mip)) continue;
-                if (_wanted.TryGetValue(texture, out int current) && mip >= current) continue;
 
-                _wanted[texture] = mip;
-                _kept.Add(texture);
+                _calculation.AddKept(_calculation.AddTexture(texture), mip);
             }
         }
 
-        // Adds the wanted mips of the textures of one part for the distances of the views.
+        // Adds the textures of one part. nearest: the first distance of its nearest instances, or -1.
         private void AddPart(InstancePrototype prototype, in InstancePrototype.Part part, float minScale, float maxScale,
-            bool nearest)
+            int nearest)
         {
             (Texture2D Texture, float Tile)[] textures = TextureStreaming.GetMaterialTextures(part.Material);
             if (textures.Length == 0) return;
@@ -221,44 +241,17 @@ namespace LoogaSoft.Instancing
             Vector3 partScale = part.Local.lossyScale;
             float scale = Mathf.Max(Mathf.Max(Mathf.Abs(partScale.x), Mathf.Abs(partScale.y)), Mathf.Abs(partScale.z)) *
                 Mathf.Max(maxScale, 0.0001f);
+            _calculation.AddPart(new TextureStreamingCalculation.Part
+            {
+                Prototype = prototype, Lod = part.Lod, MinScale = minScale, Density = density, Scale = scale, Nearest = nearest,
+                Mesh = part.Mesh, Material = part.Material
+            });
             foreach (var (texture, tile) in textures)
             {
-                if (!texture || (!texture.streamingMipmaps && !_includeNonStreamed)) continue;
+                if (!texture) continue;
 
-                int best = int.MaxValue;
-                float bestDistance = 0f;
-                for (int v = 0; v < _views.Count; v++)
-                {
-                    TextureStreaming.View view = _views[v];
-                    float distance = Mathf.Max(_distances[v],
-                        TextureStreaming.LodStartDistance(prototype, part.Lod, minScale, view));
-                    int mip = density > 0f
-                        ? TextureStreaming.WantedMip(Mathf.Max(texture.width, texture.height), texture.mipmapCount,
-                            density * scale / tile, distance, view, _bias)
-                        : 0;
-                    if (mip < best)
-                    {
-                        best = mip;
-                        bestDistance = distance;
-                    }
-                }
-                // After the clamp of the wanted mip, so that near textures get smaller too.
-                best = Mathf.Min(best + TextureStreaming.QualityMipBias, texture.mipmapCount - 1);
-                // A Unity Renderer can use the texture too. A request overrides Unity's own level, so keep the finer one.
-                // Unity reports -1 when no Renderer calculated a level.
-                if (texture.streamingMipmaps && texture.calculatedMipmapLevel >= 0)
-                {
-                    best = Mathf.Min(best, texture.calculatedMipmapLevel);
-                }
-                if (_wanted.TryGetValue(texture, out int current) && best >= current) continue;
-
-                _wanted[texture] = best;
-                _kept.Remove(texture);
-                if (TextureStreaming.Reasons != null)
-                {
-                    TextureStreaming.Reasons[texture] = new TextureMipReason(best, density, scale, bestDistance, part.Lod,
-                        tile, part.Mesh ? part.Mesh.name : "", part.Material.name, nearest);
-                }
+                int index = _calculation.AddTexture(texture);
+                if (_calculation.GetTexture(index).Streams || _includeNonStreamed) _calculation.AddUse(index, tile);
             }
         }
         #endregion

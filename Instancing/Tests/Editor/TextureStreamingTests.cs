@@ -205,13 +205,28 @@ namespace LoogaSoft.Instancing.Tests
             {
                 TextureStreaming.BeginUpdate(new[] { ViewAt(-10f) });
                 int steps = 1;
-                while (!TextureStreaming.ContinueUpdate(0.0))
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                while (!TextureStreaming.ContinueUpdate(0.0, false))
                 {
                     Assert.That(requests.Requested, Is.Empty, "The requests change only at the end.");
-                    Assert.That(++steps, Is.LessThan(100000));
+                    Assert.That(watch.Elapsed.TotalSeconds, Is.LessThan(10.0), "The worker thread must end.");
+                    steps++;
                 }
                 Assert.That(steps, Is.GreaterThan(2), "Each step stops after its time.");
                 Assert.That(requests.Requested[texture], Is.EqualTo(2));
+            });
+        }
+
+        [Test]
+        public void ANewUpdateReplacesACalculationOnTheWorkerThread()
+        {
+            WithTwoRenderers((requests, texture) =>
+            {
+                TextureStreaming.BeginUpdate(new[] { ViewAt(-1000f) });
+                Assert.That(TextureStreaming.ContinueUpdate(double.PositiveInfinity, false), Is.False,
+                    "The worker thread calculates now.");
+                TextureStreaming.UpdateRequests(new[] { ViewAt(-10f) });
+                Assert.That(requests.Requested[texture], Is.EqualTo(2), "Only the new update counts.");
             });
         }
 

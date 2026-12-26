@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The texture streaming update calculates the distances and the wanted mips on a worker thread, as Unreal does
+  (`FRenderAssetStreamingMipCalcTask`). The main thread copies the values of the draws before it and writes the requests after it, so the
+  requests of a camera cut come one or two frames later in a player. Edit mode still updates in one frame after a cut. The requested mips
+  are the same. `TextureStreamingStats.UpdateMilliseconds` and `PeakMilliseconds` are now main thread times. Kubera World in the editor:
+  about 1.3 ms of main thread time for each update, before 2.0 ms.
 - The texture streaming update no longer makes one long frame four times per second. It measured the distance to every placement box (430,000
   in Kubera World) for each view. The boxes now have blocks of 64 with a common box, and the search skips the blocks that are too far away.
   The update also continues over about five frames, as in Unreal (`r.Streaming.FramesForFullUpdate`). A camera cut still updates in one

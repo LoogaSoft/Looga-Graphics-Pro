@@ -21,11 +21,11 @@ namespace LoogaSoft.Instancing
         public float BudgetMegabytes { get; }
         /// <summary>Prototype parts without a UV density. Their textures request mip 0.</summary>
         public int PartsWithoutDensity { get; }
-        /// <summary>CPU time of the update in all its frames, in milliseconds.</summary>
+        /// <summary>Main thread time of the update in all its frames, in milliseconds.</summary>
         public float UpdateMilliseconds { get; }
         /// <summary>False when Mipmap Streaming is off in the Quality settings. Requests then do nothing.</summary>
         public bool UnityStreamingActive { get; }
-        /// <summary>The most CPU time in one frame since the streaming started, in milliseconds.</summary>
+        /// <summary>The most main thread time in one frame since the streaming started, in milliseconds.</summary>
         public float PeakMilliseconds { get; }
         /// <summary>Placement grids and world cell sets rebuilt since the domain load.</summary>
         public int PlacementRebuilds { get; }
@@ -133,7 +133,7 @@ namespace LoogaSoft.Instancing
         private static TextureStreamingSettings _settings;
         private static double _nextUpdate;
         private static double _lastUpdate;
-        // The CPU time of the running update, of the last complete update, and the largest time in one frame.
+        // The main thread time of the running update, of the last complete update, and the largest time in one frame.
         private static double _runningMilliseconds;
         private static double _lastMilliseconds;
         private static float _peakMilliseconds;
@@ -155,7 +155,7 @@ namespace LoogaSoft.Instancing
         private static readonly List<int> PropertyIds = new();
         private static readonly Dictionary<Texture2D, int> Pins = new();
         private static readonly TextureStreamingUpdate Update = new();
-        // CPU sections of an update: the wanted mips of all draws, and the request writes.
+        // Main thread sections of an update: the draws and the results, and the request writes.
         private static readonly Unity.Profiling.ProfilerMarker ComputeMarker = new("Looga.Texture Streaming Compute");
         private static readonly Unity.Profiling.ProfilerMarker ApplyMarker = new("Looga.Texture Streaming Apply");
 
@@ -329,11 +329,11 @@ namespace LoogaSoft.Instancing
             Cameras[camera] = (CreateView(camera), now);
             bool cut = !UpdatedPositions.TryGetValue(camera, out var last) ||
                 (camera.transform.position - last.Position).sqrMagnitude > _settings.CutDistance * _settings.CutDistance;
-            // A cut updates in one frame, but at most every MinimumCutInterval: a very fast camera cuts every frame.
+            // A cut reads all draws in one frame, but at most every MinimumCutInterval: a very fast camera cuts every frame.
             bool atOnce = cut && now - _lastUpdate >= MinimumCutInterval;
             if (!atOnce && Update.IsRunning)
             {
-                ContinueUpdate(StepMilliseconds);
+                ContinueUpdate(StepMilliseconds, false);
                 return;
             }
             if (!atOnce && now < _nextUpdate) return;
@@ -342,10 +342,11 @@ namespace LoogaSoft.Instancing
             if (Views.Count == 0) return;
 
             BeginUpdate(Views);
-            ContinueUpdate(atOnce ? double.PositiveInfinity : StepMilliseconds);
+            // Edit mode can draw a camera only once (a capture), so there the update does not wait for a later frame.
+            ContinueUpdate(atOnce ? double.PositiveInfinity : StepMilliseconds, atOnce && !Application.isPlaying);
         }
 
-        // An even part of the time that the last update needed.
+        // An even part of the main thread time that the last update needed.
         private static double StepMilliseconds => Math.Max(MinimumStep, _lastMilliseconds / UpdateFrames);
 
         // Lists the views of the live cameras for an update that starts now.
@@ -404,7 +405,7 @@ namespace LoogaSoft.Instancing
             }
             var update = new TextureStreamingUpdate();
             update.Begin(views, _settings, includeNonStreamed, Clock(), wanted);
-            update.Continue(double.PositiveInfinity);
+            update.Continue(double.PositiveInfinity, true);
             update.End();
             return update.PartsWithoutDensity;
         }
@@ -415,7 +416,7 @@ namespace LoogaSoft.Instancing
         internal static void UpdateRequests(IReadOnlyList<View> views)
         {
             BeginUpdate(views);
-            ContinueUpdate(double.PositiveInfinity);
+            ContinueUpdate(double.PositiveInfinity, true);
         }
 
         internal static void BeginUpdate(IReadOnlyList<View> views)
@@ -433,12 +434,13 @@ namespace LoogaSoft.Instancing
         /// <summary>
         /// Continues the running update for about the given time. The requests change when the update is complete.
         /// </summary>
+        /// <param name="wait">True: the calculation runs now, on this thread, and not on a worker thread.</param>
         /// <returns>True when the update is complete.</returns>
-        internal static bool ContinueUpdate(double milliseconds)
+        internal static bool ContinueUpdate(double milliseconds, bool wait)
         {
             double start = Time.realtimeSinceStartupAsDouble;
             bool complete;
-            using (ComputeMarker.Auto()) complete = Update.Continue(milliseconds);
+            using (ComputeMarker.Auto()) complete = Update.Continue(milliseconds, wait);
             if (complete) FinishUpdate(start);
             double step = (Time.realtimeSinceStartupAsDouble - start) * 1000.0;
             if (!complete) _runningMilliseconds += step;
