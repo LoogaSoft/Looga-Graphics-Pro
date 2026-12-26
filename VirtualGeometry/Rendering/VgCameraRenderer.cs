@@ -786,7 +786,9 @@ namespace LoogaSoft.VirtualGeometry
         /// The first and smallest value of <see cref="TreeShadowPoseDistance"/> and <see cref="PlantShadowDistance"/>, in meters: the
         /// shadows of all plants stand still.
         /// </summary>
-        public const float StillShadowDistance = 1f;
+        // Below 1 m, the smallest distance of a range in VgWind.UpdateRanges, so no plant is in the shadow dynamic set. Not 0, which
+        // turns the rest poses off.
+        public const float StillShadowDistance = 0.01f;
 
         /// <summary>The distance in meters for shadows that move with the wind near the camera.</summary>
         public const float DefaultMovingShadowDistance = 20f;

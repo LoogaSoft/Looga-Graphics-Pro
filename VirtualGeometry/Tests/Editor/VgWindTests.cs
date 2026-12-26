@@ -746,6 +746,61 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // Shadows that stand still: a tree and a range move beside the camera, but no plant is in the shadow dynamic set. With a
+        // shadow distance of 20 m both are in it.
+        [Test]
+        public void StillShadowsKeepNearPlantsOutOfTheDynamicSet()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material))
+            {
+                Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+            }
+            var field = new FieldGlobals();
+            float trees = VgWind.ShadowPoseDistance, plants = VgWind.PlantShadowDistance;
+            VgRangeTests.StoreOwner owner = null;
+            try
+            {
+                VgWind.MatchShadowDistance = true;
+                VgWind.RestShadows = true;
+                VgWind.WritesShadowPoses = true;
+                field.SetTestField();
+                VgMeshData data = BuildWindMesh();
+                Matrix4x4[] pivots = SlicePivots(new[] { 1f, 6f, 11f });
+                owner = VgRangeTests.AllocateStore(pivots);
+                using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+                int range = scene.AddRange(WindRange(data, material, owner, pivots));
+                int tree = scene.Add(new VgInstance
+                {
+                    Mesh = data, Materials = new[] { material }, CastShadows = true, LocalToWorld = pivots[0]
+                });
+                scene.Flush();
+                Vector3 camera = pivots[0].GetPosition() + 0.5f * Vector3.up;
+                int frame = Time.renderedFrameCount;
+                foreach (float distance in new[] { VgCameraRenderer.DefaultMovingShadowDistance, VgCameraRenderer.StillShadowDistance })
+                {
+                    VgWind.ShadowPoseDistance = distance;
+                    VgWind.PlantShadowDistance = distance;
+                    scene.Wind.ShadowDistance = VgWind.ActivePlantShadowDistance;
+                    frame += 10;
+                    scene.Wind.UpdateDynamic(scene, camera, 200f, frame);
+                    bool moves = distance > VgCameraRenderer.StillShadowDistance;
+                    Assert.That(scene.Wind.MovingRangeCount, Is.EqualTo(1), $"the range sways, distance {distance}");
+                    Assert.That(scene.Wind.DynamicRangeCount, Is.EqualTo(moves ? 1 : 0), $"range, distance {distance}");
+                    Assert.That((Flags(scene, range) & VgScene.WindDynamicFlag) != 0u, Is.EqualTo(moves), $"range flag, distance {distance}");
+                    Assert.That(Dynamic(scene, tree), Is.EqualTo(moves), $"tree, distance {distance}");
+                }
+            }
+            finally
+            {
+                VgWind.ShadowPoseDistance = trees;
+                VgWind.PlantShadowDistance = plants;
+                field.Restore();
+                if (owner != null) InstanceStore.Free(owner);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
         // A range far from the camera stays at rest (no wind flag, rest positions). The levels of the test mesh reach
         // about 14 m, so 200 pixels per radian keep the far range below 1 pixel. A near range moves and joins the shadow
         // dynamic set within ShadowDistance, and each change of the set reports the range bounds to the shadow cache.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- While the shadows of nearby plants stand still, no plant counts as a moving shadow caster (`VgCameraRenderer.StillShadowDistance` 0.01 m,
+  before 1 m). Before, the plants within about 11 m of the camera still drew their shadows each frame, and stored shadows drew again when a
+  plant came nearer or went away. Unreal also keeps plants without shadow motion in the stored shadows. These near shadows now have the full
+  detail of the stored shadows, so they can look a little darker. Kubera World at 4K in the editor (RTX 5080), five places with many
+  plants: about 0.3 ms less GPU time for the shadows while the camera moves (0.07 to 0.56 ms).
 - The shadows no longer make one very long frame after a long flight. All shadow levels took a new depth and redrew when the camera had
   moved 21 % of the shadow distance along the light. The depth box of a level is now 5.25 times the shadow distance (before 2.1), so a
   level keeps its depth until the camera has moved the full shadow distance. Unreal also gives its levels a very deep box
