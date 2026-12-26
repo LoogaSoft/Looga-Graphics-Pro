@@ -185,6 +185,103 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         [Test]
+        public void TheNearestInstanceOfAllRenderersDecides()
+        {
+            WithTwoRenderers((requests, texture) =>
+            {
+                TextureStreaming.UpdateRequests(new[] { ViewAt(-10f) });
+                Assert.That(requests.Requested[texture], Is.EqualTo(2), "The near renderer decides.");
+                TextureStreaming.UpdateRequests(new[] { ViewAt(-1000f) });
+                Assert.That(requests.Requested[texture], Is.EqualTo(9));
+                TextureStreaming.UpdateRequests(new[] { ViewAt(1990f) });
+                Assert.That(requests.Requested[texture], Is.EqualTo(2), "The other renderer decides.");
+            });
+        }
+
+        [Test]
+        public void AnUpdateOverManyFramesWritesTheSameRequestsAtItsEnd()
+        {
+            WithTwoRenderers((requests, texture) =>
+            {
+                TextureStreaming.BeginUpdate(new[] { ViewAt(-10f) });
+                int steps = 1;
+                while (!TextureStreaming.ContinueUpdate(0.0))
+                {
+                    Assert.That(requests.Requested, Is.Empty, "The requests change only at the end.");
+                    Assert.That(++steps, Is.LessThan(100000));
+                }
+                Assert.That(steps, Is.GreaterThan(2), "Each step stops after its time.");
+                Assert.That(requests.Requested[texture], Is.EqualTo(2));
+            });
+        }
+
+        [Test]
+        public void TheBlockSearchFindsTheSameDistanceAsAPlainSearch()
+        {
+            var random = new System.Random(1);
+            var boxes = new List<Bounds>();
+            for (int i = 0; i < 1000; i++)
+            {
+                boxes.Add(new Bounds(RandomPoint(random), RandomPoint(random) * 0.02f));
+            }
+            var placements = new TextureStreamingDistances.Placements(boxes, 1f, 1f, true);
+            Assert.That(placements.BlockMinimums, Is.Not.Null);
+            for (int i = 0; i < 200; i++)
+            {
+                Vector3 point = RandomPoint(random) * 1.5f;
+                float expected = float.MaxValue;
+                foreach (Bounds box in boxes)
+                {
+                    expected = Mathf.Min(expected, Mathf.Sqrt(box.SqrDistance(point)));
+                }
+                Assert.That(TextureStreamingDistances.Nearest(placements, point), Is.EqualTo(expected).Within(0.01f));
+            }
+        }
+
+        private static Vector3 RandomPoint(System.Random random)
+        {
+            return new Vector3((float)random.NextDouble(), (float)random.NextDouble() * 0.1f, (float)random.NextDouble()) *
+                1000f;
+        }
+
+        // Two renderers with the same quad prototype, one instance at 0 m and one at 2000 m.
+        private static void WithTwoRenderers(System.Action<RecordingRequests, Texture2D> test)
+        {
+            var requests = new RecordingRequests();
+            TextureStreaming.Requests = requests;
+            TextureStreaming.IncludeNonStreamed = true;
+            var texture = new Texture2D(1024, 1024, TextureFormat.RGBA32, true);
+            var material = new Material(Shader.Find("Universal Render Pipeline/Unlit"));
+            material.SetTexture("_BaseMap", texture);
+            GameObject quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            quad.GetComponent<Renderer>().sharedMaterial = material;
+            var first = new InstanceRenderer(layer: 30);
+            var second = new InstanceRenderer(layer: 30);
+            try
+            {
+                first.Add(first.Register(InstancePrototype.FromPrefab(quad)), Matrix4x4.identity);
+                first.Flush();
+                second.Add(second.Register(InstancePrototype.FromPrefab(quad)),
+                    Matrix4x4.Translate(new Vector3(0f, 0f, 2000f)));
+                second.Flush();
+                test(requests, texture);
+            }
+            finally
+            {
+                first.Dispose();
+                second.Dispose();
+                Object.DestroyImmediate(quad);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
+        private static TextureStreaming.View ViewAt(float z)
+        {
+            return new TextureStreaming.View { Position = new Vector3(0f, 0f, z), PixelsPerMeter = 1000f };
+        }
+
+        [Test]
         public void TexturesWithoutStreamingAreReadyForReadsAndShowTheirFullSize()
         {
             var requests = new RecordingRequests();

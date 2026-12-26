@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The texture streaming update no longer makes one long frame four times per second. It measured the distance to every placement box (430,000
+  in Kubera World) for each view. The boxes now have blocks of 64 with a common box, and the search skips the blocks that are too far away.
+  The update also continues over about five frames, as in Unreal (`r.Streaming.FramesForFullUpdate`). A camera cut still updates in one
+  frame. The requested mips are the same. `TextureStreamingStats.PeakMilliseconds` is now the most time in one frame. Kubera World in the
+  editor, flight at four places: the longest frame of the update takes 0.9 to 1.5 ms, before 8.8 to 10.4 ms.
+  Built game at 4K, whole survey flight: 69.7 fps, before 67.7. Frames over 20 ms: 1.4 %, before 5.8 %.
 - New developer option Shared Plant Jobs (`VgCameraRenderer.ManyMaterialJobs`, on by default): one shading job takes the
   pixels of all leaf or bark materials with the same shader variant. As in the bindless shading of Unreal Nanite, all 64 pixels of a
   shading group have one material, its values come from a constant buffer, and triangle and voxel pixels get their own, smaller shaders.

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -15,12 +16,18 @@ namespace LoogaSoft.Instancing
     {
         // Placements in one cell share one box. Small cells keep the nearest distance close to the real one.
         private const float CellSize = 16f;
+        // Many boxes get blocks with one common box each. The search skips the blocks that are too far away.
+        private const int BlockSize = 64;
+        private const int MinimumBlockedBoxes = 256;
 
         internal readonly struct Placements
         {
             // Box corners: plain arrays, so the distance loop needs no native calls.
             internal readonly Vector3[] Minimums;
             internal readonly Vector3[] Maximums;
+            // The common box of each BlockSize boxes, or null for a few boxes.
+            internal readonly Vector3[] BlockMinimums;
+            internal readonly Vector3[] BlockMaximums;
             internal readonly float MinScale;
             internal readonly float MaxScale;
             internal readonly bool Exact;
@@ -33,6 +40,22 @@ namespace LoogaSoft.Instancing
                 {
                     Minimums[i] = boxes[i].min;
                     Maximums[i] = boxes[i].max;
+                }
+                BlockMinimums = null;
+                BlockMaximums = null;
+                if (boxes.Count >= MinimumBlockedBoxes)
+                {
+                    SortByPlace(Minimums, Maximums);
+                    int blocks = (boxes.Count + BlockSize - 1) / BlockSize;
+                    BlockMinimums = new Vector3[blocks];
+                    BlockMaximums = new Vector3[blocks];
+                    for (int i = 0; i < boxes.Count; i++)
+                    {
+                        int block = i / BlockSize;
+                        bool first = i % BlockSize == 0;
+                        BlockMinimums[block] = first ? Minimums[i] : Vector3.Min(BlockMinimums[block], Minimums[i]);
+                        BlockMaximums[block] = first ? Maximums[i] : Vector3.Max(BlockMaximums[block], Maximums[i]);
+                    }
                 }
                 MinScale = minScale;
                 MaxScale = maxScale;
@@ -105,17 +128,93 @@ namespace LoogaSoft.Instancing
         internal static float Nearest(in Placements placements, Vector3 point)
         {
             float best = float.MaxValue;
-            Vector3[] minimums = placements.Minimums, maximums = placements.Maximums;
-            for (int i = 0; i < minimums.Length; i++)
+            if (placements.BlockMinimums == null)
             {
-                Vector3 min = minimums[i], max = maximums[i];
-                float dx = point.x < min.x ? min.x - point.x : point.x > max.x ? point.x - max.x : 0f;
-                float dy = point.y < min.y ? min.y - point.y : point.y > max.y ? point.y - max.y : 0f;
-                float dz = point.z < min.z ? min.z - point.z : point.z > max.z ? point.z - max.z : 0f;
-                float squared = dx * dx + dy * dy + dz * dz;
-                if (squared < best) best = squared;
+                SearchBoxes(placements, 0, placements.Minimums.Length, point, ref best);
+                return Mathf.Sqrt(best);
+            }
+
+            Vector3[] minimums = placements.BlockMinimums, maximums = placements.BlockMaximums;
+            int nearest = 0;
+            for (int block = 0; block < minimums.Length; block++)
+            {
+                float squared = SquaredDistance(minimums[block], maximums[block], point);
+                if (squared >= best) continue;
+
+                best = squared;
+                nearest = block;
+            }
+            // The boxes of the nearest block give a distance that rules out most other blocks.
+            best = float.MaxValue;
+            SearchBlock(placements, nearest, point, ref best);
+            for (int block = 0; block < minimums.Length; block++)
+            {
+                if (block != nearest && SquaredDistance(minimums[block], maximums[block], point) < best)
+                {
+                    SearchBlock(placements, block, point, ref best);
+                }
             }
             return Mathf.Sqrt(best);
+        }
+
+        private static void SearchBlock(in Placements placements, int block, Vector3 point, ref float best)
+        {
+            int first = block * BlockSize;
+            SearchBoxes(placements, first, Math.Min(first + BlockSize, placements.Minimums.Length), point, ref best);
+        }
+
+        private static void SearchBoxes(in Placements placements, int first, int end, Vector3 point, ref float best)
+        {
+            Vector3[] minimums = placements.Minimums, maximums = placements.Maximums;
+            for (int i = first; i < end; i++)
+            {
+                float squared = SquaredDistance(minimums[i], maximums[i], point);
+                if (squared < best) best = squared;
+            }
+        }
+
+        private static float SquaredDistance(in Vector3 min, in Vector3 max, in Vector3 point)
+        {
+            float dx = point.x < min.x ? min.x - point.x : point.x > max.x ? point.x - max.x : 0f;
+            float dy = point.y < min.y ? min.y - point.y : point.y > max.y ? point.y - max.y : 0f;
+            float dz = point.z < min.z ? min.z - point.z : point.z > max.z ? point.z - max.z : 0f;
+            return dx * dx + dy * dy + dz * dz;
+        }
+
+        // Sorts the boxes along a Z curve over the ground, so that neighbors in the arrays are neighbors in the world.
+        private static void SortByPlace(Vector3[] minimums, Vector3[] maximums)
+        {
+            Vector3 corner = minimums[0];
+            foreach (Vector3 minimum in minimums)
+            {
+                corner = Vector3.Min(corner, minimum);
+            }
+            var keys = new uint[minimums.Length];
+            var order = new int[minimums.Length];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                Vector3 place = (minimums[i] - corner) / CellSize;
+                keys[i] = SpreadBits(place.x) | SpreadBits(place.z) << 1;
+                order[i] = i;
+            }
+            Array.Sort(keys, order);
+            var oldMinimums = (Vector3[])minimums.Clone();
+            var oldMaximums = (Vector3[])maximums.Clone();
+            for (int i = 0; i < order.Length; i++)
+            {
+                minimums[i] = oldMinimums[order[i]];
+                maximums[i] = oldMaximums[order[i]];
+            }
+        }
+
+        // The lowest 16 bits of a cell number, with a zero after each bit.
+        private static uint SpreadBits(float cell)
+        {
+            uint bits = (uint)Mathf.Clamp(cell, 0f, 65535f);
+            bits = (bits | bits << 8) & 0x00FF00FFu;
+            bits = (bits | bits << 4) & 0x0F0F0F0Fu;
+            bits = (bits | bits << 2) & 0x33333333u;
+            return (bits | bits << 1) & 0x55555555u;
         }
 
         /// <summary>
