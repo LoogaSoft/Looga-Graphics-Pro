@@ -21,6 +21,8 @@ float4 _SunDirection;
 float4 _SunRays;
 // With the jitter of this frame, as the depth texture. Without it, a slope that the camera sees from the side hides itself.
 float4x4 _SunWorldToClip;
+// Blue noise, 64 x 64 pixels, in the alpha channel.
+Texture2D<float4> _SunNoise;
 RWTexture2D<uint> _SunVisibleOut;
 Texture2D<uint> _SunVisible;
 // Bit 0: the sun reaches a pixel of the tile. Bit 1: something hides the sun. Unreal: VisibleLightHash and HiddenLightHash.
@@ -35,6 +37,30 @@ StructuredBuffer<uint> _SunTiles;
 #define HAS_SURFACE 0x80u
 #define ALL_RAYS 15u
 #define MAXIMUM_RAYS 4u
+
+// A value from 0 to 1. Each use takes its own dimension, so that the uses do not follow each other. turn: the number of the sample.
+// Blue noise as in Unreal (BlueNoiseVec2): the lines of SwarmNoise show as stripes that move through a soft shadow.
+float SunNoise(uint2 halfPixel, uint dimension, uint turn, float step)
+{
+    uint2 place = (halfPixel + dimension * uint2(37u, 17u)) & 63u;
+    return min(frac(_SunNoise[place].a + float(turn) * step), 0.99999);
+}
+
+// The view depth of the drawn surface, or -1. The farther one of the depth of the pixel and the depth between the pixels, as in
+// Unreal (HZB_TRACE_USE_BILINEAR_SAMPLED_DEPTH). With only the first one, a surface that the camera sees from the side hides itself.
+float ScreenDepth(float2 uv, int2 pixel)
+{
+    float depth = _SwarmDepth[pixel];
+    if (!SwarmHasSurface(depth)) return -1.0;
+
+    float between = _SwarmDepth.SampleLevel(sampler_LinearClamp, uv, 0).r;
+    #if UNITY_REVERSED_Z
+        depth = min(depth, between);
+    #else
+        depth = max(depth, between);
+    #endif
+    return SwarmViewDepth(SwarmPosition(pixel, depth));
+}
 
 // True = hidden. reached: the last distance that was surely free.
 bool TraceScreen(float3 origin, float3 direction, float viewDepth, float random, out float reached)
@@ -65,9 +91,9 @@ bool TraceScreen(float3 origin, float3 direction, float viewDepth, float random,
         if (any(uv <= 0.0) || any(uv >= 1.0)) return false;
 
         int2 pixel = int2(uv * float2(_SwarmScreenSize));
-        float depth = _SwarmDepth[pixel];
         float rayDepth = SwarmViewDepth(place);
-        float behind = SwarmHasSurface(depth) ? rayDepth - SwarmViewDepth(SwarmPosition(pixel, depth)) : -1.0;
+        float drawnDepth = ScreenDepth(uv, pixel);
+        float behind = drawnDepth > 0.0 ? rayDepth - drawnDepth : -1.0;
         if (behind > rayDepth * 0.0005)
         {
             // Behind something thick: not sure, the world ray goes on from here.
@@ -99,7 +125,8 @@ bool IsNearEdge(uint2 halfPixel, uint2 pixel, float3 position, float3 normal)
     if (!(before > 0.0) || abs(before - lastDepth) >= SwarmDepthRange(lastDepth, position, normal)) return true;
 
     // A random step to a tile beside it hides the edges of the tiles.
-    float2 random = float2(SwarmNoise(halfPixel + 11u, 0.75487767), SwarmNoise(halfPixel + 23u, 0.56984029));
+    uint frame = _SwarmFrame & 1023u;
+    float2 random = float2(SunNoise(halfPixel, 2u, frame, 0.75487767), SunNoise(halfPixel, 3u, frame, 0.56984029));
     float2 beside = clamp(place + (random - 0.5) * 8.0, 0.0, float2(_SwarmScreenSize) - 1.0);
     uint2 tile = min(uint2(beside) / 8u, _SwarmSeenTiles - 1u);
     return _SunTiles[tile.y * _SwarmSeenTiles.x + tile.x] == 3u;
@@ -142,15 +169,15 @@ void TraceHalf(uint2 halfPixel : SV_DispatchThreadID)
     [loop]
     for (uint index = 0u; index < rays; index++)
     {
-        float turn = float((_SwarmFrame & 1023u) * count + index);
-        float across = frac(SwarmNoise(halfPixel, 0.0) + turn * 0.75487767);
-        float around = frac(SwarmNoise(halfPixel + uint2(47u, 17u), 0.0) + turn * 0.56984029);
+        uint turn = (_SwarmFrame & 1023u) * count + index;
+        float across = SunNoise(halfPixel, 0u, turn, 0.75487767);
+        float around = SunNoise(halfPixel, 1u, turn, 0.56984029);
         float2 disk;
         sincos(around * TWO_PI, disk.y, disk.x);
         disk *= sqrt(across) * _SunDirection.w;
         float3 direction = normalize(light + side * disk.x + up * disk.y);
         float reached = 0.0;
-        if (onScreen && TraceScreen(screenStart, direction, viewDepth, SwarmNoise(halfPixel + index * 7u, 0.61803399), reached)) continue;
+        if (onScreen && TraceScreen(screenStart, direction, viewDepth, SunNoise(halfPixel, 4u + index, _SwarmFrame & 1023u, 0.61803399), reached)) continue;
 
         RayDesc ray;
         ray.Origin = start;

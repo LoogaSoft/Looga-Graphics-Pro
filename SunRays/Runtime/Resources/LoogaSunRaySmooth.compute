@@ -19,6 +19,9 @@
 #define FILTER_PLANE_SHARPNESS 10000.0
 #define FILTER_NEW_FRAMES 2.0
 #define FILTER_CERTAINTY_CHANGE 0.15
+// The deviation of the rays above which a pixel is in a soft edge. Unreal filters only from half of the light on and leaves the
+// rest to its anti-aliasing.
+#define FILTER_DEVIATION 0.03
 #define MAXIMUM_FILTER_SAMPLES 8u
 
 Texture2D<uint> _SunVisible;
@@ -37,12 +40,6 @@ RWTexture2D<float> _SunTrustOut;
 RWTexture2D<float2> _SunTarget;
 // x: the longest history in frames, y, z: the start and the end of the shadow fade in meters.
 float4 _SunSmooth;
-
-// A pixel that sees much of the sun gets a short history. Unreal: ShadingConfidence.
-float FramesOf(float seen)
-{
-    return seen > 0.0 ? min(2.0 / seen, _SunSmooth.x) : _SunSmooth.x;
-}
 
 // Picks one of the four half resolution pixels around, more often a near one on the same surface. A pick keeps the edges that a
 // mean would blur. The history makes the mean.
@@ -238,14 +235,14 @@ void Accumulate(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2
                     weight += used;
                 }
                 weight = max(weight, 1.0);
-                const float mostFrames = FramesOf(now);
-                const float scale = 1.0 + 3.0 * saturate((4.0 - mostFrames) * 0.5);
                 const float mean = sum / weight;
-                const float extent = sqrt(max(squares / weight - mean * mean, 0.0)) * scale;
+                const float extent = sqrt(max(squares / weight - mean * mean, 0.0));
                 const float limited = clamp(history.light, min(mean - extent, light), max(mean + extent, light));
                 trust = saturate(1.0 - abs(limited - history.light) / max(extent, 0.1));
                 const float last = lerp(limited, history.light, trust);
-                const float frames = max(min(history.frames + 1.0, min(lerp(CHANGED_FRAMES, _SunSmooth.x, trust), mostFrames)), 1.0);
+                // Not the ShadingConfidence of Unreal, which gives a pixel a short history when its new rays reach the light: with
+                // one light, this happens to random pixels of a soft edge, and they show as grain that is too bright.
+                const float frames = max(min(history.frames + 1.0, lerp(CHANGED_FRAMES, _SunSmooth.x, trust)), 1.0);
                 light = lerp(last, light, 1.0 / frames);
                 moments = lerp(history.moments, moments, 1.0 / frames);
                 surface.y = frames;
@@ -323,20 +320,13 @@ void FilterPixels(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uin
     if (surface.x > 0.0)
     {
         light = _SunNew[pixel];
-        const float mostFrames = FramesOf(max(_SunLight[pixel], 0.0));
-        const float newFrames = min(FILTER_NEW_FRAMES, mostFrames - 1.0);
-        const float fresh = newFrames > 0.0 ? 1.0 - saturate((surface.y - 1.0) / newFrames) : 0.0;
+        const float fresh = 1.0 - saturate((surface.y - 1.0) / FILTER_NEW_FRAMES);
         const bool isNew = fresh > 0.01;
         const float2 moments = isNew ? NearMoments(int2(pixel)) : _SunNewMoments[pixel];
         const float deviation = sqrt(max(moments.y - moments.x * moments.x, 0.0)) * (isNew ? 2.0 : 1.0);
-        const float relative = deviation / max(moments.x, 0.1);
         bool filters;
-        if (isNew) filters = relative > 0.2;
-        else
-        {
-            const bool noisy = g_HasDoubt != 0u && TrustSpread(thread) > FILTER_CERTAINTY_CHANGE;
-            filters = (relative > 0.5 || noisy) && (mostFrames >= 8.0 || noisy);
-        }
+        if (isNew) filters = deviation > 0.2 * max(moments.x, 0.1);
+        else filters = deviation > FILTER_DEVIATION || g_HasDoubt != 0u && TrustSpread(thread) > FILTER_CERTAINTY_CHANGE;
         const float3 position = SwarmPosition(pixel, _SwarmDepth[pixel]);
         if (filters)
         {

@@ -47,6 +47,7 @@ namespace LoogaSoft.SunRays
             public static readonly int Direction = Shader.PropertyToID("_SunDirection");
             public static readonly int Rays = Shader.PropertyToID("_SunRays");
             public static readonly int WorldToClip = Shader.PropertyToID("_SunWorldToClip");
+            public static readonly int Noise = Shader.PropertyToID("_SunNoise");
             public static readonly int VisibleOut = Shader.PropertyToID("_SunVisibleOut");
             public static readonly int Visible = Shader.PropertyToID("_SunVisible");
             public static readonly int TilesOut = Shader.PropertyToID("_SunTilesOut");
@@ -100,6 +101,7 @@ namespace LoogaSoft.SunRays
         private readonly int _resolveKernel;
         private readonly int _accumulateKernel;
         private readonly int _filterKernel;
+        private Texture _noise;
 
         public SunRayPass()
         {
@@ -142,6 +144,7 @@ namespace LoogaSoft.SunRays
 
             var size = new Vector2Int(cameraData.cameraTargetDescriptor.width, cameraData.cameraTargetDescriptor.height);
             _history.Begin(cameraData.camera, size);
+            if (!_noise) _noise = GraphicsSettings.GetRenderPipelineSettings<UniversalRenderPipelineRuntimeTextures>().blueNoise64LTex;
 
             using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga Sun Rays", out PassData data, PassSampler);
             Matrix4x4 worldToView = cameraData.GetViewMatrix();
@@ -228,6 +231,7 @@ namespace LoogaSoft.SunRays
             commands.SetComputeVectorParam(_trace, Ids.Direction, data.Direction);
             commands.SetComputeVectorParam(_trace, Ids.Rays, data.Rays);
             commands.SetComputeMatrixParam(_trace, Ids.WorldToClip, data.WorldToClip);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Noise, _noise);
             commands.SetComputeTextureParam(_trace, _traceKernel, Ids.VisibleOut, data.Visible);
             commands.SetComputeBufferParam(_trace, _traceKernel, Ids.Tiles, _history.Edges);
             Vector2Int half = (data.Size + Vector2Int.one) / 2;

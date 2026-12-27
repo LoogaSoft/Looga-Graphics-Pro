@@ -26,6 +26,13 @@
   of all new meshes was built in that frame. It now builds in each frame of the loading, up to 400,000 triangles, as Unreal limits the
   builds of its Nanite ray data. The textures come during the loading too, and the world is built 4 frames before the rays start. Kubera
   World at 4K in the editor (RTX 5080), still camera: the longest frame of the change takes 23 to 28 ms, before 53 to 65 ms.
+- Fixed: soft shadows of Looga Sun Rays had fine diagonal stripes that moved. The rays now take their directions from blue noise, as
+  MegaLights in Unreal does (`BlueNoiseVec2`). Before, they used interleaved gradient noise, which has diagonal lines.
+- Fixed: false dark blocks from Looga Sun Rays on ground that the camera sees from the side, which came and went as the camera moved. The
+  part of the rays on the screen now also reads the depth between the pixels, as Unreal does. 0.02 ms more GPU time at 4K (RTX 5080).
+- Fixed: soft shadows of Looga Sun Rays had grain, mostly while the camera moved. All pixels of a soft edge now keep the full history of 12
+  frames, and the filter works in the whole edge. Before, pixels whose new rays reached the sun kept 2 frames, which also made soft edges
+  a little too bright. In a test on a wall, the grain is 69 % less while the camera moves, for about 0.01 ms GPU time at 4K (RTX 5080).
 - The ray data of the global illumination is no longer compacted. Unity shares the data of a mesh between all ray tracing structures, and
   the compaction moved it while another structure still used the old place, which stopped the GPU.
 - A graphics option can say that the computer does not support it (`LoogaGraphicsOption.IsAvailable`). The Graphics Options window then
