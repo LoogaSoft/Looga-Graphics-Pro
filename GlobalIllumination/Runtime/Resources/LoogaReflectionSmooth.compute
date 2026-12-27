@@ -21,6 +21,9 @@
 // Unreal: r.Lumen.Reflections.Temporal.MaxFramesAccumulated.
 #define LONGEST_HISTORY 12.0
 #define RECONSTRUCTED_FRAMES 4.0
+// The motion in pixels where the pixels with an own ray start to lose their larger part, and the length of that change.
+#define EVEN_MOTION 4.0
+#define EVEN_MOTION_LENGTH 16.0
 #define PLANE_SHARPNESS 10000.0
 // Unreal: r.Lumen.Reflections.Denoiser.SpatialFilter: the deviation, as a part of the light, from which it runs.
 #define FILTER_DEVIATION 0.5
@@ -198,8 +201,9 @@ struct History
     float frames;
 };
 
-// The history at a place of the last frame, from the pixels with the same surface.
-bool LoadHistory(float2 place, float lastDepth, float range, out History history)
+// The history at a place of the last frame, from the pixels with the same surface. sharp: for a mirror. In the noise of a rougher
+// surface, the sharp read makes the grain stronger.
+bool LoadHistory(float2 place, float lastDepth, float range, bool sharp, out History history)
 {
     history = (History)0;
     if (!SwarmIsOnScreen(place)) return false;
@@ -226,7 +230,7 @@ bool LoadHistory(float2 place, float lastDepth, float range, out History history
     if (sum < MINIMUM_HISTORY) return false;
 
     // The outer pixels of the sharp read have only a small part, so four pixels of the same surface are enough.
-    history.light = RGBToYCoCg(all4 ? LoadSharp(place) : light / sum);
+    history.light = RGBToYCoCg(all4 && sharp ? LoadSharp(place) : light / sum);
     history.moment = moment / sum;
     history.frames = frames / sum;
     return true;
@@ -288,9 +292,11 @@ void Accumulate(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         const float3 normal = SwarmNormal(pixel);
         const float lastDepth = SwarmLastDepth(position);
         const float range = SwarmDepthRange(lastDepth, position, normal) * (0.5 + SwarmNoise(pixel, 0.61803399));
+        const bool mirror = ReflectionRoughness(pixel) <= REFLECTION_SMOOTH;
+        const float2 lastPlace = SwarmLastPlace(pixel, position);
         History surface, image;
-        const bool hasSurface = LoadHistory(SwarmLastPlace(pixel, position), lastDepth, range, surface);
-        const bool hasImage = LoadHistory(LastPlaceOfHit(pixel, position, now.a), lastDepth, range * 2.0, image);
+        const bool hasSurface = LoadHistory(lastPlace, lastDepth, range, mirror, surface);
+        const bool hasImage = LoadHistory(LastPlaceOfHit(pixel, position, now.a), lastDepth, range * 2.0, mirror, image);
         if (hasSurface || hasImage)
         {
             float3 sum = 0.0, squares = 0.0;
@@ -306,9 +312,12 @@ void Accumulate(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 weight += 1.0;
             }
             const float3 mean = sum / max(weight, 1.0);
-            // Three of four pixels have no ray of their own in this frame.
-            const bool reconstructed = any(ReflectionPixel(pixel / _ReflectionScale) != pixel);
-            const float3 extent = sqrt(max(squares / max(weight, 1.0) - mean * mean, 0.0)) * (reconstructed ? 2.0 : 1.0);
+            // Three of four pixels have no ray of their own in this frame, and keep more of the history. In fast motion, this made lines
+            // on the surface, because the larger part of the others stayed at the same places. Unreal does not have the change with motion.
+            const float moved = distance(lastPlace, float2(pixel) + 0.5);
+            const float reconstructed = any(ReflectionPixel(pixel / _ReflectionScale) != pixel) ?
+                1.0 - saturate((moved - EVEN_MOTION) / EVEN_MOTION_LENGTH) : 0.0;
+            const float3 extent = sqrt(max(squares / max(weight, 1.0) - mean * mean, 0.0)) * (1.0 + reconstructed);
             const float3 low = mean - extent, high = mean + extent;
             History history = image;
             if (!hasImage) history = surface;
@@ -318,11 +327,20 @@ void Accumulate(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 history.moment = lerp(image.moment, surface.moment, 0.8);
                 history.frames = lerp(image.frames, surface.frames, 0.8);
             }
+            // The pixels at the edge of an object often have the noise of one ray. The mirror image moves slower than the surface, so it
+            // pulled them inward as lines. An older history of the surface replaces them.
+            if (!mirror && hasImage && hasSurface)
+            {
+                const float young = saturate(1.0 - 2.0 * image.frames / surface.frames);
+                history.light = lerp(history.light, surface.light, young);
+                history.moment = lerp(history.moment, surface.moment, young);
+                history.frames = lerp(history.frames, surface.frames, young);
+            }
             const float3 limited = clamp(history.light, low, high);
-            const float moved = length((limited - history.light) / max(extent, 0.02));
-            const float trust = 0.75 * saturate(1.0 - moved) + 0.25;
+            const float changed = length((limited - history.light) / max(extent, 0.02));
+            const float trust = 0.75 * saturate(1.0 - changed) + 0.25;
             frames = min(history.frames * trust + 1.0, LONGEST_HISTORY);
-            const float part = 1.0 / (frames + (reconstructed ? RECONSTRUCTED_FRAMES : 0.0));
+            const float part = 1.0 / (frames + reconstructed * RECONSTRUCTED_FRAMES);
             light = lerp(limited, light, part);
             moment = lerp(history.moment, moment, part);
         }
