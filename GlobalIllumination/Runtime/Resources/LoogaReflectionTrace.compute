@@ -229,7 +229,8 @@ bool LoadPicture(float3 position, float2 uv, float random, out float3 color)
     // Only a place with a reflection has a depth of the last frame.
     if (_SwarmHasHistory != 0u)
     {
-        const float before = _SwarmLastSurface[uint2(last * float2(_SwarmScreenSize))].x;
+        const uint2 lastPixel = uint2(last * float2(_SwarmScreenSize));
+        const float before = _ReflectionLastTileMap[lastPixel / REFLECTION_TILE] > 0.0 ? _SwarmLastSurface[lastPixel].x : 0.0;
         const float expected = SwarmLastDepth(position);
         if (before > 0.0 && abs(before - expected) > PICTURE_DEPTH + expected * LAST_DEPTH) return false;
     }

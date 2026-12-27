@@ -346,11 +346,10 @@ half3 EvaluateLoogaModelAwareReflection(int family, float3 f0, float perceptualR
     half customWeight = 0.0h;
     half3 customRadiance = SampleLoogaModelReflectionRadiance(family, reflectVector, posWS, perceptualRoughness, customWeight);
     half3 fallbackRadiance = GlossyEnvironmentReflection(reflectVector, posWS, perceptualRoughness, 1.0, uv);
-    half3 radiance = lerp(fallbackRadiance, customRadiance, customWeight);
 #if defined(LOOGA_TRACED_REFLECTIONS)
-    // The rays (LoogaReflections) replace the light of the reflection probes.
-    radiance = s_LoogaTracedReflection.a > 0.0h ? s_LoogaTracedReflection.rgb : radiance;
+    customRadiance = customRadiance * s_LoogaSkyReflection + s_LoogaTracedReflection.rgb;
 #endif
+    half3 radiance = lerp(fallbackRadiance, customRadiance, customWeight);
     float2 dfg = SampleLoogaBrdfLut(family, NoV, perceptualRoughness);
     float3 customResponse = f0 * dfg.x + dfg.y;
 

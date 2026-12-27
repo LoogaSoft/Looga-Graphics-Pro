@@ -18,6 +18,8 @@ namespace LoogaSoft.GlobalIllumination
             public RenderTexture Moments;
             // The view depth and the number of frames. A depth of 0 = no reflection.
             public RenderTexture Surface;
+            // 1 for each tile with reflections. The other textures have old values in the tiles with 0.
+            public RenderTexture TileMap;
             public Matrix4x4 ViewProjection;
             public Matrix4x4 WorldToView;
         }
@@ -76,6 +78,7 @@ namespace LoogaSoft.GlobalIllumination
                 Release(ref frame.Light);
                 Release(ref frame.Moments);
                 Release(ref frame.Surface);
+                Release(ref frame.TileMap);
             }
         }
 
@@ -89,6 +92,7 @@ namespace LoogaSoft.GlobalIllumination
                 frame.Light = NewTexture(size, GraphicsFormat.B10G11R11_UFloatPack32, "Looga Reflections Last Light");
                 frame.Moments = NewTexture(size, GraphicsFormat.R16_SFloat, "Looga Reflections Last Moments");
                 frame.Surface = NewTexture(size, GraphicsFormat.R16G16_SFloat, "Looga Reflections Last Surface");
+                frame.TileMap = NewTexture(GiReflectionPass.GetTiles(size), GraphicsFormat.R8_UNorm, "Looga Reflections Last Tile Map");
             }
         }
 

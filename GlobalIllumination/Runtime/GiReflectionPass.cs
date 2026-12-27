@@ -28,7 +28,8 @@ namespace LoogaSoft.GlobalIllumination
         // The reflections fade out in the last part of the ray scene, because a ray from there misses what is behind its end.
         private const float FadeStart = 0.75f;
 
-        private static readonly ProfilingSampler PrepareSampler = new("Looga Reflections Prepare");
+        private static readonly ProfilingSampler TilesSampler = new("Looga Reflections Tiles");
+        private static readonly ProfilingSampler PyramidSampler = new("Looga Reflections Pyramid");
         private static readonly ProfilingSampler TraceSampler = new("Looga Reflections Trace");
         private static readonly ProfilingSampler SmoothSampler = new("Looga Reflections Smooth");
         private static readonly Vector4[] NoExposure = { Vector4.one };
@@ -66,6 +67,9 @@ namespace LoogaSoft.GlobalIllumination
             public static readonly int ArgumentsOut = Shader.PropertyToID("_ArgumentsOut");
             public static readonly int TilesOut = Shader.PropertyToID("_TilesOut");
             public static readonly int RayTilesOut = Shader.PropertyToID("_RayTilesOut");
+            public static readonly int TileMap = Shader.PropertyToID("_ReflectionTileMap");
+            public static readonly int TileMapOut = Shader.PropertyToID("_ReflectionTileMapOut");
+            public static readonly int LastTileMap = Shader.PropertyToID("_ReflectionLastTileMap");
             public static readonly int Pyramid = Shader.PropertyToID("_ReflectionPyramid");
             public static readonly int Levels = Shader.PropertyToID("_ReflectionLevels");
             public static readonly int WorldToClip = Shader.PropertyToID("_ReflectionWorldToClip");
@@ -93,6 +97,7 @@ namespace LoogaSoft.GlobalIllumination
 
             public static readonly int Enabled = Shader.PropertyToID("_LoogaReflectionsEnabled");
             public static readonly int Result = Shader.PropertyToID("_LoogaReflectionTexture");
+            public static readonly int ResultTileMap = Shader.PropertyToID("_LoogaReflectionTileMap");
             public static readonly int GiResult = Shader.PropertyToID("_LoogaGiTexture");
             public static readonly int SkySource = Shader.PropertyToID("_GlossyEnvironmentCubeMap");
             public static readonly int SkySourceDecode = Shader.PropertyToID("_GlossyEnvironmentCubeMap_HDR");
@@ -166,6 +171,12 @@ namespace LoogaSoft.GlobalIllumination
         public bool IsSupported => _tiles && _trace && _smooth && _tiles.IsSupported(_reduceKernel) && _tiles.IsSupported(_clearKernel) &&
             _tiles.IsSupported(_classifyKernel) && _trace.IsSupported(_traceKernel) && _smooth.IsSupported(_resolveKernel) &&
             _smooth.IsSupported(_accumulateKernel) && _smooth.IsSupported(_filterKernel);
+
+        /// <summary>The number of tiles on each axis.</summary>
+        public static Vector2Int GetTiles(Vector2Int size)
+        {
+            return new Vector2Int(Groups(size.x, TileSize), Groups(size.y, TileSize));
+        }
 
         public void Dispose()
         {
@@ -282,7 +293,8 @@ namespace LoogaSoft.GlobalIllumination
             data.Light = CreateTexture(renderGraph, data.Size, Format, "Looga Reflections Light");
             data.Result = CreateTexture(renderGraph, data.Size, Format, "Looga Reflections");
 
-            int tiles = Groups(data.Size.x, TileSize) * Groups(data.Size.y, TileSize);
+            Vector2Int side = GetTiles(data.Size);
+            int tiles = side.x * side.y;
             data.Tiles = renderGraph.CreateBuffer(new BufferDesc(tiles, sizeof(uint)) { name = "Looga Reflections Tiles" });
             data.RayTiles = renderGraph.CreateBuffer(new BufferDesc(tiles, sizeof(uint)) { name = "Looga Reflections Ray Tiles" });
             data.Arguments = renderGraph.CreateBuffer(new BufferDesc(RayArguments * 2 / sizeof(uint), sizeof(uint),
@@ -303,10 +315,13 @@ namespace LoogaSoft.GlobalIllumination
         private void Execute(UnsafeCommandBuffer commands, PassData data)
         {
             CommandBuffer native = CommandBufferHelpers.GetNativeCommandBuffer(commands);
-            using (new ProfilingScope(native, PrepareSampler))
+            using (new ProfilingScope(native, TilesSampler))
+            {
+                Classify(native, data);
+            }
+            using (new ProfilingScope(native, PyramidSampler))
             {
                 BuildPyramid(native, data);
-                Classify(native, data);
             }
             using (new ProfilingScope(native, TraceSampler))
             {
@@ -319,6 +334,7 @@ namespace LoogaSoft.GlobalIllumination
                 FilterPixels(native, data);
             }
             _history.MarkRendered();
+            native.SetGlobalTexture(Ids.ResultTileMap, _history.Now.TileMap);
             native.SetGlobalInteger(Ids.Enabled, 1);
         }
 
@@ -348,10 +364,7 @@ namespace LoogaSoft.GlobalIllumination
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.ArgumentsOut, data.Arguments);
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.TilesOut, data.Tiles);
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.RayTilesOut, data.RayTiles);
-            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.RaysOut, data.Rays);
-            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.LightOut, data.Light);
-            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.Out, data.Result);
-            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.SurfaceOut, _history.Now.Surface);
+            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.TileMapOut, _history.Now.TileMap);
             commands.DispatchCompute(_tiles, _classifyKernel, Groups(data.Size.x, BlockSize), Groups(data.Size.y, BlockSize), 1);
         }
 
@@ -381,6 +394,7 @@ namespace LoogaSoft.GlobalIllumination
             SetScreen(commands, _smooth, _resolveKernel, data);
             commands.SetComputeBufferParam(_smooth, _resolveKernel, Ids.Tiles, data.Tiles);
             commands.SetComputeBufferParam(_smooth, _resolveKernel, Ids.Exposure, data.Exposure);
+            commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.TileMap, _history.Now.TileMap);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.Rays, data.Rays);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.Directions, data.Directions);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.LightOut, data.Light);
@@ -393,6 +407,7 @@ namespace LoogaSoft.GlobalIllumination
             GiReflectionHistory.Frame now = _history.Now;
             SetScreen(commands, _smooth, _accumulateKernel, data);
             commands.SetComputeBufferParam(_smooth, _accumulateKernel, Ids.Tiles, data.Tiles);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.TileMap, now.TileMap);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.Light, data.Light);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.LastLight, last.Light);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.LastMoments, last.Moments);
@@ -408,6 +423,7 @@ namespace LoogaSoft.GlobalIllumination
             SetScreen(commands, _smooth, _filterKernel, data);
             commands.SetComputeBufferParam(_smooth, _filterKernel, Ids.Tiles, data.Tiles);
             commands.SetComputeBufferParam(_smooth, _filterKernel, Ids.Exposure, data.Exposure);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.TileMap, now.TileMap);
             commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.New, now.Light);
             commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.NewMoments, now.Moments);
             commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.NewSurface, now.Surface);
@@ -437,6 +453,7 @@ namespace LoogaSoft.GlobalIllumination
             commands.SetComputeTextureParam(shader, kernel, Ids.Specular, data.Specular);
             commands.SetComputeTextureParam(shader, kernel, Ids.Normals, data.Normals);
             commands.SetComputeTextureParam(shader, kernel, Ids.LastSurface, last.Surface);
+            commands.SetComputeTextureParam(shader, kernel, Ids.LastTileMap, last.TileMap);
             if (data.UsesMotion) commands.SetComputeTextureParam(shader, kernel, Ids.Motion, data.Motion);
             else commands.SetComputeTextureParam(shader, kernel, Ids.Motion, Texture2D.blackTexture);
         }

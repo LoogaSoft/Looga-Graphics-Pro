@@ -18,10 +18,7 @@ int _ReduceMip;
 RWByteAddressBuffer _ArgumentsOut;
 RWStructuredBuffer<uint> _TilesOut;
 RWStructuredBuffer<uint> _RayTilesOut;
-RWTexture2D<float4> _ReflectionRaysOut;
-RWTexture2D<float4> _ReflectionLightOut;
-RWTexture2D<float4> _ReflectionOut;
-RWTexture2D<float2> _ReflectionSurfaceOut;
+RWTexture2D<float> _ReflectionTileMapOut;
 
 // Each texel keeps the closest surface of its 2 x 2 source texels. At an odd size, the last one also covers the last row or column.
 [numthreads(8, 8, 1)]
@@ -62,7 +59,7 @@ void ClearArguments()
 
 groupshared uint g_Tiles;
 
-// One group for 2 x 2 tiles. A tile without reflections gets empty results here, because the later steps do not run on it.
+// One group for 2 x 2 tiles. The later steps run only on the tiles with reflections.
 [numthreads(BLOCK, BLOCK, 1)]
 void Classify(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 pixel : SV_DispatchThreadID)
 {
@@ -74,17 +71,7 @@ void Classify(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 p
     if (inside && ReflectionShare(pixel, _SwarmDepth[pixel]) > 0.0) InterlockedOr(g_Tiles, bit);
     GroupMemoryBarrierWithGroupSync();
 
-    if (inside && (g_Tiles & bit) == 0u)
-    {
-        _ReflectionLightOut[pixel] = 0.0;
-        _ReflectionOut[pixel] = 0.0;
-        _ReflectionSurfaceOut[pixel] = 0.0;
-    }
-    const uint raySide = BLOCK / _ReflectionScale;
-    // With one ray for each pixel, the ray tiles are the pixel tiles.
-    const bool noRay = _ReflectionScale == 2u ? g_Tiles == 0u : (g_Tiles & bit) == 0u;
-    const uint2 cell = group * raySide + thread;
-    if (noRay && all(thread < raySide) && all(cell < ReflectionRaySize())) _ReflectionRaysOut[cell] = 0.0;
+    if (inside && all(thread % REFLECTION_TILE == 0u)) _ReflectionTileMapOut[pixel / REFLECTION_TILE] = (g_Tiles & bit) != 0u ? 1.0 : 0.0;
 
     if (all(thread % REFLECTION_TILE == 0u) && (g_Tiles & bit) != 0u)
     {

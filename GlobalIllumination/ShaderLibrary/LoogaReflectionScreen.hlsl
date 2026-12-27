@@ -30,6 +30,9 @@ uint _ReflectionScale;
 StructuredBuffer<float4> _ReflectionExposure;
 // Tiles with reflections, 16 bits for each axis.
 StructuredBuffer<uint> _ReflectionTiles;
+// 1 for each tile with reflections. The other textures have old values in the tiles with 0.
+Texture2D<float> _ReflectionTileMap;
+Texture2D<float> _ReflectionLastTileMap;
 
 float ReflectionRoughness(uint2 pixel)
 {
@@ -39,7 +42,9 @@ float ReflectionRoughness(uint2 pixel)
 // How much of the reflection the rays give, 0 to 1. The rest is the sky reflection of the lighting pass.
 float ReflectionShare(uint2 pixel, float depth)
 {
-    if (!SwarmHasSurface(depth)) return 0.0;
+    // Most pixels are too rough, and stop here after one read.
+    const float roughness = ReflectionRoughness(pixel);
+    if (roughness >= max(_ReflectionRoughness.x, _ReflectionRoughness.y) || !SwarmHasSurface(depth)) return 0.0;
 
     const float materialFlags = _ReflectionGBuffer0[pixel].a;
     const uint flags = uint(materialFlags * 255.0 + 0.5);
@@ -48,7 +53,7 @@ float ReflectionShare(uint2 pixel, float depth)
 
     const bool leaf = GiPackLeafMark(materialFlags, _ReflectionGBuffer1[pixel].g) > 0.0;
     const float limit = leaf ? _ReflectionRoughness.y : _ReflectionRoughness.x;
-    const float share = saturate((limit - ReflectionRoughness(pixel)) * _ReflectionRoughness.z);
+    const float share = saturate((limit - roughness) * _ReflectionRoughness.z);
     if (share <= 0.0) return 0.0;
 
     const float away = distance(SwarmPosition(pixel, depth), _SwarmCameraPosition);
@@ -64,6 +69,11 @@ uint2 ReflectionRaySize()
 uint2 ReflectionPixel(uint2 cell)
 {
     return _ReflectionScale == 2u ? SwarmPixel(cell) : cell;
+}
+
+bool ReflectionIsInTile(uint2 pixel)
+{
+    return _ReflectionTileMap[pixel / REFLECTION_TILE] > 0.0;
 }
 
 uint2 ReflectionTile(uint index)

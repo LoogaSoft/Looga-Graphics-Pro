@@ -9,22 +9,35 @@
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 #define LOOGA_TRACED_REFLECTIONS 1
-// The reflection of the rays (LoogaReflections) while the lighting models compute with it. Alpha 1 = they do.
-static half4 s_LoogaTracedReflection = 0.0h;
+// The reflection of the rays (LoogaReflections) for this pixel. Alpha: how much of the reflection it gives. After
+// LoogaMixTracedReflection, rgb is the light that the lighting models add to the sky.
+static float4 s_LoogaTracedReflection = 0.0;
+// The part of the sky reflection that stays.
+static float s_LoogaSkyReflection = 1.0;
+
+// The rays know what blocks the sky and the nearby light, so their part has no occlusion. The lighting models have one occlusion for all
+// light, so the part of the sky gets its own here. One evaluation of the model then does both parts: a second one slowed all pixels.
+void LoogaMixTracedReflection(inout float occlusion, inout float specularOcclusion)
+{
+    const float share = s_LoogaTracedReflection.a;
+    const float mixed = max(lerp(specularOcclusion, 1.0, share), 0.001);
+    s_LoogaSkyReflection = (1.0 - share) * max(specularOcclusion, 0.001) / mixed;
+    s_LoogaTracedReflection.rgb *= share / mixed;
+    occlusion = lerp(occlusion, 1.0, share);
+    specularOcclusion = mixed;
+}
 
 half3 LoogaFullScreenEnvironmentReflection(half3 reflectVector, float3 positionWS, half perceptualRoughness, half occlusion,
     float2 normalizedScreenSpaceUV)
 {
-    if (s_LoogaTracedReflection.a > 0.0h)
-        return s_LoogaTracedReflection.rgb;
-
 #if defined(_REFLECTION_PROBE_BLENDING)
-    return GlossyEnvironmentReflection(reflectVector, positionWS, perceptualRoughness, occlusion, normalizedScreenSpaceUV);
+    half3 sky = GlossyEnvironmentReflection(reflectVector, positionWS, perceptualRoughness, occlusion, normalizedScreenSpaceUV);
 #else
     half mip = PerceptualRoughnessToMipmapLevel(perceptualRoughness);
     half4 encoded = half4(SAMPLE_TEXTURECUBE_LOD(_GlossyEnvironmentCubeMap, sampler_GlossyEnvironmentCubeMap, reflectVector, mip));
-    return DecodeHDREnvironment(encoded, _GlossyEnvironmentCubeMap_HDR) * occlusion;
+    half3 sky = DecodeHDREnvironment(encoded, _GlossyEnvironmentCubeMap_HDR) * occlusion;
 #endif
+    return sky * s_LoogaSkyReflection + s_LoogaTracedReflection.rgb;
 }
 
 // The lighting models below call the URP name.
@@ -76,6 +89,8 @@ int _LoogaGiLeafLight;
 int _LoogaGiNearLight;
 // The reflections of the rays (LoogaReflections). Alpha: how much of the reflection they give.
 TEXTURE2D_X_HALF(_LoogaReflectionTexture);
+// 1 for each tile of 8 x 8 pixels with reflections. The texture has old values in the other tiles.
+TEXTURE2D(_LoogaReflectionTileMap);
 int _LoogaReflectionsEnabled;
 // The part of the ambient occlusion that a leaf takes with that light. Keep in sync with GI_LEAF_OCCLUSION in LoogaGiLeaf.hlsl.
 #define LOOGA_GI_LEAF_OCCLUSION 0.7h
@@ -516,22 +531,13 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(combinedOcclusion, metallic);
     if (isLoogaMaterial && !environmentReflectionsOff)
     {
-        half4 tracedReflection = 0.0h;
-        if (_LoogaReflectionsEnabled != 0)
-            tracedReflection = LOAD_TEXTURE2D_X(_LoogaReflectionTexture, input.positionCS.xy);
-        [branch] if (tracedReflection.a < 0.999h)
+        [branch] if (_LoogaReflectionsEnabled != 0)
         {
-            half3 geometricNormalWS = LoogaDeferredGeometricNormal(input.positionCS.xy, normalWS, viewDirectionWS);
-            finalColor += (1.0h - tracedReflection.a) * EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirectionWS, normalWS, bentNormalWS, geometricNormalWS, NoV, positionWS, uv, modelParameters);
+            [branch] if (LOAD_TEXTURE2D(_LoogaReflectionTileMap, uint2(input.positionCS.xy) / 8u).r > 0.0)
+                s_LoogaTracedReflection = LOAD_TEXTURE2D_X(_LoogaReflectionTexture, input.positionCS.xy);
         }
-        [branch] if (tracedReflection.a > 0.0h)
-        {
-            // The rays know what blocks the sky and the nearby light, so this part has no occlusion.
-            s_LoogaTracedReflection = half4(tracedReflection.rgb, 1.0h);
-            finalColor += tracedReflection.a * s_LoogaSpecularEnergyCompensation * EvaluateLoogaModelIndirect(f0,
-                GetLoogaSafePerceptualRoughness(perceptualRoughness), 1.0, 1.0, viewDirectionWS, normalWS, normalWS, NoV, positionWS, uv, modelParameters);
-            s_LoogaTracedReflection = 0.0h;
-        }
+        half3 geometricNormalWS = LoogaDeferredGeometricNormal(input.positionCS.xy, normalWS, viewDirectionWS);
+        finalColor += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirectionWS, normalWS, bentNormalWS, geometricNormalWS, NoV, positionWS, uv, modelParameters);
     }
     half3 bakedLightingOcclusion = 1.0;
     #if defined(_SCREEN_SPACE_OCCLUSION)

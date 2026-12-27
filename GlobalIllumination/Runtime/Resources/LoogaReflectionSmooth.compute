@@ -76,10 +76,12 @@ void AddRay(int2 cell, Receiver receiver, float area, float longest, inout float
 {
     if (any(cell < 0) || any(cell >= int2(ReflectionRaySize()))) return;
 
+    const uint2 other = ReflectionPixel(uint2(cell));
+    if (!ReflectionIsInTile(other)) return;
+
     const float4 ray = _ReflectionRays[cell];
     if (ray.a <= 0.0) return;
 
-    const uint2 other = ReflectionPixel(uint2(cell));
     const float3 otherPosition = SwarmPosition(other, _SwarmDepth[other]);
     const float4 direction = _ReflectionDirections[cell];
     const float3 toHit = SafeNormalize(otherPosition + direction.xyz * min(ray.a, longest) - receiver.position);
@@ -154,7 +156,9 @@ groupshared float4 g_Light[SIDE * SIDE];
 
 void KeepLight(uint2 corner, uint2 place)
 {
-    float4 light = _ReflectionLight[clamp(int2(corner + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1)];
+    const uint2 pixel = uint2(clamp(int2(corner + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1));
+    float4 light = 0.0;
+    if (ReflectionIsInTile(pixel)) light = _ReflectionLight[pixel];
     light.rgb = RGBToYCoCg(light.rgb);
     g_Light[place.y * SIDE + place.x] = light;
 }
@@ -211,7 +215,7 @@ bool LoadHistory(float2 place, float lastDepth, float range, out History history
     {
         const int2 pixel = corner + int2(index & 1u, index >> 1);
         const float2 surface = _SwarmLastSurface[pixel];
-        const bool fits = surface.x > 0.0 && abs(surface.x - lastDepth) < range;
+        const bool fits = _ReflectionLastTileMap[pixel / int(REFLECTION_TILE)] > 0.0 && surface.x > 0.0 && abs(surface.x - lastDepth) < range;
         all4 = all4 && fits;
         if (!fits) continue;
         light += _ReflectionLast[pixel] * weights[index];
@@ -360,7 +364,7 @@ void FilterPixels(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         {
             const int2 other = int2(floor(float2(pixel) + 0.5 + ReflectionDisk(index, count, turn) * radius));
             if (any(other < 0) || any(other >= int2(_SwarmScreenSize))) continue;
-            if (_ReflectionNewSurface[other].x <= 0.0) continue;
+            if (!ReflectionIsInTile(uint2(other)) || _ReflectionNewSurface[other].x <= 0.0) continue;
 
             const float3 otherLight = _ReflectionNew[other];
             const float angle = acos(saturate(dot(normal, SwarmNormal(other))));

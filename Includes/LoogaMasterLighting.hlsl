@@ -302,6 +302,9 @@ float3 EvaluateGlobalLoogaIndirect(float3 f0, float perceptualRoughness, float o
     // The Source 2 model and the profile's Source 2 option keep their own specular occlusion from the raw AO.
     float specularOcclusion = GetLoogaSpecularOcclusion(viewDirWS, normalWS, bentNormalWS, geometricNormalWS,
         nearOcclusion, skyVisibility, perceptualRoughness, f0);
+#if defined(LOOGA_TRACED_REFLECTIONS)
+    LoogaMixTracedReflection(occlusion, specularOcclusion);
+#endif
     return EvaluateLoogaModelIndirect(f0, perceptualRoughness, occlusion, specularOcclusion, viewDirWS, normalWS, bentNormalWS, NoV, posWS, uv, modelParameters) *
         s_LoogaSpecularEnergyCompensation;
 }
