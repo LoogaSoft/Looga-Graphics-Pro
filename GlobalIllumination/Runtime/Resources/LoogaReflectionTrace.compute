@@ -264,7 +264,7 @@ float3 SkyLight(float3 direction)
 [numthreads(UNIFIED_RT_GROUP_SIZE_X, UNIFIED_RT_GROUP_SIZE_Y, UNIFIED_RT_GROUP_SIZE_Z)]
 void TraceRays(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint local : SV_GroupIndex)
 {
-    const uint2 cell = ReflectionTile(group.x) * REFLECTION_TILE + thread.xy;
+    const uint2 cell = ReflectionTile(group.xy) * REFLECTION_TILE + thread.xy;
     if (any(cell >= ReflectionRaySize())) return;
 
     const uint2 pixel = ReflectionPixel(cell);

@@ -21,6 +21,8 @@ namespace LoogaSoft.GlobalIllumination
         private const int TileSize = 8;
         // One group of the classification covers 2 x 2 tiles.
         private const int BlockSize = 16;
+        // The number of groups in a row. Keep in sync with REFLECTION_ROW.
+        private const int TilesInRow = 256;
         // The place of the arguments of the ray tiles, in bytes.
         private const int RayArguments = 16;
         // Unreal: r.Lumen.Reflections.RoughnessFadeLength.
@@ -144,6 +146,7 @@ namespace LoogaSoft.GlobalIllumination
         private readonly int _reduceKernel;
         private readonly int _clearKernel;
         private readonly int _classifyKernel;
+        private readonly int _fillKernel;
         private readonly int _traceKernel;
         private readonly int _resolveKernel;
         private readonly int _accumulateKernel;
@@ -161,6 +164,7 @@ namespace LoogaSoft.GlobalIllumination
             _reduceKernel = _tiles.FindKernel("Reduce");
             _clearKernel = _tiles.FindKernel("ClearArguments");
             _classifyKernel = _tiles.FindKernel("Classify");
+            _fillKernel = _tiles.FindKernel("FillRows");
             _traceKernel = _trace.FindKernel("TraceRays");
             _resolveKernel = _smooth.FindKernel("Resolve");
             _accumulateKernel = _smooth.FindKernel("Accumulate");
@@ -169,8 +173,8 @@ namespace LoogaSoft.GlobalIllumination
 
         /// <summary>False while the editor compiles the shaders, and on a card that cannot run them.</summary>
         public bool IsSupported => _tiles && _trace && _smooth && _tiles.IsSupported(_reduceKernel) && _tiles.IsSupported(_clearKernel) &&
-            _tiles.IsSupported(_classifyKernel) && _trace.IsSupported(_traceKernel) && _smooth.IsSupported(_resolveKernel) &&
-            _smooth.IsSupported(_accumulateKernel) && _smooth.IsSupported(_filterKernel);
+            _tiles.IsSupported(_classifyKernel) && _tiles.IsSupported(_fillKernel) && _trace.IsSupported(_traceKernel) &&
+            _smooth.IsSupported(_resolveKernel) && _smooth.IsSupported(_accumulateKernel) && _smooth.IsSupported(_filterKernel);
 
         /// <summary>The number of tiles on each axis.</summary>
         public static Vector2Int GetTiles(Vector2Int size)
@@ -294,7 +298,8 @@ namespace LoogaSoft.GlobalIllumination
             data.Result = CreateTexture(renderGraph, data.Size, Format, "Looga Reflections");
 
             Vector2Int side = GetTiles(data.Size);
-            int tiles = side.x * side.y;
+            // The lists are full to the end of their last row.
+            int tiles = Groups(side.x * side.y, TilesInRow) * TilesInRow;
             data.Tiles = renderGraph.CreateBuffer(new BufferDesc(tiles, sizeof(uint)) { name = "Looga Reflections Tiles" });
             data.RayTiles = renderGraph.CreateBuffer(new BufferDesc(tiles, sizeof(uint)) { name = "Looga Reflections Ray Tiles" });
             data.Arguments = renderGraph.CreateBuffer(new BufferDesc(RayArguments * 2 / sizeof(uint), sizeof(uint),
@@ -366,6 +371,10 @@ namespace LoogaSoft.GlobalIllumination
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.RayTilesOut, data.RayTiles);
             commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.TileMapOut, _history.Now.TileMap);
             commands.DispatchCompute(_tiles, _classifyKernel, Groups(data.Size.x, BlockSize), Groups(data.Size.y, BlockSize), 1);
+            commands.SetComputeBufferParam(_tiles, _fillKernel, Ids.ArgumentsOut, data.Arguments);
+            commands.SetComputeBufferParam(_tiles, _fillKernel, Ids.TilesOut, data.Tiles);
+            commands.SetComputeBufferParam(_tiles, _fillKernel, Ids.RayTilesOut, data.RayTiles);
+            commands.DispatchCompute(_tiles, _fillKernel, 1, 1, 1);
         }
 
         private void Trace(UnsafeCommandBuffer commands, CommandBuffer native, PassData data)

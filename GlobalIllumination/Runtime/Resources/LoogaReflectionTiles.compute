@@ -3,11 +3,16 @@
 #pragma kernel Reduce
 #pragma kernel ClearArguments
 #pragma kernel Classify
+#pragma kernel FillRows
 #pragma use_dxc
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaReflectionScreen.hlsl"
 
 #define BLOCK 16u
+// The place of the number of tiles, after the three arguments of the dispatch.
+#define COUNT 12u
+#define RAY_ARGUMENTS 16u
+#define OUTSIDE 0xFFFFFFFFu
 
 Texture2D<float> _ReduceSource;
 RWTexture2D<float> _ReduceOut;
@@ -49,12 +54,12 @@ void Reduce(uint2 id : SV_DispatchThreadID)
     _ReduceOut[texel] = closest;
 }
 
-// The arguments of the pixel tiles, and 16 bytes later those of the ray tiles.
+// The arguments and the number of the pixel tiles, and 16 bytes later those of the ray tiles.
 [numthreads(1, 1, 1)]
 void ClearArguments()
 {
-    _ArgumentsOut.Store4(0, uint4(0u, 1u, 1u, 0u));
-    _ArgumentsOut.Store4(16, uint4(0u, 1u, 1u, 0u));
+    _ArgumentsOut.Store4(0, uint4(REFLECTION_ROW, 0u, 1u, 0u));
+    _ArgumentsOut.Store4(RAY_ARGUMENTS, uint4(REFLECTION_ROW, 0u, 1u, 0u));
 }
 
 groupshared uint g_Tiles;
@@ -77,18 +82,38 @@ void Classify(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 p
     {
         const uint2 tile = pixel / REFLECTION_TILE;
         uint index;
-        _ArgumentsOut.InterlockedAdd(0, 1u, index);
+        _ArgumentsOut.InterlockedAdd(COUNT, 1u, index);
         _TilesOut[index] = tile.x | (tile.y << 16);
         if (_ReflectionScale == 1u)
         {
-            _ArgumentsOut.InterlockedAdd(16, 1u, index);
+            _ArgumentsOut.InterlockedAdd(RAY_ARGUMENTS + COUNT, 1u, index);
             _RayTilesOut[index] = tile.x | (tile.y << 16);
         }
     }
     if (_ReflectionScale == 2u && all(thread == 0u) && g_Tiles != 0u)
     {
         uint index;
-        _ArgumentsOut.InterlockedAdd(16, 1u, index);
+        _ArgumentsOut.InterlockedAdd(RAY_ARGUMENTS + COUNT, 1u, index);
         _RayTilesOut[index] = group.x | (group.y << 16);
+    }
+}
+
+uint RowsFor(uint count)
+{
+    return (count + REFLECTION_ROW - 1u) / REFLECTION_ROW;
+}
+
+// Fills the last row of both lists with tiles outside of the screen, which the later steps skip.
+[numthreads(REFLECTION_ROW, 1, 1)]
+void FillRows(uint thread : SV_GroupIndex)
+{
+    const uint tiles = _ArgumentsOut.Load(COUNT);
+    const uint rayTiles = _ArgumentsOut.Load(RAY_ARGUMENTS + COUNT);
+    if (tiles + thread < RowsFor(tiles) * REFLECTION_ROW) _TilesOut[tiles + thread] = OUTSIDE;
+    if (rayTiles + thread < RowsFor(rayTiles) * REFLECTION_ROW) _RayTilesOut[rayTiles + thread] = OUTSIDE;
+    if (thread == 0u)
+    {
+        _ArgumentsOut.Store(4, RowsFor(tiles));
+        _ArgumentsOut.Store(RAY_ARGUMENTS + 4u, RowsFor(rayTiles));
     }
 }

@@ -103,7 +103,7 @@ void AddRay(int2 cell, Receiver receiver, float area, float longest, inout float
 [numthreads(GROUP, GROUP, 1)]
 void Resolve(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    const uint2 pixel = ReflectionTile(group.x) * REFLECTION_TILE + thread.xy;
+    const uint2 pixel = ReflectionTile(group.xy) * REFLECTION_TILE + thread.xy;
     if (any(pixel >= _SwarmScreenSize)) return;
 
     const float depth = _SwarmDepth[pixel];
@@ -266,7 +266,7 @@ float2 LastPlaceOfHit(uint2 pixel, float3 position, float hitDistance)
 [numthreads(GROUP, GROUP, 1)]
 void Accumulate(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    const uint2 corner = ReflectionTile(group.x) * REFLECTION_TILE;
+    const uint2 corner = ReflectionTile(group.xy) * REFLECTION_TILE;
     KeepLight(corner, thread.xy);
     if (thread.x + GROUP < SIDE) KeepLight(corner, thread.xy + uint2(GROUP, 0u));
     if (thread.y + GROUP < SIDE) KeepLight(corner, thread.xy + uint2(0u, GROUP));
@@ -353,7 +353,7 @@ void Accumulate(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 [numthreads(GROUP, GROUP, 1)]
 void FilterPixels(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    const uint2 pixel = ReflectionTile(group.x) * REFLECTION_TILE + thread.xy;
+    const uint2 pixel = ReflectionTile(group.xy) * REFLECTION_TILE + thread.xy;
     if (any(pixel >= _SwarmScreenSize)) return;
 
     const float2 surface = _ReflectionNewSurface[pixel];

@@ -10,6 +10,9 @@
 
 // The side of a tile in pixels.
 #define REFLECTION_TILE 8u
+// The groups run in rows of this many tiles. Direct3D allows 65,535 groups on one axis, and a 4K picture has 129,600 tiles.
+// Keep in sync with GiReflectionPass.
+#define REFLECTION_ROW 256u
 // Below this roughness, a pixel has one mirror ray (Unreal: 0.001 on the squared scale of its material).
 #define REFLECTION_MIRROR 0.01
 // The smooth steps start above this roughness. Unreal: 0.05.
@@ -28,7 +31,7 @@ float4 _ReflectionFade;
 uint _ReflectionScale;
 // x of element 0: the exposure of the last picture.
 StructuredBuffer<float4> _ReflectionExposure;
-// Tiles with reflections, 16 bits for each axis.
+// Tiles with reflections, 16 bits for each axis. The rest of the last row has tiles outside of the screen.
 StructuredBuffer<uint> _ReflectionTiles;
 // 1 for each tile with reflections. The other textures have old values in the tiles with 0.
 Texture2D<float> _ReflectionTileMap;
@@ -76,9 +79,9 @@ bool ReflectionIsInTile(uint2 pixel)
     return _ReflectionTileMap[pixel / REFLECTION_TILE] > 0.0;
 }
 
-uint2 ReflectionTile(uint index)
+uint2 ReflectionTile(uint2 group)
 {
-    const uint tile = _ReflectionTiles[index];
+    const uint tile = _ReflectionTiles[group.y * REFLECTION_ROW + group.x];
     return uint2(tile & 0xFFFFu, tile >> 16);
 }
 

@@ -21,6 +21,8 @@
   time with a still camera and 0.1 ms more while it walks, 2 rays the same time and 0.4 ms less. The camera takes 0.2 ms (still) and
   1 ms (walking) less CPU time. In a built game on a flight of 6.2 km, 4 rays take 0.3 ms less GPU time and 0.3 to 0.8 GB more
   graphics memory (the counter of the card and that of Unity).
+- Fixed: the reflections on solid surfaces could ask for more than 65,535 groups on one axis, the limit of Direct3D, when more than half
+  of a 4K picture is smooth. An RTX 5080 did the work anyway, but another card may not. The groups now run in rows of 256.
 - Changed: the smoothing of the ray-traced sun shadows (Looga Sun Rays) skips parts of 8 x 8 pixels where all rays agree and the last
   result was already full light or full shadow. The picture stays the same. Kubera World at 4K in the editor (RTX 5080), whole camera,
   while it walks: 0.4 to 0.6 ms less GPU time in open places and 0.1 ms less in thick jungle. Different from Unreal, which skips only
