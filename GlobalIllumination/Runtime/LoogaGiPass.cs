@@ -357,56 +357,24 @@ namespace LoogaSoft.GlobalIllumination
             if (!system.Scene.HasInstances) return;
 
             GiShaders.Kernel kernel = system.Shaders.Estimate;
-            Light sun = LoogaDirectionalLight.ActiveSun ? LoogaDirectionalLight.ActiveSun.Light : RenderSettings.sun;
-            Vector3 sunDirection = Vector3.up;
-            Vector3 sunLight = Vector3.zero;
-            if (sun && sun.isActiveAndEnabled)
-            {
-                // Unity leaves pi out of the diffuse term, so its light values are the irradiance over pi.
-                Color color = sun.color.linear * (sun.intensity * sun.bounceIntensity * Mathf.PI);
-                if (sun.useColorTemperature)
-                {
-                    color *= Mathf.CorrelatedColorTemperatureToRGB(sun.colorTemperature);
-                }
-                sunLight = new Vector3(color.r, color.g, color.b);
-                sunDirection = -sun.transform.forward;
-            }
-
-            SphericalHarmonicsL2 ambient = RenderSettings.ambientProbe;
             // These values are uniforms of the shader. The software path below sets only its own buffers and dispatches.
             ComputeShader shader = kernel.Shader;
-            commands.SetComputeVectorParam(shader, Ids.AmbientR, AmbientRow(ambient, 0));
-            commands.SetComputeVectorParam(shader, Ids.AmbientG, AmbientRow(ambient, 1));
-            commands.SetComputeVectorParam(shader, Ids.AmbientB, AmbientRow(ambient, 2));
-            commands.SetComputeVectorParam(shader, Ids.SunDirection, sunDirection);
-            commands.SetComputeVectorParam(shader, Ids.SunIrradiance, sunLight);
+            SetHitLight(commands, shader, system, data.CameraPosition);
             commands.SetComputeVectorParam(shader, Ids.SkyDecode, Shader.GetGlobalVector(Ids.SkyDecode));
             commands.SetComputeFloatParam(shader, Ids.SkyMip, SkyMip);
-            commands.SetComputeFloatParam(shader, Ids.RayLength, system.Settings.RayLength);
             commands.SetComputeFloatParam(shader, Ids.ProxyError, system.Settings.ProxyError);
-            commands.SetComputeFloatParam(shader, Ids.EmissionScale, system.Settings.EmissionScale);
             commands.SetComputeIntParam(shader, Ids.RaySteps, system.Settings.SoftwareRaySteps);
             commands.SetComputeFloatParam(shader, Ids.ShortHysteresis, system.Settings.ShortHysteresis);
             commands.SetComputeFloatParam(shader, Ids.LongHysteresis, system.Settings.LongHysteresis);
-            commands.SetComputeIntParam(shader, Ids.LightCount, system.LightCount);
             commands.SetComputeIntParam(shader, Ids.SampleCount, system.Settings.Samples);
             commands.SetComputeIntParam(shader, Ids.WarmUp, system.Settings.WarmUp);
-            commands.SetComputeIntParam(shader, Ids.Frame, system.Frame);
-            SetVolume(commands, shader, system, data.CameraPosition);
 
             if (system.Scene.IsHardware)
             {
-                Set(commands, kernel, Ids.Irradiances, system.Irradiances[0]);
-                Set(commands, kernel, Ids.Statistics, system.Statistics);
-                Set(commands, kernel, Ids.PatchRequests, system.Requests);
-                Set(commands, kernel, Ids.PatchRequestCount, system.RequestCount);
+                BindHitLight(commands, shader, kernel.Index, system, system.Irradiances[0]);
                 Set(commands, kernel, Ids.PatchCells, system.PatchCells);
                 Set(commands, kernel, Ids.Geometries, system.Geometries);
-                Set(commands, kernel, Ids.CellPatches, system.CellPatches);
-                Set(commands, kernel, Ids.CascadeOffsets, system.CascadeOffsets);
-                Set(commands, kernel, Ids.Lights, system.LightBuffer);
                 commands.SetComputeTextureParam(shader, kernel.Index, Ids.Sky, data.Sky);
-                system.Scene.Bind(commands, shader, kernel.Index);
                 commands.DispatchCompute(shader, kernel.Index, Groups(LoogaGiSystem.PatchCapacity, EstimateGroup), 1, 1);
                 return;
             }
@@ -452,7 +420,7 @@ namespace LoogaSoft.GlobalIllumination
         }
 
         // New patches at the points that the rays hit, so light goes around more than one corner.
-        private static void AllocateFromRays(IComputeCommandBuffer commands, LoogaGiSystem system, Vector3 target)
+        internal static void AllocateFromRays(IComputeCommandBuffer commands, LoogaGiSystem system, Vector3 target)
         {
             GiShaders.Kernel kernel = system.Shaders.BounceAllocation;
             Set(commands, kernel, Ids.Requests, system.Requests);
@@ -586,6 +554,51 @@ namespace LoogaSoft.GlobalIllumination
         #endregion
 
         #region Parameters
+        /// <summary>Sets the values of LoogaGiHitLight.hlsl.</summary>
+        internal static void SetHitLight(IComputeCommandBuffer commands, ComputeShader shader, LoogaGiSystem system, Vector3 cameraPosition)
+        {
+            Light sun = LoogaDirectionalLight.ActiveSun ? LoogaDirectionalLight.ActiveSun.Light : RenderSettings.sun;
+            Vector3 sunDirection = Vector3.up;
+            Vector3 sunLight = Vector3.zero;
+            if (sun && sun.isActiveAndEnabled)
+            {
+                // Unity leaves pi out of the diffuse term, so its light values are the irradiance over pi.
+                Color color = sun.color.linear * (sun.intensity * sun.bounceIntensity * Mathf.PI);
+                if (sun.useColorTemperature)
+                {
+                    color *= Mathf.CorrelatedColorTemperatureToRGB(sun.colorTemperature);
+                }
+                sunLight = new Vector3(color.r, color.g, color.b);
+                sunDirection = -sun.transform.forward;
+            }
+
+            SphericalHarmonicsL2 ambient = RenderSettings.ambientProbe;
+            commands.SetComputeVectorParam(shader, Ids.AmbientR, AmbientRow(ambient, 0));
+            commands.SetComputeVectorParam(shader, Ids.AmbientG, AmbientRow(ambient, 1));
+            commands.SetComputeVectorParam(shader, Ids.AmbientB, AmbientRow(ambient, 2));
+            commands.SetComputeVectorParam(shader, Ids.SunDirection, sunDirection);
+            commands.SetComputeVectorParam(shader, Ids.SunIrradiance, sunLight);
+            commands.SetComputeFloatParam(shader, Ids.RayLength, system.Settings.RayLength);
+            commands.SetComputeFloatParam(shader, Ids.EmissionScale, system.Settings.EmissionScale);
+            commands.SetComputeIntParam(shader, Ids.LightCount, system.LightCount);
+            commands.SetComputeIntParam(shader, Ids.Frame, system.Frame);
+            SetVolume(commands, shader, system, cameraPosition);
+        }
+
+        /// <summary>Sets the buffers of LoogaGiHitLight.hlsl for hardware rays.</summary>
+        internal static void BindHitLight(IComputeCommandBuffer commands, ComputeShader shader, int kernel, LoogaGiSystem system,
+            GraphicsBuffer irradiances)
+        {
+            commands.SetComputeBufferParam(shader, kernel, Ids.Irradiances, irradiances);
+            commands.SetComputeBufferParam(shader, kernel, Ids.Statistics, system.Statistics);
+            commands.SetComputeBufferParam(shader, kernel, Ids.PatchRequests, system.Requests);
+            commands.SetComputeBufferParam(shader, kernel, Ids.PatchRequestCount, system.RequestCount);
+            commands.SetComputeBufferParam(shader, kernel, Ids.CellPatches, system.CellPatches);
+            commands.SetComputeBufferParam(shader, kernel, Ids.CascadeOffsets, system.CascadeOffsets);
+            commands.SetComputeBufferParam(shader, kernel, Ids.Lights, system.LightBuffer);
+            system.Scene.Bind(commands, shader, kernel);
+        }
+
         private static void SetAllocation(IComputeCommandBuffer commands, GiShaders.Kernel kernel, LoogaGiSystem system)
         {
             Set(commands, kernel, Ids.FreeCounts, system.FreeCounts);

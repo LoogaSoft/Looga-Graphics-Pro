@@ -67,6 +67,8 @@ namespace LoogaSoft.GlobalIllumination
             }
         }
 
+        internal static LoogaGiSystem ActiveSystem => s_System;
+
         /// <summary>True when the graphics card can trace rays from compute shaders.</summary>
         public static bool SupportsHardware => SystemInfo.supportsInlineRayTracing;
 

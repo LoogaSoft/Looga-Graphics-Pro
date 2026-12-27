@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: `LoogaGiReflections` lets a reflection pass send hardware rays into the ray scene of the global illumination. The water of Looga
+  Terrain uses it. The light at a ray hit is now in `LoogaGiHitLight.hlsl`, which the global illumination itself also uses.
 - New: ray-traced shadows of the sun (Looga Sun Rays, `LoogaSunRays`), on by default. The method is that of MegaLights in Unreal Engine
   5.8: four rays for each block of 2 x 2 pixels at a shadow edge, one ray in the other places, a history of 12 frames and a filter. The
   soft edges have less grain than the filter of the shadow pages. Quality option Ray-Traced Sun Shadows in the group Shadows: Off (Low),
