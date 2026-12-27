@@ -122,7 +122,7 @@ namespace LoogaSoft.SunRays
             return isIdle || camera.cameraType == CameraType.Game && _camera.cameraType == CameraType.SceneView;
         }
 
-        public override bool Prepare(Camera camera, Light sun)
+        public override bool Prepare(Camera camera, Light sun, Vector2Int size)
         {
             _scene ??= new SunRayScene();
             _pass ??= new SunRayPass();
@@ -131,9 +131,14 @@ namespace LoogaSoft.SunRays
             _lastFrame = Time.renderedFrameCount;
             _lastTime = Time.realtimeSinceStartupAsDouble;
             _toSun = -sun.transform.forward;
-            IsActive = _scene.IsSupported && _pass.IsSupported && _scene.Update(camera.transform.position);
-            if (!IsActive) _pass.Forget();
-            return IsActive;
+            bool isSupported = _scene.IsSupported && _pass.IsSupported;
+            IsActive = isSupported && _scene.Update(camera.transform.position);
+            if (IsActive) return true;
+
+            // The textures come during the loading, not in the first frame with rays.
+            if (isSupported) _pass.Reserve(size);
+            _pass.Forget();
+            return false;
         }
 
         public override bool Record(RenderGraph renderGraph, ContextContainer frameData, TextureHandle target,

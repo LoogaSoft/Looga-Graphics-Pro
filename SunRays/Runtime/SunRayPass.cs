@@ -118,6 +118,12 @@ namespace LoogaSoft.SunRays
             _trace.IsSupported(_spreadKernel) && _smooth.IsSupported(_resolveKernel) && _smooth.IsSupported(_accumulateKernel) &&
             _smooth.IsSupported(_filterKernel);
 
+        /// <summary>Makes the textures of the history for a camera target of this size.</summary>
+        public void Reserve(Vector2Int size)
+        {
+            _history.Reserve(size);
+        }
+
         /// <summary>The next frame starts without a history.</summary>
         public void Forget()
         {

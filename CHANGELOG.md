@@ -22,6 +22,10 @@
   pages now draw until the plants of a new place have loaded, for 6 s at most.
 - Fixed: long frames while the camera moved with Looga Sun Rays. One background thread now makes the new meshes of the ray data. All
   threads still work for the first ray data.
+- Fixed: one long frame when the rays of Looga Sun Rays took over from the shadow pages, at the start and after a camera jump. The ray data
+  of all new meshes was built in that frame. It now builds in each frame of the loading, up to 400,000 triangles, as Unreal limits the
+  builds of its Nanite ray data. The textures come during the loading too, and the world is built 4 frames before the rays start. Kubera
+  World at 4K in the editor (RTX 5080), still camera: the longest frame of the change takes 23 to 28 ms, before 53 to 65 ms.
 - The ray data of the global illumination is no longer compacted. Unity shares the data of a mesh between all ray tracing structures, and
   the compaction moved it while another structure still used the old place, which stopped the GPU.
 - A graphics option can say that the computer does not support it (`LoogaGraphicsOption.IsAvailable`). The Graphics Options window then

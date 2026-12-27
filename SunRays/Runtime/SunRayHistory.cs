@@ -56,10 +56,15 @@ namespace LoogaSoft.SunRays
                 _rendered = false;
                 _current = 1 - _current;
             }
-            if (_size != size || !Now.Light) CreateResources(size);
-
+            Reserve(size);
             Now.WorldToView = camera.worldToCameraMatrix;
             Now.ViewProjection = GL.GetGPUProjectionMatrix(StillProjection(camera), true) * Now.WorldToView;
+        }
+
+        /// <summary>Makes the textures when there are none of this size.</summary>
+        public void Reserve(Vector2Int size)
+        {
+            if (_size != size || !Now.Light) CreateResources(size);
         }
 
         /// <summary>The passes of this frame are in the command buffer, so the next frame has a history.</summary>

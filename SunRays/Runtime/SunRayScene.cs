@@ -21,6 +21,8 @@ namespace LoogaSoft.SunRays
         private const double LongestWait = 3.0;
         // Plants that never stop to come or move keep the rays off for this long at a new place.
         private const double LongestStart = 6.0;
+        // The rays start this many frames after the first build of the world at a new place.
+        private const int FramesBeforeUse = 4;
 
         private enum Step
         {
@@ -47,6 +49,8 @@ namespace LoogaSoft.SunRays
         private int _plantVersion = -1;
         private bool _hasWorld;
         private bool _worldChanged;
+        // The shadow pages still draw the shadows for this many frames.
+        private int _framesToWait;
 
         public SunRayScene()
         {
@@ -98,13 +102,34 @@ namespace LoogaSoft.SunRays
                     UpdateMeshes(eye, !isCovered);
                     break;
             }
-            return _hasWorld && Vector3.Distance(eye, _worldPlace) < LongestUse;
+            return IsReady(eye);
         }
 
         /// <summary>Records the builds. The rays of the frame come after them.</summary>
         public void Record(CommandBuffer commands)
         {
             _queue.Record(commands);
+            RecordStructures(commands);
+        }
+
+        // All first builds together make one long frame. So the ray data of the new meshes builds in each frame of the loading,
+        // and the world builds some frames before the rays start.
+        private bool IsReady(Vector3 eye)
+        {
+            bool isCovered = _hasWorld && Vector3.Distance(eye, _worldPlace) < LongestUse;
+            if (isCovered && _framesToWait == 0) return true;
+
+            _framesToWait = isCovered ? _framesToWait - 1 : FramesBeforeUse;
+            CommandBuffer commands = CommandBufferPool.Get("Looga Sun Rays Load");
+            _queue.Record(commands);
+            if (isCovered) RecordStructures(commands);
+            Graphics.ExecuteCommandBuffer(commands);
+            CommandBufferPool.Release(commands);
+            return false;
+        }
+
+        private void RecordStructures(CommandBuffer commands)
+        {
             _plants.Record(commands);
             if (_worldChanged)
             {

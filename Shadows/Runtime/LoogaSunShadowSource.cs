@@ -21,9 +21,9 @@ namespace LoogaSoft.Shadows
 
         /// <summary>
         /// Updates the source, once for each render of a camera that it has. False while its data loads: the shadow pages then
-        /// draw the shadows of all surfaces.
+        /// draw the shadows of all surfaces. size: the pixels of the camera target.
         /// </summary>
-        public abstract bool Prepare(Camera camera, Light sun);
+        public abstract bool Prepare(Camera camera, Light sun, Vector2Int size);
 
         /// <summary>
         /// Records the shadows after the G-buffer. The passes write each pixel of the target: x is the part of the sun that the

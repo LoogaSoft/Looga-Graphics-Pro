@@ -1183,8 +1183,9 @@ namespace LoogaSoft.Shadows
             LoogaSunShadowSource sunSource = LoogaSunShadowSource.Current;
             bool takesSun = sunSource != null && usesDeferredLighting && pageTable != null &&
                 _pageCheck == LoogaShadowPageCheck.Off && sunSource.Takes(camera);
+            RenderTextureDescriptor cameraTarget = renderingData.cameraData.cameraTargetDescriptor;
             // While the source loads, the pages draw the shadows of all surfaces.
-            if (takesSun && !sunSource.Prepare(camera, mainLight))
+            if (takesSun && !sunSource.Prepare(camera, mainLight, new Vector2Int(cameraTarget.width, cameraTarget.height)))
                 sunSource = null;
             _atlasPass.SunSource = takesSun ? sunSource : null;
             _resolvePass.SunSource = _atlasPass.SunSource;
