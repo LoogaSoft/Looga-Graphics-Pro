@@ -21,6 +21,10 @@
   time with a still camera and 0.1 ms more while it walks, 2 rays the same time and 0.4 ms less. The camera takes 0.2 ms (still) and
   1 ms (walking) less CPU time. In a built game on a flight of 6.2 km, 4 rays take 0.3 ms less GPU time and 0.3 to 0.8 GB more
   graphics memory (the counter of the card and that of Unity).
+- Changed: the smoothing of the ray-traced sun shadows (Looga Sun Rays) skips parts of 8 x 8 pixels where all rays agree and the last
+  result was already full light or full shadow. The picture stays the same. Kubera World at 4K in the editor (RTX 5080), whole camera,
+  while it walks: 0.4 to 0.6 ms less GPU time in open places and 0.1 ms less in thick jungle. Different from Unreal, which skips only
+  the parts without a surface.
 - Fixed: plants went missing from the ray data of the sun after each move of the camera. Unity gives a new list that is equal to an old one
   the same handle, so the old lists now go before the new ones come.
 - Fixed: the graphics memory of Looga Sun Rays grew while the camera moved, by about 3 GB on a flight of 6.2 km. Unity keeps the memory of

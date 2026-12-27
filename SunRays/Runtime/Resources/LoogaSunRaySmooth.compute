@@ -1,10 +1,16 @@
 // Makes a full picture from the half resolution rays of the sun (SunRayPass.cs), then calms the noise with the last frames and with
 // near pixels. The steps are the ones of LoogaLightSwarmSmooth.compute (MegaLights in Unreal Engine 5.8), for one value: the part
 // of the sun that a pixel sees.
+// These steps run only in the tiles that need them. In a calm tile, all rays agree and so does the history: the sun lights all of it or
+// none of it. KeepCalm writes this result without the other steps. Unreal skips only its empty tiles.
 #pragma use_dxc
 #pragma kernel Resolve
 #pragma kernel Accumulate
 #pragma kernel FilterPixels
+#pragma kernel ClearCounts
+#pragma kernel SortTiles
+#pragma kernel SizeDispatches
+#pragma kernel KeepCalm
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmHistory.hlsl"
@@ -23,6 +29,16 @@
 // rest to its anti-aliasing.
 #define FILTER_DEVIATION 0.03
 #define MAXIMUM_FILTER_SAMPLES 8u
+// Bits of a tile. LIT: the sun reaches a pixel of it. SHADED: something hides the sun. A tile without a surface has none of them.
+#define LIT 1u
+#define SHADED 2u
+// The history of a tile is settled when each pixel is this near to full light or to full shadow. In shadow, a smaller part shows.
+// The age of a pixel does not count: plants in the wind uncover new pixels in most tiles of each frame.
+#define SETTLED_LIGHT 0.99
+#define SETTLED_SHADOW 0.004
+// Keep in sync with SunRayPass. Direct3D allows 65,535 groups on one axis, and a 4K picture has 129,600 tiles.
+#define TILES_IN_ROW 256u
+#define DARK_TILE 0x8000u
 
 Texture2D<uint> _SunVisible;
 Texture2D<float> _SunLight;
@@ -40,12 +56,40 @@ RWTexture2D<float> _SunTrustOut;
 RWTexture2D<float2> _SunTarget;
 // x: the longest history in frames, y, z: the start and the end of the shadow fade in meters.
 float4 _SunSmooth;
+// The bits of the rays of this frame.
+StructuredBuffer<uint> _SunEdges;
+// The bits of the last result. LIT: a pixel is not in full shadow. SHADED: a pixel is not in full light.
+StructuredBuffer<uint> _SunLastDoubts;
+RWStructuredBuffer<uint> _SunDoubtsOut;
+// The tiles for this step: x in the low 16 bits, with DARK_TILE for a calm tile in shadow, and y in the high ones.
+StructuredBuffer<uint> _SunList;
+RWStructuredBuffer<uint> _SunFullOut;
+RWStructuredBuffer<uint> _SunCalmOut;
+// x: the full tiles, y: the calm ones.
+StructuredBuffer<uint> _SunCounts;
+RWStructuredBuffer<uint> _SunCountsOut;
+RWByteAddressBuffer _SunArgumentsOut;
+
+// False: the last row of groups is longer than the list.
+bool LoadTile(uint2 group, uint kind, out uint tile)
+{
+    const uint index = group.y * TILES_IN_ROW + group.x;
+    tile = 0u;
+    if (index >= _SunCounts[kind]) return false;
+
+    tile = _SunList[index];
+    return true;
+}
 
 // Picks one of the four half resolution pixels around, more often a near one on the same surface. A pick keeps the edges that a
 // mean would blur. The history makes the mean.
 [numthreads(GROUP, GROUP, 1)]
-void Resolve(uint2 pixel : SV_DispatchThreadID)
+void Resolve(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
 {
+    uint packed;
+    if (!LoadTile(group, 0u, packed)) return;
+
+    const uint2 pixel = uint2(packed & 0xFFFFu, packed >> 16) * GROUP + thread;
     if (any(pixel >= _SwarmScreenSize)) return;
 
     float light = -1.0;
@@ -95,6 +139,7 @@ void Resolve(uint2 pixel : SV_DispatchThreadID)
 }
 
 groupshared float g_Light[SIDE * SIDE];
+groupshared uint g_Doubts;
 
 // Catmull-Rom with five bilinear reads. It keeps more detail than one bilinear read.
 float LoadSharp(Texture2D<float> source, float2 place)
@@ -187,25 +232,30 @@ bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History histor
     return true;
 }
 
-void KeepLight(uint2 group, uint2 place)
+void KeepLight(uint2 tile, uint2 place)
 {
-    g_Light[place.y * SIDE + place.x] = _SunLight[clamp(int2(group * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1)];
+    g_Light[place.y * SIDE + place.x] = _SunLight[clamp(int2(tile * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1)];
 }
 
 [numthreads(GROUP, GROUP, 1)]
-void Accumulate(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 pixel : SV_DispatchThreadID)
+void Accumulate(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
 {
-    KeepLight(group, thread);
-    if (thread.x + GROUP < SIDE) KeepLight(group, thread + uint2(GROUP, 0u));
-    if (thread.y + GROUP < SIDE) KeepLight(group, thread + uint2(0u, GROUP));
-    if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE) KeepLight(group, thread + GROUP);
+    uint packed;
+    const bool exists = LoadTile(group, 0u, packed);
+    const uint2 tile = uint2(packed & 0xFFFFu, packed >> 16);
+    const uint2 pixel = tile * GROUP + thread;
+    if (all(thread == 0u)) g_Doubts = 0u;
+    KeepLight(tile, thread);
+    if (thread.x + GROUP < SIDE) KeepLight(tile, thread + uint2(GROUP, 0u));
+    if (thread.y + GROUP < SIDE) KeepLight(tile, thread + uint2(0u, GROUP));
+    if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE) KeepLight(tile, thread + GROUP);
     GroupMemoryBarrierWithGroupSync();
-    if (any(pixel >= _SwarmScreenSize)) return;
 
+    const bool inside = exists && all(pixel < _SwarmScreenSize);
     float light = 1.0, trust = 1.0;
     float2 moments = 1.0, surface = 0.0;
-    const float depth = _SwarmDepth[pixel];
-    if (SwarmHasSurface(depth))
+    const float depth = inside ? _SwarmDepth[pixel] : 0.0;
+    if (inside && SwarmHasSurface(depth))
     {
         const float3 position = SwarmPosition(pixel, depth);
         const float now = _SunLight[pixel];
@@ -249,18 +299,30 @@ void Accumulate(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2
             }
         }
     }
-    _SunNewOut[pixel] = light;
-    _SunMomentsOut[pixel] = moments;
-    _SunSurfaceOut[pixel] = surface;
-    _SunTrustOut[pixel] = trust;
+    if (inside)
+    {
+        _SunNewOut[pixel] = light;
+        _SunMomentsOut[pixel] = moments;
+        _SunSurfaceOut[pixel] = surface;
+        _SunTrustOut[pixel] = trust;
+    }
+    if (surface.x > 0.0)
+    {
+        uint doubts = 0u;
+        if (light < SETTLED_LIGHT) doubts |= SHADED;
+        if (light > SETTLED_SHADOW) doubts |= LIT;
+        InterlockedOr(g_Doubts, doubts);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (exists && all(thread == 0u)) _SunDoubtsOut[tile.y * _SwarmSeenTiles.x + tile.x] = g_Doubts;
 }
 
 groupshared float g_Trust[SIDE * SIDE];
 groupshared uint g_HasDoubt;
 
-void KeepTrust(uint2 group, uint2 place)
+void KeepTrust(uint2 tile, uint2 place)
 {
-    const float trust = _SunTrust[clamp(int2(group * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1)];
+    const float trust = _SunTrust[clamp(int2(tile * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1)];
     g_Trust[place.y * SIDE + place.x] = trust;
     if (trust < 0.99) InterlockedOr(g_HasDoubt, 1u);
 }
@@ -303,17 +365,27 @@ float2 DiskPoint(uint index, float count, float2 turn)
     return direction * distance;
 }
 
-[numthreads(GROUP, GROUP, 1)]
-void FilterPixels(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 pixel : SV_DispatchThreadID)
+// The shadows end softly at the largest distance.
+float FadeFar(float light, float3 position)
 {
+    return lerp(light, 1.0, smoothstep(_SunSmooth.y, _SunSmooth.z, distance(position, _SwarmCameraPosition)));
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void FilterPixels(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
+{
+    uint packed;
+    const bool exists = LoadTile(group, 0u, packed);
+    const uint2 tile = uint2(packed & 0xFFFFu, packed >> 16);
+    const uint2 pixel = tile * GROUP + thread;
     if (all(thread == 0u)) g_HasDoubt = 0u;
     GroupMemoryBarrierWithGroupSync();
-    KeepTrust(group, thread);
-    if (thread.x + GROUP < SIDE) KeepTrust(group, thread + uint2(GROUP, 0u));
-    if (thread.y + GROUP < SIDE) KeepTrust(group, thread + uint2(0u, GROUP));
-    if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE) KeepTrust(group, thread + GROUP);
+    KeepTrust(tile, thread);
+    if (thread.x + GROUP < SIDE) KeepTrust(tile, thread + uint2(GROUP, 0u));
+    if (thread.y + GROUP < SIDE) KeepTrust(tile, thread + uint2(0u, GROUP));
+    if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE) KeepTrust(tile, thread + GROUP);
     GroupMemoryBarrierWithGroupSync();
-    if (any(pixel >= _SwarmScreenSize)) return;
+    if (!exists || any(pixel >= _SwarmScreenSize)) return;
 
     float light = 1.0;
     const float2 surface = _SunNewSurface[pixel];
@@ -353,7 +425,115 @@ void FilterPixels(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uin
             }
             light /= weights;
         }
-        light = lerp(light, 1.0, smoothstep(_SunSmooth.y, _SunSmooth.z, distance(position, _SwarmCameraPosition)));
+        light = FadeFar(light, position);
     }
     _SunTarget[pixel] = float2(light, 0.0);
+}
+
+[numthreads(1, 1, 1)]
+void ClearCounts()
+{
+    _SunCountsOut[0] = 0u;
+    _SunCountsOut[1] = 0u;
+}
+
+// The bits of the rays in a tile and in the tiles around it. The steps read at most 4 pixels outside of their tile.
+uint EdgesAround(int2 tile)
+{
+    uint bits = 0u;
+    for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+    {
+        const int2 other = clamp(tile + int2(x, y), 0, int2(_SwarmSeenTiles) - 1);
+        bits |= _SunEdges[other.y * int(_SwarmSeenTiles.x) + other.x];
+    }
+    return bits;
+}
+
+uint LastDoubtsAt(float2 place)
+{
+    const uint2 tile = min(uint2(place) / GROUP, _SwarmSeenTiles - 1u);
+    return _SunLastDoubts[tile.y * _SwarmSeenTiles.x + tile.x];
+}
+
+// What the last result says about the surfaces of a tile. The four corners reach all tiles that the history of the tile can touch.
+uint DoubtsBefore(uint2 tile)
+{
+    uint doubts = LastDoubtsAt(float2(tile * GROUP));
+    for (uint index = 0u; index < 5u; index++)
+    {
+        const uint2 inTile = index < 4u ? uint2(index & 1u, index >> 1) * (GROUP - 1u) : GROUP / 2u;
+        const uint2 pixel = min(tile * GROUP + inTile, _SwarmScreenSize - 1u);
+        const float depth = _SwarmDepth[pixel];
+        if (!SwarmHasSurface(depth)) continue;
+
+        const float2 place = SwarmLastPlace(pixel, SwarmPosition(pixel, depth));
+        if (!SwarmIsOnScreen(place)) return LIT | SHADED;
+
+        // The sharp read of the history goes one pixel further.
+        const float2 outward = index < 4u ? float2(index & 1u, index >> 1) * 2.0 - 1.0 : 0.0;
+        doubts |= LastDoubtsAt(clamp(place + outward, 0.0, float2(_SwarmScreenSize) - 1.0));
+    }
+    return doubts;
+}
+
+// One thread for each tile.
+[numthreads(GROUP, GROUP, 1)]
+void SortTiles(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= _SwarmSeenTiles)) return;
+
+    uint bits = LIT | SHADED;
+    if (_SwarmHasHistory != 0u)
+    {
+        bits = EdgesAround(int2(tile));
+        if (bits != (LIT | SHADED)) bits |= DoubtsBefore(tile);
+    }
+    uint index;
+    if (bits == (LIT | SHADED))
+    {
+        InterlockedAdd(_SunCountsOut[0], 1u, index);
+        _SunFullOut[index] = tile.x | tile.y << 16;
+        return;
+    }
+    InterlockedAdd(_SunCountsOut[1], 1u, index);
+    _SunCalmOut[index] = tile.x | (bits == SHADED ? DARK_TILE : 0u) | tile.y << 16;
+    _SunDoubtsOut[tile.y * _SwarmSeenTiles.x + tile.x] = bits;
+}
+
+// The arguments of the full tiles, and 16 bytes later those of the calm ones.
+[numthreads(1, 1, 1)]
+void SizeDispatches()
+{
+    _SunArgumentsOut.Store4(0, uint4(TILES_IN_ROW, (_SunCounts[0] + TILES_IN_ROW - 1u) / TILES_IN_ROW, 1u, 0u));
+    _SunArgumentsOut.Store4(16, uint4(TILES_IN_ROW, (_SunCounts[1] + TILES_IN_ROW - 1u) / TILES_IN_ROW, 1u, 0u));
+}
+
+// The result of all other steps in a tile where nothing changes.
+[numthreads(GROUP, GROUP, 1)]
+void KeepCalm(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
+{
+    uint packed;
+    if (!LoadTile(group, 1u, packed)) return;
+
+    const uint2 pixel = uint2(packed & (DARK_TILE - 1u), packed >> 16) * GROUP + thread;
+    if (any(pixel >= _SwarmScreenSize)) return;
+
+    float light = 1.0, ray = -1.0, target = 1.0;
+    float2 surface = 0.0;
+    const float depth = _SwarmDepth[pixel];
+    if (SwarmHasSurface(depth))
+    {
+        const float3 position = SwarmPosition(pixel, depth);
+        light = (packed & DARK_TILE) != 0u ? 0.0 : 1.0;
+        ray = light;
+        surface = float2(SwarmViewDepth(position), _SunSmooth.x);
+        target = FadeFar(light, position);
+    }
+    _SunLightOut[pixel] = ray;
+    _SunNewOut[pixel] = light;
+    _SunMomentsOut[pixel] = light;
+    _SunSurfaceOut[pixel] = surface;
+    _SunTrustOut[pixel] = 1.0;
+    _SunTarget[pixel] = float2(target, 0.0);
 }

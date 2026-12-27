@@ -19,6 +19,8 @@ namespace LoogaSoft.SunRays
             public RenderTexture Moments;
             // The view depth and the number of frames. A depth of 0 = no history.
             public RenderTexture Surface;
+            // For each part of the screen: whether a pixel is not in full shadow, and whether one is not in full light.
+            public GraphicsBuffer Doubts;
             public Matrix4x4 ViewProjection;
             public Matrix4x4 WorldToView;
         }
@@ -86,6 +88,8 @@ namespace LoogaSoft.SunRays
                 Release(ref frame.Light);
                 Release(ref frame.Moments);
                 Release(ref frame.Surface);
+                frame.Doubts?.Release();
+                frame.Doubts = null;
             }
             Edges?.Release();
             NewEdges?.Release();
@@ -103,6 +107,7 @@ namespace LoogaSoft.SunRays
                 frame.Light = NewTexture(size, GraphicsFormat.R16_SFloat, "Looga Sun Rays Last Light");
                 frame.Moments = NewTexture(size, GraphicsFormat.R16G16_SFloat, "Looga Sun Rays Last Moments");
                 frame.Surface = NewTexture(size, GraphicsFormat.R16G16_SFloat, "Looga Sun Rays Last Surface");
+                frame.Doubts = NewBuffer("Looga Sun Rays Last Doubts");
             }
             Edges = NewBuffer("Looga Sun Rays Edges");
             NewEdges = NewBuffer("Looga Sun Rays New Edges");
