@@ -783,7 +783,10 @@ namespace LoogaSoft.VirtualGeometry
 
             if (dimension == TextureDimension.Tex3D)
             {
-                var volume = new Texture3D(1, 1, 1, TextureFormat.RGBA32, false) { name = "Looga VG Shade Default 3D " + key };
+                var volume = new Texture3D(1, 1, 1, TextureFormat.RGBA32, false)
+                {
+                    name = "Looga VG Shade Default 3D " + key
+                };
                 volume.SetPixel(0, 0, 0, color);
                 volume.Apply(false, true);
                 texture = volume;
@@ -798,6 +801,8 @@ namespace LoogaSoft.VirtualGeometry
                 array.Apply(false, true);
                 texture = array;
             }
+            // A scene load in the editor destroys the other textures.
+            texture.hideFlags = HideFlags.HideAndDontSave;
             _defaultTextures[(dimension, key)] = texture;
             return texture;
         }

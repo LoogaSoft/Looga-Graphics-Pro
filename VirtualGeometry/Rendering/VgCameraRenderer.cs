@@ -299,14 +299,17 @@ namespace LoogaSoft.VirtualGeometry
             {
                 name = "Looga VG Visibility Placeholder"
             };
+            // Hidden: a scene load in the editor, also the one after a player build, destroys the other textures.
             _placeholderTexture = new RenderTexture(new RenderTextureDescriptor(1, 1, GraphicsFormat.R32G32_UInt, 0))
             {
-                name = "Looga VG Visibility Placeholder"
+                name = "Looga VG Visibility Placeholder",
+                hideFlags = HideFlags.HideAndDontSave
             };
             _placeholderTexture.Create();
             _placeholderPixelBins = new RenderTexture(new RenderTextureDescriptor(1, 1, GraphicsFormat.R16_UInt, 0))
             {
-                name = "Looga VG Pixel Bins Placeholder"
+                name = "Looga VG Pixel Bins Placeholder",
+                hideFlags = HideFlags.HideAndDontSave
             };
             _placeholderPixelBins.Create();
             _visibilityPass = new VisibilityPass(this) { renderPassEvent = RenderPassEvent.BeforeRenderingGbuffer };

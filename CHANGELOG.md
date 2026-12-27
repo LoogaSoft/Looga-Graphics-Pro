@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: gray virtual geometry in the Scene view after a scene load or a player build. The load destroyed two small helper textures of
+  the shading (`_VgShadeBins is not set`).
 - New: reflections on smooth solid surfaces (`LoogaReflections`), on by default with the global illumination and hardware rays. The method
   is that of the Lumen reflections in Unreal Engine 5.8: a ray looks at the picture of the last frame, then it goes into the ray scene of
   the global illumination. The rays of near pixels, a history of 12 frames and a filter make the light calm. Surfaces with a roughness of
