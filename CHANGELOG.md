@@ -11,7 +11,15 @@
   a change. Moving renderers and skinned meshes have a small structure of their own. The rays see a cut-out material as solid.
   Kubera World at 4K in the editor (RTX 5080), mean of five places, whole frame, against the shadow pages: 4 rays take 0.5 ms more GPU
   time with a still camera and 0.1 ms more while it walks, 2 rays the same time and 0.4 ms less. The camera takes 0.2 ms (still) and
-  1 ms (walking) less CPU time. The graphics memory is about the same.
+  1 ms (walking) less CPU time. In a built game on a flight of 6.2 km, 4 rays take 0.3 ms less GPU time and 0.3 to 0.8 GB more
+  graphics memory (the counter of the card and that of Unity).
+- Fixed: plants went missing from the ray data of the sun after each move of the camera. Unity gives a new list that is equal to an old one
+  the same handle, so the old lists now go before the new ones come.
+- Fixed: the graphics memory of Looga Sun Rays grew while the camera moved, by about 3 GB on a flight of 6.2 km. Unity keeps the memory of
+  each different size of a ray tracing structure. The structure now has room for a multiple of 65,536 instances, as Unreal rounds it to
+  8,192, and gets smaller only below half.
+- Fixed: large shadows were missing for about 1.5 s after the start, because the rays began before all plants were there. The shadow
+  pages now draw until the plants of a new place have loaded, for 6 s at most.
 - The ray data of the global illumination is no longer compacted. Unity shares the data of a mesh between all ray tracing structures, and
   the compaction moved it while another structure still used the old place, which stopped the GPU.
 - A graphics option can say that the computer does not support it (`LoogaGraphicsOption.IsAvailable`). The Graphics Options window then

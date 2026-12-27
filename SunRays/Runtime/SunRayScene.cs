@@ -19,6 +19,8 @@ namespace LoogaSoft.SunRays
         private const double SecondsBetweenSearches = 0.5;
         // A search with a very slow mesh then goes on without it.
         private const double LongestWait = 3.0;
+        // Plants that never stop to come or move keep the rays off for this long at a new place.
+        private const double LongestStart = 6.0;
 
         private enum Step
         {
@@ -39,6 +41,9 @@ namespace LoogaSoft.SunRays
         private Vector3 _searchPlace;
         private Vector3 _worldPlace;
         private double _searchTime = double.NegativeInfinity;
+        // The first frame at a place without ray data.
+        private double _startTime = double.NegativeInfinity;
+        private bool _wasCovered = true;
         private int _plantVersion = -1;
         private bool _hasWorld;
         private bool _worldChanged;
@@ -75,6 +80,8 @@ namespace LoogaSoft.SunRays
         public bool Update(Vector3 eye)
         {
             bool isCovered = _hasWorld && Vector3.Distance(eye, _worldPlace) < LongestUse;
+            if (_wasCovered && !isCovered) _startTime = Time.realtimeSinceStartupAsDouble;
+            _wasCovered = isCovered;
             _queue.Update(!isCovered);
             _renderers.Update(eye, World, Moving, out bool renderersChanged);
             _worldChanged |= renderersChanged;
@@ -103,6 +110,7 @@ namespace LoogaSoft.SunRays
             {
                 _worldChanged = false;
                 BuildCount++;
+                _plants.FillWorld(World);
                 using (new ProfilingScope(commands, BuildSampler))
                 {
                     commands.BuildRayTracingAccelerationStructure(World);
@@ -122,7 +130,7 @@ namespace LoogaSoft.SunRays
             return $"step {_step}, waiting meshes {_queue.PendingCount}, " +
                 $"plants {_plants.InstanceCount} in {_plants.LevelCount} levels and {_plants.LargeCount} large ones, " +
                 $"{_plants.TriangleCount / 1e6f:F2} M triangles, ground {_ground.TriangleCount / 1e6f:F2} M, " +
-                $"renderers {_renderers.StillCount}, moving {_renderers.MovingCount}, builds {BuildCount}, " +
+                $"renderers {_renderers.StillCount}, moving {_renderers.MovingCount}, builds {BuildCount}, instances {World.GetInstanceCount()}, " +
                 $"world {World.GetSize() / Megabyte:F0} MB, kept {_queue.StructureBytes / Megabyte:F0} MB, meshes {_queue.MeshBytes / Megabyte:F0} MB";
         }
 
@@ -154,12 +162,19 @@ namespace LoogaSoft.SunRays
             _ground.Find(eye);
         }
 
+        private bool IsStillLoading()
+        {
+            return VgScene.Default.GeometryVersion != _plantVersion && Time.realtimeSinceStartupAsDouble - _startTime < LongestStart;
+        }
+
         private void UpdateMeshes(Vector3 eye, bool isFirst)
         {
-            // The camera is far away already.
-            if (Vector3.Distance(eye, _searchPlace) > LongestUse)
+            // The camera is far away already, or the plants of a new place are still on their way: the shadow pages draw the shadows
+            // until all of them are there.
+            if (Vector3.Distance(eye, _searchPlace) > LongestUse || isFirst && IsStillLoading())
             {
-                StartSearch(eye);
+                double now = Time.realtimeSinceStartupAsDouble;
+                if (now - _searchTime >= SecondsBetweenSearches) StartSearch(eye);
                 return;
             }
 

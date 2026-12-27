@@ -43,6 +43,9 @@ namespace LoogaSoft.SunRays
         private const float LargeMoveMinimum = 10f;
         // A mesh that no search used for this many searches goes.
         private const int KeptSearches = 6;
+        // The world has room for a multiple of this many instances.
+        private const int WorldStep = 1 << 16;
+        private const int NoHandle = -1;
 
         // The distance from which the next level is good enough, and the largest distance between a level and the surface, in meters.
         private static readonly float[] s_Edges = { 10f, 20f, 40f, 80f, 160f, 320f };
@@ -116,7 +119,6 @@ namespace LoogaSoft.SunRays
         private readonly List<Group> _groups = new();
         private readonly List<Large> _wantedLarge = new();
         private readonly List<int> _handles = new();
-        private readonly List<int> _oldHandles = new();
         private readonly List<(Hash128 Mesh, int Level)> _unusedLevels = new();
         private readonly List<(Hash128 Mesh, Matrix4x4 Matrix)> _unusedLarge = new();
         private readonly List<SunRayMesh> _replaced = new();
@@ -138,6 +140,9 @@ namespace LoogaSoft.SunRays
         private bool _readFailed;
         private Vector3 _place;
         private bool _placePending;
+        private int _worldCapacity;
+        private int _spareHandle = NoHandle;
+        private uint _spareArguments;
         private bool _hasNewHeavy;
 
         public SunRayPlants(SunRayMeshQueue queue)
@@ -261,15 +266,43 @@ namespace LoogaSoft.SunRays
         /// </summary>
         public void Commit(RayTracingAccelerationStructure world)
         {
-            _oldHandles.AddRange(_handles);
+            // First: Unity gives a new list that is equal to an old one the same handle, so a later remove takes the new list away.
+            // The ray data of the meshes stays, because the structure of the queue holds each of them.
+            foreach (int handle in _handles) world.RemoveInstance(handle);
             _handles.Clear();
+            RemoveSpare(world);
             TriangleCount = 0;
             CommitLevels(world);
             CommitLarge(world);
-            // Last, so the ray data of a mesh that stays in use has an owner at all times.
-            foreach (int handle in _oldHandles) world.RemoveInstance(handle);
-            _oldHandles.Clear();
             ReleaseUnused();
+        }
+
+        /// <summary>
+        /// Fills the world with empty instances up to a rounded number, as Unreal rounds the size of its ray scene. Call it before
+        /// each build: Unity keeps the memory of each different size, about 30 MB for 200,000 instances.
+        /// </summary>
+        public void FillWorld(RayTracingAccelerationStructure world)
+        {
+            RemoveSpare(world);
+            if (_matrices == null) return;
+
+            int used = (int)world.GetInstanceCount();
+            if (used > _worldCapacity || used < _worldCapacity / 2) _worldCapacity = RoundUp(used);
+            // The GPU reads no matrix, because the number of instances in the arguments is zero.
+            int spare = Mathf.Min(_worldCapacity - used, _matrices.count);
+            if (spare == 0) return;
+
+            Mesh mesh = null;
+            foreach (SunRayMesh level in _levels.Values)
+            {
+                if (!level.IsReady) continue;
+
+                mesh = level.Mesh;
+                break;
+            }
+            if (!mesh) return;
+
+            _spareHandle = world.AddInstancesIndirect(_queue.Configure(mesh, 0), _matrices, spare, _arguments, _spareArguments, 0);
         }
 
         /// <summary>Records the sort of the matrices. The build of the world must come after it.</summary>
@@ -493,7 +526,8 @@ namespace LoogaSoft.SunRays
 
             int keys = _sources.Length * Levels;
             var ranges = new NativeArray<uint2>(keys, Allocator.Temp);
-            var arguments = new NativeArray<uint2>(_groups.Count, Allocator.Temp);
+            // The last one stays zero, for the empty instances.
+            var arguments = new NativeArray<uint2>(_groups.Count + 1, Allocator.Temp);
             int total = 0;
             for (int index = 0; index < _groups.Count; index++)
             {
@@ -508,8 +542,8 @@ namespace LoogaSoft.SunRays
             {
                 Ensure(ref _groupRanges, keys, 2 * sizeof(uint), GraphicsBuffer.Target.Structured, "Looga Sun Rays Groups");
                 Ensure(ref _placed, _groupRanges.count, sizeof(uint), GraphicsBuffer.Target.Structured, "Looga Sun Rays Placed");
-                Ensure(ref _matrices, total, 16 * sizeof(float), GraphicsBuffer.Target.Structured, "Looga Sun Rays Matrices");
-                Ensure(ref _arguments, _groups.Count * 2, sizeof(uint), GraphicsBuffer.Target.Raw, "Looga Sun Rays Arguments");
+                Ensure(ref _matrices, RoundUp(total), 16 * sizeof(float), GraphicsBuffer.Target.Structured, "Looga Sun Rays Matrices");
+                Ensure(ref _arguments, arguments.Length * 2, sizeof(uint), GraphicsBuffer.Target.Raw, "Looga Sun Rays Arguments");
                 _groupRanges.SetData(ranges);
                 _arguments.SetData(arguments.Reinterpret<uint>(2 * sizeof(uint)));
                 for (int index = 0; index < _groups.Count; index++)
@@ -522,10 +556,22 @@ namespace LoogaSoft.SunRays
                     _handles.Add(world.AddInstancesIndirect(_queue.Configure(mesh.Mesh, 0), _matrices, (int)arguments[index].y,
                         _arguments, (uint)(index * 2 * sizeof(uint)), 0));
                 }
+                _spareArguments = (uint)(_groups.Count * 2 * sizeof(uint));
                 _placePending = true;
             }
             ranges.Dispose();
             arguments.Dispose();
+        }
+
+        private void RemoveSpare(RayTracingAccelerationStructure world)
+        {
+            if (_spareHandle != NoHandle) world.RemoveInstance(_spareHandle);
+            _spareHandle = NoHandle;
+        }
+
+        private static int RoundUp(int instances)
+        {
+            return (instances + WorldStep - 1) / WorldStep * WorldStep;
         }
 
         private void CommitLarge(RayTracingAccelerationStructure world)
