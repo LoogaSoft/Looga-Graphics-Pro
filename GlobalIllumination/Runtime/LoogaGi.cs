@@ -149,6 +149,7 @@ namespace LoogaSoft.GlobalIllumination
 #if UNITY_EDITOR
             LoogaExactLightShadows.Release();
 #endif
+            LoogaReflections.Release();
             s_System?.Dispose();
             s_System = null;
             s_Pass = null;
@@ -164,6 +165,7 @@ namespace LoogaSoft.GlobalIllumination
             Shader.SetGlobalInteger(EnabledId, 0);
             Shader.SetGlobalInteger(NearLightId, 0);
             LoogaOcclusionData.NearLightCamera = null;
+            LoogaReflections.BeginCamera();
             Shader.SetGlobalVector(VolumeId, Vector4.zero);
 #if UNITY_EDITOR
             LoogaExactLightShadows.BeginCamera();
@@ -187,6 +189,7 @@ namespace LoogaSoft.GlobalIllumination
             LoogaExactLightShadows.Enqueue(renderer, s_System);
 #endif
             CameraReady?.Invoke(context, camera, renderer, s_System);
+            LoogaReflections.Enqueue(renderer, camera, s_System);
             SetAmbient();
             Shader.SetGlobalInteger(EnabledId, ShowLight ? 2 : 1);
             Shader.SetGlobalInteger(LeafLightId, LeafLight ? 1 : 0);

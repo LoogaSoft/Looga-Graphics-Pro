@@ -1,0 +1,343 @@
+// The rays of the reflections of solid surfaces (GiReflectionPass.cs), as Lumen in Unreal Engine 5.8: a random mirror direction of the
+// rough surface, first a walk through the depth of the screen, which takes the color of the last picture, then a hardware ray from the
+// place where the screen lost it. The hardware ray hits the simplified meshes of the Looga global illumination.
+#pragma only_renderers d3d11 playstation xboxseries vulkan ps5 switch2
+#pragma kernel TraceRays UNIFIED_RT_BACKEND_HARDWARE
+#pragma require inlineraytracing : UNIFIED_RT_BACKEND_HARDWARE
+
+#define UNIFIED_RT_GROUP_SIZE_X 8
+#define UNIFIED_RT_GROUP_SIZE_Y 8
+#define UNIFIED_RT_GROUP_SIZE_Z 1
+#define PATCH_UTIL_USE_RW_PATCH_IRRADIANCE_BUFFER
+
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiCommon.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonLighting.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/EntityLighting.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaReflectionScreen.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/Bindings.hlsl"
+#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/TraceRayInline.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiHitLight.hlsl"
+
+// Unreal: r.Lumen.Reflections.GGXSamplingBias. The rays leave out the far end of the lobe, which has much noise and little light.
+#define SAMPLING_BIAS 0.1
+// Unreal: r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations, .RelativeDepthThickness.
+#define SCREEN_STEPS 50
+#define SCREEN_THICKNESS 0.005
+// Unreal: r.Lumen.Reflections.MaxRayIntensity, after the exposure.
+#define MAXIMUM_LIGHT 40.0
+// The hardware ray starts this far before the place where the screen lost it, in meters and as a part of the distance.
+#define PULL_BACK 0.1
+#define PULL_BACK_PART 0.02
+// A hit this near to the drawn surface takes the color of the last picture. The simplified meshes are up to 0.75 m away from the
+// drawn ones.
+#define PICTURE_DEPTH 0.75
+#define PICTURE_DEPTH_PART 0.01
+// The difference to the depth of the last frame at which the last picture shows another thing.
+#define LAST_DEPTH 0.02
+// The ground of the ray scene ends 640 m from the camera (GiTerrainSource).
+#define SCENE_END 640.0
+#define SCENE_FADE 480.0
+#define REQUEST_STEP 8u
+// The distance of the sky for the smoothing.
+#define SKY_DISTANCE 10000.0
+
+// The closest-depth pyramid: mip n holds level n + 1. Level 0 is _SwarmDepth.
+Texture2D<float> _ReflectionPyramid;
+uint _ReflectionLevels;
+float4x4 _ReflectionWorldToClip;
+// The last picture before the exposure. _ReflectionHasPicture: 0 = none.
+Texture2D<float4> _ReflectionPicture;
+float4x4 _ReflectionPictureViewProjection;
+uint _ReflectionHasPicture;
+// Blue noise, 64 x 64 pixels, in the alpha channel.
+Texture2D<float4> _ReflectionNoise;
+TextureCube _ReflectionSky;
+float4 _ReflectionSkyDecode;
+// The light, and the distance of the hit. 0 = no ray.
+RWTexture2D<float4> _ReflectionRaysOut;
+// The direction, and 1 / the density of the rays there.
+RWTexture2D<float4> _ReflectionDirectionsOut;
+
+#if UNITY_REVERSED_Z
+    static const float DepthSign = -1.0;
+#else
+    static const float DepthSign = 1.0;
+#endif
+
+float Noise(uint2 cell, uint dimension, float step)
+{
+    const uint2 place = (cell + dimension * uint2(37u, 17u)) & 63u;
+    return min(frac(_ReflectionNoise[place].a + float(_SwarmFrame & 1023u) * step), 0.99999);
+}
+
+// A half vector from the visible normals of a GGX surface ("Sampling Visible GGX Normals with Spherical Caps", Dupuy and Benyoub).
+float3 VisibleHalf(float3 view, float alpha, float2 random)
+{
+    const float3 stretched = normalize(float3(view.xy * alpha, view.z));
+    float2 around;
+    sincos(TWO_PI * random.x, around.y, around.x);
+    const float z = (1.0 - random.y) * (1.0 + stretched.z) - stretched.z;
+    const float3 cap = float3(sqrt(saturate(1.0 - z * z)) * around, z) + stretched;
+    return normalize(float3(cap.xy * alpha, max(cap.z, 1e-6)));
+}
+
+// The ray of the pixel and 1 / its density.
+float3 PickDirection(uint2 cell, float3 normal, float3 view, float roughness, out float inverseDensity)
+{
+    inverseDensity = 0.0001;
+    float3 direction = reflect(-view, normal);
+    if (roughness > REFLECTION_MIRROR)
+    {
+        const float alpha = roughness * roughness;
+        const float3x3 basis = GetLocalFrame(normal);
+        const float3 localView = mul(basis, view);
+        const float NoV = max(localView.z, 1e-3);
+        const float2 random = float2(Noise(cell, 0u, 0.75487767), Noise(cell, 1u, 0.56984029) * (1.0 - SAMPLING_BIAS));
+        const float3 halfway = VisibleHalf(float3(localView.xy, NoV), alpha, random);
+        direction = reflect(-view, mul(halfway, basis));
+        const float a2 = alpha * alpha;
+        const float masking = 2.0 * NoV / (NoV + sqrt(a2 + (1.0 - a2) * NoV * NoV));
+        inverseDensity = max(4.0 * NoV / max(masking * ReflectionDistribution(alpha, halfway.z), 1e-6), 0.0001);
+    }
+    // Not into the surface.
+    const float down = dot(direction, normal);
+    return normalize(down < 0.0 ? direction - 1.98 * down * normal : direction);
+}
+
+float PyramidDepth(int2 cell, int level)
+{
+    const int2 size = max(int2(_SwarmScreenSize) >> level, 1);
+    cell = clamp(cell, 0, size - 1);
+    return (level == 0 ? _SwarmDepth[cell] : _ReflectionPyramid.Load(int3(cell, level - 1))) * DepthSign;
+}
+
+float ViewDepthAt(float2 uv, float signedDepth)
+{
+    float depth = signedDepth * DepthSign;
+    #if !UNITY_REVERSED_Z
+        depth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, depth);
+    #endif
+    return SwarmViewDepth(ComputeWorldSpacePosition(uv, depth, _SwarmClipToWorld));
+}
+
+// Walks through the pyramid: up a level over empty cells, down a level near a surface. True = a hit. place: the uv and the depth of the
+// hit. seen: the part of the ray that the screen surely shows, in meters.
+bool TraceScreen(float3 origin, float3 direction, out float3 place, out float seen)
+{
+    place = 0.0;
+    seen = 0.0;
+    float reach = _GiRayLength;
+    const float3 startView = mul(_SwarmWorldToView, float4(origin, 1.0)).xyz;
+    const float along = mul((float3x3)_SwarmWorldToView, direction).z;
+    // A ray toward the camera ends before the camera.
+    if (along > 0.0) reach = min(reach, -startView.z * 0.95 / along);
+    if (reach <= 0.0) return false;
+
+    const float2 size = float2(_SwarmScreenSize);
+    const float3 start = ComputeNormalizedDeviceCoordinatesWithZ(origin, _ReflectionWorldToClip);
+    const float3 end = ComputeNormalizedDeviceCoordinatesWithZ(origin + direction * reach, _ReflectionWorldToClip);
+    // The pixel and the signed depth. Both change evenly along the ray on the screen.
+    const float3 from = float3(start.xy * size, start.z * DepthSign);
+    const float3 ray = float3(end.xy * size, end.z * DepthSign) - from;
+    const float2 side = ray.xy >= 0.0 ? 1.0 : -1.0;
+    const float2 inverseRay = 1.0 / (side * max(abs(ray.xy), 1e-4));
+    const float2 screenEnd = ((ray.xy >= 0.0 ? size - 0.5 : 0.5) - from.xy) * inverseRay;
+    const float endT = min(1.0, min(screenEnd.x, screenEnd.y));
+    const float pixelT = 1.0 / max(max(abs(ray.x), abs(ray.y)), 1e-4);
+    if (endT < pixelT) return false;
+
+    const int highest = (int)_ReflectionLevels;
+    const float2 crossStep = ray.xy >= 0.0 ? 1.0 : 0.0;
+    const float2 crossOffset = side * 0.005;
+    float t = pixelT;
+    float freeT = 0.0;
+    int level = 0;
+    bool hit = false;
+    [loop]
+    for (int step = 0; step < SCREEN_STEPS; step++)
+    {
+        const float3 position = from + ray * t;
+        const float cellSize = exp2(level);
+        const float2 cell = floor(position.xy / cellSize);
+        const float2 bounds = ((cell + crossStep) * cellSize + crossOffset - from.xy) * inverseRay;
+        const float cellT = max(min(bounds.x, bounds.y), t + pixelT * 0.001);
+        const float drawn = PyramidDepth(int2(cell), level);
+        if (position.z < drawn)
+        {
+            const float surfaceT = ray.z > 0.0 ? (drawn - from.z) / ray.z : cellT + 1.0;
+            if (surfaceT < cellT)
+            {
+                t = max(surfaceT, t);
+                freeT = t;
+                if (level == 0)
+                {
+                    // The sky is not a surface.
+                    hit = SwarmHasSurface(drawn * DepthSign);
+                    break;
+                }
+                level--;
+            }
+            else
+            {
+                t = cellT;
+                freeT = min(t, endT);
+                level = min(level + 1, highest);
+            }
+        }
+        else if (level > 0)
+        {
+            level--;
+        }
+        else
+        {
+            // Behind the surface of this pixel. Behind something thick, the hardware ray goes on.
+            const float2 uv = position.xy / size;
+            const float drawnView = ViewDepthAt(uv, drawn);
+            hit = SwarmHasSurface(drawn * DepthSign) && ViewDepthAt(uv, position.z) - drawnView < drawnView * SCREEN_THICKNESS;
+            break;
+        }
+        if (t >= endT) break;
+    }
+    const float3 last = from + ray * freeT;
+    float lastDepth = last.z * DepthSign;
+    #if !UNITY_REVERSED_Z
+        lastDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, lastDepth);
+    #endif
+    if (freeT > 0.0) seen = min(distance(ComputeWorldSpacePosition(last.xy / size, lastDepth, _SwarmClipToWorld), origin), reach);
+    place = float3((from.xy + ray.xy * t) / size, 0.0);
+    return hit;
+}
+
+// The color of a place in the last picture. False when that picture did not show it.
+bool LoadPicture(float3 position, float2 uv, float random, out float3 color)
+{
+    color = 0.0;
+    if (_ReflectionHasPicture == 0u) return false;
+
+    const float4 clip = mul(_ReflectionPictureViewProjection, float4(position, 1.0));
+    if (clip.w <= 0.0) return false;
+
+    float2 last = clip.xy / clip.w * 0.5 + 0.5;
+    #if UNITY_UV_STARTS_AT_TOP
+        last.y = 1.0 - last.y;
+    #endif
+    // Fewer rays take the picture near its edges, so the edge does not show.
+    const float2 inside = saturate(min(min(uv, 1.0 - uv), min(last, 1.0 - last)) * 20.0);
+    if (min(inside.x, inside.y) <= random) return false;
+
+    // Only a place with a reflection has a depth of the last frame.
+    if (_SwarmHasHistory != 0u)
+    {
+        const float before = _SwarmLastSurface[uint2(last * float2(_SwarmScreenSize))].x;
+        const float expected = SwarmLastDepth(position);
+        if (before > 0.0 && abs(before - expected) > PICTURE_DEPTH + expected * LAST_DEPTH) return false;
+    }
+    color = max(_ReflectionPicture.SampleLevel(sampler_LinearClamp, last, 0).rgb, 0.0);
+    return !any(isnan(color));
+}
+
+bool LoadPictureAtHit(float3 position, float random, out float3 color)
+{
+    color = 0.0;
+    if (mul(_SwarmWorldToView, float4(position, 1.0)).z >= 0.0) return false;
+
+    const float2 uv = ComputeNormalizedDeviceCoordinates(position, _ReflectionWorldToClip);
+    if (any(uv <= 0.0) || any(uv >= 1.0)) return false;
+
+    const float depth = _SwarmDepth[uint2(uv * float2(_SwarmScreenSize))];
+    if (!SwarmHasSurface(depth)) return false;
+
+    const float hitDepth = SwarmViewDepth(position);
+    if (abs(ViewDepthAt(uv, depth * DepthSign) - hitDepth) > PICTURE_DEPTH + hitDepth * PICTURE_DEPTH_PART) return false;
+
+    return LoadPicture(position, uv, random, color);
+}
+
+float3 SkyLight(float3 direction)
+{
+    const float4 encoded = _ReflectionSky.SampleLevel(sampler_LinearClamp, direction, 0);
+    return max(DecodeHDREnvironment(encoded, _ReflectionSkyDecode), 0.0);
+}
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, UNIFIED_RT_GROUP_SIZE_Y, UNIFIED_RT_GROUP_SIZE_Z)]
+void TraceRays(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint local : SV_GroupIndex)
+{
+    const uint2 cell = ReflectionTile(group.x) * REFLECTION_TILE + thread.xy;
+    if (any(cell >= ReflectionRaySize())) return;
+
+    const uint2 pixel = ReflectionPixel(cell);
+    const float depth = _SwarmDepth[pixel];
+    if (ReflectionShare(pixel, depth) <= 0.0)
+    {
+        _ReflectionRaysOut[cell] = 0.0;
+        return;
+    }
+    const float3 position = SwarmPosition(pixel, depth);
+    const float3 normal = SwarmNormal(pixel);
+    const float3 view = SafeNormalize(_SwarmCameraPosition - position);
+    float inverseDensity;
+    const float3 direction = PickDirection(cell, normal, view, ReflectionRoughness(pixel), inverseDensity);
+
+    // The pyramid has flat pixels, which stand out of a surface that the camera sees from the side (ApplyScreenSpaceRayBias of Unreal).
+    const float3 corner = SwarmPosition(pixel + 1u, depth);
+    const float3 origin = position + normal * (abs(dot(corner - position, normal)) + SwarmViewDepth(position) * 0.0002 + 0.001);
+    const float random = Noise(cell, 2u, 0.61803399);
+
+    float3 color = 0.0;
+    float away = SKY_DISTANCE;
+    float3 place;
+    float seen;
+    bool done = false;
+    [branch] if (TraceScreen(origin, direction, place, seen))
+    {
+        const uint2 hitPixel = uint2(place.xy * float2(_SwarmScreenSize));
+        const float3 hitPosition = SwarmPosition(hitPixel, _SwarmDepth[hitPixel]);
+        done = LoadPicture(hitPosition, place.xy, random, color);
+        away = done ? max(distance(hitPosition, position), 0.01) : away;
+    }
+    if (!done)
+    {
+        const UnifiedRT::RayTracingAccelStruct accel = UNIFIED_RT_GET_ACCEL_STRUCT(_GiAccel);
+        UnifiedRT::Ray ray;
+        ray.origin = origin;
+        ray.direction = direction;
+        ray.tMin = max(seen * (1.0 - PULL_BACK_PART) - PULL_BACK, 0.0);
+        ray.tMax = _GiRayLength;
+        GiSurface surface = (GiSurface)0;
+        bool found = false;
+        // The surface can be under its own simplified mesh, or just above it. The ray leaves that mesh first.
+        [loop]
+        for (int index = 0; index < 4 && !found; index++)
+        {
+            const UnifiedRT::Hit hit = UnifiedRT::TraceRayInline(cell.x, local, accel, 0xFFu, ray, UnifiedRT::kRayFlagForceOpaque);
+            if (!hit.IsValid()) break;
+
+            surface = GiLoadSurface(hit, ray);
+            away = hit.hitDistance;
+            ray.tMin = hit.hitDistance + 0.01;
+            const bool own = hit.hitDistance < PICTURE_DEPTH && dot(surface.normal, normal) > 0.7;
+            found = !surface.inside && !own;
+        }
+        color = SkyLight(direction);
+        const float part = found ? 1.0 - smoothstep(SCENE_FADE, SCENE_END, distance(surface.position, _SwarmCameraPosition)) : 0.0;
+        if (part > 0.0)
+        {
+            float3 hitColor;
+            if (!LoadPictureAtHit(surface.position, random, hitColor))
+            {
+                const uint2 turn = (cell + _SwarmFrame * uint2(5u, 3u)) % REQUEST_STEP;
+                hitColor = GiHitRadiance(cell.x, local, accel, surface, GiVolume(), all(turn == 0u), Noise(cell, 3u, 0.61803399));
+            }
+            color = lerp(color, hitColor, part);
+        }
+        else
+        {
+            away = SKY_DISTANCE;
+        }
+    }
+    const float largest = Max3(color.r, color.g, color.b) * ReflectionExposure();
+    color *= min(1.0, MAXIMUM_LIGHT / max(largest, 1e-4));
+    _ReflectionRaysOut[cell] = float4(color, max(away, 0.01));
+    _ReflectionDirectionsOut[cell] = float4(direction, min(inverseDensity, 60000.0));
+}

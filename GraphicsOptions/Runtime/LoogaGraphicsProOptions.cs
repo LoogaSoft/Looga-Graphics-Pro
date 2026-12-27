@@ -70,6 +70,14 @@ namespace LoogaSoft.GraphicsOptions
                 "How the global illumination lights the back of thin leaves.\nOff: with the light on their front (comparisons).\n" +
                 "On (default): with the light behind them.",
                 new[] { "Off", "On" }, level => LoogaGi.LeafLight = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.solid-reflections", LoogaQualityGroup.Reflections,
+                "Solid Reflections",
+                "What smooth solid surfaces show, for example wet rock, metal and polished stone. It needs the global illumination with " +
+                "hardware rays.\nOff: only the sky.\nHalf (default): the things around them, with one ray for each block of 2 x 2 pixels.\n" +
+                "Full: one ray for each pixel (slower, a little sharper).",
+                new[] { "Off", "Half", "Full" }, new[] { 0, 1 },
+                level => LoogaReflections.Mode = level < 0 ? LoogaReflections.DefaultMode : (LoogaReflectionMode)level,
+                () => LoogaGi.SupportsHardware));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.light-swarm", Developer, "LightSwarm",
                 "Shadows for many point lights and spotlights with a few rays per pixel (not complete). It needs the global " +
                 "illumination with hardware rays.\nOff (default): the lights as before.\nOn: the lights that have shadows in their " +
@@ -379,6 +387,7 @@ namespace LoogaSoft.GraphicsOptions
                 "LoogaShadowRendererFeature.ShadowRaySlabs", "LoogaShadowRendererFeature.ShadowRayThickness",
                 "LoogaShadowRendererFeature.ShadowRaysAlways", "LoogaShadowSceneView.Quality",
                 "LoogaSunRays.PretendsNoHardware");
+            LoogaGraphicsOptions.MarkDeveloperSettings("LoogaReflections.MaximumLeafRoughness", "LoogaReflections.MaximumRoughness");
             LoogaGraphicsOptions.MarkDeveloperSettings(
                 "VgCameraRenderer.AllowCoarseCasterCulling", "VgCameraRenderer.FastCameraSpeed", "VgCameraRenderer.GiantWindDistance", "VgCameraRenderer.MergeShadeCopies",
                 "VgCameraRenderer.PlantGrowMinimumScale", "VgCameraRenderer.PlantWindDistance", "VgCameraRenderer.SharedShadingSlope",

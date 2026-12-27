@@ -1,0 +1,107 @@
+// The first steps of the reflections of solid surfaces (GiReflectionPass.cs): the closest-depth pyramid for the rays on the screen,
+// and the list of the tiles with reflections.
+#pragma kernel Reduce
+#pragma kernel ClearArguments
+#pragma kernel Classify
+#pragma use_dxc
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaReflectionScreen.hlsl"
+
+#define BLOCK 16u
+
+Texture2D<float> _ReduceSource;
+RWTexture2D<float> _ReduceOut;
+// xy: the size of the source, zw: the size of the target.
+int4 _ReduceSize;
+int _ReduceMip;
+
+RWByteAddressBuffer _ArgumentsOut;
+RWStructuredBuffer<uint> _TilesOut;
+RWStructuredBuffer<uint> _RayTilesOut;
+RWTexture2D<float4> _ReflectionRaysOut;
+RWTexture2D<float4> _ReflectionLightOut;
+RWTexture2D<float4> _ReflectionOut;
+RWTexture2D<float2> _ReflectionSurfaceOut;
+
+// Each texel keeps the closest surface of its 2 x 2 source texels. At an odd size, the last one also covers the last row or column.
+[numthreads(8, 8, 1)]
+void Reduce(uint2 id : SV_DispatchThreadID)
+{
+    const int2 texel = int2(id);
+    if (any(texel >= _ReduceSize.zw)) return;
+
+    const int2 first = texel * 2;
+    int2 last = first + 1;
+    last += int2(texel == _ReduceSize.zw - 1) * (_ReduceSize.xy & 1);
+    last = min(last, _ReduceSize.xy - 1);
+    #if UNITY_REVERSED_Z
+        float closest = 0.0;
+    #else
+        float closest = 1.0;
+    #endif
+    for (int y = first.y; y <= min(last.y, first.y + 2); y++)
+    for (int x = first.x; x <= min(last.x, first.x + 2); x++)
+    {
+        const float depth = _ReduceSource.Load(int3(x, y, _ReduceMip));
+        #if UNITY_REVERSED_Z
+            closest = max(closest, depth);
+        #else
+            closest = min(closest, depth);
+        #endif
+    }
+    _ReduceOut[texel] = closest;
+}
+
+// The arguments of the pixel tiles, and 16 bytes later those of the ray tiles.
+[numthreads(1, 1, 1)]
+void ClearArguments()
+{
+    _ArgumentsOut.Store4(0, uint4(0u, 1u, 1u, 0u));
+    _ArgumentsOut.Store4(16, uint4(0u, 1u, 1u, 0u));
+}
+
+groupshared uint g_Tiles;
+
+// One group for 2 x 2 tiles. A tile without reflections gets empty results here, because the later steps do not run on it.
+[numthreads(BLOCK, BLOCK, 1)]
+void Classify(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint2 pixel : SV_DispatchThreadID)
+{
+    if (all(thread == 0u)) g_Tiles = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    const uint2 place = thread / REFLECTION_TILE;
+    const uint bit = 1u << (place.y * 2u + place.x);
+    const bool inside = all(pixel < _SwarmScreenSize);
+    if (inside && ReflectionShare(pixel, _SwarmDepth[pixel]) > 0.0) InterlockedOr(g_Tiles, bit);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (inside && (g_Tiles & bit) == 0u)
+    {
+        _ReflectionLightOut[pixel] = 0.0;
+        _ReflectionOut[pixel] = 0.0;
+        _ReflectionSurfaceOut[pixel] = 0.0;
+    }
+    const uint raySide = BLOCK / _ReflectionScale;
+    // With one ray for each pixel, the ray tiles are the pixel tiles.
+    const bool noRay = _ReflectionScale == 2u ? g_Tiles == 0u : (g_Tiles & bit) == 0u;
+    const uint2 cell = group * raySide + thread;
+    if (noRay && all(thread < raySide) && all(cell < ReflectionRaySize())) _ReflectionRaysOut[cell] = 0.0;
+
+    if (all(thread % REFLECTION_TILE == 0u) && (g_Tiles & bit) != 0u)
+    {
+        const uint2 tile = pixel / REFLECTION_TILE;
+        uint index;
+        _ArgumentsOut.InterlockedAdd(0, 1u, index);
+        _TilesOut[index] = tile.x | (tile.y << 16);
+        if (_ReflectionScale == 1u)
+        {
+            _ArgumentsOut.InterlockedAdd(16, 1u, index);
+            _RayTilesOut[index] = tile.x | (tile.y << 16);
+        }
+    }
+    if (_ReflectionScale == 2u && all(thread == 0u) && g_Tiles != 0u)
+    {
+        uint index;
+        _ArgumentsOut.InterlockedAdd(16, 1u, index);
+        _RayTilesOut[index] = group.x | (group.y << 16);
+    }
+}

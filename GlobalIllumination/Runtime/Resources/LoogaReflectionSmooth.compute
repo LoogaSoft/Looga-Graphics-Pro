@@ -1,0 +1,375 @@
+// Makes the smooth reflection of each pixel from the few rays of LoogaReflectionTrace.compute, with the three steps of the Lumen
+// reflections of Unreal Engine 5.8: the rays of near pixels that also fit the lobe of this pixel, the last frames, and a filter where the
+// light is still not calm.
+#pragma kernel Resolve
+#pragma kernel Accumulate
+#pragma kernel FilterPixels
+#pragma use_dxc
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaReflectionScreen.hlsl"
+
+#define GROUP 8u
+#define BORDER 2u
+#define SIDE (GROUP + 2u * BORDER)
+#define MINIMUM_HISTORY 0.05
+// Unreal: r.Lumen.Reflections.ScreenSpaceReconstruction.KernelRadius and .RoughnessScale, r.Lumen.Reflections.BilateralFilter.KernelRadius.
+#define RADIUS 8.0
+#define RADIUS_SCALE 8.0
+// Unreal: r.Lumen.Reflections.ScreenSpaceReconstruction.NumSamples, 3 at High and 5 at Epic. This is without the own ray.
+#define RESOLVE_SAMPLES 4u
+// Unreal: r.Lumen.Reflections.Temporal.MaxFramesAccumulated.
+#define LONGEST_HISTORY 12.0
+#define RECONSTRUCTED_FRAMES 4.0
+#define PLANE_SHARPNESS 10000.0
+// Unreal: r.Lumen.Reflections.Denoiser.SpatialFilter: the deviation, as a part of the light, from which it runs.
+#define FILTER_DEVIATION 0.5
+#define FILTER_SAMPLES 4.0
+#define FILTER_NEW_FRAMES 3.0
+// The distance of the pixels that give the curve of a surface.
+#define CURVE_PIXELS 2
+
+Texture2D<float4> _ReflectionRays;
+Texture2D<float4> _ReflectionDirections;
+// The compressed light, and the distance of the nearest hit. 0 = no light.
+Texture2D<float4> _ReflectionLight;
+Texture2D<float3> _ReflectionLast;
+Texture2D<float> _ReflectionLastMoments;
+Texture2D<float3> _ReflectionNew;
+Texture2D<float> _ReflectionNewMoments;
+Texture2D<float2> _ReflectionNewSurface;
+RWTexture2D<float4> _ReflectionLightOut;
+RWTexture2D<float3> _ReflectionNewOut;
+// The square of the brightness.
+RWTexture2D<float> _ReflectionMomentsOut;
+RWTexture2D<float2> _ReflectionSurfaceOut;
+RWTexture2D<float4> _ReflectionOut;
+
+float PlaneWeight(float3 other, float3 position, float3 normal, float viewDepth)
+{
+    const float away = dot(other - position, normal) / viewDepth;
+    return exp2(-PLANE_SHARPNESS * away * away);
+}
+
+// The first value of YCoCg.
+float Brightness(float3 light)
+{
+    return dot(light, float3(0.25, 0.5, 0.25));
+}
+
+float SmoothRadius(float roughness)
+{
+    return roughness > REFLECTION_SMOOTH ? RADIUS * saturate(roughness * RADIUS_SCALE) : 0.0;
+}
+
+struct Receiver
+{
+    float3 position;
+    float3 normal;
+    float3 view;
+    float viewDepth;
+    float alpha;
+};
+
+// Adds the ray of a cell. The weight is the lobe of this pixel at the hit over the density of the ray.
+void AddRay(int2 cell, Receiver receiver, float area, float longest, inout float3 light, inout float weights, inout float nearest)
+{
+    if (any(cell < 0) || any(cell >= int2(ReflectionRaySize()))) return;
+
+    const float4 ray = _ReflectionRays[cell];
+    if (ray.a <= 0.0) return;
+
+    const uint2 other = ReflectionPixel(uint2(cell));
+    const float3 otherPosition = SwarmPosition(other, _SwarmDepth[other]);
+    const float4 direction = _ReflectionDirections[cell];
+    const float3 toHit = SafeNormalize(otherPosition + direction.xyz * min(ray.a, longest) - receiver.position);
+    const float NoH = saturate(dot(receiver.normal, SafeNormalize(toHit + receiver.view)));
+    float weight = area;
+    if (receiver.alpha > REFLECTION_SMOOTH * REFLECTION_SMOOTH)
+        weight *= dot(toHit, receiver.normal) > 0.0 ? min(ReflectionDistribution(receiver.alpha, NoH) * direction.w, 100.0) : 0.0;
+    weight *= PlaneWeight(otherPosition, receiver.position, receiver.normal, receiver.viewDepth);
+    // A pixel without a good ray takes any ray beside it.
+    weight = max(weight, 0.0001 * area);
+    light += ReflectionCompress(ray.rgb) * weight;
+    weights += weight;
+    if (weight > 0.001) nearest = min(nearest, ray.a);
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void Resolve(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    const uint2 pixel = ReflectionTile(group.x) * REFLECTION_TILE + thread.xy;
+    if (any(pixel >= _SwarmScreenSize)) return;
+
+    const float depth = _SwarmDepth[pixel];
+    if (ReflectionShare(pixel, depth) <= 0.0)
+    {
+        _ReflectionLightOut[pixel] = 0.0;
+        return;
+    }
+    const float roughness = ReflectionRoughness(pixel);
+    Receiver receiver;
+    receiver.position = SwarmPosition(pixel, depth);
+    receiver.normal = SwarmNormal(pixel);
+    receiver.view = SafeNormalize(_SwarmCameraPosition - receiver.position);
+    receiver.viewDepth = max(SwarmViewDepth(receiver.position), 1e-4);
+    receiver.alpha = roughness * roughness;
+
+    float3 light = 0.0;
+    float weights = 0.0;
+    float nearest = 60000.0;
+    const int2 own = int2(pixel / _ReflectionScale);
+    // A hit of another pixel is not farther than the own hit, so a near thing keeps its sharp edge.
+    const float ownDistance = _ReflectionRays[own].a;
+    const float longest = ownDistance > 0.0 ? ownDistance : 60000.0;
+    if (_ReflectionScale == 2u)
+    {
+        const int2 first = int2(floor((float2(pixel) + 0.5) * 0.5 - 0.5));
+        for (uint index = 0u; index < 4u; index++)
+        {
+            const int2 cell = first + int2(index & 1u, index >> 1);
+            const float2 away = abs(float2(ReflectionPixel(uint2(max(cell, 0)))) - float2(pixel));
+            AddRay(cell, receiver, max(2.0 - away.x, 0.05) * max(2.0 - away.y, 0.05) * 0.25, longest, light, weights, nearest);
+        }
+    }
+    else
+    {
+        AddRay(own, receiver, 1.0, longest, light, weights, nearest);
+    }
+    const float radius = SmoothRadius(roughness);
+    if (radius > 0.0)
+    {
+        const float2 turn = float2(SwarmNoise(pixel, 0.75487767), SwarmNoise(pixel + 17u, 0.56984029));
+        for (uint index = 0u; index < RESOLVE_SAMPLES; index++)
+        {
+            const float2 other = float2(pixel) + 0.5 + ReflectionDisk(index, RESOLVE_SAMPLES, turn) * radius;
+            const int2 cell = int2(floor(other / float(_ReflectionScale)));
+            if (any(cell != own)) AddRay(cell, receiver, 0.5, longest, light, weights, nearest);
+        }
+    }
+    _ReflectionLightOut[pixel] = weights > 0.0 ? float4(light / weights, nearest) : 0.0;
+}
+
+groupshared float4 g_Light[SIDE * SIDE];
+
+void KeepLight(uint2 corner, uint2 place)
+{
+    float4 light = _ReflectionLight[clamp(int2(corner + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1)];
+    light.rgb = RGBToYCoCg(light.rgb);
+    g_Light[place.y * SIDE + place.x] = light;
+}
+
+// Catmull-Rom with five bilinear reads. It keeps more detail than one bilinear read.
+float3 LoadSharp(float2 place)
+{
+    const float2 pixelSize = 1.0 / float2(_SwarmScreenSize);
+    const float2 center = floor(place - 0.5) + 0.5;
+    const float2 part = place - center;
+    const float2 first = part * (-0.5 + part * (1.0 - 0.5 * part));
+    const float2 second = 1.0 + part * part * (-2.5 + 1.5 * part);
+    const float2 third = part * (0.5 + part * (2.0 - 1.5 * part));
+    const float2 last = part * part * (-0.5 + 0.5 * part);
+    const float2 middle = second + third;
+    const float2 low = (center - 1.0) * pixelSize;
+    const float2 mid = (center + third / middle) * pixelSize;
+    const float2 high = (center + 2.0) * pixelSize;
+    const float up = middle.x * first.y;
+    const float left = first.x * middle.y;
+    const float core = middle.x * middle.y;
+    const float right = last.x * middle.y;
+    const float down = middle.x * last.y;
+    const float3 sum = _ReflectionLast.SampleLevel(sampler_LinearClamp, float2(mid.x, low.y), 0) * up +
+        _ReflectionLast.SampleLevel(sampler_LinearClamp, float2(low.x, mid.y), 0) * left +
+        _ReflectionLast.SampleLevel(sampler_LinearClamp, mid, 0) * core +
+        _ReflectionLast.SampleLevel(sampler_LinearClamp, float2(high.x, mid.y), 0) * right +
+        _ReflectionLast.SampleLevel(sampler_LinearClamp, float2(mid.x, high.y), 0) * down;
+    return max(sum / (up + left + core + right + down), 0.0);
+}
+
+struct History
+{
+    // YCoCg.
+    float3 light;
+    float moment;
+    float frames;
+};
+
+// The history at a place of the last frame, from the pixels with the same surface.
+bool LoadHistory(float2 place, float lastDepth, float range, out History history)
+{
+    history = (History)0;
+    if (!SwarmIsOnScreen(place)) return false;
+
+    const float2 first = floor(place - 0.5);
+    const float2 blend = place - 0.5 - first;
+    const int2 corner = clamp(int2(first), 0, int2(_SwarmScreenSize) - 2);
+    float4 weights = float4((1.0 - blend.x) * (1.0 - blend.y), blend.x * (1.0 - blend.y), (1.0 - blend.x) * blend.y, blend.x * blend.y);
+    float frames = 0.0, moment = 0.0, sum = 0.0;
+    float3 light = 0.0;
+    bool all4 = true;
+    for (uint index = 0u; index < 4u; index++)
+    {
+        const int2 pixel = corner + int2(index & 1u, index >> 1);
+        const float2 surface = _SwarmLastSurface[pixel];
+        const bool fits = surface.x > 0.0 && abs(surface.x - lastDepth) < range;
+        all4 = all4 && fits;
+        if (!fits) continue;
+        light += _ReflectionLast[pixel] * weights[index];
+        moment += _ReflectionLastMoments[pixel] * weights[index];
+        frames += surface.y * weights[index];
+        sum += weights[index];
+    }
+    if (sum < MINIMUM_HISTORY) return false;
+
+    // The outer pixels of the sharp read have only a small part, so four pixels of the same surface are enough.
+    history.light = RGBToYCoCg(all4 ? LoadSharp(place) : light / sum);
+    history.moment = moment / sum;
+    history.frames = frames / sum;
+    return true;
+}
+
+// The inverse of the radius of the surface, 0 for a flat or hollow one.
+float SurfaceCurve(uint2 pixel, float3 position)
+{
+    float curve = 0.0;
+    for (uint axis = 0u; axis < 2u; axis++)
+    {
+        const int2 away = axis == 0u ? int2(CURVE_PIXELS, 0) : int2(0, CURVE_PIXELS);
+        const uint2 before = uint2(clamp(int2(pixel) - away, 0, int2(_SwarmScreenSize) - 1));
+        const uint2 after = uint2(clamp(int2(pixel) + away, 0, int2(_SwarmScreenSize) - 1));
+        const float3 along = SwarmPosition(after, _SwarmDepth[after]) - SwarmPosition(before, _SwarmDepth[before]);
+        const float3 turn = SwarmNormal(after) - SwarmNormal(before);
+        curve = max(curve, dot(turn, along) / max(dot(along, along), 1e-8));
+    }
+    return curve;
+}
+
+// Where the mirror image of the hit was in the last frame. The image is behind the surface: at the distance of the hit for a flat
+// surface, and nearer for a round one (the mirror equation). Unreal takes each surface as flat, and then the image smears on round ones.
+float2 LastPlaceOfHit(uint2 pixel, float3 position, float hitDistance)
+{
+    hitDistance /= 1.0 + 2.0 * SurfaceCurve(pixel, position) * hitDistance;
+    const float3 image = position + SafeNormalize(position - _SwarmCameraPosition) * hitDistance;
+    const float2 motion = ComputeNormalizedDeviceCoordinates(image, _SwarmStillViewProjection) -
+        ComputeNormalizedDeviceCoordinates(image, _SwarmLastViewProjection);
+    return float2(pixel) + 0.5 - motion * float2(_SwarmScreenSize);
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void Accumulate(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    const uint2 corner = ReflectionTile(group.x) * REFLECTION_TILE;
+    KeepLight(corner, thread.xy);
+    if (thread.x + GROUP < SIDE) KeepLight(corner, thread.xy + uint2(GROUP, 0u));
+    if (thread.y + GROUP < SIDE) KeepLight(corner, thread.xy + uint2(0u, GROUP));
+    if (thread.x + GROUP < SIDE && thread.y + GROUP < SIDE) KeepLight(corner, thread.xy + GROUP);
+    GroupMemoryBarrierWithGroupSync();
+    const uint2 pixel = corner + thread.xy;
+    if (any(pixel >= _SwarmScreenSize)) return;
+
+    const float4 now = g_Light[(thread.y + BORDER) * SIDE + thread.x + BORDER];
+    if (now.a <= 0.0)
+    {
+        _ReflectionNewOut[pixel] = 0.0;
+        _ReflectionMomentsOut[pixel] = 0.0;
+        _ReflectionSurfaceOut[pixel] = 0.0;
+        return;
+    }
+    const float3 position = SwarmPosition(pixel, _SwarmDepth[pixel]);
+    float3 light = now.rgb;
+    float moment = now.x * now.x;
+    float frames = 1.0;
+    if (_SwarmHasHistory != 0u)
+    {
+        const float3 normal = SwarmNormal(pixel);
+        const float lastDepth = SwarmLastDepth(position);
+        const float range = SwarmDepthRange(lastDepth, position, normal) * (0.5 + SwarmNoise(pixel, 0.61803399));
+        History surface, image;
+        const bool hasSurface = LoadHistory(SwarmLastPlace(pixel, position), lastDepth, range, surface);
+        const bool hasImage = LoadHistory(LastPlaceOfHit(pixel, position, now.a), lastDepth, range * 2.0, image);
+        if (hasSurface || hasImage)
+        {
+            float3 sum = 0.0, squares = 0.0;
+            float weight = 0.0;
+            for (uint y = 0u; y < 5u; y++)
+            for (uint x = 0u; x < 5u; x++)
+            {
+                if ((x == 0u || x == 4u) && (y == 0u || y == 4u)) continue;
+                const float4 other = g_Light[(thread.y + y) * SIDE + thread.x + x];
+                if (other.a <= 0.0) continue;
+                sum += other.rgb;
+                squares += other.rgb * other.rgb;
+                weight += 1.0;
+            }
+            const float3 mean = sum / max(weight, 1.0);
+            // Three of four pixels have no ray of their own in this frame.
+            const bool reconstructed = any(ReflectionPixel(pixel / _ReflectionScale) != pixel);
+            const float3 extent = sqrt(max(squares / max(weight, 1.0) - mean * mean, 0.0)) * (reconstructed ? 2.0 : 1.0);
+            const float3 low = mean - extent, high = mean + extent;
+            History history = image;
+            if (!hasImage) history = surface;
+            else if (hasSurface && distance(mean, image.light) > distance(mean, surface.light) + 0.01)
+            {
+                history.light = lerp(image.light, surface.light, 0.8);
+                history.moment = lerp(image.moment, surface.moment, 0.8);
+                history.frames = lerp(image.frames, surface.frames, 0.8);
+            }
+            const float3 limited = clamp(history.light, low, high);
+            const float moved = length((limited - history.light) / max(extent, 0.02));
+            const float trust = 0.75 * saturate(1.0 - moved) + 0.25;
+            frames = min(history.frames * trust + 1.0, LONGEST_HISTORY);
+            const float part = 1.0 / (frames + (reconstructed ? RECONSTRUCTED_FRAMES : 0.0));
+            light = lerp(limited, light, part);
+            moment = lerp(history.moment, moment, part);
+        }
+    }
+    _ReflectionNewOut[pixel] = SwarmDither(max(YCoCgToRGB(light), 0.0), SwarmNoise(pixel + 31u, 0.75487767));
+    _ReflectionMomentsOut[pixel] = moment;
+    _ReflectionSurfaceOut[pixel] = float2(SwarmViewDepth(position), frames);
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void FilterPixels(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    const uint2 pixel = ReflectionTile(group.x) * REFLECTION_TILE + thread.xy;
+    if (any(pixel >= _SwarmScreenSize)) return;
+
+    const float2 surface = _ReflectionNewSurface[pixel];
+    if (surface.x <= 0.0)
+    {
+        _ReflectionOut[pixel] = 0.0;
+        return;
+    }
+    const float depth = _SwarmDepth[pixel];
+    const float roughness = ReflectionRoughness(pixel);
+    float3 light = _ReflectionNew[pixel];
+    const float center = Brightness(light);
+    const float fresh = 1.0 - saturate((surface.y - 1.0) / FILTER_NEW_FRAMES);
+    const float deviation = sqrt(max(_ReflectionNewMoments[pixel] - center * center, 0.0)) + fresh * center;
+    const float radius = SmoothRadius(roughness);
+    if (radius > 0.0 && deviation > FILTER_DEVIATION * max(center, 0.01))
+    {
+        const float3 position = SwarmPosition(pixel, depth);
+        const float3 normal = SwarmNormal(pixel);
+        // The half angle of the lobe that holds 75 % of the light.
+        const float lobe = max(atan(roughness * roughness * sqrt(3.0)), 0.02) * (1.0 + 3.0 * fresh);
+        const uint count = (uint)(FILTER_SAMPLES * (1.0 + fresh) + 0.5);
+        const float2 turn = float2(SwarmNoise(pixel + 7u, 0.75487767), SwarmNoise(pixel + 43u, 0.56984029));
+        float weights = 1.0;
+        for (uint index = 0u; index < min(count, 8u); index++)
+        {
+            const int2 other = int2(floor(float2(pixel) + 0.5 + ReflectionDisk(index, count, turn) * radius));
+            if (any(other < 0) || any(other >= int2(_SwarmScreenSize))) continue;
+            if (_ReflectionNewSurface[other].x <= 0.0) continue;
+
+            const float3 otherLight = _ReflectionNew[other];
+            const float angle = acos(saturate(dot(normal, SwarmNormal(other))));
+            const float weight = PlaneWeight(SwarmPosition(other, _SwarmDepth[other]), position, normal, surface.x) *
+                saturate(1.0 - angle / lobe) * exp2(-abs(Brightness(otherLight) - center) / max(deviation, 0.001));
+            light += otherLight * weight;
+            weights += weight;
+        }
+        light /= weights;
+    }
+    _ReflectionOut[pixel] = float4(ReflectionExpand(light), ReflectionShare(pixel, depth));
+}

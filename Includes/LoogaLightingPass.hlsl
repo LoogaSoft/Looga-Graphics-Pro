@@ -8,18 +8,27 @@
 // was black or an old baked sky. The sky reflection of the camera (_GlossyEnvironmentCubeMap) is always set.
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
-#if !defined(_REFLECTION_PROBE_BLENDING)
+#define LOOGA_TRACED_REFLECTIONS 1
+// The reflection of the rays (LoogaReflections) while the lighting models compute with it. Alpha 1 = they do.
+static half4 s_LoogaTracedReflection = 0.0h;
+
 half3 LoogaFullScreenEnvironmentReflection(half3 reflectVector, float3 positionWS, half perceptualRoughness, half occlusion,
     float2 normalizedScreenSpaceUV)
 {
+    if (s_LoogaTracedReflection.a > 0.0h)
+        return s_LoogaTracedReflection.rgb;
+
+#if defined(_REFLECTION_PROBE_BLENDING)
+    return GlossyEnvironmentReflection(reflectVector, positionWS, perceptualRoughness, occlusion, normalizedScreenSpaceUV);
+#else
     half mip = PerceptualRoughnessToMipmapLevel(perceptualRoughness);
     half4 encoded = half4(SAMPLE_TEXTURECUBE_LOD(_GlossyEnvironmentCubeMap, sampler_GlossyEnvironmentCubeMap, reflectVector, mip));
     return DecodeHDREnvironment(encoded, _GlossyEnvironmentCubeMap_HDR) * occlusion;
+#endif
 }
 
 // The lighting models below call the URP name.
 #define GlossyEnvironmentReflection LoogaFullScreenEnvironmentReflection
-#endif
 
 #if defined(_LOOGA_EXACT_LIGHT_SHADOWS)
 // Test pictures only (LoogaExactLightShadows.cs): one bit for each additional light, 32 lights in each slice. 1 = no shadow.
@@ -65,6 +74,9 @@ float4 _LoogaGiAmbient[7];
 int _LoogaGiLeafLight;
 // 1 = the global illumination already has the occlusion and the light of nearby surfaces (LoogaNearFieldPass).
 int _LoogaGiNearLight;
+// The reflections of the rays (LoogaReflections). Alpha: how much of the reflection they give.
+TEXTURE2D_X_HALF(_LoogaReflectionTexture);
+int _LoogaReflectionsEnabled;
 // The part of the ambient occlusion that a leaf takes with that light. Keep in sync with GI_LEAF_OCCLUSION in LoogaGiLeaf.hlsl.
 #define LOOGA_GI_LEAF_OCCLUSION 0.7h
 
@@ -504,8 +516,22 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     half indirectOcclusion = GetLoogaMetalIndirectOcclusion(combinedOcclusion, metallic);
     if (isLoogaMaterial && !environmentReflectionsOff)
     {
-        half3 geometricNormalWS = LoogaDeferredGeometricNormal(input.positionCS.xy, normalWS, viewDirectionWS);
-        finalColor += EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirectionWS, normalWS, bentNormalWS, geometricNormalWS, NoV, positionWS, uv, modelParameters);
+        half4 tracedReflection = 0.0h;
+        if (_LoogaReflectionsEnabled != 0)
+            tracedReflection = LOAD_TEXTURE2D_X(_LoogaReflectionTexture, input.positionCS.xy);
+        [branch] if (tracedReflection.a < 0.999h)
+        {
+            half3 geometricNormalWS = LoogaDeferredGeometricNormal(input.positionCS.xy, normalWS, viewDirectionWS);
+            finalColor += (1.0h - tracedReflection.a) * EvaluateGlobalLoogaIndirect(f0, perceptualRoughness, indirectOcclusion, viewDirectionWS, normalWS, bentNormalWS, geometricNormalWS, NoV, positionWS, uv, modelParameters);
+        }
+        [branch] if (tracedReflection.a > 0.0h)
+        {
+            // The rays know what blocks the sky and the nearby light, so this part has no occlusion.
+            s_LoogaTracedReflection = half4(tracedReflection.rgb, 1.0h);
+            finalColor += tracedReflection.a * s_LoogaSpecularEnergyCompensation * EvaluateLoogaModelIndirect(f0,
+                GetLoogaSafePerceptualRoughness(perceptualRoughness), 1.0, 1.0, viewDirectionWS, normalWS, normalWS, NoV, positionWS, uv, modelParameters);
+            s_LoogaTracedReflection = 0.0h;
+        }
     }
     half3 bakedLightingOcclusion = 1.0;
     #if defined(_SCREEN_SPACE_OCCLUSION)

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- New: reflections on smooth solid surfaces (`LoogaReflections`), on by default with the global illumination and hardware rays. The method
+  is that of the Lumen reflections in Unreal Engine 5.8: a ray looks at the picture of the last frame, then it goes into the ray scene of
+  the global illumination. The rays of near pixels, a history of 12 frames and a filter make the light calm. Surfaces with a roughness of
+  0.4 or more keep the reflection of the sky, and thin leaves from 0.2. Quality option Solid Reflections in the group Reflections: Off
+  (Low), Half (High), Full. Different from Unreal: the history follows the mirror image also on round surfaces, the hits have one color
+  for each part of a mesh, and the reflections end at the distance of the objects in the ray scene.
 - New: `LoogaGiReflections` lets a reflection pass send hardware rays into the ray scene of the global illumination. The water of Looga
   Terrain uses it. The light at a ray hit is now in `LoogaGiHitLight.hlsl`, which the global illumination itself also uses.
 - New: ray-traced shadows of the sun (Looga Sun Rays, `LoogaSunRays`), on by default. The method is that of MegaLights in Unreal Engine

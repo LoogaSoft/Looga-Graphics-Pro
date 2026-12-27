@@ -23,7 +23,7 @@ namespace LoogaSoft.GlobalIllumination
 
         /// <summary>
         /// Sets the ray scene and the light of the hits. Call <see cref="Finish"/> after the dispatch. The pass must run after the lighting
-        /// pass.
+        /// pass, or read the global texture _LoogaGiTexture in the render graph: the async queue can compute the global illumination.
         /// </summary>
         public static void Bind(UnsafeCommandBuffer commands, ComputeShader shader, int kernel, Vector3 cameraPosition)
         {

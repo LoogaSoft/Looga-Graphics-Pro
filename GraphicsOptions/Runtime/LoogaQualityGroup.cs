@@ -38,7 +38,7 @@ namespace LoogaSoft.GraphicsOptions
         public static readonly LoogaQualityGroup GlobalIllumination = new("global-illumination", "Global Illumination",
             "Whether light bounces into shaded places, and whether glowing things light what is around them.", Low, High);
         public static readonly LoogaQualityGroup Reflections = new("reflections", "Reflections",
-            "Whether water shows the trees, rocks and buildings around it, or only the sky.", Low, High);
+            "Whether water and smooth surfaces show the trees, rocks and buildings around them, or only the sky.", Low, High);
         public static readonly LoogaQualityGroup Effects = new("effects", "Effects",
             "How detailed clouds, fog and particles are.", Low, High);
         public static readonly LoogaQualityGroup PostProcessing = new("post-processing", "Post Processing",
