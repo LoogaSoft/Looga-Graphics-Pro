@@ -33,6 +33,14 @@
 - Fixed: soft shadows of Looga Sun Rays had grain, mostly while the camera moved. All pixels of a soft edge now keep the full history of 12
   frames, and the filter works in the whole edge. Before, pixels whose new rays reached the sun kept 2 frames, which also made soft edges
   a little too bright. In a test on a wall, the grain is 69 % less while the camera moves, for about 0.01 ms GPU time at 4K (RTX 5080).
+- Fixed: the shadows of Looga Sun Rays changed after the camera stopped, and their shape depended on the way to a place. Each plant mesh
+  now has one shape in the ray data at all distances, as the fallback mesh of a Nanite mesh in Unreal, so a shadow does not change with the
+  camera. Before, the ray data took a level of detail for each distance, and a large plant near the camera got its own mesh. Kubera World
+  at 4K in the editor (RTX 5080): the build of the ray data while flying takes 0.6 to 0.7 ms, before 1.1 to 1.3 ms. The rays take 0.14 ms
+  less to 0.17 ms more. The ray data needs 120 to 270 MB more graphics memory.
+- The rays of Looga Sun Rays start sooner at a new place, because no new plant meshes load there. The search for plants runs up to every
+  0.15 s at a new place, before 0.5 s, and plants that come late join the ray data as they arrive. Kubera World in the editor (RTX 5080):
+  after a jump of 730 m the rays start after 0.35 to 0.65 s, and after 1.2 s for the first jump.
 - The ray data of the global illumination is no longer compacted. Unity shares the data of a mesh between all ray tracing structures, and
   the compaction moved it while another structure still used the old place, which stopped the GPU.
 - A graphics option can say that the computer does not support it (`LoogaGraphicsOption.IsAvailable`). The Graphics Options window then

@@ -17,10 +17,18 @@ namespace LoogaSoft.SunRays
         // After a longer jump, the shadow pages draw the shadows until the new place is there.
         private const float LongestUse = 150f;
         private const double SecondsBetweenSearches = 0.5;
+        // At a new place, or when the camera is far away from the place of the ray data.
+        private const double SecondsBetweenFastSearches = 0.15;
+        // A camera that walks stays nearer to the place of the ray data.
+        private const float FastDistance = 40f;
         // A search with a very slow mesh then goes on without it.
         private const double LongestWait = 3.0;
-        // Plants that never stop to come or move keep the rays off for this long at a new place.
+        // Plants that never stop to come or move keep the rays off for this long at the start.
         private const double LongestStart = 6.0;
+        // The same after a jump of the camera. The plants of the new place come in this time.
+        private const double LongestArrival = 2.0;
+        // The plants still come while a search finds this many times the plants of the last one.
+        private const float Growth = 1.02f;
         // The rays start this many frames after the first build of the world at a new place.
         private const int FramesBeforeUse = 4;
 
@@ -51,6 +59,11 @@ namespace LoogaSoft.SunRays
         private bool _worldChanged;
         // The shadow pages still draw the shadows for this many frames.
         private int _framesToWait;
+        // The camera came to a place without ray data, and the plants or the meshes of this place still come.
+        private bool _isNewPlace;
+        // The plants of the last two searches at a new place.
+        private int _plantCount;
+        private int _lastPlantCount;
 
         public SunRayScene()
         {
@@ -84,22 +97,28 @@ namespace LoogaSoft.SunRays
         public bool Update(Vector3 eye)
         {
             bool isCovered = _hasWorld && Vector3.Distance(eye, _worldPlace) < LongestUse;
-            if (_wasCovered && !isCovered) _startTime = Time.realtimeSinceStartupAsDouble;
+            if (_wasCovered && !isCovered)
+            {
+                _startTime = Time.realtimeSinceStartupAsDouble;
+                _isNewPlace = true;
+                _plantCount = -1;
+            }
             _wasCovered = isCovered;
+            bool isFast = _isNewPlace || Vector3.Distance(eye, _worldPlace) > FastDistance;
             _queue.Update(!isCovered);
             _renderers.Update(eye, World, Moving, out bool renderersChanged);
             _worldChanged |= renderersChanged;
             switch (_step)
             {
-                case Step.Idle when NeedsSearch(eye):
+                case Step.Idle when NeedsSearch(eye, isFast):
                     StartSearch(eye);
                     break;
-                case Step.Counting when !_plants.IsCounting:
-                    if (_plants.RequestMeshes()) _step = Step.Meshes;
-                    else _plants.Find(_searchPlace, SearchDistance);
+                case Step.Counting:
+                    _ground.UpdateMeshes(!isCovered);
+                    if (!_plants.IsCounting) TakeSearch();
                     break;
                 case Step.Meshes:
-                    UpdateMeshes(eye, !isCovered);
+                    UpdateMeshes(eye, isCovered, isFast);
                     break;
             }
             return IsReady(eye);
@@ -153,7 +172,7 @@ namespace LoogaSoft.SunRays
         {
             const float Megabyte = 1048576f;
             return $"step {_step}, waiting meshes {_queue.PendingCount}, " +
-                $"plants {_plants.InstanceCount} in {_plants.LevelCount} levels and {_plants.LargeCount} large ones, " +
+                $"plants {_plants.InstanceCount}, {_plants.MeshCount} meshes, " +
                 $"{_plants.TriangleCount / 1e6f:F2} M triangles, ground {_ground.TriangleCount / 1e6f:F2} M, " +
                 $"renderers {_renderers.StillCount}, moving {_renderers.MovingCount}, builds {BuildCount}, instances {World.GetInstanceCount()}, " +
                 $"world {World.GetSize() / Megabyte:F0} MB, kept {_queue.StructureBytes / Megabyte:F0} MB, meshes {_queue.MeshBytes / Megabyte:F0} MB";
@@ -169,9 +188,10 @@ namespace LoogaSoft.SunRays
             CoreUtils.Destroy(_material);
         }
 
-        private bool NeedsSearch(Vector3 eye)
+        private bool NeedsSearch(Vector3 eye, bool isFast)
         {
-            if (Time.realtimeSinceStartupAsDouble - _searchTime < SecondsBetweenSearches) return false;
+            double seconds = isFast ? SecondsBetweenFastSearches : SecondsBetweenSearches;
+            if (Time.realtimeSinceStartupAsDouble - _searchTime < seconds) return false;
 
             return !_hasWorld || Vector3.Distance(eye, _searchPlace) > SearchDistance || _ground.HasChanged ||
                 VgScene.Default.GeometryVersion != _plantVersion;
@@ -187,41 +207,60 @@ namespace LoogaSoft.SunRays
             _ground.Find(eye);
         }
 
-        private bool IsStillLoading()
+        private void TakeSearch()
         {
-            return VgScene.Default.GeometryVersion != _plantVersion && Time.realtimeSinceStartupAsDouble - _startTime < LongestStart;
-        }
-
-        private void UpdateMeshes(Vector3 eye, bool isFirst)
-        {
-            // The camera is far away already, or the plants of a new place are still on their way: the shadow pages draw the shadows
-            // until all of them are there.
-            if (Vector3.Distance(eye, _searchPlace) > LongestUse || isFirst && IsStillLoading())
+            if (!_plants.RequestMeshes())
             {
-                double now = Time.realtimeSinceStartupAsDouble;
-                if (now - _searchTime >= SecondsBetweenSearches) StartSearch(eye);
+                _plants.Find(_searchPlace, SearchDistance);
                 return;
             }
+            _step = Step.Meshes;
+            _lastPlantCount = _plantCount;
+            _plantCount = _plants.InstanceCount;
+        }
 
-            bool isPending = _plants.IsPending(out bool needsFind) | _ground.UpdateMeshes(isFirst);
+        // False while the plants of a new place still come. The shadow pages draw their shadows until then. After that, each search
+        // brings the plants that came late.
+        private bool HasPlants()
+        {
+            if (_hasWorld && Vector3.Distance(_worldPlace, _searchPlace) < LongestUse) return true;
+            if (!_isNewPlace || VgScene.Default.GeometryVersion == _plantVersion) return true;
+
+            double seconds = Time.realtimeSinceStartupAsDouble - _startTime;
+            if (!_hasWorld) return seconds > LongestStart;
+
+            return seconds > LongestArrival || _lastPlantCount >= 0 && _plantCount <= _lastPlantCount * Growth;
+        }
+
+        private void UpdateMeshes(Vector3 eye, bool isCovered, bool isFast)
+        {
+            bool isGroundPending = _ground.UpdateMeshes(!isCovered);
+            bool isPending = _plants.IsPending || isGroundPending;
+            // The camera is far away already.
+            if (Vector3.Distance(eye, _searchPlace) > LongestUse || !HasPlants())
+            {
+                if (NeedsSearch(eye, isFast)) StartSearch(eye);
+                return;
+            }
             bool canSkip = _hasWorld && Vector3.Distance(_worldPlace, _searchPlace) < LongestUse &&
                 Time.realtimeSinceStartupAsDouble - _searchTime > LongestWait;
             if (isPending && !canSkip) return;
 
-            if (needsFind)
-            {
-                _step = Step.Counting;
-                _plants.Find(_searchPlace, SearchDistance);
-                return;
-            }
+            Commit();
+            _step = Step.Idle;
+            _isNewPlace &= VgScene.Default.GeometryVersion != _plantVersion &&
+                Time.realtimeSinceStartupAsDouble - _startTime < LongestArrival;
+            // A mesh that the search left out needs another one.
+            if (isPending) _plantVersion = -1;
+        }
+
+        private void Commit()
+        {
             _plants.Commit(World);
             _ground.Commit(World);
             _worldPlace = _searchPlace;
             _hasWorld = true;
             _worldChanged = true;
-            _step = Step.Idle;
-            // A mesh that the search left out needs another one.
-            if (isPending) _plantVersion = -1;
         }
     }
 }

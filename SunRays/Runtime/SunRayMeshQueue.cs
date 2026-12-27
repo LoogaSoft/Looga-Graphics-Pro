@@ -22,13 +22,10 @@ namespace LoogaSoft.SunRays
             Finished,
             Ready,
             /// <summary>There are no triangles.</summary>
-            Empty,
-            /// <summary>There are more triangles than <see cref="MaximumTriangles"/>. The mesh has none of them.</summary>
-            TooLarge
+            Empty
         }
 
         public Func<SunRayTriangles> Work;
-        public int MaximumTriangles = int.MaxValue;
         public Progress State;
         public Mesh Mesh;
         public int Triangles;
@@ -191,13 +188,12 @@ namespace LoogaSoft.SunRays
             }
             SunRayTriangles triangles = mesh.Result;
             mesh.Triangles = triangles.TriangleCount;
-            bool isTooLarge = mesh.Triangles > mesh.MaximumTriangles;
-            if (mesh.Released || mesh.Triangles == 0 || isTooLarge)
+            if (mesh.Released || mesh.Triangles == 0)
             {
                 triangles.Dispose();
                 mesh.Result = default;
                 PendingCount--;
-                mesh.State = isTooLarge ? SunRayMesh.Progress.TooLarge : SunRayMesh.Progress.Empty;
+                mesh.State = SunRayMesh.Progress.Empty;
                 return;
             }
             mesh.State = SunRayMesh.Progress.Finished;
