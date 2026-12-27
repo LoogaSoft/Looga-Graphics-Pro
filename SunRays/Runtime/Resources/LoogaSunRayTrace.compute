@@ -10,6 +10,7 @@
 #include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmHistory.hlsl"
 #define LOOGA_SHADOW_RECEIVER_OFFSET_READ
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowReceiverOffset.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaModelParameters.hlsl"
 
 RaytracingAccelerationStructure _SunWorld;
 // The things that move now. _SunHasMoving: 0 = there are none, and the structure is not built.
@@ -23,6 +24,8 @@ float4 _SunRays;
 float4x4 _SunWorldToClip;
 // Blue noise, 64 x 64 pixels, in the alpha channel.
 Texture2D<float4> _SunNoise;
+// The alpha is the light that passes through the surface (UnpackLoogaGBufferLightingAlpha).
+Texture2D<float4> _SunGBuffer3;
 RWTexture2D<uint> _SunVisibleOut;
 Texture2D<uint> _SunVisible;
 // Bit 0: the sun reaches a pixel of the tile. Bit 1: something hides the sun. Unreal: VisibleLightHash and HiddenLightHash.
@@ -132,6 +135,19 @@ bool IsNearEdge(uint2 halfPixel, uint2 pixel, float3 position, float3 normal)
     return _SunTiles[tile.y * _SwarmSeenTiles.x + tile.x] == 3u;
 }
 
+// The sun gives no light to a surface that faces away from it, unless light passes through it, as through a leaf.
+bool IsUnlit(uint2 pixel, float3 normal)
+{
+    if (dot(normal, _SunDirection.xyz) > 0.0) return false;
+    // These lighting models can give light to a surface that faces away.
+    if (_LoogaLightingModel == LOOGA_MODEL_MINNAERT || _LoogaLightingModel == LOOGA_MODEL_OVERWATCH ||
+        _LoogaLightingModel == LOOGA_MODEL_CUSTOM) return false;
+
+    float through = _SunGBuffer3[pixel].a;
+    // Keep in sync with UnpackLoogaGBufferLightingAlpha in LoogaLightingHelpers.hlsl.
+    return (through < -0.5 ? -1.0 - through : through) <= 0.0001;
+}
+
 [numthreads(8, 8, 1)]
 void TraceHalf(uint2 halfPixel : SV_DispatchThreadID)
 {
@@ -152,6 +168,12 @@ void TraceHalf(uint2 halfPixel : SV_DispatchThreadID)
     }
 
     float3 normal = SwarmNormal(pixel);
+    if (IsUnlit(pixel, normal))
+    {
+        // As a pixel without a surface: it does not count for the shadow edges and for the pixels around it.
+        _SunVisibleOut[halfPixel] = 0u;
+        return;
+    }
     float viewDepth = SwarmViewDepth(position);
     uint count = clamp((uint)_SunRays.x, 1u, MAXIMUM_RAYS);
     uint rays = IsNearEdge(halfPixel, pixel, position, normal) ? count : 1u;

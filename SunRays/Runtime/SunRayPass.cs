@@ -12,6 +12,7 @@ namespace LoogaSoft.SunRays
     internal sealed class SunRayPass : IDisposable
     {
         private const int NormalsIndex = 2;
+        private const int LightingIndex = 3;
         private const int GroupSize = 8;
         // The offset of the arguments for the calm tiles, in bytes.
         private const int CalmArguments = 16;
@@ -56,6 +57,7 @@ namespace LoogaSoft.SunRays
             public static readonly int Tiles = Shader.PropertyToID("_SunTiles");
             public static readonly int Smooth = Shader.PropertyToID("_SunSmooth");
             public static readonly int Light = Shader.PropertyToID("_SunLight");
+            public static readonly int Lighting = Shader.PropertyToID("_SunGBuffer3");
             public static readonly int LightOut = Shader.PropertyToID("_SunLightOut");
             public static readonly int Last = Shader.PropertyToID("_SunLast");
             public static readonly int LastMoments = Shader.PropertyToID("_SunLastMoments");
@@ -96,6 +98,7 @@ namespace LoogaSoft.SunRays
             public Vector4 Smooth;
             public TextureHandle Depth;
             public TextureHandle Normals;
+            public TextureHandle Lighting;
             public TextureHandle Motion;
             public TextureHandle Visible;
             public TextureHandle Light;
@@ -165,7 +168,7 @@ namespace LoogaSoft.SunRays
             var cameraData = frameData.Get<UniversalCameraData>();
             TextureHandle[] gBuffer = resources.gBuffer;
             TextureHandle depth = resources.activeDepthTexture;
-            if (gBuffer == null || gBuffer.Length <= NormalsIndex || !gBuffer[NormalsIndex].IsValid() || !depth.IsValid()) return false;
+            if (gBuffer == null || gBuffer.Length <= LightingIndex || !gBuffer[NormalsIndex].IsValid() || !depth.IsValid()) return false;
 
             var size = new Vector2Int(cameraData.cameraTargetDescriptor.width, cameraData.cameraTargetDescriptor.height);
             _history.Begin(cameraData.camera, size);
@@ -192,6 +195,7 @@ namespace LoogaSoft.SunRays
                 settings.ShadowDistance, 0f);
             data.Depth = depth;
             data.Normals = gBuffer[NormalsIndex];
+            data.Lighting = gBuffer[LightingIndex];
             data.Motion = data.UsesMotion ? resources.motionVectorColor : TextureHandle.nullHandle;
             data.Target = target;
             data.Visible = CreateTexture(renderGraph, (size + Vector2Int.one) / 2, GraphicsFormat.R8_UInt, "Looga Sun Rays Visible");
@@ -209,6 +213,7 @@ namespace LoogaSoft.SunRays
             builder.UseBuffer(data.Arguments, AccessFlags.ReadWrite);
             builder.UseTexture(data.Depth);
             builder.UseTexture(data.Normals);
+            builder.UseTexture(data.Lighting);
             if (data.UsesMotion) builder.UseTexture(data.Motion);
             builder.UseTexture(data.Visible, AccessFlags.ReadWrite);
             builder.UseTexture(data.Light, AccessFlags.ReadWrite);
@@ -269,6 +274,7 @@ namespace LoogaSoft.SunRays
             commands.SetComputeVectorParam(_trace, Ids.Rays, data.Rays);
             commands.SetComputeMatrixParam(_trace, Ids.WorldToClip, data.WorldToClip);
             commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Noise, _noise);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Lighting, data.Lighting);
             commands.SetComputeTextureParam(_trace, _traceKernel, Ids.VisibleOut, data.Visible);
             commands.SetComputeBufferParam(_trace, _traceKernel, Ids.Tiles, _history.Edges);
             Vector2Int half = (data.Size + Vector2Int.one) / 2;

@@ -29,6 +29,9 @@
   result was already full light or full shadow. The picture stays the same. Kubera World at 4K in the editor (RTX 5080), whole camera,
   while it walks: 0.4 to 0.6 ms less GPU time in open places and 0.1 ms less in thick jungle. Different from Unreal, which skips only
   the parts without a surface.
+- Changed: Looga Sun Rays sends no rays from surfaces that face away from the sun and let no light through. The sun gives them no light.
+  Leaves keep their rays, and so do all surfaces with the Minnaert, Overwatch or Custom lighting model, which can light them. The picture
+  stays the same. Kubera World at 4K in the editor (RTX 5080), five places: 0.01 to 0.09 ms less GPU time.
 - Fixed: plants went missing from the ray data of the sun after each move of the camera. Unity gives a new list that is equal to an old one
   the same handle, so the old lists now go before the new ones come.
 - Fixed: the graphics memory of Looga Sun Rays grew while the camera moved, by about 3 GB on a flight of 6.2 km. Unity keeps the memory of
