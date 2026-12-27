@@ -20,6 +20,8 @@
   8,192, and gets smaller only below half.
 - Fixed: large shadows were missing for about 1.5 s after the start, because the rays began before all plants were there. The shadow
   pages now draw until the plants of a new place have loaded, for 6 s at most.
+- Fixed: long frames while the camera moved with Looga Sun Rays. One background thread now makes the new meshes of the ray data. All
+  threads still work for the first ray data.
 - The ray data of the global illumination is no longer compacted. Unity shares the data of a mesh between all ray tracing structures, and
   the compaction moved it while another structure still used the old place, which stopped the GPU.
 - A graphics option can say that the computer does not support it (`LoogaGraphicsOption.IsAvailable`). The Graphics Options window then

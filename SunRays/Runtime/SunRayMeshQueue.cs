@@ -122,7 +122,9 @@ namespace LoogaSoft.SunRays
             }
             if (_waiting.IsEmpty) return;
 
-            for (int index = 0; index < _workers.Length; index++)
+            // Several workers make long frames, also with a low priority. One is enough while the old ray data is in use.
+            int workers = isFirst ? _workers.Length : 1;
+            for (int index = 0; index < workers; index++)
             {
                 if (_workers[index] == null || _workers[index].IsCompleted) _workers[index] = Task.Run(_work);
             }
