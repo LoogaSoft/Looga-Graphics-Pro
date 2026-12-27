@@ -9,6 +9,9 @@ namespace LoogaSoft.Shadows
         private const float DepthRangeScale = 5.25f;
         private const float DepthReachScale = 2.05f;
 
+        /// <summary>The start of the shadow fade, as a part of the shadow distance.</summary>
+        public const float FadeStart = 0.9f;
+
         public readonly LoogaShadowQuality Quality;
         public readonly bool RenderSceneView;
         public readonly float NearClipmapRadius;

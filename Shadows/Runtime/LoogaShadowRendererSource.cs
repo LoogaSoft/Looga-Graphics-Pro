@@ -47,7 +47,7 @@ namespace LoogaSoft.Shadows
     /// Unity has no change event for MeshRenderers. The scan costs about 0.005 ms per 1,000 transforms and the poll
     /// about 0.044 ms per 1,000 renderers on the main thread, so put larger content in Looga Instancing.
     /// </summary>
-    public sealed class LoogaShadowRendererSource : IDisposable
+    public sealed partial class LoogaShadowRendererSource : IDisposable
     {
         private const int ScanBatchSize = 64;
         // Up to this many movable renderers, the scan runs on the main thread: a job's schedule and wait cost more.
@@ -98,6 +98,8 @@ namespace LoogaSoft.Shadows
             // The time of the last move and the moves in a row (each within MoveGapSeconds of the last).
             public double LastMoveTime = double.NegativeInfinity;
             public int MoveRun;
+            // It moved less than RestSeconds ago (GetCasters).
+            public bool Moves;
             // A generated renderer (GeneratedShadowCasters). When it is never saved, the source can take it over in
             // every mode, so the scene draws it also at rest.
             public bool Generated;
@@ -482,6 +484,7 @@ namespace LoogaSoft.Shadows
 
                 entry.MoveRun = now - entry.LastMoveTime <= MoveGapSeconds ? entry.MoveRun + 1 : 1;
                 entry.LastMoveTime = now;
+                AddMover(entry);
                 if (entry.StaticMarked && entry.MoveRun >= DynamicMoveRun)
                 {
                     // Moving: the scene draws it from now on (or the engine, when the scene cannot).
@@ -511,6 +514,8 @@ namespace LoogaSoft.Shadows
                 ReturnRestingToStatic(now);
             }
 
+            RemoveRestingMovers(now);
+
             using (PollMarker.Auto())
             {
                 Poll();
@@ -536,6 +541,7 @@ namespace LoogaSoft.Shadows
 
             _entries.Clear();
             _moving.Clear();
+            _movers.Clear();
             _indices.Clear();
             if (_transforms.isCreated)
             {
@@ -683,6 +689,7 @@ namespace LoogaSoft.Shadows
         // Puts the renderer on the path for its state: static shadow caster, the scene, or engine-dynamic.
         private void Apply(Entry entry)
         {
+            CasterVersion++;
             MeshRenderer renderer = entry.Renderer;
             if (entry.Taken && !IsTakenOver(entry))
             {
@@ -820,6 +827,7 @@ namespace LoogaSoft.Shadows
         // keeps its instance ID, so the dictionary still finds it.
         private void Remove(int index)
         {
+            CasterVersion++;
             Entry entry = _entries[index];
             Release(entry);
             if (entry.Generated)

@@ -1180,6 +1180,14 @@ namespace LoogaSoft.Shadows
             bool usesDeferredLighting = GetUsesDeferredLighting(renderer);
             bool usesAccurateGBufferNormals =
                 usesDeferredLighting && GetUsesAccurateGBufferNormals(renderer);
+            LoogaSunShadowSource sunSource = LoogaSunShadowSource.Current;
+            bool takesSun = sunSource != null && usesDeferredLighting && pageTable != null &&
+                _pageCheck == LoogaShadowPageCheck.Off && sunSource.Takes(camera);
+            // While the source loads, the pages draw the shadows of all surfaces.
+            if (takesSun && !sunSource.Prepare(camera, mainLight))
+                sunSource = null;
+            _atlasPass.SunSource = takesSun ? sunSource : null;
+            _resolvePass.SunSource = _atlasPass.SunSource;
 
             _atlasPass.Setup(
                 mainLightIndex,
@@ -1384,8 +1392,13 @@ namespace LoogaSoft.Shadows
             if (camera.cameraType == CameraType.SceneView)
                 quality = LoogaShadowSceneView.QualityOverride;
 #endif
+            int levelResolution = (int)(LevelResolutionOverride ?? _levelResolution);
+            // Only fog, water and other transparent surfaces read the pages of a camera with another sun shadow method.
+            if (LoogaSunShadowSource.Current != null && LoogaSunShadowSource.Current.Takes(camera))
+                levelResolution = Mathf.Min(levelResolution, (int)LoogaSunShadowSource.PageResolution);
+
             return LoogaShadowResolvedSettings.Resolve(_settings, shadowLight, maximumDoublingLevels, quality,
-                (int)(LevelResolutionOverride ?? _levelResolution));
+                levelResolution);
         }
 
         // The page pool budget of a camera in MB: the override of its camera type, else the tier's budget.
@@ -4421,6 +4434,9 @@ namespace LoogaSoft.Shadows
             private ScriptableRenderContext _renderContext;
             private List<CommandBuffer> _deferredCulls;
 
+            /// <summary>The source of the shadows on opaque surfaces, or null when the pages draw them.</summary>
+            public LoogaSunShadowSource SunSource { get; set; }
+
             public void SetupGpuPages(
                 LoogaShadowPageMarking pageMarking,
                 Vector4[] pageOrigins,
@@ -4480,7 +4496,8 @@ namespace LoogaSoft.Shadows
                     _pageKeys,
                     _pageCheck,
                     _kernelTexelLevels,
-                    _marksReadback);
+                    _marksReadback,
+                    SunSource != null);
 
                 using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
                     "Looga Shadows GPU Pages",
@@ -5939,6 +5956,7 @@ namespace LoogaSoft.Shadows
                 public LoogaShadowDenoise Denoise;
                 // Null: another method.
                 public LoogaShadowRays QuickRays;
+                public bool HasSunShadows;
                 public Vector4 QuickRayTrace;
                 public Vector4 QuickRayOptions;
                 public bool ThreeRaySteps;
@@ -6024,7 +6042,8 @@ namespace LoogaSoft.Shadows
                 _pageKeys = pageKeys;
                 _pagesKeyword = new LocalKeyword(material.shader, PagesKeyword);
                 _propagatedPagesKeyword = new LocalKeyword(material.shader, PropagatedPagesKeyword);
-                _halfResolution = halfResolution;
+                // The source writes the full target.
+                _halfResolution = halfResolution && SunSource == null;
                 _settings = settings;
                 _worldToShadow = worldToShadow;
                 _clipmapCenters = clipmapCenters;
@@ -6048,8 +6067,14 @@ namespace LoogaSoft.Shadows
                 // Without that input, the resolve reads the depth attachment, which the G-buffer pass completes.
                 _readsDepthAttachment = readsDepthAttachment;
                 ScriptableRenderPassInput inputs = GetRequiredInputs(_normalsSource);
-                ConfigureInput(_readsDepthAttachment ? inputs & ~ScriptableRenderPassInput.Depth : inputs);
+                // The source follows each surface back to the last frame. URP draws the motion vectors before this pass then.
+                if (SunSource != null)
+                    inputs |= ScriptableRenderPassInput.Motion;
+                ConfigureInput(_readsDepthAttachment && SunSource == null ? inputs & ~ScriptableRenderPassInput.Depth : inputs);
             }
+
+            /// <summary>The source of the shadows on opaque surfaces, or null when this pass resolves them.</summary>
+            public LoogaSunShadowSource SunSource { get; set; }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
             {
@@ -6106,7 +6131,8 @@ namespace LoogaSoft.Shadows
                     _pageKeys,
                     _pageCheck,
                     _kernelTexelLevels,
-                    _marksReadback);
+                    _marksReadback,
+                    SunSource != null);
 
                 RenderTextureDescriptor descriptor = cameraData.cameraTargetDescriptor;
                 descriptor.depthStencilFormat = GraphicsFormat.None;
@@ -6152,7 +6178,7 @@ namespace LoogaSoft.Shadows
                 TextureHandle target = renderGraph.CreateTexture(new TextureDesc(descriptor)
                 {
                     name = "Looga Main Light Shadow",
-                    enableRandomWrite = computeDenoise,
+                    enableRandomWrite = computeDenoise || SunSource != null,
                     clearBuffer = true,
                     clearColor = Color.white,
                     filterMode = FilterMode.Point,
@@ -6184,6 +6210,14 @@ namespace LoogaSoft.Shadows
 
                 shadowFrameData.RawVisibility = _halfResolution ? target : rawTarget;
                 shadowFrameData.ResolvedVisibility = target;
+                // The source writes the target. This pass then only gives the pages to the transparent surfaces.
+                bool hasSunShadows = SunSource != null && SunSource.Record(renderGraph, frameData, target, _settings);
+                if (hasSunShadows)
+                {
+                    rawTarget = target;
+                    denoiseTarget = TextureHandle.nullHandle;
+                    shadowFrameData.RawVisibility = target;
+                }
 
                 using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass(
                     "Looga Shadows Resolve Virtual Clipmaps",
@@ -6221,6 +6255,7 @@ namespace LoogaSoft.Shadows
                 passData.SharedFilter = shares ? _sharedFilter : null;
                 passData.Denoise = computeDenoise ? _denoise : null;
                 passData.QuickRays = quickRays ? _quickRays : null;
+                passData.HasSunShadows = hasSunShadows;
                 passData.QuickRayTrace = new Vector4(Mathf.Clamp(QuickShadowRays, 1, 16), EvenQuickRays ? 1f : 0f,
                     Mathf.Max(QuickRayLength, 0.01f), QuickRayMinimumLength);
                 passData.QuickRayOptions = QuickRayOptions;
@@ -6276,7 +6311,8 @@ namespace LoogaSoft.Shadows
                 builder.UseTexture(depthClipmap1, AccessFlags.Read);
                 builder.UseTexture(depthClipmap2, AccessFlags.Read);
                 builder.UseTexture(depthClipmap3, AccessFlags.Read);
-                if (!_halfResolution)
+                // With the shadows of the source, the raw target is the target.
+                if (!_halfResolution && !hasSunShadows)
                 {
                     builder.UseTexture(rawTarget, AccessFlags.ReadWrite);
                 }
@@ -6391,7 +6427,7 @@ namespace LoogaSoft.Shadows
                 }
                 command.SetRenderTarget(
                     data.HalfResolution ? blockerTarget : rawTarget,
-                    RenderBufferLoadAction.DontCare,
+                    data.HasSunShadows ? RenderBufferLoadAction.Load : RenderBufferLoadAction.DontCare,
                     RenderBufferStoreAction.Store);
                 command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[0], clipmap0);
                 command.SetGlobalTexture(LoogaShadowShaderIds.VirtualShadowClipmaps[1], clipmap1);
@@ -6414,6 +6450,11 @@ namespace LoogaSoft.Shadows
                 command.SetGlobalInteger(
                     LoogaShadowShaderIds.PageCheckMode,
                     pageCheck == LoogaShadowPageCheck.PagesVersusClipmaps ? 0 : (int)pageCheck);
+                if (data.HasSunShadows)
+                {
+                    FinishResolve(command, data);
+                    return;
+                }
                 if (data.QuickRays != null && propagated)
                 {
                     FilterSampler.Begin(nativeCommand);
@@ -6665,7 +6706,7 @@ namespace LoogaSoft.Shadows
                     new Vector4(settings.DepthBias, settings.NormalBias, settings.DepthRange, 0f));
                 command.SetGlobalVector(
                     LoogaShadowShaderIds.DistanceData,
-                    new Vector4(settings.ShadowDistance, settings.ShadowDistance * 0.9f, 0f, 0f));
+                    new Vector4(settings.ShadowDistance, settings.ShadowDistance * LoogaShadowResolvedSettings.FadeStart, 0f, 0f));
                 command.SetGlobalInteger(
                     LoogaShadowShaderIds.NormalsSource,
                     (int)data.NormalsSource);
@@ -7183,7 +7224,7 @@ namespace LoogaSoft.Shadows
                         LoogaShadowShaderIds.DistanceData,
                         new Vector4(
                             settings.ShadowDistance,
-                            settings.ShadowDistance * 0.9f,
+                            settings.ShadowDistance * LoogaShadowResolvedSettings.FadeStart,
                             0f,
                             0f));
                     context.cmd.SetGlobalInteger(

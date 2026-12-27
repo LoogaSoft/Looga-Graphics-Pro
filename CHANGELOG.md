@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- New: ray-traced shadows of the sun (Looga Sun Rays, `LoogaSunRays`), on by default. The method is that of MegaLights in Unreal Engine
+  5.8: four rays for each block of 2 x 2 pixels at a shadow edge, one ray in the other places, a history of 12 frames and a filter. The
+  soft edges have less grain than the filter of the shadow pages. Quality option Ray-Traced Sun Shadows in the group Shadows: Off (Low),
+  2 Rays (Medium), 4 Rays (High). The rays need ray tracing hardware. On another card, the shadow pages draw all shadows as before, and
+  the option shows that the card does not support it. Fog, water and other transparent surfaces still read the shadow pages, which have
+  2048 texels for each level while the rays are on. The ray data loads in the background around the camera, and is built again only after
+  a change. Moving renderers and skinned meshes have a small structure of their own. The rays see a cut-out material as solid.
+  Kubera World at 4K in the editor (RTX 5080), mean of five places, whole frame, against the shadow pages: 4 rays take 0.5 ms more GPU
+  time with a still camera and 0.1 ms more while it walks, 2 rays the same time and 0.4 ms less. The camera takes 0.2 ms (still) and
+  1 ms (walking) less CPU time. The graphics memory is about the same.
+- The ray data of the global illumination is no longer compacted. Unity shares the data of a mesh between all ray tracing structures, and
+  the compaction moved it while another structure still used the old place, which stopped the GPU.
+- A graphics option can say that the computer does not support it (`LoogaGraphicsOption.IsAvailable`). The Graphics Options window then
+  shows this, and the option cannot be changed.
 - The software raster of virtual geometry (small triangles and voxel bricks) writes the visibility texture itself, as the 64-bit
   visibility texture of Unreal Nanite. Before, it wrote a buffer of its own that a full-screen draw merged into the texture. New developer
   option Shared Plant Target (`VgCameraRenderer.SharedRasterTarget`, on by default). It needs Direct3D 12 and 64-bit atomics on textures.

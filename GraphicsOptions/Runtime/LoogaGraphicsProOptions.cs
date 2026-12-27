@@ -6,6 +6,7 @@ using LoogaSoft.Lighting;
 using LoogaSoft.LightSwarm;
 using LoogaSoft.PostProcessing;
 using LoogaSoft.Shadows;
+using LoogaSoft.SunRays;
 using LoogaSoft.VirtualGeometry;
 using UnityEngine;
 
@@ -113,6 +114,13 @@ namespace LoogaSoft.GraphicsOptions
                 "only on Windows with Direct3D 12, after a start with the plugin looga_bindless.\nOff: each material has its own job.\n" +
                 "On (default): one job for all materials with the same shader variant (faster).",
                 new[] { "Off", "On" }, level => VgCameraRenderer.ManyMaterialJobs = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.ray-traced-sun-shadows", LoogaQualityGroup.Shadows,
+                "Ray-Traced Sun Shadows",
+                "Sun shadows from rays, with the method of Unreal MegaLights: cleaner soft edges with less grain. It needs a graphics " +
+                "card with ray tracing hardware. Another card uses Off.\nOff: the shadow maps draw all shadows.\n2 Rays: two rays for " +
+                "each block of 2 x 2 pixels (faster).\n4 Rays (default): four rays, calmer in the wind.",
+                new[] { "Off", "2 Rays", "4 Rays" }, new[] { 0, 1, 2 },
+                level => LoogaSunRays.Rays = level < 0 ? LoogaSunRays.DefaultRays : level * 2, () => LoogaSunRays.IsSupported));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.shadow-resolution", LoogaQualityGroup.Shadows, "Shadow Resolution",
                 "The texels of each shadow level. More texels give sharper shadows away from the camera.\n" +
                 "8K takes about 0.5 GB more graphics memory than 2K for each camera, and some more time while the camera moves.",
@@ -369,7 +377,8 @@ namespace LoogaSoft.GraphicsOptions
                 "LoogaShadowRendererFeature.QuickRayMinimumLength", "LoogaShadowRendererFeature.QuickRayOptions",
                 "LoogaShadowRendererFeature.ShadowRayDenoise", "LoogaShadowRendererFeature.ShadowRayLimits",
                 "LoogaShadowRendererFeature.ShadowRaySlabs", "LoogaShadowRendererFeature.ShadowRayThickness",
-                "LoogaShadowRendererFeature.ShadowRaysAlways", "LoogaShadowSceneView.Quality");
+                "LoogaShadowRendererFeature.ShadowRaysAlways", "LoogaShadowSceneView.Quality",
+                "LoogaSunRays.PretendsNoHardware");
             LoogaGraphicsOptions.MarkDeveloperSettings(
                 "VgCameraRenderer.AllowCoarseCasterCulling", "VgCameraRenderer.FastCameraSpeed", "VgCameraRenderer.GiantWindDistance", "VgCameraRenderer.MergeShadeCopies",
                 "VgCameraRenderer.PlantGrowMinimumScale", "VgCameraRenderer.PlantWindDistance", "VgCameraRenderer.SharedShadingSlope",

@@ -1,0 +1,167 @@
+// The virtual geometry instances of the ray data (SunRayPlants.cs). The first pass finds the instances around the camera that cast
+// a shadow and picks a level of detail for each one. The second pass sorts their matrices by mesh and level.
+#pragma use_dxc
+#pragma kernel ClearCounts
+#pragma kernel FindInstances
+#pragma kernel PlaceInstances
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+
+// Keep in sync with SunRayPlants.
+#define LEVELS 8u
+#define EDGES 6u
+// The counts start after the number of instances and the number of large instances.
+#define COUNTS_START 2u
+#define LARGE_KEY 0xFFFFFFFFu
+// In the list of the large instances: the instance has no count.
+#define LARGE_FLAG 0x80000000u
+// A mesh level with many triangles gets an own cut for each instance while it has at most this many instances.
+#define SINGLE_INSTANCES 8u
+
+struct FoundInstance
+{
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    // The mesh slot times LEVELS, plus the level.
+    uint key;
+};
+
+StructuredBuffer<FoundInstance> _SunFound;
+RWStructuredBuffer<FoundInstance> _SunFoundOut;
+RWStructuredBuffer<FoundInstance> _SunLargeOut;
+RWStructuredBuffer<uint> _SunCountsOut;
+// For each key: 1 = the level has many triangles.
+StructuredBuffer<uint> _SunHeavy;
+// For each key: the first matrix and the number of matrices.
+StructuredBuffer<uint2> _SunGroups;
+RWStructuredBuffer<uint> _SunPlacedOut;
+RWStructuredBuffer<float4x4> _SunMatricesOut;
+
+// xyz: the camera, w: the farthest instance.
+float4 _SunPlace;
+// x: the distance from which small instances cast no shadow, y: their radius, z: the radius of a large instance, w: its distance.
+float4 _SunLimits;
+// The distances and the errors of the levels. Four in each vector.
+float4 _SunEdges[2];
+float4 _SunErrors[2];
+// The camera can move this far before the next search.
+float _SunSlack;
+uint _SunFirstSlot;
+uint _SunSlots;
+uint _SunFoundCapacity;
+uint _SunLargeCapacity;
+uint _SunCountWords;
+uint _SunFoundCount;
+
+[numthreads(64, 1, 1)]
+void ClearCounts(uint id : SV_DispatchThreadID)
+{
+    if (id < _SunCountWords) _SunCountsOut[id] = 0u;
+}
+
+// True when the camera draws the plant of a range: the rule of VgRangeSlotRule (LoogaVgData.hlsl) without the fade.
+bool IsDrawn(uint slot, float distance)
+{
+    uint row = VgRangeRow(slot);
+    float4 rules = asfloat(_VgRanges[row + 5u]);
+    if (!(rules.x > 0.0)) return true;
+
+    distance = max(distance - _SunSlack, 0.0);
+    if (distance > rules.x) return false;
+
+    uint4 store = _VgRanges[row + 1u];
+    float fraction = (float)(_VgStoreSlots[store.z + slot - VG_RANGE_BASE - store.w].y & 0x00FFFFFFu) / 16777216.0;
+    float share = 1.0;
+    if (rules.z > 0.0) share = lerp(1.0, rules.w, saturate((distance - rules.z) / max(rules.x - rules.z, 0.001)));
+    if (rules.y > 0.0) share = min(share, saturate((rules.x - distance) / rules.y));
+    return fraction < asfloat(_VgRanges[row + 6u].x) * share;
+}
+
+uint LevelAt(float distance, float scale)
+{
+    uint step = 0u;
+    for (uint edge = 0u; edge < EDGES; edge++)
+    {
+        if (distance > _SunEdges[edge >> 2][edge & 3u]) step++;
+    }
+    float error = _SunErrors[step >> 2][step & 3u] / scale * 1.001;
+    uint level = 0u;
+    for (uint index = 1u; index <= EDGES; index++)
+    {
+        if (_SunErrors[index >> 2][index & 3u] <= error) level = index;
+    }
+    return level;
+}
+
+[numthreads(64, 1, 1)]
+void FindInstances(uint id : SV_DispatchThreadID)
+{
+    if (id >= _SunSlots) return;
+
+    uint slot = _SunFirstSlot + id;
+    uint mesh = VgInstanceMesh(slot);
+    // A mesh that came after the start of the search has no count.
+    if (mesh == VG_DEAD_MESH || COUNTS_START + (mesh + 1u) * LEVELS > _SunCountWords) return;
+
+    VgInstanceRecord record = VgLoadInstance(slot);
+    if ((record.flags & VG_CAST_SHADOWS) == 0u) return;
+
+    float4x4 place = record.objectToWorld;
+    float3 origin = float3(place._m03, place._m13, place._m23);
+    float originDistance = length(origin - _SunPlace.xyz);
+    if (originDistance > _SunPlace.w) return;
+    if (slot >= VG_RANGE_BASE && !IsDrawn(slot, originDistance)) return;
+
+    float4 sphere = asfloat(_VgMeshTableRows[mesh * VG_MESH_ENTRY_ROWS + 4u]);
+    float scale = max(length(place._m00_m10_m20), max(length(place._m01_m11_m21), length(place._m02_m12_m22)));
+    if (!(scale > 0.0)) return;
+
+    float radius = sphere.w * scale;
+    float3 center = mul(place, float4(sphere.xyz, 1.0)).xyz;
+    float distance = max(length(center - _SunPlace.xyz) - radius, 0.0);
+    // Small things far away cast no shadow that a pixel shows.
+    if (distance > _SunLimits.x && radius < _SunLimits.y) return;
+
+    uint index;
+    InterlockedAdd(_SunCountsOut[0], 1u, index);
+    if (index >= _SunFoundCapacity) return;
+
+    FoundInstance found;
+    found.row0 = place[0];
+    found.row1 = place[1];
+    found.row2 = place[2];
+    found.key = mesh * LEVELS + LevelAt(distance, scale);
+    uint before = 0u;
+    bool large = radius > _SunLimits.z && distance < _SunLimits.w;
+    if (!large) InterlockedAdd(_SunCountsOut[COUNTS_START + found.key], 1u, before);
+    if (large || (_SunHeavy[found.key] != 0u && before < SINGLE_INSTANCES))
+    {
+        uint largeIndex;
+        InterlockedAdd(_SunCountsOut[1], 1u, largeIndex);
+        if (largeIndex < _SunLargeCapacity)
+        {
+            FoundInstance entry = found;
+            if (large) entry.key |= LARGE_FLAG;
+            _SunLargeOut[largeIndex] = entry;
+        }
+        if (large) found.key = LARGE_KEY;
+    }
+    _SunFoundOut[index] = found;
+}
+
+[numthreads(64, 1, 1)]
+void PlaceInstances(uint id : SV_DispatchThreadID)
+{
+    if (id >= _SunFoundCount) return;
+
+    FoundInstance found = _SunFound[id];
+    if (found.key == LARGE_KEY) return;
+
+    uint2 group = _SunGroups[found.key];
+    if (group.y == 0u) return;
+
+    uint index;
+    InterlockedAdd(_SunPlacedOut[found.key], 1u, index);
+    if (index < group.y) _SunMatricesOut[group.x + index] = float4x4(found.row0, found.row1, found.row2, float4(0.0, 0.0, 0.0, 1.0));
+}

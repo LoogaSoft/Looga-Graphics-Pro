@@ -175,6 +175,7 @@ namespace LoogaSoft.VirtualGeometry
             Array.Fill(_rangeOfSlot, (uint)handle, firstSlot, range.Count);
             _pendingSlotSpans.Add((firstSlot, range.Count));
             QueueRange(handle);
+            GeometryVersion++;
             RangeCount++;
             return handle;
         }
@@ -184,6 +185,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (!IsRangeLive(handle)) return;
 
+            GeometryVersion++;
             RangeEntry entry = _ranges[handle];
             _wind.UntrackRange(handle);
             ReleaseMesh(entry.Mesh);
@@ -1087,6 +1089,7 @@ namespace LoogaSoft.VirtualGeometry
         // A change of the instances of a range: the shadow pages under a range that draws now refill.
         private void ReportRange(RangeEntry entry)
         {
+            GeometryVersion++;
             if (Casts(entry) && entry.Mesh.Offset >= 0) AddRangeReport(entry.Bounds, PlantRangeEnd(entry));
         }
 

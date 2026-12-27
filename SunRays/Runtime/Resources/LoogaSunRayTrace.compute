@@ -1,0 +1,202 @@
+// The rays of the sun shadows (SunRayPass.cs), with the method of MegaLights in Unreal Engine 5.8: half resolution, a few rays for
+// each pixel, first a short part on the screen and then the ray data of the world. A pixel far from a shadow edge gets one ray.
+#pragma kernel TraceHalf
+#pragma kernel MarkTiles
+#pragma kernel SpreadTiles
+#pragma use_dxc
+#pragma require inlineraytracing
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmHistory.hlsl"
+#define LOOGA_SHADOW_RECEIVER_OFFSET_READ
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowReceiverOffset.hlsl"
+
+RaytracingAccelerationStructure _SunWorld;
+// The things that move now. _SunHasMoving: 0 = there are none, and the structure is not built.
+RaytracingAccelerationStructure _SunMoving;
+uint _SunHasMoving;
+// xyz: to the sun, w: the radius of the sun as a slope.
+float4 _SunDirection;
+// x: rays of a pixel, y: length in meters, z: the distance from which no pixel has a shadow.
+float4 _SunRays;
+// With the jitter of this frame, as the depth texture. Without it, a slope that the camera sees from the side hides itself.
+float4x4 _SunWorldToClip;
+RWTexture2D<uint> _SunVisibleOut;
+Texture2D<uint> _SunVisible;
+// Bit 0: the sun reaches a pixel of the tile. Bit 1: something hides the sun. Unreal: VisibleLightHash and HiddenLightHash.
+RWStructuredBuffer<uint> _SunTilesOut;
+StructuredBuffer<uint> _SunTiles;
+
+// The part on the screen, in meters. It shows contacts that the simpler triangles of the ray data miss.
+#define SCREEN_LENGTH 1.0
+#define SCREEN_STEPS 16
+// A surface hides the light when the ray is this far behind it, as a part of the view depth. Unreal: 0.005.
+#define SCREEN_THICKNESS 0.005
+#define HAS_SURFACE 0x80u
+#define ALL_RAYS 15u
+#define MAXIMUM_RAYS 4u
+
+// True = hidden. reached: the last distance that was surely free.
+bool TraceScreen(float3 origin, float3 direction, float viewDepth, float random, out float reached)
+{
+    reached = 0.0;
+    float reach = SCREEN_LENGTH;
+    float along = -mul((float3x3)_SwarmWorldToView, direction).z;
+    // Not behind the camera.
+    if (along < 0.0) reach = min(reach, viewDepth * 0.5 / -along);
+    float2 from = ComputeNormalizedDeviceCoordinates(origin, _SunWorldToClip);
+    float2 to = ComputeNormalizedDeviceCoordinates(origin + direction * reach, _SunWorldToClip);
+    float pixels = max(abs(to.x - from.x) * _SwarmScreenSize.x, abs(to.y - from.y) * _SwarmScreenSize.y);
+    if (pixels < 1.0)
+    {
+        reached = reach;
+        return false;
+    }
+    int steps = min((int)ceil(pixels), SCREEN_STEPS);
+    [loop]
+    for (int index = 0; index < steps; index++)
+    {
+        // Denser near the surface, where the contact is.
+        float part = (index + random) / steps;
+        float t = reach * max(part * part, (index + 1.0) / max(pixels, 1.0));
+        if (t > reach) break;
+        float3 place = origin + direction * t;
+        float2 uv = ComputeNormalizedDeviceCoordinates(place, _SunWorldToClip);
+        if (any(uv <= 0.0) || any(uv >= 1.0)) return false;
+
+        int2 pixel = int2(uv * float2(_SwarmScreenSize));
+        float depth = _SwarmDepth[pixel];
+        float rayDepth = SwarmViewDepth(place);
+        float behind = SwarmHasSurface(depth) ? rayDepth - SwarmViewDepth(SwarmPosition(pixel, depth)) : -1.0;
+        if (behind > rayDepth * 0.0005)
+        {
+            // Behind something thick: not sure, the world ray goes on from here.
+            return behind < rayDepth * SCREEN_THICKNESS;
+        }
+        reached = t;
+    }
+    return false;
+}
+
+bool IsHidden(RaytracingAccelerationStructure structure, RayDesc ray)
+{
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(structure, 0, 0xFF, ray);
+    query.Proceed();
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+// True when the pixel was near a shadow edge in the last frame, or when nothing is known about it.
+bool IsNearEdge(uint2 halfPixel, uint2 pixel, float3 position, float3 normal)
+{
+    if (_SwarmHasHistory == 0u) return true;
+
+    float2 place = SwarmLastPlace(pixel, position);
+    if (!SwarmIsOnScreen(place)) return true;
+
+    float lastDepth = SwarmLastDepth(position);
+    float before = _SwarmLastSurface[uint2(place)].x;
+    if (!(before > 0.0) || abs(before - lastDepth) >= SwarmDepthRange(lastDepth, position, normal)) return true;
+
+    // A random step to a tile beside it hides the edges of the tiles.
+    float2 random = float2(SwarmNoise(halfPixel + 11u, 0.75487767), SwarmNoise(halfPixel + 23u, 0.56984029));
+    float2 beside = clamp(place + (random - 0.5) * 8.0, 0.0, float2(_SwarmScreenSize) - 1.0);
+    uint2 tile = min(uint2(beside) / 8u, _SwarmSeenTiles - 1u);
+    return _SunTiles[tile.y * _SwarmSeenTiles.x + tile.x] == 3u;
+}
+
+[numthreads(8, 8, 1)]
+void TraceHalf(uint2 halfPixel : SV_DispatchThreadID)
+{
+    if (any(halfPixel >= SwarmHalfSize())) return;
+
+    uint2 pixel = SwarmPixel(halfPixel);
+    float depth = _SwarmDepth[pixel];
+    if (!SwarmHasSurface(depth))
+    {
+        _SunVisibleOut[halfPixel] = 0u;
+        return;
+    }
+    float3 position = SwarmPosition(pixel, depth);
+    if (distance(position, _SwarmCameraPosition) > _SunRays.z)
+    {
+        _SunVisibleOut[halfPixel] = HAS_SURFACE | ALL_RAYS;
+        return;
+    }
+
+    float3 normal = SwarmNormal(pixel);
+    float viewDepth = SwarmViewDepth(position);
+    uint count = clamp((uint)_SunRays.x, 1u, MAXIMUM_RAYS);
+    uint rays = IsNearEdge(halfPixel, pixel, position, normal) ? count : 1u;
+    float3 light = _SunDirection.xyz;
+    float3 side = normalize(cross(light, abs(light.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 up = cross(side, light);
+    // A ray that enters its own surface (light through a leaf) has no part on the screen.
+    bool onScreen = dot(normal, light) > 0.0;
+    float3 screenStart = position + normal * (0.0005 + viewDepth * 0.0002);
+    float3 start = position + LoogaReceiverOffset(pixel);
+    // The triangles of the ray data can be a little off the drawn surface.
+    float smallest = max(0.01, viewDepth * 0.0012);
+    // Bits 0 to 3: the rays that reach the sun.
+    uint seen = 0u;
+    [loop]
+    for (uint index = 0u; index < rays; index++)
+    {
+        float turn = float((_SwarmFrame & 1023u) * count + index);
+        float across = frac(SwarmNoise(halfPixel, 0.0) + turn * 0.75487767);
+        float around = frac(SwarmNoise(halfPixel + uint2(47u, 17u), 0.0) + turn * 0.56984029);
+        float2 disk;
+        sincos(around * TWO_PI, disk.y, disk.x);
+        disk *= sqrt(across) * _SunDirection.w;
+        float3 direction = normalize(light + side * disk.x + up * disk.y);
+        float reached = 0.0;
+        if (onScreen && TraceScreen(screenStart, direction, viewDepth, SwarmNoise(halfPixel + index * 7u, 0.61803399), reached)) continue;
+
+        RayDesc ray;
+        ray.Origin = start;
+        ray.Direction = direction;
+        ray.TMin = max(reached - 0.01, smallest);
+        ray.TMax = _SunRays.y;
+        if (IsHidden(_SunWorld, ray)) continue;
+        if (_SunHasMoving != 0u && IsHidden(_SunMoving, ray)) continue;
+
+        seen |= 1u << index;
+    }
+    // One and two rays stand for all four bits.
+    if (rays == 1u) seen = seen != 0u ? ALL_RAYS : 0u;
+    else if (rays == 2u) seen |= seen << 2;
+    _SunVisibleOut[halfPixel] = HAS_SURFACE | seen;
+}
+
+[numthreads(8, 8, 1)]
+void MarkTiles(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= _SwarmSeenTiles)) return;
+
+    uint bits = 0u;
+    for (uint index = 0u; index < 16u; index++)
+    {
+        uint2 halfPixel = tile * 4u + uint2(index & 3u, index >> 2);
+        if (any(halfPixel >= SwarmHalfSize())) continue;
+        uint visible = _SunVisible[halfPixel];
+        if ((visible & HAS_SURFACE) == 0u) continue;
+        bits |= (visible & ALL_RAYS) != 0u ? 1u : 0u;
+        bits |= (visible & ALL_RAYS) != ALL_RAYS ? 2u : 0u;
+    }
+    _SunTilesOut[tile.y * _SwarmSeenTiles.x + tile.x] = bits;
+}
+
+uint TileAt(int2 tile)
+{
+    return any(tile < 0) || any(tile >= int2(_SwarmSeenTiles)) ? 0u : _SunTiles[uint(tile.y) * _SwarmSeenTiles.x + uint(tile.x)];
+}
+
+[numthreads(8, 8, 1)]
+void SpreadTiles(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= _SwarmSeenTiles)) return;
+
+    int2 center = int2(tile);
+    _SunTilesOut[tile.y * _SwarmSeenTiles.x + tile.x] = TileAt(center) | TileAt(center + int2(1, 0)) | TileAt(center - int2(1, 0)) |
+        TileAt(center + int2(0, 1)) | TileAt(center - int2(0, 1));
+}

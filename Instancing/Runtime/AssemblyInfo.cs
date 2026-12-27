@@ -11,3 +11,5 @@ using System.Runtime.CompilerServices;
 // The virtual geometry tests check the resolve pass name and the prototype parts.
 [assembly: InternalsVisibleTo("LoogaSoft.VirtualGeometry.Tests.Editor")]
 [assembly: InternalsVisibleTo("LoogaSoft.GlobalIllumination.Runtime")]
+// The ray data of the sun shadows.
+[assembly: InternalsVisibleTo("LoogaSoft.SunRays.Runtime")]

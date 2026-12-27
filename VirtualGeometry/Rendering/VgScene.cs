@@ -199,6 +199,8 @@ namespace LoogaSoft.VirtualGeometry
         private sealed class MeshEntry
         {
             public VgMeshData Data;
+            // The same data after the upload, for a reader on the CPU (VgScene.SunRays). Its owner keeps it in memory.
+            public VgMeshData Source;
             public Hash128 Hash;
             public Bounds Bounds;
             public Vector4 Sphere;
@@ -848,6 +850,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (!IsLive(handle)) return;
 
+            GeometryVersion++;
             _wind.Untrack(handle);
             if (_windCandidates.Remove(handle)) _windCandidatesDirty = true;
             RemoveFromChunk(handle);
@@ -922,6 +925,7 @@ namespace LoogaSoft.VirtualGeometry
 
         private void WriteTransform(int handle, Matrix4x4 localToWorld)
         {
+            GeometryVersion++;
             Matrix4x4 worldToLocal = localToWorld.inverse;
             int record = handle * InstanceWords;
             for (int row = 0; row < 3; row++)
@@ -1043,6 +1047,7 @@ namespace LoogaSoft.VirtualGeometry
                 entry = new MeshEntry
                 {
                     Data = data,
+                    Source = data,
                     Hash = data.SourceHash,
                     Bounds = data.Bounds,
                     Sphere = data.Sphere,
@@ -1847,6 +1852,8 @@ namespace LoogaSoft.VirtualGeometry
                 uploaded++;
             }
             LastFlushMeshes = uploaded;
+            // The instances of these meshes start to draw.
+            if (uploaded > 0) GeometryVersion++;
             _pendingMeshes.RemoveRange(0, uploaded);
             if (_pendingUploads.Count > 0)
             {

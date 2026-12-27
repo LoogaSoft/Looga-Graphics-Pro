@@ -1,0 +1,307 @@
+using System;
+using LoogaSoft.Shadows;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Rendering.Universal;
+
+namespace LoogaSoft.SunRays
+{
+    /// <summary>Records the rays of the sun and the steps that calm their noise, and writes the shadow of each pixel.</summary>
+    internal sealed class SunRayPass : IDisposable
+    {
+        private const int NormalsIndex = 2;
+        private const int GroupSize = 8;
+        private const float RayLength = 1000f;
+        // Unreal: r.MegaLights.Temporal.MaxFramesAccumulated.
+        private const float LongestHistory = 12f;
+
+        private static readonly ProfilingSampler PassSampler = new("Looga Sun Rays");
+        private static readonly ProfilingSampler TraceSampler = new("Looga Sun Rays Trace");
+        private static readonly ProfilingSampler SmoothSampler = new("Looga Sun Rays Smooth");
+
+        private static class Ids
+        {
+            // The inputs of the Looga LightSwarm shader library.
+            public static readonly int ScreenSize = Shader.PropertyToID("_SwarmScreenSize");
+            public static readonly int SeenTiles = Shader.PropertyToID("_SwarmSeenTiles");
+            public static readonly int Frame = Shader.PropertyToID("_SwarmFrame");
+            public static readonly int OctahedralNormals = Shader.PropertyToID("_SwarmOctahedralNormals");
+            public static readonly int ClipToWorld = Shader.PropertyToID("_SwarmClipToWorld");
+            public static readonly int WorldToView = Shader.PropertyToID("_SwarmWorldToView");
+            public static readonly int CameraPosition = Shader.PropertyToID("_SwarmCameraPosition");
+            public static readonly int HasHistory = Shader.PropertyToID("_SwarmHasHistory");
+            public static readonly int UsesMotion = Shader.PropertyToID("_SwarmUsesMotion");
+            public static readonly int StillViewProjection = Shader.PropertyToID("_SwarmStillViewProjection");
+            public static readonly int LastViewProjection = Shader.PropertyToID("_SwarmLastViewProjection");
+            public static readonly int LastWorldToView = Shader.PropertyToID("_SwarmLastWorldToView");
+            public static readonly int Depth = Shader.PropertyToID("_SwarmDepth");
+            public static readonly int Normals = Shader.PropertyToID("_SwarmGBuffer2");
+            public static readonly int Motion = Shader.PropertyToID("_SwarmMotion");
+            public static readonly int LastSurface = Shader.PropertyToID("_SwarmLastSurface");
+
+            public static readonly int World = Shader.PropertyToID("_SunWorld");
+            public static readonly int Moving = Shader.PropertyToID("_SunMoving");
+            public static readonly int HasMoving = Shader.PropertyToID("_SunHasMoving");
+            public static readonly int Direction = Shader.PropertyToID("_SunDirection");
+            public static readonly int Rays = Shader.PropertyToID("_SunRays");
+            public static readonly int WorldToClip = Shader.PropertyToID("_SunWorldToClip");
+            public static readonly int VisibleOut = Shader.PropertyToID("_SunVisibleOut");
+            public static readonly int Visible = Shader.PropertyToID("_SunVisible");
+            public static readonly int TilesOut = Shader.PropertyToID("_SunTilesOut");
+            public static readonly int Tiles = Shader.PropertyToID("_SunTiles");
+            public static readonly int Smooth = Shader.PropertyToID("_SunSmooth");
+            public static readonly int Light = Shader.PropertyToID("_SunLight");
+            public static readonly int LightOut = Shader.PropertyToID("_SunLightOut");
+            public static readonly int Last = Shader.PropertyToID("_SunLast");
+            public static readonly int LastMoments = Shader.PropertyToID("_SunLastMoments");
+            public static readonly int New = Shader.PropertyToID("_SunNew");
+            public static readonly int NewMoments = Shader.PropertyToID("_SunNewMoments");
+            public static readonly int NewSurface = Shader.PropertyToID("_SunNewSurface");
+            public static readonly int NewOut = Shader.PropertyToID("_SunNewOut");
+            public static readonly int MomentsOut = Shader.PropertyToID("_SunMomentsOut");
+            public static readonly int SurfaceOut = Shader.PropertyToID("_SunSurfaceOut");
+            public static readonly int Trust = Shader.PropertyToID("_SunTrust");
+            public static readonly int TrustOut = Shader.PropertyToID("_SunTrustOut");
+            public static readonly int Target = Shader.PropertyToID("_SunTarget");
+        }
+
+        private sealed class PassData
+        {
+            public SunRayPass Pass;
+            public SunRayScene Scene;
+            public Camera Camera;
+            public Vector2Int Size;
+            public Matrix4x4 WorldToView;
+            public Matrix4x4 WorldToClip;
+            public Vector3 CameraPosition;
+            public bool OctahedralNormals;
+            public bool UsesMotion;
+            // The way to the sun, and the radius of the sun as a slope.
+            public Vector4 Direction;
+            public Vector4 Rays;
+            public Vector4 Smooth;
+            public TextureHandle Depth;
+            public TextureHandle Normals;
+            public TextureHandle Motion;
+            public TextureHandle Visible;
+            public TextureHandle Light;
+            public TextureHandle Trust;
+            public TextureHandle Target;
+        }
+
+        private readonly ComputeShader _trace = Resources.Load<ComputeShader>("LoogaSunRayTrace");
+        private readonly ComputeShader _smooth = Resources.Load<ComputeShader>("LoogaSunRaySmooth");
+        private readonly SunRayHistory _history = new();
+        private readonly int _traceKernel;
+        private readonly int _markKernel;
+        private readonly int _spreadKernel;
+        private readonly int _resolveKernel;
+        private readonly int _accumulateKernel;
+        private readonly int _filterKernel;
+
+        public SunRayPass()
+        {
+            if (!_trace || !_smooth) return;
+
+            _traceKernel = _trace.FindKernel("TraceHalf");
+            _markKernel = _trace.FindKernel("MarkTiles");
+            _spreadKernel = _trace.FindKernel("SpreadTiles");
+            _resolveKernel = _smooth.FindKernel("Resolve");
+            _accumulateKernel = _smooth.FindKernel("Accumulate");
+            _filterKernel = _smooth.FindKernel("FilterPixels");
+        }
+
+        /// <summary>False while the editor compiles the shaders, and on a card that cannot run them.</summary>
+        public bool IsSupported => _trace && _smooth && _trace.IsSupported(_traceKernel) && _trace.IsSupported(_markKernel) &&
+            _trace.IsSupported(_spreadKernel) && _smooth.IsSupported(_resolveKernel) && _smooth.IsSupported(_accumulateKernel) &&
+            _smooth.IsSupported(_filterKernel);
+
+        /// <summary>The next frame starts without a history.</summary>
+        public void Forget()
+        {
+            _history.Forget();
+        }
+
+        /// <summary>Records the pass. False when the frame has no depth or normals.</summary>
+        public bool Record(RenderGraph renderGraph, ContextContainer frameData, TextureHandle target, SunRayScene scene,
+            in LoogaShadowResolvedSettings settings, Vector3 toSun, int rays)
+        {
+            var resources = frameData.Get<UniversalResourceData>();
+            var cameraData = frameData.Get<UniversalCameraData>();
+            TextureHandle[] gBuffer = resources.gBuffer;
+            TextureHandle depth = resources.activeDepthTexture;
+            if (gBuffer == null || gBuffer.Length <= NormalsIndex || !gBuffer[NormalsIndex].IsValid() || !depth.IsValid()) return false;
+
+            var size = new Vector2Int(cameraData.cameraTargetDescriptor.width, cameraData.cameraTargetDescriptor.height);
+            _history.Begin(cameraData.camera, size);
+
+            using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga Sun Rays", out PassData data, PassSampler);
+            Matrix4x4 worldToView = cameraData.GetViewMatrix();
+            Matrix4x4 viewToClip = GL.GetGPUProjectionMatrix(cameraData.GetProjectionMatrix(), true);
+            data.Pass = this;
+            data.Scene = scene;
+            data.Camera = cameraData.camera;
+            data.Size = size;
+            data.WorldToView = worldToView;
+            data.WorldToClip = viewToClip * worldToView;
+            data.CameraPosition = cameraData.worldSpaceCameraPos;
+            data.OctahedralNormals = Shader.IsKeywordEnabled("_GBUFFER_NORMALS_OCT");
+            // The Scene view has no motion vectors.
+            data.UsesMotion = resources.motionVectorColor.IsValid() && cameraData.cameraType != CameraType.SceneView;
+            // The softness of the shadow settings makes the sun larger, as for the shadow pages.
+            float slope = Mathf.Tan(settings.SourceAngularDiameter * 0.5f * Mathf.Deg2Rad) * settings.Softness;
+            data.Direction = new Vector4(toSun.x, toSun.y, toSun.z, slope);
+            data.Rays = new Vector4(rays, RayLength, settings.ShadowDistance, 0f);
+            data.Smooth = new Vector4(LongestHistory, settings.ShadowDistance * LoogaShadowResolvedSettings.FadeStart,
+                settings.ShadowDistance, 0f);
+            data.Depth = depth;
+            data.Normals = gBuffer[NormalsIndex];
+            data.Motion = data.UsesMotion ? resources.motionVectorColor : TextureHandle.nullHandle;
+            data.Target = target;
+            data.Visible = CreateTexture(renderGraph, (size + Vector2Int.one) / 2, GraphicsFormat.R8_UInt, "Looga Sun Rays Visible");
+            data.Light = CreateTexture(renderGraph, size, GraphicsFormat.R16_SFloat, "Looga Sun Rays Light");
+            data.Trust = CreateTexture(renderGraph, size, GraphicsFormat.R8_UNorm, "Looga Sun Rays Trust");
+            builder.UseTexture(data.Depth);
+            builder.UseTexture(data.Normals);
+            if (data.UsesMotion) builder.UseTexture(data.Motion);
+            builder.UseTexture(data.Visible, AccessFlags.ReadWrite);
+            builder.UseTexture(data.Light, AccessFlags.ReadWrite);
+            builder.UseTexture(data.Trust, AccessFlags.ReadWrite);
+            builder.UseTexture(data.Target, AccessFlags.Write);
+            builder.AllowPassCulling(false);
+            builder.AllowGlobalStateModification(true);
+            builder.SetRenderFunc(static (PassData passData, UnsafeGraphContext context) =>
+                passData.Pass.Execute(CommandBufferHelpers.GetNativeCommandBuffer(context.cmd), passData));
+            return true;
+        }
+
+        public void Dispose()
+        {
+            _history.Dispose();
+        }
+
+        private static TextureHandle CreateTexture(RenderGraph renderGraph, Vector2Int size, GraphicsFormat format, string name)
+        {
+            return renderGraph.CreateTexture(new TextureDesc(size.x, size.y)
+            {
+                name = name,
+                format = format,
+                enableRandomWrite = true,
+                clearBuffer = false
+            });
+        }
+
+        private void Execute(CommandBuffer commands, PassData data)
+        {
+            data.Scene.Record(commands);
+            using (new ProfilingScope(commands, TraceSampler))
+            {
+                Trace(commands, data);
+            }
+            using (new ProfilingScope(commands, SmoothSampler))
+            {
+                FindEdges(commands, data);
+                Resolve(commands, data);
+                Accumulate(commands, data);
+                FilterPixels(commands, data);
+            }
+            _history.MarkRendered();
+        }
+
+        private void Trace(CommandBuffer commands, PassData data)
+        {
+            LoogaShadowReceiverOffsets.Bind(commands, data.Camera);
+            SetScreen(commands, _trace, _traceKernel, data);
+            bool hasMoving = data.Scene.HasMoving;
+            commands.SetRayTracingAccelerationStructure(_trace, _traceKernel, Ids.World, data.Scene.World);
+            // Without moving things the shader does not read this one, but it needs a value.
+            commands.SetRayTracingAccelerationStructure(_trace, _traceKernel, Ids.Moving, hasMoving ? data.Scene.Moving : data.Scene.World);
+            commands.SetComputeIntParam(_trace, Ids.HasMoving, hasMoving ? 1 : 0);
+            commands.SetComputeVectorParam(_trace, Ids.Direction, data.Direction);
+            commands.SetComputeVectorParam(_trace, Ids.Rays, data.Rays);
+            commands.SetComputeMatrixParam(_trace, Ids.WorldToClip, data.WorldToClip);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.VisibleOut, data.Visible);
+            commands.SetComputeBufferParam(_trace, _traceKernel, Ids.Tiles, _history.Edges);
+            Vector2Int half = (data.Size + Vector2Int.one) / 2;
+            commands.DispatchCompute(_trace, _traceKernel, Groups(half.x), Groups(half.y), 1);
+        }
+
+        // Finds the tiles with light and shadow for the next frame.
+        private void FindEdges(CommandBuffer commands, PassData data)
+        {
+            Vector2Int tiles = _history.Tiles;
+            commands.SetComputeTextureParam(_trace, _markKernel, Ids.Visible, data.Visible);
+            commands.SetComputeBufferParam(_trace, _markKernel, Ids.TilesOut, _history.NewEdges);
+            commands.DispatchCompute(_trace, _markKernel, Groups(tiles.x), Groups(tiles.y), 1);
+            commands.SetComputeBufferParam(_trace, _spreadKernel, Ids.Tiles, _history.NewEdges);
+            commands.SetComputeBufferParam(_trace, _spreadKernel, Ids.TilesOut, _history.Edges);
+            commands.DispatchCompute(_trace, _spreadKernel, Groups(tiles.x), Groups(tiles.y), 1);
+        }
+
+        private void Resolve(CommandBuffer commands, PassData data)
+        {
+            SetScreen(commands, _smooth, _resolveKernel, data);
+            commands.SetComputeVectorParam(_smooth, Ids.Smooth, data.Smooth);
+            commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.Visible, data.Visible);
+            commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.LightOut, data.Light);
+            commands.DispatchCompute(_smooth, _resolveKernel, Groups(data.Size.x), Groups(data.Size.y), 1);
+        }
+
+        private void Accumulate(CommandBuffer commands, PassData data)
+        {
+            SunRayHistory.Frame last = _history.Last;
+            SunRayHistory.Frame now = _history.Now;
+            SetScreen(commands, _smooth, _accumulateKernel, data);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.Light, data.Light);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.Last, last.Light);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.LastMoments, last.Moments);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.NewOut, now.Light);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.MomentsOut, now.Moments);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.SurfaceOut, now.Surface);
+            commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.TrustOut, data.Trust);
+            commands.DispatchCompute(_smooth, _accumulateKernel, Groups(data.Size.x), Groups(data.Size.y), 1);
+        }
+
+        private void FilterPixels(CommandBuffer commands, PassData data)
+        {
+            SunRayHistory.Frame now = _history.Now;
+            SetScreen(commands, _smooth, _filterKernel, data);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.Light, data.Light);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.New, now.Light);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.NewMoments, now.Moments);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.NewSurface, now.Surface);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.Trust, data.Trust);
+            commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.Target, data.Target);
+            commands.DispatchCompute(_smooth, _filterKernel, Groups(data.Size.x), Groups(data.Size.y), 1);
+        }
+
+        private void SetScreen(CommandBuffer commands, ComputeShader shader, int kernel, PassData data)
+        {
+            SunRayHistory.Frame last = _history.Last;
+            commands.SetComputeIntParams(shader, Ids.ScreenSize, data.Size.x, data.Size.y);
+            commands.SetComputeIntParams(shader, Ids.SeenTiles, _history.Tiles.x, _history.Tiles.y);
+            commands.SetComputeIntParam(shader, Ids.Frame, Time.renderedFrameCount);
+            commands.SetComputeIntParam(shader, Ids.OctahedralNormals, data.OctahedralNormals ? 1 : 0);
+            commands.SetComputeMatrixParam(shader, Ids.ClipToWorld, data.WorldToClip.inverse);
+            commands.SetComputeMatrixParam(shader, Ids.WorldToView, data.WorldToView);
+            commands.SetComputeVectorParam(shader, Ids.CameraPosition, data.CameraPosition);
+            commands.SetComputeIntParam(shader, Ids.HasHistory, _history.IsValid ? 1 : 0);
+            commands.SetComputeIntParam(shader, Ids.UsesMotion, data.UsesMotion ? 1 : 0);
+            commands.SetComputeMatrixParam(shader, Ids.StillViewProjection, _history.Now.ViewProjection);
+            commands.SetComputeMatrixParam(shader, Ids.LastViewProjection, last.ViewProjection);
+            commands.SetComputeMatrixParam(shader, Ids.LastWorldToView, last.WorldToView);
+            commands.SetComputeTextureParam(shader, kernel, Ids.Depth, data.Depth, 0, RenderTextureSubElement.Depth);
+            commands.SetComputeTextureParam(shader, kernel, Ids.Normals, data.Normals);
+            commands.SetComputeTextureParam(shader, kernel, Ids.LastSurface, last.Surface);
+            if (data.UsesMotion) commands.SetComputeTextureParam(shader, kernel, Ids.Motion, data.Motion);
+            else commands.SetComputeTextureParam(shader, kernel, Ids.Motion, Texture2D.blackTexture);
+        }
+
+        private static int Groups(int count)
+        {
+            return (count + GroupSize - 1) / GroupSize;
+        }
+    }
+}

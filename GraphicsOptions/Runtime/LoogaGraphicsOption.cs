@@ -14,6 +14,7 @@ namespace LoogaSoft.GraphicsOptions
 
         private readonly Action<int> _apply;
         private readonly int[] _qualityLevels;
+        private readonly Func<bool> _isAvailable;
 
         /// <summary>Creates a developer option. It does nothing until it is registered and gets a level.</summary>
         /// <param name="id">A stable name for saved choices.</param>
@@ -22,8 +23,9 @@ namespace LoogaSoft.GraphicsOptions
         /// <param name="tooltip">What the option changes.</param>
         /// <param name="levels">The level names, from fastest to best.</param>
         /// <param name="apply">Applies a level, or the project setting for <see cref="ProjectLevel"/>.</param>
+        /// <param name="isAvailable">False: this computer cannot use the option. Null: every computer can.</param>
         public LoogaGraphicsOption(string id, string category, string name, string tooltip, IReadOnlyList<string> levels,
-            Action<int> apply)
+            Action<int> apply, Func<bool> isAvailable = null)
         {
             if (string.IsNullOrEmpty(id)) throw new ArgumentException("An option needs an id.", nameof(id));
             if (levels == null || levels.Count == 0) throw new ArgumentException("An option needs levels.", nameof(levels));
@@ -34,6 +36,7 @@ namespace LoogaSoft.GraphicsOptions
             Tooltip = tooltip;
             Levels = levels;
             _apply = apply ?? throw new ArgumentNullException(nameof(apply));
+            _isAvailable = isAvailable;
         }
 
         /// <summary>Creates an option of a quality group.</summary>
@@ -44,9 +47,10 @@ namespace LoogaSoft.GraphicsOptions
         /// <param name="levels">The level names, from fastest to best.</param>
         /// <param name="qualityLevels">The level for each of <see cref="LoogaQualityGroup.Levels"/>. The last one must be the same as the project setting.</param>
         /// <param name="apply">Applies a level, or the project setting for <see cref="ProjectLevel"/>.</param>
+        /// <param name="isAvailable">False: this computer cannot use the option. Null: every computer can.</param>
         public LoogaGraphicsOption(string id, LoogaQualityGroup group, string name, string tooltip, IReadOnlyList<string> levels,
-            int[] qualityLevels, Action<int> apply)
-            : this(id, group?.Name, name, tooltip, levels, apply)
+            int[] qualityLevels, Action<int> apply, Func<bool> isAvailable = null)
+            : this(id, group?.Name, name, tooltip, levels, apply, isAvailable)
         {
             Group = group ?? throw new ArgumentNullException(nameof(group));
             if (qualityLevels == null || qualityLevels.Length != group.Levels.Count)
@@ -67,6 +71,10 @@ namespace LoogaSoft.GraphicsOptions
         public IReadOnlyList<string> Levels { get; }
         /// <summary>The setting of the player that sets this option, or null: a developer option.</summary>
         public LoogaQualityGroup Group { get; }
+        /// <summary>
+        /// False when this computer cannot use the option, for example without ray tracing hardware. Its levels then change nothing.
+        /// </summary>
+        public bool IsAvailable => _isAvailable == null || _isAvailable();
         /// <summary>The level that replaces the group, or <see cref="ProjectLevel"/>.</summary>
         public int Level { get; private set; } = ProjectLevel;
         /// <summary>The level that applies now, or <see cref="ProjectLevel"/>: the project setting.</summary>

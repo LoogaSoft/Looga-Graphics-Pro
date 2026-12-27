@@ -144,6 +144,8 @@ The **Looga GTAO** renderer feature owns ground-truth ambient occlusion. Enable 
 
 The **Looga Shadows** renderer feature owns the package's virtual shadow-map path. Its runtime, editor tooling, validation content, and documentation live under the `Shadows` module in this package.
 
+On a graphics card with ray tracing hardware, **Looga Sun Rays** traces the sun shadows of the opaque surfaces (on by default, deferred rendering, one camera at a time). It needs the Looga Shadows feature, which draws the shadows of fog, water and other transparent surfaces, and all shadows on other cards. Set `LoogaSunRays.Rays` or the graphics option Ray-Traced Sun Shadows: 0 (off), 2 or 4 rays.
+
 ## Virtual Geometry
 
 Virtual geometry draws dense static meshes as clusters, with a GPU-selected cut, a software raster for small clusters and a G-buffer resolve (Nanite-like) in Deferred and Deferred+. It supports `.vgmesh` assets, Looga Instancing prototypes, per-instance custom data, masked materials and Looga Shadows. See [Virtual Geometry](Documentation~/virtual-geometry.md) for setup, the material contract, the support report and limits.

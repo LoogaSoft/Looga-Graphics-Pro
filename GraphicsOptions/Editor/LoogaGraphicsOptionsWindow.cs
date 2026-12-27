@@ -187,6 +187,12 @@ namespace LoogaSoft.GraphicsOptions.Editor
             // The first choice is no override, so a level is one less than its index.
             var row = new DropdownField(option.Name, choices, option.Level + 1) { tooltip = option.Tooltip };
             row.labelElement.style.minWidth = LabelWidth;
+            if (!option.IsAvailable)
+            {
+                row.SetValueWithoutNotify("Not supported by this graphics card");
+                row.SetEnabled(false);
+                return row;
+            }
             row.RegisterValueChangedCallback(_ => LoogaGraphicsOptions.SetLevel(option, row.index - 1));
             return row;
         }

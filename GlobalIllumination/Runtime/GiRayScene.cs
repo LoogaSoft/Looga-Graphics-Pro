@@ -71,7 +71,10 @@ namespace LoogaSoft.GlobalIllumination
                     managementMode = RayTracingAccelerationStructure.ManagementMode.Manual,
                     rayTracingModeMask = RayTracingAccelerationStructure.RayTracingModeMask.Everything,
                     layerMask = -1,
-                    buildFlagsStaticGeometries = RayTracingAccelerationStructureBuildFlags.PreferFastTrace
+                    buildFlagsStaticGeometries = RayTracingAccelerationStructureBuildFlags.PreferFastTrace,
+                    // Compaction moves the mesh data that all structures share. The others (Looga Sun Rays) keep the old
+                    // addresses, and the GPU stops.
+                    enableCompaction = false
                 });
             }
             else

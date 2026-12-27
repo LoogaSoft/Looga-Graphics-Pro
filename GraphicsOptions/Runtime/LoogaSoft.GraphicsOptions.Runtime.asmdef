@@ -8,6 +8,7 @@
     "LoogaSoft.Lighting.Runtime",
     "LoogaSoft.LightSwarm.Runtime",
     "LoogaSoft.Shadows.Runtime",
+    "LoogaSoft.SunRays.Runtime",
     "LoogaSoft.VirtualGeometry.Rendering",
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.RenderPipelines.Universal.Runtime"

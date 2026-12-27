@@ -164,6 +164,8 @@ namespace LoogaSoft.Shadows
 
         // Texels around each tap: bilinear footprint and the 3 x 3 texel tent of the resolve.
         private const float TapMarginTexels = 2f;
+        // The 7 x 7 texel tent of the transparent surfaces (LoogaTransparentShadowPages.hlsl).
+        private const float TransparentTapTexels = 4f;
 
         /// <summary>
         /// True (default): each pixel marks the pages of its own sample reach (exact marks). False: one rectangle for the 2 x 2
@@ -303,6 +305,8 @@ namespace LoogaSoft.Shadows
         /// <summary>
         /// Records the marking pass before the resolve. Returns the camera's marking state, whose buffer the coverage
         /// check of the resolve reads, or null when the camera cannot mark. The resolve then calls FinishFrame.
+        /// transparentOnly: no resolve reads the pages (LoogaSunShadowSource), so the marks cover only the small filter of the
+        /// transparent surfaces.
         /// </summary>
         public CameraState RecordPass(
             RenderGraph renderGraph,
@@ -315,7 +319,8 @@ namespace LoogaSoft.Shadows
             LoogaShadowPageTable.LevelKey[] levelKeys,
             LoogaShadowPageCheck check,
             bool kernelTexelLevels,
-            bool readback)
+            bool readback,
+            bool transparentOnly = false)
         {
             Camera camera = cameraData.camera;
             // Single-pass XR depth is a texture array, which the marking does not read.
@@ -352,10 +357,12 @@ namespace LoogaSoft.Shadows
                 1f / settings.AtlasResolution,
                 settings.TileResolution,
                 1f / settings.TileResolution);
+            float maximumPenumbra = transparentOnly ? 0f : settings.MaximumPenumbra;
+            float tapMargin = transparentOnly ? TransparentTapTexels : TapMarginTexels;
             passData.SoftShadowData = new Vector4(
                 settings.SourceAngularDiameter,
                 settings.Softness,
-                settings.MaximumPenumbra,
+                maximumPenumbra,
                 settings.ClipmapBlend);
             // The marks follow the resolve's kernel level (stage C2 step 6d2, _LoogaShadowLevelOptions).
             passData.LevelOptions = new Vector4(kernelTexelLevels ? 1f : 0f, 0f, 0f, settings.KernelRadiusScale);
@@ -372,12 +379,12 @@ namespace LoogaSoft.Shadows
                 float kernelRadius = level + 1 < settings.ClipmapCount
                     ? clipmapRadii[level].x * settings.KernelRadiusScale
                     : float.MaxValue;
-                float searchWorld = Mathf.Min(settings.MaximumPenumbra, kernelRadius * BlockerSearchRadiusScale);
+                float searchWorld = Mathf.Min(maximumPenumbra, kernelRadius * BlockerSearchRadiusScale);
                 float filterWorld = separateSearch
-                    ? Mathf.Min(settings.MaximumPenumbra, kernelRadius * FilterRadiusScale)
+                    ? Mathf.Min(maximumPenumbra, kernelRadius * FilterRadiusScale)
                     : searchWorld;
-                passData.Reach[level] = new Vector4(filterWorld / texelSize + TapMarginTexels,
-                    searchWorld / texelSize + TapMarginTexels, 0f, 0f);
+                passData.Reach[level] = new Vector4(filterWorld / texelSize + tapMargin,
+                    searchWorld / texelSize + tapMargin, 0f, 0f);
             }
 
             state.Sequence++;
