@@ -39,6 +39,8 @@ int _SkyIsDrawn;
 // Modes of the lighting pass that only the full shader has.
 int _LoogaGTBNDebugMode;
 int _LoogaGiEnabled;
+// 1: LightSwarm holds the light of the local lights. It is 0 where the light tiles of Unity have none. 2: LightSwarm has more
+// lights than Unity (LightSwarmPass.cs), so these light tiles do not show where its light is.
 int _LoogaLightSwarm;
 
 groupshared uint GroupNeeds;
@@ -92,7 +94,7 @@ void Classify(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint ind
 {
     if (index == 0u)
     {
-        const bool needsFull = _LoogaGTBNDebugMode != 0 || _LoogaGiEnabled == 2 || _LoogaLightSwarm != 0 ||
+        const bool needsFull = _LoogaGTBNDebugMode != 0 || _LoogaGiEnabled == 2 || _LoogaLightSwarm > 1 ||
             URP_FP_DIRECTIONAL_LIGHTS_COUNT > 0u;
         GroupNeeds = needsFull ? NEEDS_FULL_LIGHTING : 0u;
         GroupSeesLights = !needsFull && SeesLights(group.xy) ? 1u : 0u;

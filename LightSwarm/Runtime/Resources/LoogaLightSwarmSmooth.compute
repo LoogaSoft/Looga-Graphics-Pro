@@ -295,9 +295,17 @@ void KeepNeighbour(uint2 group, uint2 place)
 {
     const int2 pixel = clamp(int2(group * GROUP + place) - int(BORDER), 0, int2(_SwarmScreenSize) - 1);
     const uint index = place.y * SIDE + place.x;
-    const bool fits = _SwarmCertainty[pixel] > 0.0;
-    g_Diffuse[index] = fits ? ToYCoCg(_SwarmDiffuse[pixel] * Exposure()) : float3(-1.0, 0.0, 0.0);
-    g_Specular[index] = fits ? ToYCoCg(_SwarmSpecular[pixel] * Exposure()) : float3(-1.0, 0.0, 0.0);
+    const float certainty = _SwarmCertainty[pixel];
+    float3 diffuse = float3(certainty > 0.0 ? 0.0 : -1.0, 0.0, 0.0);
+    float3 specular = diffuse;
+    // The textures can have old values where no light reaches the pixel.
+    if (certainty > 0.0 && certainty < SWARM_NO_LIGHT_LIMIT)
+    {
+        diffuse = ToYCoCg(_SwarmDiffuse[pixel] * Exposure());
+        specular = ToYCoCg(_SwarmSpecular[pixel] * Exposure());
+    }
+    g_Diffuse[index] = diffuse;
+    g_Specular[index] = specular;
 }
 
 // Blends the light of this frame into the history of the same surface.

@@ -12,6 +12,7 @@
 // Keep in sync with LightSwarmPass.
 #define GRID_GROUP 8u
 #define SCREEN_GROUP 8u
+#define SAMPLE_SIDE (SCREEN_GROUP / 2u + 2u)
 // The first slice ends near this distance, in meters. The slices then grow evenly to 1,024 m.
 #define SLICE_NEAR 0.5
 #define SLICE_SCALE (float(SWARM_SLICES) / 11.0)
@@ -34,6 +35,8 @@ float _SwarmMaximumHiddenWeight;
 // Unreal: r.MegaLights.GuideByHistory.LightHiddenWeight. x: this place has a history. y: it has none.
 float2 _SwarmHiddenChance;
 uint _SwarmAveragedFrames;
+// 0 = the next step does not read the light of a pixel with SWARM_NO_LIGHT, so a group without samples does not write it.
+uint _SwarmWritesDark;
 
 // The first light in _SwarmCellLights and the number of lights.
 RWStructuredBuffer<uint> _SwarmCellsOut;
@@ -355,9 +358,26 @@ uint2 ChooseSamples(uint2 pixel, float3 position, float3 normal, float viewDepth
     return fits ? chosen : fallback;
 }
 
+// Not 0 when a pixel that the group can choose has a sample.
+groupshared uint g_HasSamples;
+
 [numthreads(SCREEN_GROUP, SCREEN_GROUP, 1)]
-void ShadeSamples(uint2 pixel : SV_DispatchThreadID)
+void ShadeSamples(uint2 group : SV_GroupID, uint index : SV_GroupIndex, uint2 pixel : SV_DispatchThreadID)
 {
+    if (index == 0u)
+        g_HasSamples = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    // The half resolution pixels of ChooseSamples: those of the group and one more on each side.
+    if (index < SAMPLE_SIDE * SAMPLE_SIDE)
+    {
+        const int2 place = int2(index % SAMPLE_SIDE, index / SAMPLE_SIDE) - 1;
+        const int2 halfPixel = clamp(int2(group * (SCREEN_GROUP / 2u)) + place, 0, int2(SwarmHalfSize()) - 1);
+        if (any(_SwarmSamples[halfPixel] != 0u))
+            InterlockedOr(g_HasSamples, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (any(pixel >= _SwarmScreenSize))
         return;
 
@@ -365,6 +385,18 @@ void ShadeSamples(uint2 pixel : SV_DispatchThreadID)
     float3 specular = 0.0;
     float certainty = 0.0;
     const float depth = _SwarmDepth[pixel];
+    // Most of a large scene has no local light.
+    if (g_HasSamples == 0u)
+    {
+        _SwarmCertaintyOut[pixel] = SwarmHasSurface(depth) ? SWARM_NO_LIGHT : 0.0;
+        if (_SwarmWritesDark != 0u)
+        {
+            _SwarmDiffuseOut[pixel] = 0.0;
+            _SwarmSpecularOut[pixel] = 0.0;
+        }
+        return;
+    }
+
     if (SwarmHasSurface(depth))
     {
         const float wanted = float(clamp(_SwarmSampleCount, 1u, SWARM_MAX_SAMPLES));
@@ -377,12 +409,12 @@ void ShadeSamples(uint2 pixel : SV_DispatchThreadID)
         SwarmSurface surface = (SwarmSurface)0;
         if (visible != 0u)
             surface = SwarmLoadSurface(pixel, depth);
-        for (uint index = 0u; index < SWARM_MAX_SAMPLES; index++)
+        for (uint choice = 0u; choice < SWARM_MAX_SAMPLES; choice++)
         {
-            if (packed[index] == 0u || ((visible >> index) & 1u) == 0u)
+            if (packed[choice] == 0u || ((visible >> choice) & 1u) == 0u)
                 continue;
 
-            const SwarmSample swarmSample = SwarmUnpack(packed[index]);
+            const SwarmSample swarmSample = SwarmUnpack(packed[choice]);
             const SwarmLight light = _SwarmLights[swarmSample.light];
             const float3 offset = light.position - surface.position;
             if (dot(offset, offset) >= light.range * light.range)

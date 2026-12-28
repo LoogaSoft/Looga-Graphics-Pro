@@ -49,6 +49,7 @@ namespace LoogaSoft.LightSwarm
             public TextureHandle SmoothDiffuse;
             public TextureHandle SmoothSpecular;
             public TextureHandle Trust;
+            public bool HasMoreLights;
             public TextureHandle Motion;
             public LightSwarmHistory History;
             public bool Smooths;
@@ -120,6 +121,7 @@ namespace LoogaSoft.LightSwarm
             public static readonly int Exposure = Shader.PropertyToID("_SwarmExposure");
             public static readonly int CellsOut = Shader.PropertyToID("_SwarmCellsOut");
             public static readonly int CellLightsOut = Shader.PropertyToID("_SwarmCellLightsOut");
+            public static readonly int WritesDark = Shader.PropertyToID("_SwarmWritesDark");
             public static readonly int CellLightCount = Shader.PropertyToID("_SwarmCellLightCount");
             public static readonly int Cells = Shader.PropertyToID("_SwarmCells");
             public static readonly int CellLights = Shader.PropertyToID("_SwarmCellLights");
@@ -239,6 +241,7 @@ namespace LoogaSoft.LightSwarm
         {
             var resources = frameData.Get<UniversalResourceData>();
             var cameraData = frameData.Get<UniversalCameraData>();
+            var lightData = frameData.Get<UniversalLightData>();
             TextureHandle[] gBuffer = resources.gBuffer;
             TextureHandle depth = resources.activeDepthTexture;
             if (gBuffer == null || gBuffer.Length < GBufferCount || !depth.IsValid()) return;
@@ -260,6 +263,8 @@ namespace LoogaSoft.LightSwarm
             data.OctahedralNormals = Shader.IsKeywordEnabled("_GBUFFER_NORMALS_OCT");
             data.History = _history;
             data.Smooths = Smooths;
+            // The lighting pass finds its simple tiles with the light list of URP. That list can be shorter.
+            data.HasMoreLights = _lights.Count > lightData.additionalLightsCount;
             data.FiltersPixels = FiltersNearPixels;
             // The choice of the lights needs the last surfaces.
             data.AvoidsHidden = data.Smooths && LoogaLightSwarm.AvoidHiddenLights;
@@ -367,7 +372,7 @@ namespace LoogaSoft.LightSwarm
                     Average(commands, data);
                 }
             }
-            commands.SetGlobalInteger(Ids.Enabled, 1);
+            commands.SetGlobalInteger(Ids.Enabled, data.HasMoreLights ? 2 : 1);
             data.History.MarkRendered();
         }
 
@@ -426,6 +431,7 @@ namespace LoogaSoft.LightSwarm
         {
             commands.SetComputeFloatParam(_shader, Ids.MaximumWeight, MaximumWeight);
             commands.SetComputeFloatParam(_shader, Ids.MaximumHiddenWeight, MaximumHiddenWeight);
+            commands.SetComputeIntParam(_shader, Ids.WritesDark, data.Smooths ? 0 : 1);
             SetSurface(commands, _shade, data);
             commands.SetComputeTextureParam(_shader, _shade, Ids.CertaintyOut, data.Certainty);
             commands.SetComputeTextureParam(_shader, _shade, Ids.Samples, data.Samples);
