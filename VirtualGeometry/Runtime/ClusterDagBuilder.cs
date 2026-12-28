@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -170,17 +171,20 @@ namespace LoogaSoft.VirtualGeometry
                 settings.Simplifier == ClusterSimplifierKind.Quadric ?
                     (int)Math.Ceiling(QuadricVertexCapacity * (double)positions.Length) : 0;
 
-            var source = new SourceData(positions, normals, attributes, uvs, indices, triangleMaterials, extraVertices);
+            var source = new SourceData(positions, normals, attributes, uvs, indices, triangleMaterials);
             var cardData = new CardData(cards);
-            BrickData brickData = bricks != null ? new BrickData(bricks, positions.Length + extraVertices) : null;
+            BrickData brickData = bricks != null ? new BrickData(bricks, positions.Length) : null;
             // The coverage rays of the voxels hit the source triangles (as the Nanite ray tracing scene of the leaves).
             Phase("ray scene");
-            brickData?.BuildScene(source.Positions, source.Indices, source.Materials, source.HasMaterials, normals);
+            // Builds that add vertices (all plants) use the triangle normals there: the stored plants have this look.
+            brickData?.BuildScene(source.Positions, source.Indices, source.Materials, source.HasMaterials,
+                extraVertices == 0 ? normals : null);
             Phase("level 0");
             Cancellation.ThrowIfCancellationRequested();
             try
             {
-                return Build(source, cardData, settings, brickData, assembly, preserveArea, positions.Length);
+                return Build(source, cardData, settings, brickData, assembly, preserveArea, positions.Length,
+                    positions.Length + extraVertices);
             }
             finally
             {
@@ -280,18 +284,20 @@ namespace LoogaSoft.VirtualGeometry
 
         #region Build
         private static ClusterDag Build(in SourceData source, in CardData cards, in ClusterDagSettings settings,
-            BrickData bricks, ClusterAssemblyInput assembly, ClusterPreserveArea preserveArea, int sourceVertices)
+            BrickData bricks, ClusterAssemblyInput assembly, ClusterPreserveArea preserveArea, int sourceVertices,
+            int vertexCapacity)
         {
             int sourceTriangles = source.Indices.Length / 3;
             var clusters = new List<Cluster>();
             var groups = new List<ClusterGroup>();
-            ClusterWeld weld = ClusterWeld.Create(source.Positions, sourceVertices);
+            ClusterWeld weld = ClusterWeld.Create(source.Positions, vertexCapacity);
             // Preserve Area and quadric builds: room for the new classes after the source classes, and for the new
             // vertices.
             bool quadric = settings.Simplifier == ClusterSimplifierKind.Quadric;
             AreaData area = preserveArea != null || quadric ?
-                new AreaData(ref weld, sourceVertices, source.Positions.Length,
+                new AreaData(ref weld, sourceVertices, vertexCapacity,
                     preserveArea?.VertexCapacity ?? QuadricVertexCapacity) { PreserveArea = preserveArea != null } : null;
+            if (area != null && bricks != null) bricks.VertexOrigin = area.VertexOrigin;
             var locked = new NativeArray<byte>(weld.Positions.Length, Allocator.Persistent);
             var openClasses = new NativeArray<byte>(weld.Positions.Length, Allocator.Persistent);
             var groupOfClass = new NativeArray<int>(weld.Positions.Length, Allocator.Persistent);
@@ -818,6 +824,7 @@ namespace LoogaSoft.VirtualGeometry
                     Blocks = blocks,
                     AllClasses = settings.Simplifier == ClusterSimplifierKind.Quadric
                 }.Run();
+                source.Reserve(area.State[0]);
             }
             var groupTriangleOffset = new NativeArray<int>(groupCount, Allocator.Persistent);
             int offset = 0;
@@ -897,7 +904,7 @@ namespace LoogaSoft.VirtualGeometry
             if (area != null)
             {
                 PlaceNewVertices(area, vertexStart, classStart, blocks, groupNewVertices, groupNewClasses, output,
-                    groupTriangleOffset, groupClusterCount, weld, source, bricks);
+                    groupTriangleOffset, groupClusterCount, weld, source);
             }
             else
             {
@@ -1087,12 +1094,12 @@ namespace LoogaSoft.VirtualGeometry
 
         // Preserve Area: moves the new vertices and classes of the level together and gives back the unused room
         // (a group reserves room for its whole open border and often uses less). Renumbers them in the group output.
-        // Then gives each new vertex the position of its class and all other values of its source vertex, so the next
-        // levels and the bricks read them as source vertices.
+        // Then gives each new vertex the position of its class and the attributes of the simplifier, so the next levels
+        // read them as source vertices. The bricks read the values of the source vertex (VertexValueData).
         private static void PlaceNewVertices(AreaData area, int vertexStart, int classStart, NativeArray<int4> blocks,
             NativeArray<int> groupNewVertices, NativeArray<int> groupNewClasses, in ClusterOutput output,
             NativeArray<int> groupTriangleOffset, NativeArray<int> groupClusterCount, in ClusterWeld weld,
-            in SourceData source, BrickData bricks)
+            in SourceData source)
         {
             NativeArray<int> classOf = weld.ClassOf;
             NativeArray<float3> classPositions = weld.Positions.AsArray();
@@ -1101,7 +1108,6 @@ namespace LoogaSoft.VirtualGeometry
             NativeArray<float3> positions = source.Positions;
             NativeArray<float> attributes = source.Attributes;
             int stride = source.Layout.Stride;
-            int channels = bricks?.Channels ?? 0;
             int nextVertex = vertexStart;
             int nextClass = classStart;
             for (int group = 0; group < blocks.Length; group++)
@@ -1133,10 +1139,6 @@ namespace LoogaSoft.VirtualGeometry
                     for (int attribute = 0; attribute < stride && attributes.Length > 0; attribute++)
                     {
                         attributes[to * stride + attribute] = attributes[from * stride + attribute];
-                    }
-                    for (int channel = 0; channel < channels; channel++)
-                    {
-                        bricks.VertexValues[to * channels + channel] = bricks.VertexValues[origin * channels + channel];
                     }
                 }
                 if (vertexShift > 0)
@@ -1290,7 +1292,7 @@ namespace LoogaSoft.VirtualGeometry
                     Indices = dagIndices.AsArray(),
                     Materials = dagMaterials.AsArray(),
                     Positions = source.Positions,
-                    VertexValues = bricks.VertexValues,
+                    VertexValues = new VertexValueData(bricks.VertexValues, bricks.VertexOrigin, bricks.SourceVertices),
                     Channels = bricks.Channels,
                     MaterialCount = bricks.MaterialCount,
                     StartEdge = startEdge,
@@ -1844,41 +1846,52 @@ namespace LoogaSoft.VirtualGeometry
             bool progress = false;
             try
             {
-                for (int index = 0; index < pending.Count; index++)
-                {
-                    roundTasks.Add(index);
-                }
                 // The ray samples of this level: the tasks run, the samples they missed are traced in parallel, and the
                 // tasks that missed run again (RayCache). Each sample has its direct value, so the bricks are the same.
-                bricks.RaySamples.Clear();
-                for (int round = 0; roundTasks.Length > 0; round++)
+                // The tasks go in groups, because the samples of a whole level of a very large mesh need many gigabytes.
+                // Large tasks first: a group waits for its slowest task, so tasks of a similar size go together.
+                int[] order = Enumerable.Range(0, pending.Count).OrderByDescending(index => tasks[index].OutputCapacity)
+                    .ToArray();
+                for (int first = 0, end; first < pending.Count; first = end)
                 {
-                    Cancellation.ThrowIfCancellationRequested();
-                    if (round >= MaximumBrickRounds)
-                    {
-                        throw new InvalidOperationException("The brick tasks still miss ray samples after " +
-                            MaximumBrickRounds + " rounds.");
-                    }
-                    Phase(round == 0 ? $"level {level + 1}: bricks" :
-                        $"level {level + 1}: bricks, round {round + 1} ({roundTasks.Length} tasks)");
-                    misses.Clear();
-                    RunBrickRound(tasks, members, dagIndices, dagMaterials, source, bricks, channels, taskExtras,
-                        removed, outVoxels, outValues, outBricks, outBrickCount, outMissed, roundTasks, misses);
-                    if (misses.Count == 0) break;
-
-                    Phase($"level {level + 1}: ray samples ({misses.Count} queries)");
-                    TraceMissedSamples(bricks, misses);
-                    // The tasks that missed run again, in task order.
+                    end = BrickGroupEnd(tasks, order, first, out int groupVoxels);
                     roundTasks.Clear();
-                    for (int index = 0; index < pending.Count; index++)
+                    for (int position = first; position < end; position++)
                     {
-                        if (outMissed[index] == 0) continue;
-
-                        outMissed[index] = 0;
-                        roundTasks.Add(index);
+                        roundTasks.Add(order[position]);
                     }
+                    bricks.ClearSamples();
+                    for (int round = 0; roundTasks.Length > 0; round++)
+                    {
+                        Cancellation.ThrowIfCancellationRequested();
+                        if (round >= MaximumBrickRounds)
+                        {
+                            throw new InvalidOperationException("The brick tasks still miss ray samples after " +
+                                MaximumBrickRounds + " rounds.");
+                        }
+                        Phase(round == 0 ? $"level {level + 1}: bricks ({first} of {pending.Count} tasks)" :
+                            $"level {level + 1}: bricks, round {round + 1} ({roundTasks.Length} tasks)");
+                        misses.Clear();
+                        RunBrickRound(tasks, members, dagIndices, dagMaterials, source, bricks, channels, taskExtras,
+                            removed, outVoxels, outValues, outBricks, outBrickCount, outMissed, roundTasks, misses);
+                        if (misses.Count == 0) break;
+
+                        Phase($"level {level + 1}: ray samples ({misses.Count} queries)");
+                        TraceMissedSamples(bricks, misses);
+                        // The tasks that missed run again, in the same order.
+                        roundTasks.Clear();
+                        for (int position = first; position < end; position++)
+                        {
+                            int index = order[position];
+                            if (outMissed[index] == 0) continue;
+
+                            outMissed[index] = 0;
+                            roundTasks.Add(index);
+                        }
+                    }
+                    Phase($"level {level + 1}: bricks end ({bricks.RaySamples.Count()} samples, {groupVoxels} voxels)");
                 }
-                bricks.RaySamples.Clear();
+                bricks.ClearSamples();
 
                 for (int index = 0; index < pending.Count; index++)
                 {
@@ -1968,6 +1981,25 @@ namespace LoogaSoft.VirtualGeometry
         // At most this many rounds of brick tasks in one level (each round traces the samples that the last one missed).
         private const int MaximumBrickRounds = 64;
 
+        // The brick tasks whose ray samples are in memory at the same time: at most this many tasks (enough for all
+        // threads), and fewer when they write many voxels, because the samples follow the voxels.
+        private const int MaximumGroupTasks = 32;
+        private const int MaximumGroupVoxels = 1 << 18;
+
+        // The end of the group of brick tasks that starts at a task (at least one task), and the voxels it can write.
+        private static int BrickGroupEnd(NativeArray<BrickTask> tasks, int[] order, int first, out int voxels)
+        {
+            voxels = tasks[order[first]].OutputCapacity;
+            int end = first + 1;
+            while (end < tasks.Length && end - first < MaximumGroupTasks &&
+                voxels + tasks[order[end]].OutputCapacity <= MaximumGroupVoxels)
+            {
+                voxels += tasks[order[end]].OutputCapacity;
+                end++;
+            }
+            return end;
+        }
+
         private static void RunBrickRound(NativeArray<BrickTask> tasks, NativeList<BrickMember> members,
             NativeList<int> dagIndices, NativeList<int> dagMaterials, in SourceData source, BrickData bricks,
             int channels, NativeList<float4> taskExtras, NativeQueue<RemovedVoxel> removed,
@@ -1982,7 +2014,7 @@ namespace LoogaSoft.VirtualGeometry
                 Indices = dagIndices.AsArray(),
                 Materials = dagMaterials.AsArray(),
                 Positions = source.Positions,
-                VertexValues = bricks.VertexValues,
+                VertexValues = new VertexValueData(bricks.VertexValues, bricks.VertexOrigin, bricks.SourceVertices),
                 Voxels = bricks.Voxels.AsArray(),
                 VoxelValues = bricks.VoxelValues.AsArray(),
                 Channels = channels,
@@ -2009,52 +2041,35 @@ namespace LoogaSoft.VirtualGeometry
             }.Schedule(roundTasks.Length, 1).Complete();
         }
 
-        // Traces the queued samples (each once) in parallel and adds them to the cache of the level. The bookkeeping
-        // runs in Burst jobs: on the main thread, sorting out the repeats and adding millions of samples cost more than
-        // the rays.
+        // The most queued queries that one pass of TraceMissedSamples takes.
+        private const int MaximumPassQueries = 1 << 20;
+
+        // Traces the queued samples (each once) in parallel and adds them to the cache. The queue goes in passes, so the
+        // copies of the queries stay small. The bookkeeping runs in Burst jobs: on the main thread, sorting out the
+        // repeats and adding millions of samples cost more than the rays.
         private static void TraceMissedSamples(BrickData bricks, NativeQueue<RayKey> misses)
         {
-            NativeArray<RayKey> queued = misses.ToArray(Allocator.Persistent);
-            misses.Clear();
-            var keys = new NativeList<RayKey>(queued.Length, Allocator.Persistent);
-            var seen = new NativeParallelHashSet<RayKey>(queued.Length, Allocator.Persistent);
+            int passQueries = Math.Min(misses.Count, MaximumPassQueries);
+            var queued = new NativeList<RayKey>(passQueries, Allocator.Persistent);
+            var keys = new NativeList<RayKey>(passQueries, Allocator.Persistent);
+            var seen = new NativeParallelHashSet<RayKey>(passQueries, Allocator.Persistent);
             try
             {
-                // Each query once, and only queries that the cache does not have. The order of the keys does not
-                // matter: each sample is stored under its key.
-                new UniqueMissesJob
+                while (!misses.IsEmpty())
                 {
-                    Queued = queued,
-                    Samples = bricks.RaySamples,
-                    Seen = seen.AsParallelWriter(),
-                    Keys = keys.AsParallelWriter()
-                }.Schedule(queued.Length, 256).Complete();
-                var samples = new NativeArray<ClusterVoxelSample>(keys.Length, Allocator.Persistent);
-                try
-                {
-                    new RaySampleJob
+                    new TakeQueriesJob { Misses = misses, Count = passQueries, Queued = queued }.Run();
+                    keys.Clear();
+                    seen.Clear();
+                    // Each query once, and only queries that the cache does not have. The order of the keys does not
+                    // matter: each sample is stored under its key.
+                    new UniqueMissesJob
                     {
-                        Keys = keys.AsArray(),
-                        Scene = bricks.Scene,
-                        Rays = bricks.Rays,
-                        Samples = samples
-                    }.Schedule(keys.Length, 16).Complete();
-                    int needed = bricks.RaySamples.Count() + keys.Length;
-                    // Geometric growth: each growth rehashes every sample.
-                    if (bricks.RaySamples.Capacity < needed)
-                    {
-                        bricks.RaySamples.Capacity = Math.Max(needed, bricks.RaySamples.Capacity * 2);
-                    }
-                    new AddSamplesJob
-                    {
-                        Keys = keys.AsArray(),
-                        Samples = samples,
-                        Cache = bricks.RaySamples.AsParallelWriter()
-                    }.Schedule(keys.Length, 256).Complete();
-                }
-                finally
-                {
-                    samples.Dispose();
+                        Queued = queued.AsArray(),
+                        Samples = bricks.RaySamples,
+                        Seen = seen.AsParallelWriter(),
+                        Keys = keys.AsParallelWriter()
+                    }.Schedule(queued.Length, 256).Complete();
+                    AddTracedSamples(bricks, keys.AsArray());
                 }
             }
             finally
@@ -2062,6 +2077,55 @@ namespace LoogaSoft.VirtualGeometry
                 seen.Dispose();
                 keys.Dispose();
                 queued.Dispose();
+            }
+        }
+
+        private static void AddTracedSamples(BrickData bricks, NativeArray<RayKey> keys)
+        {
+            var samples = new NativeArray<ClusterVoxelSample>(keys.Length, Allocator.Persistent);
+            try
+            {
+                new RaySampleJob
+                {
+                    Keys = keys,
+                    Scene = bricks.Scene,
+                    Rays = bricks.Rays,
+                    Samples = samples
+                }.Schedule(keys.Length, 16).Complete();
+                int needed = bricks.RaySamples.Count() + keys.Length;
+                // Geometric growth: each growth rehashes every sample.
+                if (bricks.RaySamples.Capacity < needed)
+                {
+                    bricks.RaySamples.Capacity = Math.Max(needed, bricks.RaySamples.Capacity / 2 * 3);
+                }
+                new AddSamplesJob
+                {
+                    Keys = keys,
+                    Samples = samples,
+                    Cache = bricks.RaySamples.AsParallelWriter()
+                }.Schedule(keys.Length, 256).Complete();
+            }
+            finally
+            {
+                samples.Dispose();
+            }
+        }
+
+        // Moves up to Count queries from the queue to the list.
+        [BurstCompile(CompileSynchronously = true)]
+        private struct TakeQueriesJob : IJob
+        {
+            public NativeQueue<RayKey> Misses;
+            public int Count;
+            public NativeList<RayKey> Queued;
+
+            public void Execute()
+            {
+                Queued.Clear();
+                while (Queued.Length < Count && Misses.TryDequeue(out RayKey key))
+                {
+                    Queued.AddNoResize(key);
+                }
             }
         }
 
@@ -2375,21 +2439,20 @@ namespace LoogaSoft.VirtualGeometry
         #region Data
         // Native copies of the source arrays. The simplifier attributes of each vertex (Layout: the normal, the color and
         // the UV channels that exist) are one array; without any it is empty.
-        private readonly struct SourceData : IDisposable
+        private sealed class SourceData : IDisposable
         {
-            public readonly NativeArray<float3> Positions;
-            public readonly NativeArray<float> Attributes;
+            public NativeArray<float3> Positions;
+            public NativeArray<float> Attributes;
             public readonly ClusterAttributeLayout Layout;
             public readonly NativeArray<int> Indices;
             public readonly NativeArray<int> Materials;
             public readonly bool HasMaterials;
 
-            // The arrays of each vertex have room for the new vertices of a Preserve Area build after the source vertices.
             public SourceData(Vector3[] positions, Vector3[] normals, Vector4[] colors, Vector2[][] uvs, int[] indices,
-                int[] materials, int extraVertices)
+                int[] materials)
             {
-                Positions = new NativeArray<float3>(positions.Length + extraVertices, Allocator.Persistent);
-                Positions.GetSubArray(0, positions.Length).Reinterpret<Vector3>().CopyFrom(positions);
+                Positions = new NativeArray<float3>(positions.Length, Allocator.Persistent);
+                Positions.Reinterpret<Vector3>().CopyFrom(positions);
                 var layout = ClusterAttributeLayout.None;
                 if (normals != null)
                 {
@@ -2410,9 +2473,7 @@ namespace LoogaSoft.VirtualGeometry
                     layout.Stride += 2 * uvCount;
                 }
                 Layout = layout;
-                int vertexCount = positions.Length + extraVertices;
-                Attributes = new NativeArray<float>(layout.Stride > 0 ? vertexCount * layout.Stride : 0,
-                    Allocator.Persistent);
+                Attributes = new NativeArray<float>(positions.Length * layout.Stride, Allocator.Persistent);
                 for (int vertex = 0; vertex < positions.Length && layout.Stride > 0; vertex++)
                 {
                     int start = vertex * layout.Stride;
@@ -2440,6 +2501,27 @@ namespace LoogaSoft.VirtualGeometry
                 HasMaterials = materials != null;
                 Materials = HasMaterials ? new NativeArray<int>(materials, Allocator.Persistent) :
                     new NativeArray<int>(indices.Length / 3, Allocator.Persistent);
+            }
+
+            // Makes room for the new vertices of a level (quadric and Preserve Area builds) after the vertices so far. Each
+            // level asks for the room that its groups can use: room for the whole build at the start is several times the
+            // memory of the source.
+            public void Reserve(int vertexCount)
+            {
+                if (vertexCount <= Positions.Length) return;
+
+                Grow(ref Positions, vertexCount);
+                Grow(ref Attributes, vertexCount * Layout.Stride);
+            }
+
+            private static void Grow<T>(ref NativeArray<T> array, int length) where T : struct
+            {
+                if (length <= array.Length) return;
+
+                var grown = new NativeArray<T>(length, Allocator.Persistent);
+                NativeArray<T>.Copy(array, grown, array.Length);
+                array.Dispose();
+                array = grown;
             }
 
             public void Dispose()
@@ -2525,16 +2607,24 @@ namespace LoogaSoft.VirtualGeometry
             public readonly uint SolidSlots;
             // The most bricks of a root voxel cluster, 0: as Nanite (ClusterBrickInput.RootBricks).
             public readonly int RootBricks;
+            // The values of the source vertices, and the origin of the new vertices (AreaData.VertexOrigin, which owns it;
+            // an empty array in a build without new vertices).
             public NativeArray<float4> VertexValues;
+            public NativeArray<int> VertexOrigin;
+            public readonly int SourceVertices;
+            private readonly NativeArray<int> _noOrigin = new(0, Allocator.Persistent);
             public NativeList<BrickVoxel> Voxels;
             public NativeList<float4> VoxelValues;
             public readonly List<ClusterBrick> Bricks = new();
             // The source triangles for the voxel coverage rays, and the rays.
             public ClusterRayScene Scene;
             public ClusterCoverageRays Rays;
-            // The ray samples of the level that is building (RayCache).
+            // The ray samples of the brick tasks that are building (RayCache).
             public NativeParallelHashMap<RayKey, ClusterVoxelSample> RaySamples =
-                new(1024, Allocator.Persistent);
+                new(FirstSamples, Allocator.Persistent);
+            private const int FirstSamples = 1024;
+            // A sample table with more room than this goes back to the system after its tasks.
+            private const int MaximumKeptSamples = 1 << 18;
             // The voxels that the coverage pruning removed (xyz the centre, w the edge), kept as candidates of the coarser
             // levels (as the Nanite ExtraVoxels): the range of each voxel cluster that holds some (the first cluster of a
             // task).
@@ -2573,15 +2663,16 @@ namespace LoogaSoft.VirtualGeometry
                 Rays = ClusterCoverageRays.Create(Allocator.Persistent);
             }
 
-            // The vertex values have room for vertexCapacity vertices (the new vertices of a Preserve Area build).
-            public BrickData(ClusterBrickInput input, int vertexCapacity)
+            public BrickData(ClusterBrickInput input, int sourceVertices)
             {
+                SourceVertices = sourceVertices;
+                VertexOrigin = _noOrigin;
                 MinimumEdge = input.MinimumEdge;
                 Channels = input.Channels;
                 MaterialCount = input.MaterialCount;
                 SolidSlots = input.SolidSlots;
                 RootBricks = input.RootBricks;
-                VertexValues = new NativeArray<float4>(input.Channels > 0 ? vertexCapacity * input.Channels : 0,
+                VertexValues = new NativeArray<float4>(input.Channels > 0 ? sourceVertices * input.Channels : 0,
                     Allocator.Persistent);
                 if (input.Channels > 0)
                 {
@@ -2592,9 +2683,22 @@ namespace LoogaSoft.VirtualGeometry
                 VoxelValues = new NativeList<float4>(1024 * Math.Max(1, input.Channels), Allocator.Persistent);
             }
 
+            // Removes all ray samples, and gives the memory of a large table back.
+            public void ClearSamples()
+            {
+                if (RaySamples.Capacity <= MaximumKeptSamples)
+                {
+                    RaySamples.Clear();
+                    return;
+                }
+                RaySamples.Dispose();
+                RaySamples = new NativeParallelHashMap<RayKey, ClusterVoxelSample>(FirstSamples, Allocator.Persistent);
+            }
+
             public void Dispose()
             {
                 VertexValues.Dispose();
+                _noOrigin.Dispose();
                 Voxels.Dispose();
                 VoxelValues.Dispose();
                 Scene.Dispose();
@@ -4682,15 +4786,39 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
+        // The vertex values of the bricks (ClusterBrickInput.VertexValues). Only the source vertices have values: a new
+        // vertex of a quadric or Preserve Area level has the values of its source vertex (SourceVertexOf).
+        private readonly struct VertexValueData
+        {
+            [ReadOnly] public readonly NativeArray<float4> Values;
+            [ReadOnly] private readonly NativeArray<int> _origin;
+            private readonly int _sourceVertices;
+
+            public VertexValueData(NativeArray<float4> values, NativeArray<int> origin, int sourceVertices)
+            {
+                Values = values;
+                _origin = origin;
+                _sourceVertices = sourceVertices;
+            }
+
+            public int3 SourceOf(int3 vertices)
+            {
+                return new int3(SourceVertexOf(vertices.x, _sourceVertices, _origin),
+                    SourceVertexOf(vertices.y, _sourceVertices, _origin),
+                    SourceVertexOf(vertices.z, _sourceVertices, _origin));
+            }
+        }
+
         // Adds the triangles of one tile (pairs start to before end).
         private static void AddTilePairTriangles(ref ClusterVoxelizer voxelizer, NativeArray<float3> positions,
-            NativeArray<float4> vertexValues, NativeArray<int> indices, NativeArray<int> materials,
+            in VertexValueData vertexValues, NativeArray<int> indices, NativeArray<int> materials,
             in NativeList<TilePair> pairs, int start, int end)
         {
             for (int index = start; index < end; index++)
             {
                 int corner = pairs[index].Corner;
-                voxelizer.AddTriangle(positions, vertexValues, indices[corner], indices[corner + 1], indices[corner + 2],
+                var vertices = new int3(indices[corner], indices[corner + 1], indices[corner + 2]);
+                voxelizer.AddTriangle(positions, vertexValues.Values, vertices, vertexValues.SourceOf(vertices),
                     materials[corner / 3]);
             }
         }
@@ -4700,7 +4828,7 @@ namespace LoogaSoft.VirtualGeometry
         // voxels). int.MaxValue past the tile limits. The count stops when it passes stopAt.
         private static int CountCovered(ref ClusterVoxelizer voxelizer, NativeArray<BrickMember> members,
             int memberStart, int memberCount, NativeArray<int> indices, NativeArray<int> materials,
-            NativeArray<float3> positions, NativeArray<float4> vertexValues, float edge, int stopAt,
+            NativeArray<float3> positions, in VertexValueData vertexValues, float edge, int stopAt,
             in ClusterRayScene scene, in ClusterCoverageRays rays, in RayCache cache)
         {
             var pairs = new NativeList<TilePair>(1024, Allocator.Temp);
@@ -4744,7 +4872,7 @@ namespace LoogaSoft.VirtualGeometry
             [ReadOnly] public NativeArray<int> Indices;
             [ReadOnly] public NativeArray<int> Materials;
             [ReadOnly] public NativeArray<float3> Positions;
-            [ReadOnly] public NativeArray<float4> VertexValues;
+            public VertexValueData VertexValues;
             public int Channels;
             public int MaterialCount;
             [ReadOnly] public NativeArray<float> StartEdge;
@@ -4845,7 +4973,7 @@ namespace LoogaSoft.VirtualGeometry
             [ReadOnly] public NativeArray<int> Indices;
             [ReadOnly] public NativeArray<int> Materials;
             [ReadOnly] public NativeArray<float3> Positions;
-            [ReadOnly] public NativeArray<float4> VertexValues;
+            public VertexValueData VertexValues;
             [ReadOnly] public NativeArray<BrickVoxel> Voxels;
             [ReadOnly] public NativeArray<float4> VoxelValues;
             public int Channels;
@@ -5328,8 +5456,9 @@ namespace LoogaSoft.VirtualGeometry
                     for (int triangle = 0; triangle < part.Count; triangle++)
                     {
                         int corner = part.Start + triangle * 3;
-                        voxelizer.AddTriangle(Positions, VertexValues, Indices[corner], Indices[corner + 1],
-                            Indices[corner + 2], Materials[corner / 3]);
+                        var vertices = new int3(Indices[corner], Indices[corner + 1], Indices[corner + 2]);
+                        voxelizer.AddTriangle(Positions, VertexValues.Values, vertices, VertexValues.SourceOf(vertices),
+                            Materials[corner / 3]);
                     }
                 }
             }
@@ -5480,9 +5609,9 @@ namespace LoogaSoft.VirtualGeometry
                     float weightA = 1f - barycentric.x - barycentric.y;
                     for (int channel = 0; channel < Channels; channel++)
                     {
-                        values[channel] = weightA * VertexValues[a * Channels + channel] +
-                            barycentric.x * VertexValues[b * Channels + channel] +
-                            barycentric.y * VertexValues[c * Channels + channel];
+                        values[channel] = weightA * VertexValues.Values[a * Channels + channel] +
+                            barycentric.x * VertexValues.Values[b * Channels + channel] +
+                            barycentric.y * VertexValues.Values[c * Channels + channel];
                     }
                     voxelizer.AddPoint(voxelCentre, 1e-4f * edge * edge, SourceMaterials[triangle], values, 0);
                     return;

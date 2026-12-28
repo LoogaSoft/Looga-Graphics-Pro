@@ -35,25 +35,26 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
-        /// Makes the classes of the first <paramref name="sourceVertices"/> positions. The other entries of
-        /// <see cref="ClassOf"/> are room for new vertices, with class -1.
+        /// Makes the classes of the positions. <see cref="ClassOf"/> has <paramref name="vertexCapacity"/> entries: the
+        /// entries after the positions are room for new vertices, with class -1.
         /// </summary>
-        public static ClusterWeld Create(NativeArray<float3> positions, int sourceVertices)
+        public static ClusterWeld Create(NativeArray<float3> positions, int vertexCapacity)
         {
+            int sourceVertices = positions.Length;
             var weld = new ClusterWeld
             {
-                ClassOf = new NativeArray<int>(positions.Length, Allocator.Persistent),
+                ClassOf = new NativeArray<int>(vertexCapacity, Allocator.Persistent),
                 Positions = new NativeList<float3>(sourceVertices, Allocator.Persistent),
                 MemberStart = new NativeList<int>(sourceVertices + 1, Allocator.Persistent),
                 Members = new NativeArray<int>(sourceVertices, Allocator.Persistent)
             };
-            for (int vertex = sourceVertices; vertex < positions.Length; vertex++)
+            for (int vertex = sourceVertices; vertex < vertexCapacity; vertex++)
             {
                 weld.ClassOf[vertex] = -1;
             }
             new WeldJob
             {
-                Source = positions.GetSubArray(0, sourceVertices),
+                Source = positions,
                 ClassOf = weld.ClassOf,
                 Positions = weld.Positions,
                 MemberStart = weld.MemberStart,

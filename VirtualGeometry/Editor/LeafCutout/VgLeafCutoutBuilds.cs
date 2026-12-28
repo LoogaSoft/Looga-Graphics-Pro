@@ -8,8 +8,8 @@ namespace LoogaSoft.VirtualGeometry.Editor
     /// <summary>
     /// Gives the automatic virtual geometry (<see cref="VgMeshes"/>) the leaf cutout: the leaf cards of masked materials
     /// with a virtual geometry alpha texture build as opaque leaf geometry (<see cref="VgLeafCutout"/> with its default
-    /// tolerance, flattened into a plain mesh), as Unreal Nanite foliage. The data key holds every cutout input, so a
-    /// changed leaf texture or cutoff builds the data again.
+    /// tolerance, or a looser one for a mesh over the triangle limit, flattened into a plain mesh), as Unreal Nanite
+    /// foliage. The data key holds every cutout input, so a changed leaf texture or cutoff builds the data again.
     /// </summary>
     [InitializeOnLoad]
     internal sealed class VgLeafCutoutBuilds : IVgLeafCutout
@@ -93,9 +93,9 @@ namespace LoogaSoft.VirtualGeometry.Editor
             return VgLeafCutout.Prepare(mesh, leafMaterials);
         }
 
-        public VgAssemblySource Cutout(object prepared)
+        public VgAssemblySource Cutout(object prepared, float toleranceScale)
         {
-            return VgLeafCutout.Build((VgLeafCutout.Input)prepared);
+            return VgLeafCutout.Build((VgLeafCutout.Input)prepared, VgLeafCutout.DefaultTolerance * toleranceScale);
         }
 
         // The alpha texture of a material whose cards the cutout turns into leaf geometry: masked, with a virtual

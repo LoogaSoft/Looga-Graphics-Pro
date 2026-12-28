@@ -134,10 +134,21 @@ namespace LoogaSoft.VirtualGeometry
         public void AddTriangle(NativeArray<float3> positions, NativeArray<float4> vertexValues, int a, int b, int c,
             int material)
         {
+            var vertices = new int3(a, b, c);
+            AddTriangle(positions, vertexValues, vertices, vertices, material);
+        }
+
+        /// <summary>
+        /// Adds the area of a triangle whose values belong to other vertices than its positions (the new vertices of a
+        /// simplified level have the values of their source vertices).
+        /// </summary>
+        public void AddTriangle(NativeArray<float3> positions, NativeArray<float4> vertexValues, int3 vertices,
+            int3 valueVertices, int material)
+        {
             var triangle = new Polygon();
-            triangle.Add(positions[a], new float2(0f, 0f));
-            triangle.Add(positions[b], new float2(1f, 0f));
-            triangle.Add(positions[c], new float2(0f, 1f));
+            triangle.Add(positions[vertices.x], new float2(0f, 0f));
+            triangle.Add(positions[vertices.y], new float2(1f, 0f));
+            triangle.Add(positions[vertices.z], new float2(0f, 1f));
             // Slabs along x, then y, then z: each part of the triangle in one voxel. Surface outside the brick is left
             // out (a neighbour brick of a tiled group holds it).
             int2 rangeX = CellRange(triangle, 0);
@@ -161,7 +172,7 @@ namespace LoogaSoft.VirtualGeometry
                         part.AreaCentre(out float area, out float2 barycentric);
                         if (!(area > 0f)) continue;
 
-                        AddPart(x + Size * (y + Size * z), area, barycentric, vertexValues, a, b, c, material);
+                        AddPart(x + Size * (y + Size * z), area, barycentric, vertexValues, valueVertices, material);
                     }
                 }
             }
@@ -264,16 +275,16 @@ namespace LoogaSoft.VirtualGeometry
             if (PointValues.IsCreated) PointValues.Dispose();
         }
 
-        private void AddPart(int voxel, float area, float2 barycentric, NativeArray<float4> vertexValues, int a, int b,
-            int c, int material)
+        private void AddPart(int voxel, float area, float2 barycentric, NativeArray<float4> vertexValues,
+            int3 vertices, int material)
         {
             Accumulate(voxel, area, material);
             float wa = 1f - barycentric.x - barycentric.y;
             for (int channel = 0; channel < _channels; channel++)
             {
-                float4 value = wa * vertexValues[a * _channels + channel] +
-                    barycentric.x * vertexValues[b * _channels + channel] +
-                    barycentric.y * vertexValues[c * _channels + channel];
+                float4 value = wa * vertexValues[vertices.x * _channels + channel] +
+                    barycentric.x * vertexValues[vertices.y * _channels + channel] +
+                    barycentric.y * vertexValues[vertices.z * _channels + channel];
                 _values[voxel * _channels + channel] += area * value;
             }
         }

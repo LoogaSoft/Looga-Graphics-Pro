@@ -42,7 +42,9 @@ namespace LoogaSoft.VirtualGeometry
         /// its source. <see cref="VgMeshBuilder.FlattenAssembly(VgAssemblySource, VgMeshSettings)"/> places them. Runs
         /// on any thread.
         /// </summary>
-        VgAssemblySource Cutout(object prepared);
+        /// <param name="toleranceScale">Factor of the outline tolerance. 1 is the normal outline, 2 is two times looser.
+        /// </param>
+        VgAssemblySource Cutout(object prepared, float toleranceScale);
     }
 
     // The editor storage of VgMeshes: the virtual geometry of each mesh is built the first time a caller asks for it and
@@ -84,6 +86,7 @@ namespace LoogaSoft.VirtualGeometry
             public object Prepared;
             public long Triangles;
             public uint PlacedSlots;
+            public float ToleranceScale;
             public Thread Worker;
             public int ProgressId;
             public volatile string Phase;
@@ -119,10 +122,16 @@ namespace LoogaSoft.VirtualGeometry
         internal static IVgLeafCutout LeafCutout { get; set; }
 
         /// <summary>
-        /// The most triangles of a mesh with opaque leaf geometry. A build needs about 2.4 KB of transient memory for each
-        /// triangle (the flat Oak: 3.7 M triangles, 8.7 GB), so a larger flat mesh keeps its masked cards.
+        /// The most triangles of a mesh with opaque leaf geometry. A build needs 2.4 to 3 KB of transient memory for each
+        /// triangle. 5.3 M triangles need more than 14 GB, which a computer with 64 GB does not have beside a large world.
+        /// A larger flat mesh gets looser leaf outlines until it fits (<see cref="FittedCutout"/>).
         /// </summary>
-        internal const int MaximumOpaqueLeafTriangles = 6_000_000;
+        internal const int MaximumOpaqueLeafTriangles = 4_500_000;
+
+        // The factor of the outline tolerance between two tries, and the loosest outline. A mesh that does not fit with
+        // the loosest outline keeps its masked cards.
+        private const float ToleranceStep = 1.2f;
+        private const float MaximumToleranceScale = 4f;
 
         /// <summary>The number of builds with opaque leaf geometry that wait in the queue or run.</summary>
         internal static int PendingCount => Pending.Count + (_running != null ? 1 : 0);
@@ -257,7 +266,7 @@ namespace LoogaSoft.VirtualGeometry
                 return true;
             }
 
-            data = ReadFile(key);
+            data = ReadLeafFile(key);
             if (data == null)
             {
                 if (!ClusterDagBuilder.IsSupported)
@@ -398,7 +407,8 @@ namespace LoogaSoft.VirtualGeometry
             ClusterDagBuilder.Cancellation = token;
             try
             {
-                VgAssemblySource cutout = LeafCutout.Cutout(build.Prepared);
+                VgAssemblySource cutout = FittedCutout(LeafCutout, build.Prepared, MaximumOpaqueLeafTriangles,
+                    out build.ToleranceScale);
                 build.Prepared = null;
                 token.ThrowIfCancellationRequested();
                 build.Phase = "placement";
@@ -423,7 +433,7 @@ namespace LoogaSoft.VirtualGeometry
                     build.Phase = "write";
                     WriteFile(content, data);
                 }
-                WriteFile(build.Key, data);
+                WriteLeafFile(build.Key, data);
                 build.Result = data;
             }
             catch (Exception exception)
@@ -446,8 +456,8 @@ namespace LoogaSoft.VirtualGeometry
             if (build.Result != null && build.PlacedSlots == 0u && build.Mesh != null)
             {
                 Debug.LogWarning($"Looga Virtual Geometry: the opaque leaf geometry of '{build.Name}' would have " +
-                    $"{build.Triangles:N0} triangles (at most {MaximumOpaqueLeafTriangles:N0}). Its leaf cards stay " +
-                    "masked.", build.Mesh);
+                    $"{build.Triangles:N0} triangles with the loosest leaf outlines (at most " +
+                    $"{MaximumOpaqueLeafTriangles:N0}). Its leaf cards stay masked.", build.Mesh);
             }
             if (build.Result == null)
             {
@@ -464,13 +474,33 @@ namespace LoogaSoft.VirtualGeometry
             {
                 Loaded[(build.Mesh, true, build.Grid, build.Slots, build.Settings.SolidSlots)] =
                     new Entry { Key = build.Key, Data = build.Result };
-                string kind = build.PlacedSlots != 0u ? "opaque leaf geometry" : "masked leaf cards";
+                string kind = build.PlacedSlots == 0u ? "masked leaf cards" : build.ToleranceScale == 1f ?
+                    "opaque leaf geometry" : $"opaque leaf geometry, {build.ToleranceScale:F2}x looser leaf outlines";
                 Debug.Log($"Looga Virtual Geometry: built '{build.Name}' with {kind} " +
                     $"({build.Result.SourceTriangles:N0} triangles, {build.Result.ByteSize / 1024:N0} KB, " +
                     $"{EditorApplication.timeSinceStartup - build.Started:F0} s, inputs read on the main thread " +
                     $"{build.CutoutSeconds:F1} s).");
                 VgMeshes.NotifyDataBuilt(build.Mesh);
             }
+        }
+
+        /// <summary>
+        /// The cutout with the most exact leaf outlines that keep the flat mesh in the triangle limit. The leaf shape
+        /// changes a little, and the mesh keeps real leaves that become voxels far away.
+        /// </summary>
+        /// <param name="toleranceScale">The factor of the outline tolerance of the result.</param>
+        internal static VgAssemblySource FittedCutout(IVgLeafCutout leafCutout, object prepared, long maximumTriangles,
+            out float toleranceScale)
+        {
+            toleranceScale = 1f;
+            VgAssemblySource cutout = leafCutout.Cutout(prepared, toleranceScale);
+            while (FlatTriangles(cutout, out uint _) > maximumTriangles &&
+                toleranceScale * ToleranceStep <= MaximumToleranceScale)
+            {
+                toleranceScale *= ToleranceStep;
+                cutout = leafCutout.Cutout(prepared, toleranceScale);
+            }
+            return cutout;
         }
 
         // The flat mesh of a cutout, or the unchanged mesh (masked cards) when the flat mesh would have more than
@@ -533,8 +563,8 @@ namespace LoogaSoft.VirtualGeometry
             VgMeshData data;
             try
             {
-                VgAssemblySource cutout = LeafCutout.Cutout(LeafCutout.Prepare(build.Mesh, build.Materials,
-                    build.Slots));
+                object prepared = LeafCutout.Prepare(build.Mesh, build.Materials, build.Slots);
+                VgAssemblySource cutout = FittedCutout(LeafCutout, prepared, MaximumOpaqueLeafTriangles, out float _);
                 VgMeshSource source = FlatSource(cutout, build.Settings, out long _, out uint placedSlots);
                 data = VgMeshBuilder.Build(source, build.Settings);
                 data.OpaqueLeafSlots = placedSlots;
@@ -547,7 +577,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             BuildCount++;
             BuildSeconds += EditorApplication.timeSinceStartup - start;
-            WriteFile(build.Key, data);
+            WriteLeafFile(build.Key, data);
             return data;
         }
         #endregion
@@ -633,6 +663,28 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         #region Files
+        // The data of a mesh with leaf cards. Masked cards under the plain key are from a version without looser outlines.
+        // They do not count, so such a mesh builds again.
+        private static VgMeshData ReadLeafFile(Hash128 key)
+        {
+            VgMeshData data = ReadFile(key);
+            return data != null && data.OpaqueLeafSlots != 0u ? data : ReadFile(MaskedCardsKey(key));
+        }
+
+        private static void WriteLeafFile(Hash128 key, VgMeshData data)
+        {
+            WriteFile(data.OpaqueLeafSlots != 0u ? key : MaskedCardsKey(key), data);
+        }
+
+        // The key of a mesh that keeps its masked cards. A new limit tries only these meshes again.
+        private static Hash128 MaskedCardsKey(Hash128 key)
+        {
+            key.Append("masked cards");
+            key.Append(MaximumOpaqueLeafTriangles);
+            key.Append(MaximumToleranceScale);
+            return key;
+        }
+
         private static VgMeshData ReadFile(Hash128 key)
         {
             string path = PathOf(key);

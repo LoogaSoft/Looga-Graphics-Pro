@@ -79,6 +79,44 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(actual, Is.EqualTo(expected));
         }
 
+        // A mesh over the triangle limit gets the first leaf outlines that fit, and never looser ones than needed.
+        [Test]
+        public void ALargeMeshGetsLooserLeafOutlinesUntilItFits()
+        {
+            var leaves = new FakeLeafCutout { Triangles = 1000 };
+            VgAssemblySource cutout = VgMeshCache.FittedCutout(leaves, null, 1000, out float scale);
+            Assert.That(scale, Is.EqualTo(1f), "a mesh that fits");
+            Assert.That(cutout.PlacedTriangles, Is.EqualTo(1000));
+
+            cutout = VgMeshCache.FittedCutout(leaves, null, 750, out scale);
+            Assert.That(cutout.PlacedTriangles, Is.LessThanOrEqualTo(750));
+            Assert.That(1000f / (scale / 1.2f), Is.GreaterThan(750f), "the outline before it did not fit");
+
+            cutout = VgMeshCache.FittedCutout(leaves, null, 10, out scale);
+            Assert.That(scale, Is.LessThanOrEqualTo(4f), "the loosest outline");
+            Assert.That(cutout.PlacedTriangles, Is.GreaterThan(10), "a mesh that never fits");
+        }
+
+        // One card whose part has fewer triangles with a looser outline.
+        private sealed class FakeLeafCutout : IVgLeafCutout
+        {
+            public int Triangles;
+
+            public VgAssemblySource Cutout(object prepared, float toleranceScale)
+            {
+                var cutout = new VgAssemblySource { Source = new VgMeshSource { Indices = new int[3] } };
+                cutout.Parts.Add(new VgAssemblyPart { Indices = new int[(int)(Triangles / toleranceScale) * 3] });
+                cutout.Cards.Add(new VgAssemblyCard());
+                return cutout;
+            }
+
+            public uint LeafSlots(Material[] materials) => 0u;
+            public void AppendKey(ref Hash128 hash, Material[] materials, uint slots) { }
+            public bool RequestInputs(Material[] materials, uint slots) => true;
+            public void ReleaseInputs(Material[] materials, uint slots) { }
+            public object Prepare(Mesh mesh, Material[] materials, uint slots) => null;
+        }
+
         // A mesh with a masked material takes the finer position grid (VgMeshSettings.Masked), cached apart.
         [Test]
         public void MaskedMaterialsGetTheFinerPositionGrid()

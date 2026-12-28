@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Changed: a tree whose real leaves have more than 4.5 million triangles gets simpler leaf outlines until it fits. Before, a tree with more
+  than 6 million triangles kept cut-out leaf cards, which do not become voxels before a very large distance. Such a tree builds again once.
+  Stored trees with real leaves do not change. The limit is lower because a build of 5.3 million triangles needed more than 14 GB of memory.
+- Changed: the build of a plant with real leaves needs about half of the memory. The ray samples of the voxel bricks are in memory for a
+  limited number of voxels at a time, and their memory goes back to the system after each step. The builder does not reserve room for new
+  vertices at the start. The result is the same. A plant with 1 million triangles needs 2.3 GB at most (before 4.9 GB) and 56 s (before
+  48 s). A tree with 3.9 million triangles needs 4.7 GB.
 - Fixed: the canopy sky occlusion moved to the world origin when only a capture or preview camera rendered and the Game view had not
   rendered before. The crowns and the ground below them were then too light in that picture.
 - Fixed: in the editor, an import of any shader changed the look of the plants until the next script reload. The grouped plant shading lost
