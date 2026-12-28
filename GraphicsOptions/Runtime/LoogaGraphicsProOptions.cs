@@ -60,6 +60,18 @@ namespace LoogaSoft.GraphicsOptions
                 "is the same. It works only in a built game with hardware rays, not in the editor.\nOff: after the shadows.\n" +
                 "On (default): beside the shadows.",
                 new[] { "Off", "On" }, level => LoogaGi.AsyncCompute = level != 0));
+            // The defaults of these three wait for the test in a built game.
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.ambient-occlusion-async", Developer, "Occlusion Beside Shadows",
+                "Computes the ambient occlusion on the second queue of the GPU. The picture is the same. It works only in a built game.",
+                new[] { "Off", "On" }, level => LoogaGtaoRendererFeature.AsyncCompute = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.solid-reflections-async", Developer, "Reflections Beside Shadows",
+                "Computes the reflections of solid surfaces on the second queue of the GPU. It needs Global Illumination Beside Shadows. " +
+                "The picture is the same. It works only in a built game.",
+                new[] { "Off", "On" }, level => LoogaReflections.AsyncCompute = level > 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.sun-shadow-rays-async", Developer, "Sun Shadows Beside Other Work",
+                "Computes the ray-traced sun shadows on the second queue of the GPU. The picture is the same. It works only in a " +
+                "built game.",
+                new[] { "Off", "On" }, level => LoogaSunRays.AsyncCompute = level > 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.global-illumination-occlusion", Developer,
                 "Global Illumination Open Side",
                 "How the global illumination lights corners and creases. It needs Ambient Occlusion.\nOff: from all sides, and the " +
@@ -370,7 +382,7 @@ namespace LoogaSoft.GraphicsOptions
                 "LoogaLightSwarm.AverageFrames", "LoogaLightSwarm.AvoidHiddenLights", "LoogaLightSwarm.Enabled",
                 "LoogaLightSwarm.LongestHistory", "LoogaLightSwarm.MinimumLight", "LoogaLightSwarm.Samples",
                 "LoogaLightSwarm.ShadowsForAllLights", "LoogaLightSwarm.SmoothOverPixels", "LoogaLightSwarm.SmoothOverTime",
-                "LoogaGtaoRendererFeature.AsyncCompute", "LoogaGtaoRendererFeature.NearFieldSteps",
+                "LoogaGtaoRendererFeature.NearFieldSteps",
                 "LoogaSceneViewAntialiasing.Mode", "LoogaSceneViewAntialiasing.MsaaSamples",
                 "LoogaSceneViewAntialiasing.Quality", "LoogaSkyCloudsRenderer.AsyncCompute", "LoogaTemporalAntialiasing.ChangedFrames", "LoogaTemporalAntialiasing.Clip",
                 "LoogaTemporalAntialiasing.HistorySharpness", "LoogaTemporalAntialiasing.MovingClip",

@@ -2,6 +2,7 @@ using System;
 using LoogaSoft.PostProcessing;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 
 namespace LoogaSoft.GlobalIllumination
 {
@@ -13,13 +14,13 @@ namespace LoogaSoft.GlobalIllumination
         /// <summary>One set of the history.</summary>
         public sealed class Frame
         {
-            public RenderTexture Light;
+            public RTHandle Light;
             // The square of the brightness.
-            public RenderTexture Moments;
+            public RTHandle Moments;
             // The view depth and the number of frames. A depth of 0 = no reflection.
-            public RenderTexture Surface;
+            public RTHandle Surface;
             // 1 for each tile with reflections. The other textures have old values in the tiles with 0.
-            public RenderTexture TileMap;
+            public RTHandle TileMap;
             public Matrix4x4 ViewProjection;
             public Matrix4x4 WorldToView;
         }
@@ -55,7 +56,7 @@ namespace LoogaSoft.GlobalIllumination
                 _camera = camera;
                 IsValid = false;
             }
-            if (_size != size || !Now.Light) CreateResources(size);
+            if (_size != size || Now.Light == null || !Now.Light.rt) CreateResources(size);
             // Without the offset that the temporal antialiasing gives each frame.
             Matrix4x4 projection = camera.nonJitteredProjectionMatrix;
 #if UNITY_EDITOR
@@ -96,7 +97,8 @@ namespace LoogaSoft.GlobalIllumination
             }
         }
 
-        private static RenderTexture NewTexture(Vector2Int size, GraphicsFormat format, string name)
+        // The handle owns the texture, so its release also destroys the texture.
+        private static RTHandle NewTexture(Vector2Int size, GraphicsFormat format, string name)
         {
             var texture = new RenderTexture(size.x, size.y, 0, format)
             {
@@ -107,16 +109,12 @@ namespace LoogaSoft.GlobalIllumination
                 hideFlags = HideFlags.HideAndDontSave
             };
             texture.Create();
-            return texture;
+            return RTHandles.Alloc(texture, true);
         }
 
-        private static void Release(ref RenderTexture texture)
+        private static void Release(ref RTHandle texture)
         {
-            if (texture)
-            {
-                texture.Release();
-                UnityEngine.Object.DestroyImmediate(texture);
-            }
+            texture?.Release();
             texture = null;
         }
     }

@@ -67,6 +67,7 @@ namespace LoogaSoft.GlobalIllumination
             public static readonly int ReduceSize = Shader.PropertyToID("_ReduceSize");
             public static readonly int ReduceMip = Shader.PropertyToID("_ReduceMip");
             public static readonly int ArgumentsOut = Shader.PropertyToID("_ArgumentsOut");
+            public static readonly int RequestCountOut = Shader.PropertyToID("_RequestCountOut");
             public static readonly int TilesOut = Shader.PropertyToID("_TilesOut");
             public static readonly int RayTilesOut = Shader.PropertyToID("_RayTilesOut");
             public static readonly int TileMap = Shader.PropertyToID("_ReflectionTileMap");
@@ -105,6 +106,15 @@ namespace LoogaSoft.GlobalIllumination
             public static readonly int SkySourceDecode = Shader.PropertyToID("_GlossyEnvironmentCubeMap_HDR");
         }
 
+        // The history textures of one frame.
+        private struct FrameTextures
+        {
+            public TextureHandle Light;
+            public TextureHandle Moments;
+            public TextureHandle Surface;
+            public TextureHandle TileMap;
+        }
+
         private sealed class PassData
         {
             public GiReflectionPass Pass;
@@ -134,6 +144,8 @@ namespace LoogaSoft.GlobalIllumination
             public TextureHandle Directions;
             public TextureHandle Light;
             public TextureHandle Result;
+            public FrameTextures Last;
+            public FrameTextures Now;
             public BufferHandle Tiles;
             public BufferHandle RayTiles;
             public BufferHandle Arguments;
@@ -157,7 +169,6 @@ namespace LoogaSoft.GlobalIllumination
         public GiReflectionPass()
         {
             // After the global illumination, which builds the ray scene, and before the lighting.
-            renderPassEvent = RenderPassEvent.BeforeRenderingDeferredLights - 1;
             profilingSampler = new ProfilingSampler("Looga Reflections");
             if (!_tiles || !_trace || !_smooth) return;
 
@@ -175,6 +186,13 @@ namespace LoogaSoft.GlobalIllumination
         public bool IsSupported => _tiles && _trace && _smooth && _tiles.IsSupported(_reduceKernel) && _tiles.IsSupported(_clearKernel) &&
             _tiles.IsSupported(_classifyKernel) && _tiles.IsSupported(_fillKernel) && _trace.IsSupported(_traceKernel) &&
             _smooth.IsSupported(_resolveKernel) && _smooth.IsSupported(_accumulateKernel) && _smooth.IsSupported(_filterKernel);
+
+        public void Setup()
+        {
+            // On the async queue, right after the global illumination, which has the same step then.
+            renderPassEvent = LoogaReflections.RunsAsync ? RenderPassEvent.AfterRenderingGbuffer + 2
+                : RenderPassEvent.BeforeRenderingDeferredLights - 1;
+        }
 
         /// <summary>The number of tiles on each axis.</summary>
         public static Vector2Int GetTiles(Vector2Int size)
@@ -205,7 +223,7 @@ namespace LoogaSoft.GlobalIllumination
             _history.Begin(camera, size);
             if (!_noise) _noise = GraphicsSettings.GetRenderPipelineSettings<UniversalRenderPipelineRuntimeTextures>().blueNoise64LTex;
 
-            using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga Reflections", out PassData data, profilingSampler);
+            using IComputeRenderGraphBuilder builder = renderGraph.AddComputePass("Looga Reflections", out PassData data, profilingSampler);
             LoogaGiSystem system = LoogaGi.ActiveSystem;
             Matrix4x4 worldToView = cameraData.GetViewMatrix();
             data.Pass = this;
@@ -225,7 +243,9 @@ namespace LoogaSoft.GlobalIllumination
             data.Colors = gBuffer[ColorsIndex];
             data.Specular = gBuffer[SpecularIndex];
             data.Normals = gBuffer[NormalsIndex];
-            data.Motion = data.UsesMotion ? resources.motionVectorColor : TextureHandle.nullHandle;
+            data.Motion = data.UsesMotion ? resources.motionVectorColor : renderGraph.defaultResources.blackTexture;
+            data.Last = Import(renderGraph, builder, _history.Last, AccessFlags.Read);
+            data.Now = Import(renderGraph, builder, _history.Now, AccessFlags.ReadWrite);
             data.Sky = renderGraph.ImportTexture(system.GetSky(Shader.GetGlobalTexture(Ids.SkySource)));
             SetPicture(renderGraph, data, camera);
             CreateTargets(renderGraph, data);
@@ -234,7 +254,7 @@ namespace LoogaSoft.GlobalIllumination
             builder.UseTexture(data.Colors);
             builder.UseTexture(data.Specular);
             builder.UseTexture(data.Normals);
-            if (data.UsesMotion) builder.UseTexture(data.Motion);
+            builder.UseTexture(data.Motion);
             // The async queue can compute the global illumination, and this pass must wait for it.
             builder.UseGlobalTexture(Ids.GiResult);
             builder.UseTexture(data.Picture);
@@ -247,10 +267,29 @@ namespace LoogaSoft.GlobalIllumination
             builder.UseBuffer(data.Tiles, AccessFlags.ReadWrite);
             builder.UseBuffer(data.RayTiles, AccessFlags.ReadWrite);
             builder.UseBuffer(data.Arguments, AccessFlags.ReadWrite);
+            builder.EnableAsyncCompute(LoogaReflections.RunsAsync);
             builder.AllowPassCulling(false);
             builder.AllowGlobalStateModification(true);
             builder.SetGlobalTextureAfterPass(data.Result, Ids.Result);
-            builder.SetRenderFunc(static (PassData passData, UnsafeGraphContext context) => passData.Pass.Execute(context.cmd, passData));
+            builder.SetGlobalTextureAfterPass(data.Now.TileMap, Ids.ResultTileMap);
+            builder.SetRenderFunc(static (PassData passData, ComputeGraphContext context) => passData.Pass.Execute(context.cmd, passData));
+        }
+
+        private static FrameTextures Import(RenderGraph renderGraph, IComputeRenderGraphBuilder builder, GiReflectionHistory.Frame frame,
+            AccessFlags access)
+        {
+            var textures = new FrameTextures
+            {
+                Light = renderGraph.ImportTexture(frame.Light),
+                Moments = renderGraph.ImportTexture(frame.Moments),
+                Surface = renderGraph.ImportTexture(frame.Surface),
+                TileMap = renderGraph.ImportTexture(frame.TileMap)
+            };
+            builder.UseTexture(textures.Light, access);
+            builder.UseTexture(textures.Moments, access);
+            builder.UseTexture(textures.Surface, access);
+            builder.UseTexture(textures.TileMap, access);
+            return textures;
         }
 
         // The temporal antialiasing of the last frame writes the picture. Without it, all light comes from the ray scene. A Scene view does
@@ -317,33 +356,31 @@ namespace LoogaSoft.GlobalIllumination
             });
         }
 
-        private void Execute(UnsafeCommandBuffer commands, PassData data)
+        private void Execute(ComputeCommandBuffer commands, PassData data)
         {
-            CommandBuffer native = CommandBufferHelpers.GetNativeCommandBuffer(commands);
-            using (new ProfilingScope(native, TilesSampler))
+            using (new ProfilingScope(commands, TilesSampler))
             {
-                Classify(native, data);
+                Classify(commands, data);
             }
-            using (new ProfilingScope(native, PyramidSampler))
+            using (new ProfilingScope(commands, PyramidSampler))
             {
-                BuildPyramid(native, data);
+                BuildPyramid(commands, data);
             }
-            using (new ProfilingScope(native, TraceSampler))
+            using (new ProfilingScope(commands, TraceSampler))
             {
-                Trace(commands, native, data);
+                Trace(commands, data);
             }
-            using (new ProfilingScope(native, SmoothSampler))
+            using (new ProfilingScope(commands, SmoothSampler))
             {
-                Resolve(native, data);
-                Accumulate(native, data);
-                FilterPixels(native, data);
+                Resolve(commands, data);
+                Accumulate(commands, data);
+                FilterPixels(commands, data);
             }
             _history.MarkRendered();
-            native.SetGlobalTexture(Ids.ResultTileMap, _history.Now.TileMap);
-            native.SetGlobalInteger(Ids.Enabled, 1);
+            commands.SetGlobalInteger(Ids.Enabled, 1);
         }
 
-        private void BuildPyramid(CommandBuffer commands, PassData data)
+        private void BuildPyramid(ComputeCommandBuffer commands, PassData data)
         {
             Vector2Int source = data.Size;
             for (int level = 0; level < data.Levels; level++)
@@ -361,15 +398,16 @@ namespace LoogaSoft.GlobalIllumination
             }
         }
 
-        private void Classify(CommandBuffer commands, PassData data)
+        private void Classify(ComputeCommandBuffer commands, PassData data)
         {
             commands.SetComputeBufferParam(_tiles, _clearKernel, Ids.ArgumentsOut, data.Arguments);
+            commands.SetComputeBufferParam(_tiles, _clearKernel, Ids.RequestCountOut, LoogaGi.ActiveSystem.RequestCount);
             commands.DispatchCompute(_tiles, _clearKernel, 1, 1, 1);
             SetScreen(commands, _tiles, _classifyKernel, data);
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.ArgumentsOut, data.Arguments);
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.TilesOut, data.Tiles);
             commands.SetComputeBufferParam(_tiles, _classifyKernel, Ids.RayTilesOut, data.RayTiles);
-            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.TileMapOut, _history.Now.TileMap);
+            commands.SetComputeTextureParam(_tiles, _classifyKernel, Ids.TileMapOut, data.Now.TileMap);
             commands.DispatchCompute(_tiles, _classifyKernel, Groups(data.Size.x, BlockSize), Groups(data.Size.y, BlockSize), 1);
             commands.SetComputeBufferParam(_tiles, _fillKernel, Ids.ArgumentsOut, data.Arguments);
             commands.SetComputeBufferParam(_tiles, _fillKernel, Ids.TilesOut, data.Tiles);
@@ -377,43 +415,43 @@ namespace LoogaSoft.GlobalIllumination
             commands.DispatchCompute(_tiles, _fillKernel, 1, 1, 1);
         }
 
-        private void Trace(UnsafeCommandBuffer commands, CommandBuffer native, PassData data)
+        private void Trace(ComputeCommandBuffer commands, PassData data)
         {
-            LoogaGiReflections.Bind(commands, _trace, _traceKernel, data.CameraPosition);
-            SetScreen(native, _trace, _traceKernel, data);
-            native.SetComputeBufferParam(_trace, _traceKernel, Ids.Tiles, data.RayTiles);
-            native.SetComputeBufferParam(_trace, _traceKernel, Ids.Exposure, data.Exposure);
-            native.SetComputeTextureParam(_trace, _traceKernel, Ids.Pyramid, data.Pyramid);
-            native.SetComputeIntParam(_trace, Ids.Levels, data.Levels);
-            native.SetComputeMatrixParam(_trace, Ids.WorldToClip, data.WorldToClip);
-            native.SetComputeTextureParam(_trace, _traceKernel, Ids.Picture, data.Picture);
-            native.SetComputeMatrixParam(_trace, Ids.PictureViewProjection, data.PictureViewProjection);
-            native.SetComputeIntParam(_trace, Ids.HasPicture, data.HasPicture ? 1 : 0);
-            native.SetComputeTextureParam(_trace, _traceKernel, Ids.Noise, _noise);
-            native.SetComputeTextureParam(_trace, _traceKernel, Ids.Sky, data.Sky);
-            native.SetComputeVectorParam(_trace, Ids.SkyDecode, Shader.GetGlobalVector(Ids.SkySourceDecode));
-            native.SetComputeTextureParam(_trace, _traceKernel, Ids.RaysOut, data.Rays);
-            native.SetComputeTextureParam(_trace, _traceKernel, Ids.DirectionsOut, data.Directions);
-            native.DispatchCompute(_trace, _traceKernel, data.Arguments, RayArguments);
-            LoogaGiReflections.Finish(commands, data.CameraPosition);
+            LoogaGiReflections.BindHits(commands, _trace, _traceKernel, data.CameraPosition);
+            SetScreen(commands, _trace, _traceKernel, data);
+            commands.SetComputeBufferParam(_trace, _traceKernel, Ids.Tiles, data.RayTiles);
+            commands.SetComputeBufferParam(_trace, _traceKernel, Ids.Exposure, data.Exposure);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Pyramid, data.Pyramid);
+            commands.SetComputeIntParam(_trace, Ids.Levels, data.Levels);
+            commands.SetComputeMatrixParam(_trace, Ids.WorldToClip, data.WorldToClip);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Picture, data.Picture);
+            commands.SetComputeMatrixParam(_trace, Ids.PictureViewProjection, data.PictureViewProjection);
+            commands.SetComputeIntParam(_trace, Ids.HasPicture, data.HasPicture ? 1 : 0);
+            _trace.SetTexture(_traceKernel, Ids.Noise, _noise);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Sky, data.Sky);
+            commands.SetComputeVectorParam(_trace, Ids.SkyDecode, Shader.GetGlobalVector(Ids.SkySourceDecode));
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.RaysOut, data.Rays);
+            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.DirectionsOut, data.Directions);
+            commands.DispatchCompute(_trace, _traceKernel, data.Arguments, RayArguments);
+            LoogaGiPass.AllocateFromRays(commands, LoogaGi.ActiveSystem, data.CameraPosition);
         }
 
-        private void Resolve(CommandBuffer commands, PassData data)
+        private void Resolve(ComputeCommandBuffer commands, PassData data)
         {
             SetScreen(commands, _smooth, _resolveKernel, data);
             commands.SetComputeBufferParam(_smooth, _resolveKernel, Ids.Tiles, data.Tiles);
             commands.SetComputeBufferParam(_smooth, _resolveKernel, Ids.Exposure, data.Exposure);
-            commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.TileMap, _history.Now.TileMap);
+            commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.TileMap, data.Now.TileMap);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.Rays, data.Rays);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.Directions, data.Directions);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.LightOut, data.Light);
             commands.DispatchCompute(_smooth, _resolveKernel, data.Arguments, 0);
         }
 
-        private void Accumulate(CommandBuffer commands, PassData data)
+        private void Accumulate(ComputeCommandBuffer commands, PassData data)
         {
-            GiReflectionHistory.Frame last = _history.Last;
-            GiReflectionHistory.Frame now = _history.Now;
+            FrameTextures last = data.Last;
+            FrameTextures now = data.Now;
             SetScreen(commands, _smooth, _accumulateKernel, data);
             commands.SetComputeBufferParam(_smooth, _accumulateKernel, Ids.Tiles, data.Tiles);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.TileMap, now.TileMap);
@@ -426,9 +464,9 @@ namespace LoogaSoft.GlobalIllumination
             commands.DispatchCompute(_smooth, _accumulateKernel, data.Arguments, 0);
         }
 
-        private void FilterPixels(CommandBuffer commands, PassData data)
+        private void FilterPixels(ComputeCommandBuffer commands, PassData data)
         {
-            GiReflectionHistory.Frame now = _history.Now;
+            FrameTextures now = data.Now;
             SetScreen(commands, _smooth, _filterKernel, data);
             commands.SetComputeBufferParam(_smooth, _filterKernel, Ids.Tiles, data.Tiles);
             commands.SetComputeBufferParam(_smooth, _filterKernel, Ids.Exposure, data.Exposure);
@@ -440,7 +478,7 @@ namespace LoogaSoft.GlobalIllumination
             commands.DispatchCompute(_smooth, _filterKernel, data.Arguments, 0);
         }
 
-        private void SetScreen(CommandBuffer commands, ComputeShader shader, int kernel, PassData data)
+        private void SetScreen(ComputeCommandBuffer commands, ComputeShader shader, int kernel, PassData data)
         {
             GiReflectionHistory.Frame last = _history.Last;
             commands.SetComputeIntParams(shader, Ids.ScreenSize, data.Size.x, data.Size.y);
@@ -461,10 +499,9 @@ namespace LoogaSoft.GlobalIllumination
             commands.SetComputeTextureParam(shader, kernel, Ids.Colors, data.Colors);
             commands.SetComputeTextureParam(shader, kernel, Ids.Specular, data.Specular);
             commands.SetComputeTextureParam(shader, kernel, Ids.Normals, data.Normals);
-            commands.SetComputeTextureParam(shader, kernel, Ids.LastSurface, last.Surface);
-            commands.SetComputeTextureParam(shader, kernel, Ids.LastTileMap, last.TileMap);
-            if (data.UsesMotion) commands.SetComputeTextureParam(shader, kernel, Ids.Motion, data.Motion);
-            else commands.SetComputeTextureParam(shader, kernel, Ids.Motion, Texture2D.blackTexture);
+            commands.SetComputeTextureParam(shader, kernel, Ids.LastSurface, data.Last.Surface);
+            commands.SetComputeTextureParam(shader, kernel, Ids.LastTileMap, data.Last.TileMap);
+            commands.SetComputeTextureParam(shader, kernel, Ids.Motion, data.Motion);
         }
 
         private static int Groups(int count, int size)

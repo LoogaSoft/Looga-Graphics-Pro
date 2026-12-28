@@ -30,10 +30,26 @@ namespace LoogaSoft.Shadows
         // Binds the offsets of the camera, or a placeholder, for the shadow shaders of this camera.
         internal static void Bind(CommandBuffer cmd, Camera camera)
         {
-            bool on = camera != null && s_Cameras.TryGetValue(camera.GetEntityId(), out (Texture Offsets, int Frame) entry) &&
-                entry.Offsets != null && entry.Frame == Time.renderedFrameCount;
-            cmd.SetGlobalTexture(OffsetsId, on ? s_Cameras[camera.GetEntityId()].Offsets : GetNone());
+            bool on = TryGet(camera, out Texture offsets);
+            cmd.SetGlobalTexture(OffsetsId, on ? offsets : GetNone());
             cmd.SetGlobalFloat(OffsetsOnId, on ? 1f : 0f);
+        }
+
+        // The same for one kernel. A pass for the async compute queue cannot set a texture for all shaders.
+        internal static void Bind(IComputeCommandBuffer cmd, ComputeShader shader, int kernel, Camera camera)
+        {
+            bool on = TryGet(camera, out Texture offsets);
+            shader.SetTexture(kernel, OffsetsId, on ? offsets : GetNone());
+            cmd.SetComputeFloatParam(shader, OffsetsOnId, on ? 1f : 0f);
+        }
+
+        private static bool TryGet(Camera camera, out Texture offsets)
+        {
+            offsets = null;
+            if (camera == null || !s_Cameras.TryGetValue(camera.GetEntityId(), out (Texture Offsets, int Frame) entry)) return false;
+
+            offsets = entry.Offsets;
+            return offsets != null && entry.Frame == Time.renderedFrameCount;
         }
 
         // A dispatch needs a texture of the right kind for each texture that its kernel declares.

@@ -23,6 +23,8 @@ int _ReduceMip;
 RWByteAddressBuffer _ArgumentsOut;
 RWStructuredBuffer<uint> _TilesOut;
 RWStructuredBuffer<uint> _RayTilesOut;
+// The patches that the hits of the rays ask for. The patch update of this frame has used its requests already.
+RWStructuredBuffer<uint> _RequestCountOut;
 RWTexture2D<float> _ReflectionTileMapOut;
 
 // Each texel keeps the closest surface of its 2 x 2 source texels. At an odd size, the last one also covers the last row or column.
@@ -60,6 +62,7 @@ void ClearArguments()
 {
     _ArgumentsOut.Store4(0, uint4(REFLECTION_ROW, 0u, 1u, 0u));
     _ArgumentsOut.Store4(RAY_ARGUMENTS, uint4(REFLECTION_ROW, 0u, 1u, 0u));
+    _RequestCountOut[0] = 0u;
 }
 
 groupshared uint g_Tiles;

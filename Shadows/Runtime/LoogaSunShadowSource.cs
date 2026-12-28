@@ -16,6 +16,12 @@ namespace LoogaSoft.Shadows
         /// <summary>The source, or null when the shadow pages do all shadows.</summary>
         public static LoogaSunShadowSource Current { get; set; }
 
+        /// <summary>
+        /// True = the source uses the async compute queue. It then starts before the shadow pages, and its result is ready after the
+        /// global illumination and the reflections.
+        /// </summary>
+        public virtual bool StartsEarly => false;
+
         /// <summary>True when the source has the camera. The answer is the same while its data loads.</summary>
         public abstract bool Takes(Camera camera);
 

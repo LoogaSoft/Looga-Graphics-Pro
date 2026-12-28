@@ -43,6 +43,15 @@ namespace LoogaSoft.GlobalIllumination
         /// <summary>The same limit for thin leaves. Unreal: r.Lumen.Reflections.MaxRoughnessToTraceForFoliage (0.2 at High).</summary>
         public static float MaximumLeafRoughness { get; set; } = 0.2f;
 
+        /// <summary>
+        /// Computes the reflections on the async compute queue, behind the global illumination, while the GPU draws the sun shadows. The
+        /// reflections are the same. Unreal: r.Lumen.Reflections.AsyncCompute. It works only in a player, together with
+        /// <see cref="LoogaGi.AsyncCompute"/>.
+        /// </summary>
+        public static bool AsyncCompute { get; set; }
+
+        internal static bool RunsAsync => AsyncCompute && LoogaGi.AsyncCompute && !Application.isEditor && SystemInfo.supportsAsyncCompute;
+
         internal static void BeginCamera()
         {
             Shader.SetGlobalInteger(EnabledId, 0);
@@ -60,6 +69,7 @@ namespace LoogaSoft.GlobalIllumination
             s_Pass ??= new GiReflectionPass();
             if (!s_Pass.IsSupported) return;
 
+            s_Pass.Setup();
             renderer.EnqueuePass(s_Pass);
         }
 

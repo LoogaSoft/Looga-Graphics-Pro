@@ -2,6 +2,7 @@ using System;
 using LoogaSoft.PostProcessing;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 
 namespace LoogaSoft.SunRays
 {
@@ -14,11 +15,11 @@ namespace LoogaSoft.SunRays
         /// <summary>One set of the history.</summary>
         public sealed class Frame
         {
-            public RenderTexture Light;
+            public RTHandle Light;
             // The light and its square.
-            public RenderTexture Moments;
+            public RTHandle Moments;
             // The view depth and the number of frames. A depth of 0 = no history.
-            public RenderTexture Surface;
+            public RTHandle Surface;
             // For each part of the screen: whether a pixel is not in full shadow, and whether one is not in full light.
             public GraphicsBuffer Doubts;
             public Matrix4x4 ViewProjection;
@@ -66,7 +67,7 @@ namespace LoogaSoft.SunRays
         /// <summary>Makes the textures when there are none of this size.</summary>
         public void Reserve(Vector2Int size)
         {
-            if (_size != size || !Now.Light) CreateResources(size);
+            if (_size != size || Now.Light == null || !Now.Light.rt) CreateResources(size);
         }
 
         /// <summary>The passes of this frame are in the command buffer, so the next frame has a history.</summary>
@@ -127,7 +128,8 @@ namespace LoogaSoft.SunRays
             return camera.nonJitteredProjectionMatrix;
         }
 
-        private static RenderTexture NewTexture(Vector2Int size, GraphicsFormat format, string name)
+        // The handle owns the texture, so its release also destroys the texture.
+        private static RTHandle NewTexture(Vector2Int size, GraphicsFormat format, string name)
         {
             var texture = new RenderTexture(size.x, size.y, 0, format)
             {
@@ -138,16 +140,12 @@ namespace LoogaSoft.SunRays
                 hideFlags = HideFlags.HideAndDontSave
             };
             texture.Create();
-            return texture;
+            return RTHandles.Alloc(texture, true);
         }
 
-        private static void Release(ref RenderTexture texture)
+        private static void Release(ref RTHandle texture)
         {
-            if (texture)
-            {
-                texture.Release();
-                UnityEngine.Object.DestroyImmediate(texture);
-            }
+            texture?.Release();
             texture = null;
         }
     }

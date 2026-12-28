@@ -27,9 +27,15 @@ namespace LoogaSoft.GlobalIllumination
         /// </summary>
         public static void Bind(UnsafeCommandBuffer commands, ComputeShader shader, int kernel, Vector3 cameraPosition)
         {
-            LoogaGiSystem system = LoogaGi.ActiveSystem;
             // The patch update of this frame has used its requests already.
-            CommandBufferHelpers.GetNativeCommandBuffer(commands).SetBufferData(system.RequestCount, Zero);
+            CommandBufferHelpers.GetNativeCommandBuffer(commands).SetBufferData(LoogaGi.ActiveSystem.RequestCount, Zero);
+            BindHits(commands, shader, kernel, cameraPosition);
+        }
+
+        // For a pass that clears the number of requests itself: the async compute queue cannot write data from the CPU.
+        internal static void BindHits(IComputeCommandBuffer commands, ComputeShader shader, int kernel, Vector3 cameraPosition)
+        {
+            LoogaGiSystem system = LoogaGi.ActiveSystem;
             LoogaGiPass.SetHitLight(commands, shader, system, cameraPosition);
             LoogaGiPass.BindHitLight(commands, shader, kernel, system, system.Irradiances[2]);
         }

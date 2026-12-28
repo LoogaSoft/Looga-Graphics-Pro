@@ -365,6 +365,7 @@ namespace LoogaSoft.Shadows
         // The light whose instanced shadow culls OnCameraPreCull suspended for URP's cull.
         private Light _ignoredInstanceCullLight;
         private ClipmapAtlasPass _atlasPass;
+        private SunPass _sunPass;
         private ResolvePass _resolvePass;
         private TransparentShadowReceiverPass _transparentShadowReceiverPass;
         private DebugOverlayPass _debugOverlayPass;
@@ -378,6 +379,8 @@ namespace LoogaSoft.Shadows
             public readonly TextureHandle[] DepthClipmaps = new TextureHandle[MaximumClipmapCount];
             public TextureHandle RawVisibility = TextureHandle.nullHandle;
             public TextureHandle ResolvedVisibility = TextureHandle.nullHandle;
+            // The shadows of a source that starts before the shadow pages.
+            public TextureHandle SunVisibility = TextureHandle.nullHandle;
             // The frame's page marks when the page render recorded them (GpuPageTable).
             public LoogaShadowPageMarking.CameraState PageMarks;
             // PageCheck PagesVersusClipmaps: the atlas as the clipmap path draws it (the caches of the paged levels, which
@@ -407,6 +410,7 @@ namespace LoogaSoft.Shadows
                 }
                 RawVisibility = TextureHandle.nullHandle;
                 ResolvedVisibility = TextureHandle.nullHandle;
+                SunVisibility = TextureHandle.nullHandle;
                 PageMarks = null;
                 PageReferenceAtlas = TextureHandle.nullHandle;
                 PageReferenceStatics = TextureHandle.nullHandle;
@@ -1068,6 +1072,7 @@ namespace LoogaSoft.Shadows
             EnsureMaterial();
 
             _atlasPass ??= new ClipmapAtlasPass();
+            _sunPass ??= new SunPass { renderPassEvent = RenderPassEvent.AfterRenderingGbuffer + 1 };
             _resolvePass ??= new ResolvePass();
             _transparentShadowReceiverPass ??= new TransparentShadowReceiverPass();
             _debugOverlayPass ??= new DebugOverlayPass();
@@ -1254,6 +1259,10 @@ namespace LoogaSoft.Shadows
                 ? depthEvent
                 : (RenderPassEvent)((int)RenderPassEvent.BeforeRenderingShadows + 1);
             _resolvePass.renderPassEvent = pagesAfterGBuffer ? (RenderPassEvent)((int)depthEvent + 1) : depthEvent;
+            bool sunStartsEarly = _resolvePass.SunSource is { StartsEarly: true };
+            // The resolve makes the graphics queue wait for the source, so it comes after all other work before the lighting. The camera
+            // adds the reflections, which have the same step, before the renderer features.
+            if (sunStartsEarly) _resolvePass.renderPassEvent = RenderPassEvent.BeforeRenderingDeferredLights - 1;
             LoogaShadowPageMarking pageMarking = pageTable != null || _pageMarkingEnabled ? GetPageMarking() : null;
             pageTable?.SetCasterViews(_casterViews, _levelViews);
             _resolvePass.Setup(
@@ -1287,6 +1296,11 @@ namespace LoogaSoft.Shadows
                 mainLightShadowParams,
                 _pagedTransparentFallback && !settings.DoublingLevels);
 
+            if (sunStartsEarly)
+            {
+                _sunPass.Setup(_resolvePass.SunSource, settings);
+                renderer.EnqueuePass(_sunPass);
+            }
             renderer.EnqueuePass(_atlasPass);
             renderer.EnqueuePass(_resolvePass);
             renderer.EnqueuePass(_transparentShadowReceiverPass);
@@ -5876,6 +5890,37 @@ namespace LoogaSoft.Shadows
 
         }
 
+        /// <summary>Starts a source with the async compute queue, before the shadow pages.</summary>
+        private sealed class SunPass : ScriptableRenderPass
+        {
+            private LoogaSunShadowSource _source;
+            private LoogaShadowResolvedSettings _settings;
+
+            public void Setup(LoogaSunShadowSource source, in LoogaShadowResolvedSettings settings)
+            {
+                _source = source;
+                _settings = settings;
+                ConfigureInput(ScriptableRenderPassInput.Motion);
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                RenderTextureDescriptor descriptor = frameData.Get<UniversalCameraData>().cameraTargetDescriptor;
+                // The source writes each pixel, so the target needs no clear.
+                TextureHandle target = renderGraph.CreateTexture(new TextureDesc(descriptor.width, descriptor.height)
+                {
+                    name = "Looga Main Light Shadow",
+                    format = GraphicsFormat.R16G16_SFloat,
+                    enableRandomWrite = true,
+                    clearBuffer = false,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                });
+                if (_source.Record(renderGraph, frameData, target, _settings))
+                    frameData.GetOrCreate<LoogaShadowFrameData>().SunVisibility = target;
+            }
+        }
+
         private sealed class ResolvePass : ScriptableRenderPass
         {
             private const int ResolveShaderPass = 0;
@@ -6176,7 +6221,8 @@ namespace LoogaSoft.Shadows
                         filterMode = FilterMode.Point,
                         wrapMode = TextureWrapMode.Clamp
                     });
-                TextureHandle target = renderGraph.CreateTexture(new TextureDesc(descriptor)
+                bool hasSunShadows = shadowFrameData.SunVisibility.IsValid();
+                TextureHandle target = hasSunShadows ? shadowFrameData.SunVisibility : renderGraph.CreateTexture(new TextureDesc(descriptor)
                 {
                     name = "Looga Main Light Shadow",
                     enableRandomWrite = computeDenoise || SunSource != null,
@@ -6212,7 +6258,7 @@ namespace LoogaSoft.Shadows
                 shadowFrameData.RawVisibility = _halfResolution ? target : rawTarget;
                 shadowFrameData.ResolvedVisibility = target;
                 // The source writes the target. This pass then only gives the pages to the transparent surfaces.
-                bool hasSunShadows = SunSource != null && SunSource.Record(renderGraph, frameData, target, _settings);
+                hasSunShadows = hasSunShadows || SunSource != null && SunSource.Record(renderGraph, frameData, target, _settings);
                 if (hasSunShadows)
                 {
                     rawTarget = target;

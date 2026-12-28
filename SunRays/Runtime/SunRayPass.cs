@@ -20,6 +20,7 @@ namespace LoogaSoft.SunRays
         // Unreal: r.MegaLights.Temporal.MaxFramesAccumulated.
         private const float LongestHistory = 12f;
 
+        private static readonly ProfilingSampler PrepareSampler = new("Looga Sun Rays Prepare");
         private static readonly ProfilingSampler PassSampler = new("Looga Sun Rays");
         private static readonly ProfilingSampler TraceSampler = new("Looga Sun Rays Trace");
         private static readonly ProfilingSampler SmoothSampler = new("Looga Sun Rays Smooth");
@@ -81,6 +82,19 @@ namespace LoogaSoft.SunRays
             public static readonly int ArgumentsOut = Shader.PropertyToID("_SunArgumentsOut");
         }
 
+        private sealed class PrepareData
+        {
+            public SunRayScene Scene;
+        }
+
+        // The history textures of one frame.
+        private struct FrameTextures
+        {
+            public TextureHandle Light;
+            public TextureHandle Moments;
+            public TextureHandle Surface;
+        }
+
         private sealed class PassData
         {
             public SunRayPass Pass;
@@ -104,6 +118,8 @@ namespace LoogaSoft.SunRays
             public TextureHandle Light;
             public TextureHandle Trust;
             public TextureHandle Target;
+            public FrameTextures Last;
+            public FrameTextures Now;
             // The tiles that need all steps, and the ones where all light is the same and stays so.
             public BufferHandle FullTiles;
             public BufferHandle CalmTiles;
@@ -174,7 +190,19 @@ namespace LoogaSoft.SunRays
             _history.Begin(cameraData.camera, size);
             if (!_noise) _noise = GraphicsSettings.GetRenderPipelineSettings<UniversalRenderPipelineRuntimeTextures>().blueNoise64LTex;
 
-            using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga Sun Rays", out PassData data, PassSampler);
+            // The graphics queue writes the counts in this pass, so the render graph makes the async queue wait for the builds.
+            BufferHandle counts = renderGraph.CreateBuffer(new BufferDesc(2, sizeof(uint)) { name = "Looga Sun Rays Tile Counts" });
+            using (IUnsafeRenderGraphBuilder prepare = renderGraph.AddUnsafePass("Looga Sun Rays Prepare", out PrepareData prepareData,
+                PrepareSampler))
+            {
+                prepareData.Scene = scene;
+                prepare.UseBuffer(counts, AccessFlags.Write);
+                prepare.AllowPassCulling(false);
+                prepare.SetRenderFunc(static (PrepareData passData, UnsafeGraphContext context) =>
+                    passData.Scene.Record(CommandBufferHelpers.GetNativeCommandBuffer(context.cmd)));
+            }
+
+            using IComputeRenderGraphBuilder builder = renderGraph.AddComputePass("Looga Sun Rays", out PassData data, PassSampler);
             Matrix4x4 worldToView = cameraData.GetViewMatrix();
             Matrix4x4 viewToClip = GL.GetGPUProjectionMatrix(cameraData.GetProjectionMatrix(), true);
             data.Pass = this;
@@ -196,15 +224,17 @@ namespace LoogaSoft.SunRays
             data.Depth = depth;
             data.Normals = gBuffer[NormalsIndex];
             data.Lighting = gBuffer[LightingIndex];
-            data.Motion = data.UsesMotion ? resources.motionVectorColor : TextureHandle.nullHandle;
+            data.Motion = data.UsesMotion ? resources.motionVectorColor : renderGraph.defaultResources.blackTexture;
             data.Target = target;
+            data.Last = Import(renderGraph, builder, _history.Last, AccessFlags.Read);
+            data.Now = Import(renderGraph, builder, _history.Now, AccessFlags.ReadWrite);
             data.Visible = CreateTexture(renderGraph, (size + Vector2Int.one) / 2, GraphicsFormat.R8_UInt, "Looga Sun Rays Visible");
             data.Light = CreateTexture(renderGraph, size, GraphicsFormat.R16_SFloat, "Looga Sun Rays Light");
             data.Trust = CreateTexture(renderGraph, size, GraphicsFormat.R8_UNorm, "Looga Sun Rays Trust");
             int tiles = _history.Tiles.x * _history.Tiles.y;
             data.FullTiles = renderGraph.CreateBuffer(new BufferDesc(tiles, sizeof(uint)) { name = "Looga Sun Rays Full Tiles" });
             data.CalmTiles = renderGraph.CreateBuffer(new BufferDesc(tiles, sizeof(uint)) { name = "Looga Sun Rays Calm Tiles" });
-            data.Counts = renderGraph.CreateBuffer(new BufferDesc(2, sizeof(uint)) { name = "Looga Sun Rays Tile Counts" });
+            data.Counts = counts;
             data.Arguments = renderGraph.CreateBuffer(new BufferDesc(CalmArguments * 2 / sizeof(uint), sizeof(uint),
                 GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw) { name = "Looga Sun Rays Arguments" });
             builder.UseBuffer(data.FullTiles, AccessFlags.ReadWrite);
@@ -214,16 +244,31 @@ namespace LoogaSoft.SunRays
             builder.UseTexture(data.Depth);
             builder.UseTexture(data.Normals);
             builder.UseTexture(data.Lighting);
-            if (data.UsesMotion) builder.UseTexture(data.Motion);
+            builder.UseTexture(data.Motion);
             builder.UseTexture(data.Visible, AccessFlags.ReadWrite);
             builder.UseTexture(data.Light, AccessFlags.ReadWrite);
             builder.UseTexture(data.Trust, AccessFlags.ReadWrite);
             builder.UseTexture(data.Target, AccessFlags.Write);
+            builder.EnableAsyncCompute(LoogaSunRays.StartsEarly && !Application.isEditor);
             builder.AllowPassCulling(false);
-            builder.AllowGlobalStateModification(true);
-            builder.SetRenderFunc(static (PassData passData, UnsafeGraphContext context) =>
-                passData.Pass.Execute(CommandBufferHelpers.GetNativeCommandBuffer(context.cmd), passData));
+            builder.SetRenderFunc(static (PassData passData, ComputeGraphContext context) =>
+                passData.Pass.Execute(context.cmd, passData));
             return true;
+        }
+
+        private static FrameTextures Import(RenderGraph renderGraph, IComputeRenderGraphBuilder builder, SunRayHistory.Frame frame,
+            AccessFlags access)
+        {
+            var textures = new FrameTextures
+            {
+                Light = renderGraph.ImportTexture(frame.Light),
+                Moments = renderGraph.ImportTexture(frame.Moments),
+                Surface = renderGraph.ImportTexture(frame.Surface)
+            };
+            builder.UseTexture(textures.Light, access);
+            builder.UseTexture(textures.Moments, access);
+            builder.UseTexture(textures.Surface, access);
+            return textures;
         }
 
         public void Dispose()
@@ -242,9 +287,8 @@ namespace LoogaSoft.SunRays
             });
         }
 
-        private void Execute(CommandBuffer commands, PassData data)
+        private void Execute(ComputeCommandBuffer commands, PassData data)
         {
-            data.Scene.Record(commands);
             using (new ProfilingScope(commands, TraceSampler))
             {
                 Trace(commands, data);
@@ -261,19 +305,20 @@ namespace LoogaSoft.SunRays
             _history.MarkRendered();
         }
 
-        private void Trace(CommandBuffer commands, PassData data)
+        private void Trace(ComputeCommandBuffer commands, PassData data)
         {
-            LoogaShadowReceiverOffsets.Bind(commands, data.Camera);
+            LoogaShadowReceiverOffsets.Bind(commands, _trace, _traceKernel, data.Camera);
             SetScreen(commands, _trace, _traceKernel, data);
             bool hasMoving = data.Scene.HasMoving;
-            commands.SetRayTracingAccelerationStructure(_trace, _traceKernel, Ids.World, data.Scene.World);
+            // Unity logs an error for the command that sets a structure on the async queue, so the shader gets them directly.
+            _trace.SetRayTracingAccelerationStructure(_traceKernel, Ids.World, data.Scene.World);
             // Without moving things the shader does not read this one, but it needs a value.
-            commands.SetRayTracingAccelerationStructure(_trace, _traceKernel, Ids.Moving, hasMoving ? data.Scene.Moving : data.Scene.World);
+            _trace.SetRayTracingAccelerationStructure(_traceKernel, Ids.Moving, hasMoving ? data.Scene.Moving : data.Scene.World);
             commands.SetComputeIntParam(_trace, Ids.HasMoving, hasMoving ? 1 : 0);
             commands.SetComputeVectorParam(_trace, Ids.Direction, data.Direction);
             commands.SetComputeVectorParam(_trace, Ids.Rays, data.Rays);
             commands.SetComputeMatrixParam(_trace, Ids.WorldToClip, data.WorldToClip);
-            commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Noise, _noise);
+            _trace.SetTexture(_traceKernel, Ids.Noise, _noise);
             commands.SetComputeTextureParam(_trace, _traceKernel, Ids.Lighting, data.Lighting);
             commands.SetComputeTextureParam(_trace, _traceKernel, Ids.VisibleOut, data.Visible);
             commands.SetComputeBufferParam(_trace, _traceKernel, Ids.Tiles, _history.Edges);
@@ -282,7 +327,7 @@ namespace LoogaSoft.SunRays
         }
 
         // Finds the tiles with light and shadow for the next frame.
-        private void FindEdges(CommandBuffer commands, PassData data)
+        private void FindEdges(ComputeCommandBuffer commands, PassData data)
         {
             Vector2Int tiles = _history.Tiles;
             commands.SetComputeTextureParam(_trace, _markKernel, Ids.Visible, data.Visible);
@@ -294,7 +339,7 @@ namespace LoogaSoft.SunRays
         }
 
         // Splits the tiles: the ones that need all steps, and the calm ones.
-        private void SortTiles(CommandBuffer commands, PassData data)
+        private void SortTiles(ComputeCommandBuffer commands, PassData data)
         {
             commands.SetComputeVectorParam(_smooth, Ids.Smooth, data.Smooth);
             commands.SetComputeBufferParam(_smooth, _clearKernel, Ids.CountsOut, data.Counts);
@@ -312,9 +357,9 @@ namespace LoogaSoft.SunRays
             commands.DispatchCompute(_smooth, _sizeKernel, 1, 1, 1);
         }
 
-        private void KeepCalm(CommandBuffer commands, PassData data)
+        private void KeepCalm(ComputeCommandBuffer commands, PassData data)
         {
-            SunRayHistory.Frame now = _history.Now;
+            FrameTextures now = data.Now;
             SetScreen(commands, _smooth, _calmKernel, data);
             commands.SetComputeTextureParam(_smooth, _calmKernel, Ids.LightOut, data.Light);
             commands.SetComputeTextureParam(_smooth, _calmKernel, Ids.NewOut, now.Light);
@@ -325,14 +370,14 @@ namespace LoogaSoft.SunRays
             DispatchTiles(commands, data, _calmKernel, data.CalmTiles, CalmArguments);
         }
 
-        private void DispatchTiles(CommandBuffer commands, PassData data, int kernel, BufferHandle tiles, int arguments)
+        private void DispatchTiles(ComputeCommandBuffer commands, PassData data, int kernel, BufferHandle tiles, int arguments)
         {
             commands.SetComputeBufferParam(_smooth, kernel, Ids.List, tiles);
             commands.SetComputeBufferParam(_smooth, kernel, Ids.Counts, data.Counts);
             commands.DispatchCompute(_smooth, kernel, data.Arguments, (uint)arguments);
         }
 
-        private void Resolve(CommandBuffer commands, PassData data)
+        private void Resolve(ComputeCommandBuffer commands, PassData data)
         {
             SetScreen(commands, _smooth, _resolveKernel, data);
             commands.SetComputeTextureParam(_smooth, _resolveKernel, Ids.Visible, data.Visible);
@@ -340,10 +385,10 @@ namespace LoogaSoft.SunRays
             DispatchTiles(commands, data, _resolveKernel, data.FullTiles, 0);
         }
 
-        private void Accumulate(CommandBuffer commands, PassData data)
+        private void Accumulate(ComputeCommandBuffer commands, PassData data)
         {
-            SunRayHistory.Frame last = _history.Last;
-            SunRayHistory.Frame now = _history.Now;
+            FrameTextures last = data.Last;
+            FrameTextures now = data.Now;
             SetScreen(commands, _smooth, _accumulateKernel, data);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.Light, data.Light);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.Last, last.Light);
@@ -352,13 +397,13 @@ namespace LoogaSoft.SunRays
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.MomentsOut, now.Moments);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.SurfaceOut, now.Surface);
             commands.SetComputeTextureParam(_smooth, _accumulateKernel, Ids.TrustOut, data.Trust);
-            commands.SetComputeBufferParam(_smooth, _accumulateKernel, Ids.DoubtsOut, now.Doubts);
+            commands.SetComputeBufferParam(_smooth, _accumulateKernel, Ids.DoubtsOut, _history.Now.Doubts);
             DispatchTiles(commands, data, _accumulateKernel, data.FullTiles, 0);
         }
 
-        private void FilterPixels(CommandBuffer commands, PassData data)
+        private void FilterPixels(ComputeCommandBuffer commands, PassData data)
         {
-            SunRayHistory.Frame now = _history.Now;
+            FrameTextures now = data.Now;
             SetScreen(commands, _smooth, _filterKernel, data);
             commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.Light, data.Light);
             commands.SetComputeTextureParam(_smooth, _filterKernel, Ids.New, now.Light);
@@ -369,7 +414,7 @@ namespace LoogaSoft.SunRays
             DispatchTiles(commands, data, _filterKernel, data.FullTiles, 0);
         }
 
-        private void SetScreen(CommandBuffer commands, ComputeShader shader, int kernel, PassData data)
+        private void SetScreen(ComputeCommandBuffer commands, ComputeShader shader, int kernel, PassData data)
         {
             SunRayHistory.Frame last = _history.Last;
             commands.SetComputeIntParams(shader, Ids.ScreenSize, data.Size.x, data.Size.y);
@@ -386,9 +431,8 @@ namespace LoogaSoft.SunRays
             commands.SetComputeMatrixParam(shader, Ids.LastWorldToView, last.WorldToView);
             commands.SetComputeTextureParam(shader, kernel, Ids.Depth, data.Depth, 0, RenderTextureSubElement.Depth);
             commands.SetComputeTextureParam(shader, kernel, Ids.Normals, data.Normals);
-            commands.SetComputeTextureParam(shader, kernel, Ids.LastSurface, last.Surface);
-            if (data.UsesMotion) commands.SetComputeTextureParam(shader, kernel, Ids.Motion, data.Motion);
-            else commands.SetComputeTextureParam(shader, kernel, Ids.Motion, Texture2D.blackTexture);
+            commands.SetComputeTextureParam(shader, kernel, Ids.LastSurface, data.Last.Surface);
+            commands.SetComputeTextureParam(shader, kernel, Ids.Motion, data.Motion);
         }
 
         private static int Groups(int count)

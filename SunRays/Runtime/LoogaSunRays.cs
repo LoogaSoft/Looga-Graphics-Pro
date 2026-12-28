@@ -37,6 +37,16 @@ namespace LoogaSoft.SunRays
             }
         }
 
+        /// <summary>
+        /// Computes the shadows on the async compute queue while the GPU draws the shadow pages and computes the ambient occlusion, the
+        /// global illumination and the reflections. The shadows are the same. It works only in a player: the Unity editor runs async
+        /// compute on the graphics queue, where it has no gain.
+        /// </summary>
+        public static bool AsyncCompute { get; set; }
+
+        // The editor has the same order of the passes, but on one queue.
+        internal static bool StartsEarly => AsyncCompute && SystemInfo.supportsAsyncCompute;
+
         /// <summary>True when the graphics card can trace the rays.</summary>
         public static bool IsSupported => SystemInfo.supportsRayTracing && SystemInfo.supportsInlineRayTracing && !s_PretendsNoHardware;
 
@@ -111,6 +121,8 @@ namespace LoogaSoft.SunRays
         private double _lastTime;
 
         public bool IsActive { get; private set; }
+
+        public override bool StartsEarly => LoogaSunRays.StartsEarly;
 
         public override bool Takes(Camera camera)
         {
