@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: the canopy sky occlusion moved to the world origin when only a capture or preview camera rendered and the Game view had not
+  rendered before. The crowns and the ground below them were then too light in that picture.
 - Fixed: in the editor, an import of any shader changed the look of the plants until the next script reload. The grouped plant shading lost
   its shader keywords, so moss, mask maps and leaf backlighting were off.
 - Fixed: gray virtual geometry in the Scene view after a scene load or a player build. The load destroyed two small helper textures of

@@ -82,6 +82,8 @@ namespace LoogaSoft.Instancing
         private float _gameTime = float.NegativeInfinity;
         private Vector3 _scenePosition;
         private float _sceneTime = float.NegativeInfinity;
+        // The position that the last observer gave.
+        private Vector3 _observerPosition;
         private bool _hasObserver;
         private string _failure;
 
@@ -267,17 +269,18 @@ namespace LoogaSoft.Instancing
             // The main camera has priority: look captures and play mode render it.
             if (now - _gameTime < ObserverTimeout)
             {
-                position = _gamePosition;
+                position = _observerPosition = _gamePosition;
                 _hasObserver = true;
                 return true;
             }
             if (now - _sceneTime < ObserverTimeout)
             {
-                position = _scenePosition;
+                position = _observerPosition = _scenePosition;
                 _hasObserver = true;
                 return true;
             }
-            position = _hasObserver ? _gamePosition : Vector3.zero;
+            // Only other cameras render, for example a capture or a preview. The field stays where it is.
+            position = _observerPosition;
             return _hasObserver;
         }
 
