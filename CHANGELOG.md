@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: LightSwarm shows the light of lamps through thin leaves and grass, with the lamp shadows. The choice of the lamps counts this light. A
+  leaf that is not virtual geometry or procedural grass gets this light from the usual lamp loop, without lamp shadows.
 - Changed: LightSwarm costs less where no lamp reaches the surfaces. Its shading skips the parts of the screen without picked lights, and
   the deferred lighting uses its short shader there. The picture is the same. Kubera World at 4K in the editor
   (RTX 5080), outside views with 25 to 34 lamps inside the rock: the cost falls from 1.1 to 0.3 ms GPU time.

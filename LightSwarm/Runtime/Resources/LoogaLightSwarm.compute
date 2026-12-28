@@ -278,7 +278,7 @@ void PickLights(uint2 halfPixel : SV_DispatchThreadID)
 
             float3 direction;
             const float3 radiance = SwarmRadiance(light, position, direction);
-            const float brightness = SwarmBrightness(SwarmLighting(surface, surface.diffuse, direction, radiance));
+            const float brightness = SwarmBrightness(SwarmLighting(surface, direction, radiance));
             float weight = log2(1.0 + brightness * SwarmFade(brightness));
             if (!(weight > 0.0))
                 continue;
@@ -422,8 +422,8 @@ void ShadeSamples(uint2 group : SV_GroupID, uint index : SV_GroupIndex, uint2 pi
 
             float3 direction;
             const float3 radiance = SwarmRadiance(light, surface.position, direction);
-            const float3 whole = SwarmLighting(surface, surface.diffuse, direction, radiance);
-            const float3 shine = SwarmLighting(surface, 0.0, direction, radiance);
+            const float3 whole = SwarmLighting(surface, direction, radiance);
+            const float3 shine = SwarmShine(surface, direction, radiance);
             const float limit = (swarmSample.expected ? _SwarmMaximumWeight : _SwarmMaximumHiddenWeight) / wanted;
             const float weight = min(swarmSample.weight, limit) * float(swarmSample.picks) *
                 SwarmFade(SwarmBrightness(whole));

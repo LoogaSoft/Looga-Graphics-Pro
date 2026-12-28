@@ -492,7 +492,7 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         finalColor += EvaluateSecondaryGGXLobe(directF0, secondaryRoughness, normalWS, mainLight.direction, viewDirectionWS, NoV, mainRadiance, lobeMix);
     }
 
-    // LightSwarm already holds the light of all local lights. It has no light through leaves and thin skin yet.
+    // LightSwarm already holds the light of all local lights, also through leaves. It has no light through thin skin yet.
     bool hasLightSwarm = !IsSimpleLighting && _LoogaLightSwarm != 0;
     [branch] if (hasLightSwarm)
     {
@@ -524,7 +524,8 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         half leafStrength = gBufferLeafStrength > 0.004h
             ? gBufferLeafStrength
             : ssssProfileExtra.r * LOOGA_THIN_LEAF_STRENGTH_RANGE;
-        [branch] if (!IsSimpleLighting && !hasLightSwarm)
+        // LightSwarm finds a leaf only with the mark in GBuffer1 G.
+        [branch] if (!IsSimpleLighting && (!hasLightSwarm || gBufferLeafStrength <= 0.004h))
         {
             finalColor += EvaluateLoogaAdditionalLeafTransmissions(lightInput, shadowMask, aoFactor,
                 meshRenderingLayers, albedo * leafStrength, normalWS, viewDirectionWS, receiveShadowsOff);

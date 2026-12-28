@@ -5,6 +5,7 @@
 
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMasterLighting.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightSwarm.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiLeaf.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/LightSwarm/ShaderLibrary/LoogaLightSwarmScreen.hlsl"
 
 Texture2D<float4> _SwarmGBuffer0;
@@ -21,6 +22,8 @@ struct SwarmSurface
     float3 view;
     float NoV;
     float3 diffuse;
+    // The part of the light that goes through a thin leaf. 0 = no leaf.
+    float3 transmittance;
     float3 f0;
     float roughness;
     half4 modelParameters;
@@ -54,6 +57,7 @@ SwarmSurface SwarmLoadSurface(uint2 pixel, float depth)
         surface.f0 = lerp(kDielectricSpec.rgb, gBuffer0.rgb, saturate(MetallicFromReflectivity(half(reflectivity))));
     }
     surface.diffuse = gBuffer0.rgb * (1.0 - reflectivity);
+    surface.transmittance = gBuffer0.rgb * GiLeafStrength(GiPackLeafMark(gBuffer0.a, gBuffer1.g));
     LoogaSetSpecularEnergyCompensation(surface.f0, surface.roughness, surface.NoV);
     if ((flags & kMaterialFlagSpecularHighlightsOff) != 0u)
         surface.f0 = 0.0;
@@ -74,11 +78,30 @@ float3 SwarmRadiance(SwarmLight light, float3 position, out float3 direction)
     return light.color * attenuation;
 }
 
-// The whole light that leaves the surface to the camera. LoogaDeferredLightingFrag adds the ambient occlusion.
-float3 SwarmLighting(SwarmSurface surface, float3 diffuse, float3 direction, float3 radiance)
+float3 SwarmModel(SwarmSurface surface, float3 diffuse, float3 direction, float3 radiance)
 {
     return EvaluateGlobalLoogaLighting(diffuse, surface.f0, surface.roughness, surface.normal, 1.0, surface.view,
         surface.NoV, direction, radiance, surface.modelParameters);
+}
+
+// The specular light alone.
+float3 SwarmShine(SwarmSurface surface, float3 direction, float3 radiance)
+{
+    return SwarmModel(surface, 0.0, direction, radiance);
+}
+
+// The whole light that leaves the surface to the camera. LoogaDeferredLightingFrag adds the ambient occlusion.
+float3 SwarmLighting(SwarmSurface surface, float3 direction, float3 radiance)
+{
+    float3 lighting = SwarmModel(surface, surface.diffuse, direction, radiance);
+    // The G-buffer keeps no leaf normal, so this uses the shading normal, as the lighting pass.
+    [branch] if (any(surface.transmittance > 0.0))
+    {
+        lighting += EvaluateLoogaLeafTransmission(half3(surface.transmittance),
+            LoogaLeafTransmissionGeometry(half3(surface.normal), half3(direction)), half3(surface.view), half3(direction),
+            radiance);
+    }
+    return lighting;
 }
 
 // The brightness on the screen, about 1 for white.
