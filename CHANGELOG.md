@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changed: virtual geometry prepares the wind data of a plant on all processor cores. The data is the same. Kubera World: the freeze after a
+  script reload falls from 20 to 11 s.
 - New: Looga Sun Rays gives the sun shadows of water surfaces and of transparent particles. One ray for each 2 x 2 pixels of the water, and
   a grid of rays around the camera for particles. `LoogaSunRays.RecordSurface` takes the depth of the water surface.
 - Changed: a camera draws no shadow maps for the sun when the rays give all sun shadows. The maps return for volumetric fog, for a card

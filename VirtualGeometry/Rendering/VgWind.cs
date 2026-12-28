@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -897,40 +899,8 @@ namespace LoogaSoft.VirtualGeometry
                 return data.Paged.TryGetWind(SourceKey(material), inputs.Width * inputs.Height, out used, out reach) ? null :
                     "the player build stored no wind data of this material for the paged mesh.";
             }
-            if (!DecodeElements(data, inputs.Uv1, inputs.Component, inputs.Width, inputs.Height, inputs.Step, out used,
-                out List<(int Element, Vector3 Position)> samples))
-            {
-                return "a vertex has no skeleton element in the grid.";
-            }
-
-            Color[] pixels = inputs.Pixels;
-            int textureWidth = inputs.TextureWidth;
-            int elementCount = inputs.ElementCount;
-            int Parent(int element)
-            {
-                int parent = (int)pixels[element].a;
-                return parent >= 0 && parent < elementCount ? parent : element;
-            }
-            int Level(int element) => Mathf.Clamp((int)pixels[2 * textureWidth + element].r, 0, 3);
-
-            // The reach of each level: the largest distance of a vertex from the pivot of a bone of that level that
-            // carries it (the vertex's bone and its ancestors).
-            var levels = new float[4];
-            foreach ((int element, Vector3 position) in samples)
-            {
-                int current = element;
-                for (int level = 0; level < 4; level++)
-                {
-                    Color pivot = pixels[current];
-                    int depth = Level(current);
-                    levels[depth] = Mathf.Max(levels[depth], Vector3.Distance(position, new Vector3(pivot.r, pivot.g, pivot.b)));
-                    int parent = Parent(current);
-                    if (parent == current) break;
-                    current = parent;
-                }
-            }
-            reach = new Vector4(levels[0], levels[1], levels[2], levels[3]);
-            return null;
+            return DecodeElements(data, inputs, out used, out reach) ? null :
+                "a vertex has no skeleton element in the grid.";
         }
 
         private static bool TryReadSkeleton(Texture2D texture, int elementCount, out Color[] pixels, out int width)
@@ -959,47 +929,96 @@ namespace LoogaSoft.VirtualGeometry
             return true;
         }
 
-        // The skeleton element of each vertex of every cluster (the index channel UV1), whether each element is used,
-        // and the positions of the finest triangle clusters for the reach. False when an element is outside the grid.
-        private static bool DecodeElements(VgMeshData data, VgVertexField uv1, int component, int width, int height,
-            float step, out bool[] used, out List<(int, Vector3)> samples)
+        // The part of the used elements and of the reach that one thread of DecodeElements finds.
+        private sealed class DecodedElements
         {
-            used = new bool[width * height];
-            samples = new List<(int, Vector3)>();
-            int components = data.ComponentCount;
-            for (int clusterIndex = 0; clusterIndex < data.Clusters.Length; clusterIndex++)
-            {
-                VgCluster cluster = data.Clusters[clusterIndex];
-                if (cluster.VertexCount == 0) continue;
+            public bool[] Used;
+            public readonly float[] Levels = new float[4];
+        }
 
-                int rangeStart = clusterIndex * data.RangeStride;
-                int offset = 0;
-                for (int index = 0; index < component; index++) offset += ComponentBits(data, rangeStart, components, index);
-                int bitsU = ComponentBits(data, rangeStart, components, component);
-                int bitsV = uv1.Components > 1 ? ComponentBits(data, rangeStart, components, component + 1) : 0;
-                uint minimumU = data.AttributeRanges[rangeStart + component];
-                uint minimumV = uv1.Components > 1 ? data.AttributeRanges[rangeStart + component + 1] : 0x80000000u;
-                bool positions = cluster.LevelIndex == 0 && cluster.TriangleCount > 0;
-                int vertexCount = (int)cluster.VertexCount;
-                // A cluster of one element reads one vertex (the reach still samples every vertex).
-                int decoded = bitsU == 0 && bitsV == 0 && !positions ? 1 : vertexCount;
-                for (int local = 0; local < decoded; local++)
+        // Whether each skeleton element is used by a vertex of a cluster (the index channel UV1), and the reach of each
+        // level: the largest distance of a vertex of the finest triangle clusters from the pivot of a bone of that level
+        // that carries it (the vertex's bone and its ancestors). False when an element is outside the grid. A tree has
+        // millions of vertices, so all cores share the clusters. The order of the clusters does not change the result.
+        private static bool DecodeElements(VgMeshData data, BuildInputs inputs, out bool[] used, out Vector4 reach)
+        {
+            var allUsed = new bool[inputs.Width * inputs.Height];
+            var levels = new float[4];
+            bool valid = true;
+            Parallel.For(0, data.Clusters.Length, () => new DecodedElements { Used = new bool[allUsed.Length] },
+                (cluster, state, part) =>
                 {
-                    long bit = cluster.AttributeStart * 32L + (long)local * cluster.AttributeBits + offset;
-                    uint codeU = minimumU + ReadBits(data.Attributes, ref bit, bitsU);
-                    uint codeV = minimumV + ReadBits(data.Attributes, ref bit, bitsV);
-                    float u = (int)(codeU ^ 0x80000000u) * step;
-                    float v = uv1.Components > 1 ? (int)(codeV ^ 0x80000000u) * step : 0f;
-                    int x = Mathf.FloorToInt(u * width);
-                    int y = Mathf.FloorToInt((1f - v) * height);
-                    if (x < 0 || x >= width || y < 0 || y >= height) return false;
+                    if (!DecodeCluster(data, inputs, cluster, part))
+                    {
+                        Volatile.Write(ref valid, false);
+                        state.Stop();
+                    }
+                    return part;
+                },
+                part =>
+                {
+                    lock (allUsed)
+                    {
+                        for (int element = 0; element < allUsed.Length; element++) allUsed[element] |= part.Used[element];
+                        for (int level = 0; level < levels.Length; level++)
+                            levels[level] = Mathf.Max(levels[level], part.Levels[level]);
+                    }
+                });
+            used = allUsed;
+            reach = new Vector4(levels[0], levels[1], levels[2], levels[3]);
+            return valid;
+        }
 
-                    int element = x + y * width;
-                    used[element] = true;
-                    if (positions) samples.Add((element, VgMeshDecoder.Position(data, cluster, local)));
-                }
+        private static bool DecodeCluster(VgMeshData data, in BuildInputs inputs, int clusterIndex, DecodedElements part)
+        {
+            VgCluster cluster = data.Clusters[clusterIndex];
+            if (cluster.VertexCount == 0) return true;
+
+            int component = inputs.Component;
+            int components = data.ComponentCount;
+            bool hasV = inputs.Uv1.Components > 1;
+            int rangeStart = clusterIndex * data.RangeStride;
+            int offset = 0;
+            for (int index = 0; index < component; index++) offset += ComponentBits(data, rangeStart, components, index);
+            int bitsU = ComponentBits(data, rangeStart, components, component);
+            int bitsV = hasV ? ComponentBits(data, rangeStart, components, component + 1) : 0;
+            uint minimumU = data.AttributeRanges[rangeStart + component];
+            uint minimumV = hasV ? data.AttributeRanges[rangeStart + component + 1] : 0x80000000u;
+            bool positions = cluster.LevelIndex == 0 && cluster.TriangleCount > 0;
+            // A cluster of one element reads one vertex (the reach still samples every vertex).
+            int decoded = bitsU == 0 && bitsV == 0 && !positions ? 1 : (int)cluster.VertexCount;
+            for (int local = 0; local < decoded; local++)
+            {
+                long bit = cluster.AttributeStart * 32L + (long)local * cluster.AttributeBits + offset;
+                uint codeU = minimumU + ReadBits(data.Attributes, ref bit, bitsU);
+                uint codeV = minimumV + ReadBits(data.Attributes, ref bit, bitsV);
+                float u = (int)(codeU ^ 0x80000000u) * inputs.Step;
+                float v = hasV ? (int)(codeV ^ 0x80000000u) * inputs.Step : 0f;
+                int x = Mathf.FloorToInt(u * inputs.Width);
+                int y = Mathf.FloorToInt((1f - v) * inputs.Height);
+                if (x < 0 || x >= inputs.Width || y < 0 || y >= inputs.Height) return false;
+
+                int element = x + y * inputs.Width;
+                part.Used[element] = true;
+                if (positions) AddReach(inputs, element, VgMeshDecoder.Position(data, cluster, local), part.Levels);
             }
             return true;
+        }
+
+        private static void AddReach(in BuildInputs inputs, int element, Vector3 position, float[] levels)
+        {
+            Color[] pixels = inputs.Pixels;
+            int current = element;
+            for (int level = 0; level < 4; level++)
+            {
+                Color pivot = pixels[current];
+                int depth = Mathf.Clamp((int)pixels[2 * inputs.TextureWidth + current].r, 0, 3);
+                levels[depth] = Mathf.Max(levels[depth], Vector3.Distance(position, new Vector3(pivot.r, pivot.g, pivot.b)));
+                int parent = (int)pivot.a;
+                if (parent < 0 || parent >= inputs.ElementCount || parent == current) break;
+
+                current = parent;
+            }
         }
 
         private static int ComponentBits(VgMeshData data, int rangeStart, int components, int component)
