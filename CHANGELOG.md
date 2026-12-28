@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: in the editor, an import of any shader changed the look of the plants until the next script reload. The grouped plant shading lost
+  its shader keywords, so moss, mask maps and leaf backlighting were off.
 - Fixed: gray virtual geometry in the Scene view after a scene load or a player build. The load destroyed two small helper textures of
   the shading (`_VgShadeBins is not set`).
 - New: reflections on smooth solid surfaces (`LoogaReflections`), on by default with the global illumination and hardware rays. The method

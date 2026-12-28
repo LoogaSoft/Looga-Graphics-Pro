@@ -99,6 +99,8 @@ namespace LoogaSoft.VirtualGeometry
             // The keyword list of the material shader. An import of the shader makes a new list, and the keywords of the old
             // list then log an error at each use.
             public LocalKeywordSpace KeywordSpace;
+            // The keywords that stay on in a copy for a group of materials (RestoreGroupKeywords), or null.
+            public string[] GroupKeywords;
 #endif
         }
 

@@ -155,6 +155,9 @@ namespace LoogaSoft.VirtualGeometry
                 changed |= key != state.Key;
             }
             if (changed) BuildGroups();
+#if UNITY_EDITOR
+            RestoreGroupKeywords();
+#endif
             return _groupJobs.Count > 0 ? _groupLists : null;
         }
 
@@ -316,9 +319,26 @@ namespace LoogaSoft.VirtualGeometry
                 Optional3D = source.Optional3D,
                 OptionalArrays = source.OptionalArrays
             };
+#if UNITY_EDITOR
+            shade.GroupKeywords = compute.enabledKeywords.Select(keyword => keyword.name).ToArray();
+#endif
             _groupShaders[name] = shade;
             return shade;
         }
+
+#if UNITY_EDITOR
+        // An import of any shader turns off all keywords of the copies. The plants then have no moss, mask map or backlighting.
+        private void RestoreGroupKeywords()
+        {
+            foreach (ShadeShader shade in _groupShaders.Values)
+            {
+                foreach (string keyword in shade.GroupKeywords)
+                {
+                    if (!shade.Compute.IsKeywordEnabled(keyword)) shade.Compute.EnableKeyword(keyword);
+                }
+            }
+        }
+#endif
 
         // Before the jobs: the texture list of this frame, and the rows of the materials that changed.
         private void RecordGroupInputs(CommandBuffer cmd)
