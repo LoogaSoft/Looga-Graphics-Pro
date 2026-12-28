@@ -48,6 +48,9 @@ namespace LoogaSoft.SunRays
     /// </summary>
     internal sealed class SunRayMeshQueue : IDisposable
     {
+        /// <summary>Only the ground has this bit of the mask. Keep in sync with LoogaSunRayTransparents.compute.</summary>
+        public const uint GroundMask = 0x80u;
+
         // About 2.3 ms of GPU time for a million new triangles on an RTX 5080.
         private const int TrianglesPerFrame = 400000;
         private const int MeshesPerFrame = 32;
@@ -141,11 +144,11 @@ namespace LoogaSoft.SunRays
             }
         }
 
-        public RayTracingMeshInstanceConfig Configure(Mesh mesh, int submesh)
+        public RayTracingMeshInstanceConfig Configure(Mesh mesh, int submesh, bool isGround = false)
         {
             return new RayTracingMeshInstanceConfig(mesh, (uint)submesh, _material)
             {
-                mask = 0xFF,
+                mask = isGround ? 0xFFu : 0xFFu & ~GroundMask,
                 // A leaf shades from both sides.
                 enableTriangleCulling = false,
                 subMeshFlags = RayTracingSubMeshFlags.Enabled | RayTracingSubMeshFlags.ClosestHitOnly

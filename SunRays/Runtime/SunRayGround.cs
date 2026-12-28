@@ -133,7 +133,7 @@ namespace LoogaSoft.SunRays
                 if (square.HasHandle) continue;
 
                 square.HasHandle = true;
-                square.Handle = world.AddInstance(_queue.Configure(square.Shown.Mesh, 0), Matrix4x4.Translate(square.Position));
+                square.Handle = world.AddInstance(_queue.Configure(square.Shown.Mesh, 0, true), Matrix4x4.Translate(square.Position));
             }
             foreach (Square square in _squares.Values)
             {

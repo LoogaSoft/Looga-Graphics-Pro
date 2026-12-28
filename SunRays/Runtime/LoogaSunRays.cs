@@ -9,7 +9,8 @@ namespace LoogaSoft.SunRays
 {
     /// <summary>
     /// Ray-traced shadows of the sun, with the method of MegaLights in Unreal Engine 5.8. It is on by default. The rays replace the
-    /// filter of Looga Shadows on the opaque surfaces. Fog, water and other transparent surfaces still read the shadow pages.
+    /// shadow pages of Looga Shadows on the opaque surfaces and on Looga water and mist. The pages stay while another system reads them,
+    /// such as volumetric fog (<see cref="LoogaShadowPageReaders"/>).
     /// </summary>
     /// <remarks>
     /// The rays need a graphics card with ray tracing hardware (<see cref="IsSupported"/>). On another card, Looga Shadows draws all
@@ -64,6 +65,32 @@ namespace LoogaSoft.SunRays
         /// <summary>True when the rays drew the shadows of the last frame. False while the ray data loads.</summary>
         public static bool IsActive => s_Source is { IsActive: true };
 
+        /// <summary>
+        /// True when the rays also draw the shadows of the transparent surfaces of this camera in this frame. The camera then has no
+        /// shadow pages.
+        /// </summary>
+        public static bool DrawsTransparents(Camera camera)
+        {
+            return s_Source != null && camera && s_Source.PagelessCamera == camera;
+        }
+
+        /// <summary>
+        /// Records the shadow of a drawn water surface, for a camera with <see cref="DrawsTransparents"/>. Shaders read it with
+        /// LoogaSurfaceMainLightShadow (LoogaTransparentShadowPages.hlsl).
+        /// </summary>
+        /// <param name="surfaceDepth">The opaque depth with the water drawn over it, in the size of the camera.</param>
+        /// <param name="groups">
+        /// The arguments of a dispatch for the 8 x 8 groups of half the camera size. An invalid handle = all groups.
+        /// </param>
+        public static void RecordSurface(RenderGraph renderGraph, ContextContainer frameData, TextureHandle surfaceDepth,
+            BufferHandle groups)
+        {
+            if (surfaceDepth.IsValid() && DrawsTransparents(frameData.Get<UniversalCameraData>().camera))
+            {
+                s_Source.RecordSurface(renderGraph, frameData, surfaceDepth, groups);
+            }
+        }
+
         /// <summary>Numbers about the ray data and its memory, for tests. Empty when the rays are off.</summary>
         public static string Describe()
         {
@@ -115,6 +142,7 @@ namespace LoogaSoft.SunRays
 
         private SunRayScene _scene;
         private SunRayPass _pass;
+        private SunRayTransparents _transparents;
         private Camera _camera;
         private Vector3 _toSun;
         private int _lastFrame;
@@ -138,7 +166,11 @@ namespace LoogaSoft.SunRays
         {
             _scene ??= new SunRayScene();
             _pass ??= new SunRayPass();
-            if (_camera != camera) _pass.Forget();
+            if (_camera != camera)
+            {
+                _pass.Forget();
+                _transparents?.Forget();
+            }
             _camera = camera;
             _lastFrame = Time.renderedFrameCount;
             _lastTime = Time.realtimeSinceStartupAsDouble;
@@ -159,6 +191,20 @@ namespace LoogaSoft.SunRays
             return _pass.Record(renderGraph, frameData, target, _scene, settings, _toSun, LoogaSunRays.Rays);
         }
 
+        public override bool SupportsTransparents => (_transparents ??= new SunRayTransparents()).IsSupported;
+
+        public override void RecordTransparents(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            _transparents.Begin(_scene, _pass.Direction, _pass.Rays);
+            _transparents.RecordAir(renderGraph, frameData.Get<UniversalCameraData>().worldSpaceCameraPos);
+        }
+
+        public void RecordSurface(RenderGraph renderGraph, ContextContainer frameData, TextureHandle surfaceDepth, BufferHandle groups)
+        {
+            _transparents.Begin(_scene, _pass.Direction, _pass.Rays);
+            _transparents.RecordSurface(renderGraph, frameData, surfaceDepth, groups);
+        }
+
         public string Describe()
         {
             return _scene?.Describe() ?? string.Empty;
@@ -169,6 +215,9 @@ namespace LoogaSoft.SunRays
         {
             IsActive = false;
             _camera = null;
+            PagelessCamera = null;
+            _transparents?.Dispose();
+            _transparents = null;
             _scene?.Dispose();
             _scene = null;
             _pass?.Dispose();

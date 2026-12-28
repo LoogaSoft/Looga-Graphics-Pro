@@ -11,6 +11,11 @@
 
 #include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaCloudShadow.hlsl"
 
+#if defined(_LOOGA_TRANSPARENT_SHADOW_RAYS)
+// The camera has no shadow pages, because Looga Sun Rays draws all its sun shadows.
+#include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaTransparentShadowRays.hlsl"
+#endif
+
 #if defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
 // Globals that the Looga Shadows resolve sets for the frame: the level transforms and the level choice of the opaque
 // resolve (all levels, stage C2 step 6e), and the atlas size.
@@ -82,7 +87,9 @@ real LoogaTransparentShadowFiltered(float4 shadowCoord, ShadowSamplingData sampl
 // keyword it is URP's own function.
 half LoogaTransparentMainLightPageShadow(float3 positionWS)
 {
-#if !defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
+#if defined(_LOOGA_TRANSPARENT_SHADOW_RAYS)
+    return LoogaSunRayAirShadow(positionWS);
+#elif !defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
     return MainLightRealtimeShadow(TransformWorldToShadowCoord(positionWS));
 #elif !defined(MAIN_LIGHT_CALCULATE_SHADOWS)
     return half(1.0);
@@ -136,7 +143,9 @@ half LoogaTransparentMainLightPageShadow(float3 positionWS)
 // GetMainLight(shadowCoord, positionWS, shadowMask) uses).
 half LoogaTransparentMainLightPageShadow(float3 positionWS, half4 shadowMask)
 {
-#if !defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
+#if defined(_LOOGA_TRANSPARENT_SHADOW_RAYS)
+    return LoogaSunRayAirShadow(positionWS);
+#elif !defined(_LOOGA_TRANSPARENT_SHADOW_PAGES)
     return MainLightShadow(TransformWorldToShadowCoord(positionWS), positionWS, shadowMask, _MainLightOcclusionProbes);
 #else
     half realtimeShadow = LoogaTransparentMainLightPageShadow(positionWS);
@@ -163,6 +172,17 @@ half LoogaTransparentMainLightShadow(float3 positionWS)
 half LoogaTransparentMainLightShadow(float3 positionWS, half4 shadowMask)
 {
     return LoogaTransparentMainLightPageShadow(positionWS, shadowMask) * GetLoogaCloudShadow(positionWS);
+}
+
+// The same for the nearest water surface of a pixel. With _LOOGA_TRANSPARENT_SHADOW_RAYS, such a surface has its own rays
+// (LoogaSunRays.RecordSurface). screenUV: the place on the screen, 0 to 1.
+half LoogaSurfaceMainLightShadow(float3 positionWS, float2 screenUV)
+{
+#if defined(_LOOGA_TRANSPARENT_SHADOW_RAYS)
+    return LoogaSunRaySurfaceShadow(positionWS, screenUV) * GetLoogaCloudShadow(positionWS);
+#else
+    return LoogaTransparentMainLightShadow(positionWS);
+#endif
 }
 
 #endif

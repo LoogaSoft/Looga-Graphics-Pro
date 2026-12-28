@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New: Looga Sun Rays gives the sun shadows of water surfaces and of transparent particles. One ray for each 2 x 2 pixels of the water, and
+  a grid of rays around the camera for particles. `LoogaSunRays.RecordSurface` takes the depth of the water surface.
+- Changed: a camera draws no shadow maps for the sun when the rays give all sun shadows. The maps return for volumetric fog, for a card
+  without ray tracing and for each reader in `LoogaShadowPageReaders`. Kubera World at 4K in the editor (RTX 5080), whole camera: 0.3 ms
+  less GPU time while the camera stands and 0.7 to 0.8 ms less while it moves, and 0.6 to 3.0 ms less CPU time.
 - New: LightSwarm shows the light of lamps through thin leaves and grass, with the lamp shadows. The choice of the lamps counts this light. A
   leaf that is not virtual geometry or procedural grass gets this light from the usual lamp loop, without lamp shadows.
 - Changed: LightSwarm costs less where no lamp reaches the surfaces. Its shading skips the parts of the screen without picked lights, and

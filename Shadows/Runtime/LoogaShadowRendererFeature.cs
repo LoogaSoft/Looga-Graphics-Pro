@@ -366,6 +366,10 @@ namespace LoogaSoft.Shadows
         private Light _ignoredInstanceCullLight;
         private ClipmapAtlasPass _atlasPass;
         private SunPass _sunPass;
+        private SunOnlyPass _sunOnlyPass;
+        private SunTransparentsPass _sunTransparentsPass;
+        // The answer of the source in this render of the camera. Null = no one asked it.
+        private bool? _isSunReady;
         private ResolvePass _resolvePass;
         private TransparentShadowReceiverPass _transparentShadowReceiverPass;
         private DebugOverlayPass _debugOverlayPass;
@@ -1073,6 +1077,8 @@ namespace LoogaSoft.Shadows
 
             _atlasPass ??= new ClipmapAtlasPass();
             _sunPass ??= new SunPass { renderPassEvent = RenderPassEvent.AfterRenderingGbuffer + 1 };
+            _sunOnlyPass ??= new SunOnlyPass();
+            _sunTransparentsPass ??= new SunTransparentsPass();
             _resolvePass ??= new ResolvePass();
             _transparentShadowReceiverPass ??= new TransparentShadowReceiverPass();
             _debugOverlayPass ??= new DebugOverlayPass();
@@ -1171,6 +1177,11 @@ namespace LoogaSoft.Shadows
             if (!ShouldRenderCamera(camera, settings.RenderSceneView))
                 return;
 
+            if (AddSunOnlyPasses(renderer, ref renderingData, camera, mainLight, settings))
+            {
+                return;
+            }
+
             ReleaseIdleCameras(camera);
             // The page table allocates the pages before the cache rects are planned (BuildClipmaps).
             LoogaShadowPageTable pageTable = GetPageTable(camera);
@@ -1190,7 +1201,7 @@ namespace LoogaSoft.Shadows
                 _pageCheck == LoogaShadowPageCheck.Off && sunSource.Takes(camera);
             RenderTextureDescriptor cameraTarget = renderingData.cameraData.cameraTargetDescriptor;
             // While the source loads, the pages draw the shadows of all surfaces.
-            if (takesSun && !sunSource.Prepare(camera, mainLight, new Vector2Int(cameraTarget.width, cameraTarget.height)))
+            if (takesSun && !(_isSunReady ?? sunSource.Prepare(camera, mainLight, new Vector2Int(cameraTarget.width, cameraTarget.height))))
                 sunSource = null;
             _atlasPass.SunSource = takesSun ? sunSource : null;
             _resolvePass.SunSource = _atlasPass.SunSource;
@@ -1341,6 +1352,69 @@ namespace LoogaSoft.Shadows
                 settings.SettingsSource);
         }
 
+        /// <summary>
+        /// For tests: true = a camera draws its shadow pages in each frame. False (default): it draws none while Looga Sun Rays gives all
+        /// its sun shadows and no system reads the pages (<see cref="LoogaShadowPageReaders"/>).
+        /// </summary>
+        internal static bool KeepsPages { get; set; }
+
+        // Adds only the passes of the source. False when the camera needs the pages, also while the source loads its data.
+        private bool AddSunOnlyPasses(ScriptableRenderer renderer, ref RenderingData renderingData, Camera camera, Light sun,
+            in LoogaShadowResolvedSettings settings)
+        {
+            _isSunReady = null;
+            LoogaSunShadowSource source = LoogaSunShadowSource.Current;
+            if (source == null) return false;
+
+            if (source.PagelessCamera == camera) source.PagelessCamera = null;
+            if (KeepsPages || settings.DebugView != LoogaShadowDebugView.Off || _pageCheck != LoogaShadowPageCheck.Off ||
+                HasAtlasReaders() || !GetUsesDeferredLighting(renderer) || LoogaShadowPageReaders.Any(camera) || !source.Takes(camera) ||
+                !source.SupportsTransparents)
+            {
+                return false;
+            }
+            RenderTextureDescriptor target = renderingData.cameraData.cameraTargetDescriptor;
+            _isSunReady = source.Prepare(camera, sun, new Vector2Int(target.width, target.height));
+            if (_isSunReady == false) return false;
+
+            source.PagelessCamera = camera;
+            // The next frame with pages starts new ones. Until then their memory is free.
+            if (_cameraLastRenders.ContainsKey(camera) && ReleaseCamera(camera))
+            {
+                _cameraLastRenders.Remove(camera);
+            }
+
+            // The registered casters must not draw into the culling callbacks of the engine, as with pages.
+            LoogaShadowCasters.SetDrawnLight(sun);
+            Vector4 shadowParams = GetMainLightShadowParams(sun.shadowStrength,
+                GetSoftShadowQuality(sun, renderingData.shadowData.supportsSoftShadows), settings.ShadowDistance);
+            _sunOnlyPass.renderPassEvent = source.StartsEarly
+                ? RenderPassEvent.BeforeRenderingDeferredLights - 1
+                : RenderPassEvent.AfterRenderingGbuffer + 3;
+            _sunOnlyPass.Setup(source, settings, shadowParams);
+            if (source.StartsEarly)
+            {
+                _sunPass.Setup(source, settings);
+                renderer.EnqueuePass(_sunPass);
+            }
+            renderer.EnqueuePass(_sunOnlyPass);
+            _sunTransparentsPass.Setup(source);
+            renderer.EnqueuePass(_sunTransparentsPass);
+            if (_deferredDepthPrepass == LoogaShadowDepthPrepass.OpaqueOccluders)
+            {
+                renderer.EnqueuePass(_occluderPrepass);
+            }
+            renderingData.shadowData.supportsMainLightShadows = false;
+            LastPagedFrame = false;
+            return true;
+        }
+
+        // The usual transparent shaders of URP read the shadow atlas, unless the settings leave them without static shadows.
+        private bool HasAtlasReaders()
+        {
+            return !_virtualShadowPages || _pagedTransparentFallback && !CanUseDoublingLevels();
+        }
+
         protected override void Dispose(bool disposing)
         {
             RestoreUrpShadowCascades();
@@ -1438,20 +1512,21 @@ namespace LoogaSoft.Shadows
 
             foreach (Camera idle in _idleCameras)
             {
-                bool released = true;
-                if (idle != null)
-                {
-                    released &= _pageTable == null || _pageTable.ReleaseCamera(idle);
-                    released &= _pageMarking == null || _pageMarking.ReleaseCamera(idle);
-                    released &= _casterCache == null || _casterCache.ReleaseCamera(idle);
-                    released &= _receiverBounds == null || _receiverBounds.ReleaseCamera(idle);
-                }
-
-                if (released)
+                if (idle == null || ReleaseCamera(idle))
                     _cameraLastRenders.Remove(idle);
             }
 
             _idleCameras.Clear();
+        }
+
+        // Frees the states of a camera. False while a readback is pending.
+        private bool ReleaseCamera(Camera camera)
+        {
+            bool released = _pageTable == null || _pageTable.ReleaseCamera(camera);
+            released &= _pageMarking == null || _pageMarking.ReleaseCamera(camera);
+            released &= _casterCache == null || _casterCache.ReleaseCamera(camera);
+            released &= _receiverBounds == null || _receiverBounds.ReleaseCamera(camera);
+            return released;
         }
 
         private static bool ShouldRenderCamera(Camera camera, bool renderSceneView)
@@ -5918,6 +5993,119 @@ namespace LoogaSoft.Shadows
                 });
                 if (_source.Record(renderGraph, frameData, target, _settings))
                     frameData.GetOrCreate<LoogaShadowFrameData>().SunVisibility = target;
+            }
+        }
+
+        /// <summary>Gives the shadows of a source to the lighting, for a camera without shadow pages.</summary>
+        private sealed class SunOnlyPass : ScriptableRenderPass
+        {
+            private readonly ProfilingSampler _profilingSampler = new("Looga Shadows Sun Only");
+            private LoogaSunShadowSource _source;
+            private LoogaShadowResolvedSettings _settings;
+            private Vector4 _shadowParams;
+
+            private sealed class PassData
+            {
+                public Vector4 ShadowParams;
+            }
+
+            public void Setup(LoogaSunShadowSource source, in LoogaShadowResolvedSettings settings, Vector4 shadowParams)
+            {
+                _source = source;
+                _settings = settings;
+                _shadowParams = shadowParams;
+                ConfigureInput(ScriptableRenderPassInput.Motion);
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                LoogaShadowFrameData shadowFrameData = frameData.GetOrCreate<LoogaShadowFrameData>();
+                TextureHandle target = shadowFrameData.SunVisibility;
+                if (!target.IsValid())
+                {
+                    target = CreateTarget(renderGraph, frameData, false);
+                    // Without its input, the source writes nothing. All surfaces are then in the sun.
+                    if (!_source.Record(renderGraph, frameData, target, _settings)) target = CreateTarget(renderGraph, frameData, true);
+                }
+                shadowFrameData.RawVisibility = target;
+                shadowFrameData.ResolvedVisibility = target;
+
+                using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga Shadows Sun Only", out PassData passData,
+                    _profilingSampler);
+                passData.ShadowParams = _shadowParams;
+                builder.UseTexture(target);
+                builder.AllowGlobalStateModification(true);
+                builder.AllowPassCulling(false);
+                builder.SetGlobalTextureAfterPass(target, LoogaShadowShaderIds.MainLightShadowTexture);
+                builder.SetGlobalTextureAfterPass(target, LoogaShadowShaderIds.UrpScreenSpaceShadowTexture);
+                builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
+                {
+                    context.cmd.SetGlobalInteger(LoogaShadowShaderIds.ShadowsEnabled, 1);
+                    context.cmd.SetGlobalVector(LoogaShadowShaderIds.UrpMainLightShadowParams, data.ShadowParams);
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadows, false);
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadowCascades, false);
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadowScreen, true);
+                });
+            }
+
+            private static TextureHandle CreateTarget(RenderGraph renderGraph, ContextContainer frameData, bool isLit)
+            {
+                RenderTextureDescriptor descriptor = frameData.Get<UniversalCameraData>().cameraTargetDescriptor;
+                return renderGraph.CreateTexture(new TextureDesc(descriptor.width, descriptor.height)
+                {
+                    name = "Looga Main Light Shadow",
+                    format = GraphicsFormat.R16G16_SFloat,
+                    enableRandomWrite = true,
+                    clearBuffer = isLit,
+                    clearColor = Color.white,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                });
+            }
+        }
+
+        /// <summary>Gives the shadows of a source to the transparent surfaces, for a camera without shadow pages.</summary>
+        private sealed class SunTransparentsPass : ScriptableRenderPass
+        {
+            private readonly ProfilingSampler _profilingSampler = new("Looga Shadows Sun Transparents");
+            private LoogaSunShadowSource _source;
+
+            private sealed class PassData
+            {
+            }
+
+            static SunTransparentsPass()
+            {
+                // A camera with shadow pages must not keep the keyword of another camera.
+                RenderPipelineManager.beginCameraRendering += (_, _) =>
+                    Shader.SetKeyword(LoogaShadowShaderIds.TransparentShadowRays, false);
+            }
+
+            public SunTransparentsPass()
+            {
+                renderPassEvent = RenderPassEvent.BeforeRenderingTransparents;
+            }
+
+            public void Setup(LoogaSunShadowSource source)
+            {
+                _source = source;
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                _source.RecordTransparents(renderGraph, frameData);
+                using IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass("Looga Shadows Sun Transparents", out PassData _,
+                    _profilingSampler);
+                builder.AllowGlobalStateModification(true);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData _, UnsafeGraphContext context) =>
+                {
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.TransparentShadowRays, true);
+                    // The screen shadow is the one of the surface behind.
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadowScreen, false);
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadows, false);
+                    context.cmd.SetKeyword(LoogaShadowShaderIds.MainLightShadowCascades, false);
+                });
             }
         }
 

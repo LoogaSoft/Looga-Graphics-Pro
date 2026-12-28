@@ -176,6 +176,11 @@ namespace LoogaSoft.SunRays
             _history.Forget();
         }
 
+        /// <summary>The way to the sun, and the radius of the sun as a slope.</summary>
+        public Vector4 Direction { get; private set; }
+        /// <summary>The rays of a pixel, their length, and the distance from which nothing has a shadow.</summary>
+        public Vector4 Rays { get; private set; }
+
         /// <summary>Records the pass. False when the frame has no depth or normals.</summary>
         public bool Record(RenderGraph renderGraph, ContextContainer frameData, TextureHandle target, SunRayScene scene,
             in LoogaShadowResolvedSettings settings, Vector3 toSun, int rays)
@@ -219,6 +224,8 @@ namespace LoogaSoft.SunRays
             float slope = Mathf.Tan(settings.SourceAngularDiameter * 0.5f * Mathf.Deg2Rad) * settings.Softness;
             data.Direction = new Vector4(toSun.x, toSun.y, toSun.z, slope);
             data.Rays = new Vector4(rays, RayLength, settings.ShadowDistance, 0f);
+            Direction = data.Direction;
+            Rays = data.Rays;
             data.Smooth = new Vector4(LongestHistory, settings.ShadowDistance * LoogaShadowResolvedSettings.FadeStart,
                 settings.ShadowDistance, 0f);
             data.Depth = depth;

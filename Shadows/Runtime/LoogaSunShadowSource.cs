@@ -5,8 +5,8 @@ using UnityEngine.Rendering.RenderGraphModule;
 namespace LoogaSoft.Shadows
 {
     /// <summary>
-    /// Another method for the shadows of the main light on the opaque surfaces of one camera (Looga Sun Rays). The shadow pages
-    /// stay, because fog, water and other transparent surfaces read them. With a source, they have fewer texels.
+    /// Another method for the shadows of the main light of one camera (Looga Sun Rays). The camera has shadow pages only while a system
+    /// reads them (<see cref="LoogaShadowPageReaders"/>). With a source, they have fewer texels.
     /// </summary>
     internal abstract class LoogaSunShadowSource
     {
@@ -37,5 +37,16 @@ namespace LoogaSoft.Shadows
         /// </summary>
         public abstract bool Record(RenderGraph renderGraph, ContextContainer frameData, TextureHandle target,
             in LoogaShadowResolvedSettings settings);
+
+        /// <summary>The camera that has no shadow pages in this frame. The source gives the shadows of its transparent surfaces.</summary>
+        public Camera PagelessCamera { get; set; }
+
+        /// <summary>True when the source can give the shadows of transparent surfaces.</summary>
+        public virtual bool SupportsTransparents => false;
+
+        /// <summary>Records the shadows in the air for mist and other transparent surfaces. Record ran before.</summary>
+        public virtual void RecordTransparents(RenderGraph renderGraph, ContextContainer frameData)
+        {
+        }
     }
 }

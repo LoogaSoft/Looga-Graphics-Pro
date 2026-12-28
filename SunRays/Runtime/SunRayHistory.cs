@@ -120,7 +120,7 @@ namespace LoogaSoft.SunRays
         }
 
         // The projection without the offset that the temporal antialiasing gives each frame.
-        private static Matrix4x4 StillProjection(Camera camera)
+        public static Matrix4x4 StillProjection(Camera camera)
         {
 #if UNITY_EDITOR
             if (camera.cameraType == CameraType.SceneView) return LoogaTemporalAntialiasing.GetSceneProjection(camera);

@@ -1,3 +1,4 @@
+using LoogaSoft.Shadows;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -96,6 +97,12 @@ namespace LoogaSoft.Atmosphere
         }
 
         #region Built-in
+        static LoogaAtmosphereRendererFeature()
+        {
+            // The froxels of the volumetric fog read the shadow pages.
+            LoogaShadowPageReaders.Add(static _ => LoogaSkyAtmosphere.Active && LoogaHeightFog.Active is { VolumetricFog: true });
+        }
+
         public override void Create()
         {
             name = FeatureDisplayName;

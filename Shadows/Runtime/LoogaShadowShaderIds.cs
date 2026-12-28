@@ -71,5 +71,7 @@ namespace LoogaSoft.Shadows
         public static readonly GlobalKeyword SoftShadows = GlobalKeyword.Create("_SHADOWS_SOFT");
         // Transparent receivers that include LoogaTransparentShadowPages.hlsl read the shadow pages.
         public static readonly GlobalKeyword TransparentShadowPages = GlobalKeyword.Create("_LOOGA_TRANSPARENT_SHADOW_PAGES");
+        // The same receivers read the rays of the sun, because the camera has no shadow pages.
+        public static readonly GlobalKeyword TransparentShadowRays = GlobalKeyword.Create("_LOOGA_TRANSPARENT_SHADOW_RAYS");
     }
 }

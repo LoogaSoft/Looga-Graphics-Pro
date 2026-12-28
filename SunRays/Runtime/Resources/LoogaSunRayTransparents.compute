@@ -1,0 +1,220 @@
+// The sun shadows of the transparent surfaces (SunRayTransparents.cs). A drawn water surface gets one ray for each half resolution
+// pixel, as the front layer of Unreal's single layer water. All other things, such as mist, read a grid of points around the camera, as
+// the translucency lighting volume of Unreal.
+#pragma kernel TraceSurface
+#pragma kernel SmoothSurface
+#pragma kernel TraceAir
+#pragma use_dxc
+#pragma require inlineraytracing
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+
+RaytracingAccelerationStructure _SunWorld;
+// The things that move now. _SunHasMoving: 0 = there are none, and the structure is not built.
+RaytracingAccelerationStructure _SunMoving;
+uint _SunHasMoving;
+// xyz: to the sun, w: the radius of the sun as a slope.
+float4 _SunDirection;
+// y: length in meters, z: the distance from which nothing has a shadow.
+float4 _SunRays;
+// Blue noise, 64 x 64 pixels, in the alpha channel.
+Texture2D<float4> _SunNoise;
+
+// The nearest transparent surface over the opaque depth, and the opaque depth.
+Texture2D<float> _SurfaceDepth;
+Texture2D<float> _SceneDepth;
+// xy: the half size, zw: the size of the camera.
+int4 _SurfaceSize;
+float4x4 _SurfaceClipToWorld;
+// Without the jitter of the temporal anti-aliasing.
+float4x4 _SurfaceLastViewProjection;
+float3 _SurfaceEye;
+// The view depth is x / (depth + y).
+float4 _SurfaceDepthTerms;
+uint _SurfaceFrame;
+uint _SurfaceHasHistory;
+// The depth of the surface. Negative = the sun is hidden. 0 = no surface.
+RWTexture2D<float> _SurfaceHitsOut;
+Texture2D<float> _SurfaceHits;
+// x: the part of the sun that the surface sees, y: the number of frames / LONGEST_HISTORY. y = 0: no surface.
+Texture2D<float2> _SurfaceLast;
+RWTexture2D<float2> _SurfaceOut;
+
+RWTexture3D<float2> _AirOut;
+// xyz: the lowest corner, w: the size of a cell. Keep in sync with LoogaTransparentShadowRays.hlsl.
+#define AIR_LEVELS 3
+#define AIR_WIDTH 64
+#define AIR_HEIGHT 32
+float4 _LoogaSunRayAirLevels[AIR_LEVELS];
+
+#define LONGEST_HISTORY 16.0
+// The mask bit of the ground (SunRayMeshQueue.GroundMask).
+#define GROUND_MASK 0x80u
+
+bool IsHidden(float3 origin, float3 direction, float smallest)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = smallest;
+    ray.TMax = _SunRays.y;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(_SunWorld, 0, 0xFF, ray);
+    query.Proceed();
+    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return true;
+    if (_SunHasMoving == 0u) return false;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> moving;
+    moving.TraceRayInline(_SunMoving, 0, 0xFF, ray);
+    moving.Proceed();
+    return moving.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+bool IsUnderGround(float3 position)
+{
+    RayDesc ray;
+    ray.Origin = position;
+    ray.Direction = float3(0.0, 1.0, 0.0);
+    ray.TMin = 0.0;
+    ray.TMax = _SunRays.y;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(_SunWorld, 0, GROUND_MASK, ray);
+    query.Proceed();
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+float ViewDepth(float depth)
+{
+    return _SurfaceDepthTerms.x / (depth + _SurfaceDepthTerms.y);
+}
+
+float3 SurfacePosition(int2 texel, float depth)
+{
+    return ComputeWorldSpacePosition((min(texel * 2, _SurfaceSize.zw - 1) + 0.5) / _SurfaceSize.zw, depth, _SurfaceClipToWorld);
+}
+
+float SurfaceNoise(uint2 texel, uint dimension, float step)
+{
+    uint2 place = (texel + dimension * uint2(37u, 17u)) & 63u;
+    return min(frac(_SunNoise[place].a + float(_SurfaceFrame & 1023u) * step), 0.99999);
+}
+
+[numthreads(8, 8, 1)]
+void TraceSurface(uint2 id : SV_DispatchThreadID)
+{
+    int2 texel = int2(id);
+    if (any(texel >= _SurfaceSize.xy)) return;
+
+    float depth = 0.0;
+    [unroll]
+    for (int index = 0; index < 4; index++)
+    {
+        int2 pixel = min(texel * 2 + int2(index & 1, index >> 1), _SurfaceSize.zw - 1);
+        float surface = _SurfaceDepth[pixel];
+        // The first pixel with a surface counts.
+        if (depth == 0.0 && ViewDepth(surface) < ViewDepth(_SceneDepth[pixel]) - 0.01) depth = surface;
+    }
+    if (depth == 0.0)
+    {
+        _SurfaceHitsOut[texel] = 0.0;
+        return;
+    }
+    float3 position = SurfacePosition(texel, depth);
+    float distanceToEye = distance(position, _SurfaceEye);
+    bool hidden = false;
+    if (distanceToEye < _SunRays.z)
+    {
+        float3 light = _SunDirection.xyz;
+        float3 side = normalize(cross(light, abs(light.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+        float3 up = cross(side, light);
+        float2 disk;
+        sincos(SurfaceNoise(id, 1u, 0.56984029) * TWO_PI, disk.y, disk.x);
+        disk *= sqrt(SurfaceNoise(id, 0u, 0.75487767)) * _SunDirection.w;
+        hidden = IsHidden(position, normalize(light + side * disk.x + up * disk.y), max(0.01, distanceToEye * 0.0012));
+    }
+    _SurfaceHitsOut[texel] = hidden ? -depth : depth;
+}
+
+// The hits of the group and two texels around it.
+#define REACH 2
+#define CACHE (8 + 2 * REACH)
+groupshared float g_Hits[CACHE * CACHE];
+
+[numthreads(8, 8, 1)]
+void SmoothSurface(uint2 id : SV_DispatchThreadID, uint2 local : SV_GroupThreadID, uint2 group : SV_GroupID, uint slot : SV_GroupIndex)
+{
+    int2 corner = int2(group * 8u) - REACH;
+    // 144 loads for 64 threads.
+    [unroll]
+    for (uint part = 0u; part < 3u; part++)
+    {
+        uint load = slot + part * 64u;
+        if (load >= CACHE * CACHE) continue;
+
+        int2 place = corner + int2(load % CACHE, load / CACHE);
+        g_Hits[load] = _SurfaceHits[clamp(place, 0, _SurfaceSize.xy - 1)];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    int2 texel = int2(id);
+    if (any(texel >= _SurfaceSize.xy)) return;
+
+    float sum = 0.0;
+    float weights = 0.0;
+    [unroll]
+    for (int y = -REACH; y <= REACH; y++)
+    {
+        [unroll]
+        for (int x = -REACH; x <= REACH; x++)
+        {
+            float hit = g_Hits[(int(local.y) + REACH + y) * CACHE + int(local.x) + REACH + x];
+            float weight = hit == 0.0 ? 0.0 : exp(-0.35 * (x * x + y * y));
+            sum += hit > 0.0 ? weight : 0.0;
+            weights += weight;
+        }
+    }
+    float center = g_Hits[(local.y + REACH) * CACHE + local.x + REACH];
+    if (weights == 0.0 || center == 0.0)
+    {
+        // A texel beside the surface keeps its light, so that a smooth lookup at the shore finds the right value.
+        _SurfaceOut[texel] = float2(weights > 0.0 ? sum / weights : 1.0, 0.0);
+        return;
+    }
+    float now = sum / weights;
+    float frames = 1.0;
+    float light = now;
+    if (_SurfaceHasHistory != 0u)
+    {
+        float2 last = ComputeNormalizedDeviceCoordinates(SurfacePosition(texel, abs(center)), _SurfaceLastViewProjection);
+        if (all(last > 0.0) && all(last < 1.0))
+        {
+            // Not from a place without a surface.
+            float4 counts = _SurfaceLast.GatherGreen(sampler_LinearClamp, last);
+            float count = min(min(counts.x, counts.y), min(counts.z, counts.w)) * LONGEST_HISTORY;
+            if (count > 0.5)
+            {
+                // The light around the texel limits the history, so a shadow that moves leaves no trail.
+                float range = 2.0 * sqrt(now * (1.0 - now)) + 0.05;
+                float before = clamp(_SurfaceLast.SampleLevel(sampler_LinearClamp, last, 0).x, now - range, now + range);
+                frames = min(round(count) + 1.0, LONGEST_HISTORY);
+                light = lerp(before, now, 1.0 / frames);
+            }
+        }
+    }
+    _SurfaceOut[texel] = float2(light, frames / LONGEST_HISTORY);
+}
+
+// One ray from the middle of each cell. The cells stand still in the world, so the grid has no noise and needs no history.
+[numthreads(4, 4, 4)]
+void TraceAir(uint3 cell : SV_DispatchThreadID)
+{
+    uint level = cell.y / AIR_HEIGHT;
+    if (level >= AIR_LEVELS || any(cell.xz >= AIR_WIDTH)) return;
+
+    float4 place = _LoogaSunRayAirLevels[level];
+    float3 position = place.xyz + (float3(cell.x, cell.y % AIR_HEIGHT, cell.z) + 0.5) * place.w;
+    bool hidden = IsHidden(position, _SunDirection.xyz, 0.01);
+    // A cell under the ground must not make the mist above it dark.
+    bool counts = !hidden || !IsUnderGround(position);
+    _AirOut[cell] = float2(hidden ? 0.0 : 1.0, counts ? 1.0 : 0.0);
+}
