@@ -7,6 +7,9 @@
   data that was in use before the reload is read ahead on threads.
 - Fixed: colour variants of a tree with the same mesh replaced the virtual geometry data of each other in the editor cache,
   so each prefab read its file again and kept its own copy in memory. Files with equal data now share one copy.
+- Fixed: the script memory of the editor grew by about 0.5 GB or more in many script reloads and stayed until a restart. Each virtual
+  geometry file was read as one block. The files are now read in parts of 1 MB. Kubera World: no growth in 8 reloads.
+- Fixed: each script reload left the specular energy texture of the lighting in memory.
 - Changed: virtual geometry prepares the wind data of a plant on all processor cores. The data is the same. Kubera World: the freeze after a
   script reload falls from 20 to 11 s.
 - New: Looga Sun Rays gives the sun shadows of water surfaces and of transparent particles. One ray for each 2 x 2 pixels of the water, and

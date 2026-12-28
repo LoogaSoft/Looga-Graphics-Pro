@@ -48,6 +48,10 @@ namespace LoogaSoft.Lighting
 
             texture.SetPixelData(albedo, 0);
             texture.Apply(false, true);
+#if UNITY_EDITOR
+            // A script reload clears the static field, but the texture stays in memory.
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += () => Object.DestroyImmediate(texture);
+#endif
             return texture;
         }
 
