@@ -118,6 +118,52 @@ namespace LoogaSoft.VirtualGeometry.Tests
             CheckGpu(scene, rock, boulder);
         }
 
+        // Rows of two parts, more rows than one thread block, mirrored rows and free slots from removed instances.
+        [Test]
+        public void BatchAddMatchesSingleAdds()
+        {
+            const int rows = 5000;
+            var parts = new[]
+            {
+                Instance(MakeMesh(2, 1f), Matrix4x4.identity, true), Instance(MakeMesh(3, 2f), Matrix4x4.identity, false)
+            };
+            using var single = new VgScene { ChangeSink = null };
+            using var batch = new VgScene { ChangeSink = null };
+            foreach (VgScene scene in new[] { single, batch })
+            {
+                int first = scene.Add(parts[0]);
+                scene.Add(parts[1]);
+                scene.Remove(first);
+            }
+            var random = new System.Random(3);
+            var transforms = new Matrix4x4[rows * parts.Length];
+            var customData = new Vector4[rows];
+            var singleHandles = new int[transforms.Length];
+            for (int index = 0; index < transforms.Length; index++)
+            {
+                int row = index / parts.Length;
+                transforms[index] = RandomMatrix(random);
+                customData[row] = new Vector4(row, 1f, 2f, 3f);
+                VgInstance instance = parts[index % parts.Length];
+                instance.LocalToWorld = transforms[index];
+                instance.CustomData = customData[row];
+                singleHandles[index] = single.Add(instance);
+            }
+            var batchHandles = new int[transforms.Length];
+            batch.Add(parts, transforms, customData, batchHandles);
+
+            Assert.That(batchHandles, Is.EqualTo(singleHandles));
+            Assert.That(batch.InstanceCount, Is.EqualTo(single.InstanceCount));
+            for (int slot = 0; slot < single.InstanceHighWater; slot++)
+            {
+                Assert.That(batch.GetRecord(slot).SequenceEqual(single.GetRecord(slot)), Is.True, $"instance {slot}");
+            }
+            batch.Flush();
+            CheckGpu(batch, parts[0].Mesh, parts[1].Mesh);
+            foreach (int handle in batchHandles) batch.Remove(handle);
+            Assert.That(batch.InstanceCount, Is.EqualTo(1));
+        }
+
         [Test]
         public void CustomDataReachesTheGpuRecord()
         {

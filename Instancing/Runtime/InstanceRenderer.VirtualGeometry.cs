@@ -367,10 +367,12 @@ namespace LoogaSoft.Instancing
                 return;
             }
 
-            for (int slot = 0; slot < population.HighWater && UsesSink(population); slot++)
+            var slots = new List<int>(population.ResidentCount);
+            for (int slot = 0; slot < population.HighWater; slot++)
             {
-                AddVirtualGeometry(population, slot);
+                if (population.Active[slot]) slots.Add(slot);
             }
+            AddVirtualGeometry(population, slots);
         }
 
         private void RemoveAllVirtualGeometry(Population population)
@@ -430,11 +432,67 @@ namespace LoogaSoft.Instancing
             catch (ArgumentException exception)
             {
                 RemoveHandles(handles, added);
-                Debug.LogError("Looga Instancing: the virtual geometry renderer refused an instance of " +
-                    $"'{PrototypeName(population)}'. Its meshes draw instead. {exception.Message}");
-                RemoveAllVirtualGeometry(population);
-                population.VirtualGeometryRefused = true;
+                RefuseVirtualGeometry(population, exception);
             }
+        }
+
+        // Adds many slots with one call of the sink. The result is the same as one AddVirtualGeometry call for each slot.
+        private void AddVirtualGeometry(Population population, List<int> slots)
+        {
+            if (!UsesSink(population)) return;
+
+            slots.RemoveAll(slot => !population.Visible[slot] || population.VirtualGeometryHandles.ContainsKey(slot));
+            if (slots.Count == 0) return;
+
+            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
+            InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
+            var instances = new VgInstance[parts.Length];
+            for (int part = 0; part < parts.Length; part++)
+            {
+                instances[part] = parts[part].CreateInstance(Matrix4x4.identity, _layer, castShadows, Vector4.zero);
+            }
+            var transforms = new Matrix4x4[slots.Count * parts.Length];
+            var customData = new Vector4[slots.Count];
+            ForEachBlock(slots.Count, (first, end) =>
+            {
+                for (int index = first; index < end; index++)
+                {
+                    customData[index] = population.AppearanceCustom(slots[index]);
+                    for (int part = 0; part < parts.Length; part++)
+                    {
+                        transforms[index * parts.Length + part] = population.Transforms[slots[index]] * parts[part].Local;
+                    }
+                }
+            });
+            var added = new int[transforms.Length];
+            try
+            {
+                _virtualGeometrySink.Add(instances, transforms, customData, added);
+            }
+            catch (ArgumentException exception)
+            {
+                RefuseVirtualGeometry(population, exception);
+                return;
+            }
+            if (!HoldsVirtualGeometry(population)) population.SinkParts = parts;
+            population.VirtualGeometryHandles.EnsureCapacity(population.VirtualGeometryHandles.Count + slots.Count);
+            for (int index = 0; index < slots.Count; index++)
+            {
+                var handles = new int[parts.Length];
+                Array.Copy(added, index * parts.Length, handles, 0, parts.Length);
+                population.VirtualGeometryHandles.Add(slots[index], handles);
+                if (population.HasEffectors) SetVirtualGeometryEffectors(population, slots[index]);
+            }
+            VirtualGeometryInstanceCount += slots.Count;
+        }
+
+        // The population draws its meshes until the sink changes.
+        private void RefuseVirtualGeometry(Population population, ArgumentException exception)
+        {
+            Debug.LogError("Looga Instancing: the virtual geometry renderer refused an instance of " +
+                $"'{PrototypeName(population)}'. Its meshes draw instead. {exception.Message}");
+            RemoveAllVirtualGeometry(population);
+            population.VirtualGeometryRefused = true;
         }
 
         private void MoveVirtualGeometry(Population population, int slot)

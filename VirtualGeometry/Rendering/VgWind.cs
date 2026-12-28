@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -477,6 +478,22 @@ namespace LoogaSoft.VirtualGeometry
             Untrack(handle);
             if (mesh == null) return false;
 
+            Track(handle, mesh);
+            return true;
+        }
+
+        /// <summary>Tracks the wind of a new instance with the mesh and the materials of a live instance.</summary>
+        public void TrackAs(int handle, int live)
+        {
+            WindMesh mesh = live < _instanceMeshes.Length ? _instanceMeshes[live] : null;
+            if (mesh == null) return;
+
+            mesh.References++;
+            Track(handle, mesh);
+        }
+
+        private void Track(int handle, WindMesh mesh)
+        {
             if (handle >= _instanceMeshes.Length)
             {
                 int capacity = Math.Max(256, Math.Max(handle + 1, _instanceMeshes.Length * 2));
@@ -501,7 +518,6 @@ namespace LoogaSoft.VirtualGeometry
             _list.Add(handle);
             _unplaced.Add(handle);
             _listDirty = true;
-            return true;
         }
 
         /// <summary>The bounds of a wind instance changed (VgScene.SetTransform): it takes its cell again.</summary>
@@ -899,8 +915,36 @@ namespace LoogaSoft.VirtualGeometry
                 return data.Paged.TryGetWind(SourceKey(material), inputs.Width * inputs.Height, out used, out reach) ? null :
                     "the player build stored no wind data of this material for the paged mesh.";
             }
-            return DecodeElements(data, inputs, out used, out reach) ? null :
-                "a vertex has no skeleton element in the grid.";
+            if (DecodedSources.TryGetValue(data, out DecodedSource source) && source.Matches(inputs))
+            {
+                used = source.Used;
+                reach = source.Reach;
+                return null;
+            }
+            if (!DecodeElements(data, inputs, out used, out reach)) return "a vertex has no skeleton element in the grid.";
+
+            DecodedSources.Remove(data);
+            DecodedSources.Add(data, new DecodedSource { Inputs = inputs, Used = used, Reach = reach });
+            return null;
+        }
+
+        // The last decoded source of each mesh data. The trunk and the leaves of a tree, and its colour variants, use one
+        // data object with equal skeletons, so only the first of them decodes the vertices. The table does not keep the data.
+        private static readonly ConditionalWeakTable<VgMeshData, DecodedSource> DecodedSources = new();
+
+        private sealed class DecodedSource
+        {
+            public BuildInputs Inputs;
+            public bool[] Used;
+            public Vector4 Reach;
+
+            // The other inputs come from the data itself.
+            public bool Matches(in BuildInputs other)
+            {
+                return Inputs.Width == other.Width && Inputs.Height == other.Height &&
+                    Inputs.ElementCount == other.ElementCount && Inputs.TextureWidth == other.TextureWidth &&
+                    Inputs.Pixels.AsSpan().SequenceEqual(other.Pixels);
+            }
         }
 
         private static bool TryReadSkeleton(Texture2D texture, int elementCount, out Color[] pixels, out int width)

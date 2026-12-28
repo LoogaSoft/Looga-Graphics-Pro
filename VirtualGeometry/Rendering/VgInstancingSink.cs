@@ -60,12 +60,26 @@ namespace LoogaSoft.VirtualGeometry
         public int Add(in VgInstance instance)
         {
             int handle = VgScene.Default.Add(instance);
+            Own(handle);
+            return handle;
+        }
+
+        public void Add(ReadOnlySpan<VgInstance> parts, Matrix4x4[] transforms, Vector4[] customData, int[] handles)
+        {
+            VgScene.Default.Add(parts, transforms, customData, handles);
+            foreach (int handle in handles)
+            {
+                Own(handle);
+            }
+        }
+
+        private static void Own(int handle)
+        {
             while (s_Owned.Count <= handle)
             {
                 s_Owned.Add(false);
             }
             s_Owned[handle] = true;
-            return handle;
         }
 
         /// <summary>

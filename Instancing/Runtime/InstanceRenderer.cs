@@ -1157,9 +1157,19 @@ namespace LoogaSoft.Instancing
         private void IncludeBounds(Population population, Matrix4x4 transform)
         {
             Bounds bounds = InstancePrototype.TransformBounds(population.Prototype.Bounds, transform);
+            IncludeBounds(population, bounds, Reach(bounds, transform));
+        }
+
+        // The distance from the position of an instance to the end of its bounds.
+        private static float Reach(Bounds bounds, Matrix4x4 transform)
+        {
             Vector3 source = new Vector3(transform.m03, transform.m13, transform.m23);
-            population.HierarchyReach = Mathf.Max(population.HierarchyReach,
-                (bounds.center - source).magnitude + bounds.extents.magnitude);
+            return (bounds.center - source).magnitude + bounds.extents.magnitude;
+        }
+
+        private void IncludeBounds(Population population, Bounds bounds, float reach)
+        {
+            population.HierarchyReach = Mathf.Max(population.HierarchyReach, reach);
             population.IncludeWorldBounds(bounds);
             if (InstanceCount == 0)
             {
@@ -1314,9 +1324,12 @@ namespace LoogaSoft.Instancing
         private void ChangeWorldCellCount(int prototype, Matrix4x4 transform, int change)
         {
             if (_worldCellSize != InstanceWorldCells.GetCellSize(_worldContentKind)) return;
-            var key = new InstanceWorldCells.CellPrototypeKey(
-                InstanceWorldCells.GetCell(Position(transform), _worldContentKind),
-                _prototypeRegistrations[prototype].Id);
+            ChangeWorldCellCount(prototype, InstanceWorldCells.GetCell(Position(transform), _worldContentKind), change);
+        }
+
+        private void ChangeWorldCellCount(int prototype, InstanceWorldCellId cell, int change)
+        {
+            var key = new InstanceWorldCells.CellPrototypeKey(cell, _prototypeRegistrations[prototype].Id);
             _worldCellCounts.TryGetValue(key, out int count);
             count = checked(count + change);
             if (count == 0) _worldCellCounts.Remove(key);
@@ -3447,6 +3460,8 @@ namespace LoogaSoft.Instancing
             private InstanceAppearance[] _appearance;
             private readonly HashSet<int> _moving = new();
             private readonly List<int> _uploadSlots = new();
+            // The color space of the open upload. Only the main thread can read the quality settings.
+            private bool _linearColors;
             private readonly List<InstanceUploadSegment> _uploadSegments = new();
             private readonly List<Vector2Int> _uploadRanges = new();
             private const int UploadMergeGap = 64;
@@ -4239,6 +4254,7 @@ namespace LoogaSoft.Instancing
                 long bytesPerSlot = 8L + DataParts * MatrixArrays * 48L + (_appearance == null ? 0 : AppearanceParts * 48L) +
                     LightingParts * LightingFloats * 4L +
                     EffectorBytesPerSlot;
+                _linearColors = QualitySettings.activeColorSpace == ColorSpace.Linear;
                 int limit = (int)Math.Min(Dirty.Count, (budget - bytes) / bytesPerSlot);
                 _uploadSlots.Clear();
                 foreach (int slot in Dirty)
@@ -4249,8 +4265,24 @@ namespace LoogaSoft.Instancing
                     }
                     _uploadSlots.Add(slot);
                 }
+                // Light probes and effector values need the main thread.
+                if (Prototype.LegacyProbes || EffectorChannels > 0) WriteSlots(0, _uploadSlots.Count);
+                else ForEachBlock(_uploadSlots.Count, WriteSlots);
+                if (_uploadSlots.Count > 0) ClusterDirty = true;
+                bytes += UploadChangedRanges();
                 foreach (int slot in _uploadSlots)
                 {
+                    Dirty.Remove(slot);
+                }
+                return bytes;
+            }
+
+            // Writes the GPU data of the upload slots [first, end) to the CPU copy. Each slot has its own places.
+            private void WriteSlots(int first, int end)
+            {
+                for (int index = first; index < end; index++)
+                {
+                    int slot = _uploadSlots[index];
                     Matrix4x4 transform = Transforms[slot];
                     Bounds bounds = InstancePrototype.TransformBounds(Prototype.Bounds, transform);
                     Vector3 lodCenter = transform.MultiplyPoint3x4(Prototype.LodCenter);
@@ -4310,13 +4342,16 @@ namespace LoogaSoft.Instancing
                         int part = _appearanceSource[block];
                         var value = _appearance[slot];
                         Color color = Prototype.Parts[part].MaterialColor * value.Tint;
-                        PackVector(QualitySettings.activeColorSpace == ColorSpace.Linear ? color.linear : color, _appearanceOffset + (block * 3 * Capacity + slot) * 4);
-                        PackVector(QualitySettings.activeColorSpace == ColorSpace.Linear ? value.LightmapColor.linear : value.LightmapColor, _appearanceOffset + ((block * 3 + 1) * Capacity + slot) * 4);
+                        PackVector(_linearColors ? color.linear : color, _appearanceOffset + (block * 3 * Capacity + slot) * 4);
+                        PackVector(_linearColors ? value.LightmapColor.linear : value.LightmapColor, _appearanceOffset + ((block * 3 + 1) * Capacity + slot) * 4);
                         PackVector(value.Custom, _appearanceOffset + ((block * 3 + 2) * Capacity + slot) * 4);
                     }
                     PackEffectors(slot);
                 }
-                if (_uploadSlots.Count > 0) ClusterDirty = true;
+            }
+
+            private long UploadChangedRanges()
+            {
                 // Slot reuse scatters dirty slots. Merge small gaps into one range: gap slots already match
                 // GPU storage, so a second write is harmless and far cheaper than a separate upload call.
                 _uploadRanges.Clear();
@@ -4339,12 +4374,7 @@ namespace LoogaSoft.Instancing
                 {
                     _uploadRanges.Add(new Vector2Int(start, end - start + 1));
                 }
-                bytes += UploadRanges();
-                foreach (int slot in _uploadSlots)
-                {
-                    Dirty.Remove(slot);
-                }
-                return bytes;
+                return UploadRanges();
             }
 
             internal unsafe void PrepareSpatialOrder()
@@ -4612,13 +4642,18 @@ namespace LoogaSoft.Instancing
 
             private void Pack(Matrix4x4 matrix, int offset)
             {
-                for (int column = 0; column < 4; column++)
-                {
-                    for (int row = 0; row < 3; row++)
-                    {
-                        _packed[offset++] = matrix[row, column];
-                    }
-                }
+                _packed[offset] = matrix.m00;
+                _packed[offset + 1] = matrix.m10;
+                _packed[offset + 2] = matrix.m20;
+                _packed[offset + 3] = matrix.m01;
+                _packed[offset + 4] = matrix.m11;
+                _packed[offset + 5] = matrix.m21;
+                _packed[offset + 6] = matrix.m02;
+                _packed[offset + 7] = matrix.m12;
+                _packed[offset + 8] = matrix.m22;
+                _packed[offset + 9] = matrix.m03;
+                _packed[offset + 10] = matrix.m13;
+                _packed[offset + 11] = matrix.m23;
             }
 
             internal void AttachGroup(BatchRendererGroup group)

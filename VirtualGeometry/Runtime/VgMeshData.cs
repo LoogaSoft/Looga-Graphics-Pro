@@ -216,6 +216,25 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         [NonSerialized] public VgPagedPayload Paged;
 
+        // The cluster hierarchy that a thread built before the scene needs it (VgMeshCache), or null.
+        [NonSerialized] private VgClusterHierarchy _hierarchy;
+
+        internal void PrepareHierarchy()
+        {
+            if (Clusters != null && Clusters.Length > 0) _hierarchy = VgClusterHierarchy.Build(Clusters);
+        }
+
+        /// <summary>
+        /// Returns the cluster hierarchy that a thread built with the load of the data, or null. The caller owns it: the data
+        /// does not keep it.
+        /// </summary>
+        public VgClusterHierarchy TakeHierarchy()
+        {
+            VgClusterHierarchy hierarchy = _hierarchy;
+            _hierarchy = null;
+            return hierarchy;
+        }
+
         /// <summary>True when a cluster is a voxel brick (<see cref="VgCluster.IsBrick"/>).</summary>
         public bool HasBricks => Clusters != null && Array.Exists(Clusters, cluster => cluster.IsBrick);
 

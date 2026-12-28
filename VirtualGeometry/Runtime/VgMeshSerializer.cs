@@ -13,6 +13,7 @@ namespace LoogaSoft.VirtualGeometry
     {
         // "LVGM" in little-endian order.
         private const uint Magic = 0x4D47564C;
+        private const int ReadBlock = 1 << 20;
 
         /// <summary>Writes the data to bytes.</summary>
         public static byte[] Write(VgMeshData data)
@@ -74,6 +75,15 @@ namespace LoogaSoft.VirtualGeometry
 
             using var reader = new BinaryReader(new MemoryStream(bytes, false));
             return Read(reader);
+        }
+
+        // The source hash at the start of the data, or an empty hash for other bytes.
+        internal static Hash128 ReadSourceHash(BinaryReader reader)
+        {
+            if (reader.BaseStream.Length < 9 || reader.ReadUInt32() != Magic) return default;
+
+            reader.ReadInt32();
+            return Hash128.Parse(reader.ReadString());
         }
 
         /// <summary>Reads data from a reader, for example inside a larger cache file.</summary>
@@ -215,7 +225,14 @@ namespace LoogaSoft.VirtualGeometry
             long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
             var array = new T[ReadCount(reader, remaining / size)];
             Span<byte> bytes = MemoryMarshal.AsBytes(array.AsSpan());
-            if (reader.Read(bytes) != bytes.Length) throw new InvalidDataException("The virtual geometry data is truncated.");
+            // In blocks, so a file reader needs no second copy of a large array.
+            for (int offset = 0; offset < bytes.Length;)
+            {
+                int read = reader.Read(bytes.Slice(offset, Math.Min(ReadBlock, bytes.Length - offset)));
+                if (read <= 0) throw new InvalidDataException("The virtual geometry data is truncated.");
+
+                offset += read;
+            }
 
             return array;
         }

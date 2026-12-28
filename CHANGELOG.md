@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Changed: a script reload wakes the instances up faster. Instances are added and uploaded in batches on all cores
+  (`InstanceRenderer.Add` with arrays), and the virtual geometry scene registers them in batches. The virtual geometry
+  data that was in use before the reload is read ahead on threads.
+- Fixed: colour variants of a tree with the same mesh replaced the virtual geometry data of each other in the editor cache,
+  so each prefab read its file again and kept its own copy in memory. Files with equal data now share one copy.
 - Changed: virtual geometry prepares the wind data of a plant on all processor cores. The data is the same. Kubera World: the freeze after a
   script reload falls from 20 to 11 s.
 - New: Looga Sun Rays gives the sun shadows of water surfaces and of transparent particles. One ray for each 2 x 2 pixels of the water, and

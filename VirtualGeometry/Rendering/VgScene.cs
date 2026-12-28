@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using LoogaSoft.Instancing;
 using LoogaSoft.Shadows;
 using UnityEngine;
@@ -620,9 +621,7 @@ namespace LoogaSoft.VirtualGeometry
             int handle = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
             if (handle >= _instanceCapacity)
             {
-                // Large scenes grow by a quarter: a doubled buffer can stay half empty (64 MB for 500,000 instances).
-                int growth = _instanceCapacity < LargeInstanceCount ? _instanceCapacity : _instanceCapacity / 4;
-                GrowInstances(Math.Max(MinimumInstances, (_instanceCapacity + growth + 1023) / 1024 * 1024));
+                GrowInstances(NextCapacity(_instanceCapacity));
             }
             MeshEntry mesh = AcquireMesh(instance.Mesh, hierarchy);
             _instanceMeshes[handle] = mesh;
@@ -641,6 +640,90 @@ namespace LoogaSoft.VirtualGeometry
             WriteTransform(handle, instance.LocalToWorld);
             InstanceCount++;
             return handle;
+        }
+
+        /// <summary>
+        /// Adds one instance of each part for each row. The result is the same as one Add call for each instance, in the
+        /// order of the handles, but a large batch is many times faster. An exception leaves no instance of the call.
+        /// </summary>
+        /// <param name="parts">The instances of a row. The method ignores LocalToWorld and CustomData.</param>
+        /// <param name="transforms">The transforms of the parts of each row, row after row.</param>
+        /// <param name="customData">The custom data of each row.</param>
+        /// <param name="handles">Receives the handles in the order of the transforms.</param>
+        public void Add(ReadOnlySpan<VgInstance> parts, Matrix4x4[] transforms, Vector4[] customData, int[] handles)
+        {
+            int count = transforms.Length;
+            if (count == 0) return;
+            if (count - _freeInstances.Count > RangeSlotBase - InstanceHighWater)
+            {
+                throw new InvalidOperationException("Virtual geometry has no free instance slots (16 M).");
+            }
+
+            // The first row makes the checks and gets the mesh, the materials and the flags. The other rows copy them.
+            AddFirstRow(parts, transforms, customData, handles);
+            int row = parts.Length;
+            int capacity = _instanceCapacity;
+            for (int index = row; index < count; index++)
+            {
+                handles[index] = _freeInstances.Count > 0 ? _freeInstances.Pop() : InstanceHighWater++;
+                while (handles[index] >= capacity) capacity = NextCapacity(capacity);
+            }
+            if (capacity > _instanceCapacity) GrowInstances(capacity);
+
+            const int block = 2048;
+            Parallel.For(0, (count - row + block - 1) / block, part =>
+            {
+                int end = Math.Min(count, row + (part + 1) * block);
+                for (int index = row + part * block; index < end; index++)
+                {
+                    int like = handles[index % row];
+                    int record = handles[index] * InstanceWords;
+                    Array.Copy(_records, like * InstanceWords + 24, _records, record + 24, 4);
+                    _records[record + 26] &= ~MirroredFlag;
+                    WriteCustomData(record, customData[index / row]);
+                    WriteTransformRecord(handles[index], transforms[index], _instanceMeshes[like].Bounds);
+                }
+            });
+            for (int index = row; index < count; index++)
+            {
+                int handle = handles[index];
+                int like = handles[index % row];
+                _instanceMeshes[handle] = _instanceMeshes[like];
+                _instanceMeshes[handle].References++;
+                _instanceMaterialSets[handle] = _instanceMaterialSets[like];
+                _materialSets[_instanceMaterialSets[handle]].References++;
+                _wind.TrackAs(handle, like);
+                PlaceTransform(handle);
+            }
+            InstanceCount += count - row;
+        }
+
+        private void AddFirstRow(ReadOnlySpan<VgInstance> parts, Matrix4x4[] transforms, Vector4[] customData,
+            int[] handles)
+        {
+            int added = 0;
+            try
+            {
+                for (; added < parts.Length; added++)
+                {
+                    VgInstance instance = parts[added];
+                    instance.LocalToWorld = transforms[added];
+                    instance.CustomData = customData[0];
+                    handles[added] = Add(instance);
+                }
+            }
+            catch
+            {
+                while (added > 0) Remove(handles[--added]);
+                throw;
+            }
+        }
+
+        // Large scenes grow by a quarter: a doubled buffer can stay half empty (64 MB for 500,000 instances).
+        private static int NextCapacity(int capacity)
+        {
+            int growth = capacity < LargeInstanceCount ? capacity : capacity / 4;
+            return Math.Max(MinimumInstances, (capacity + growth + 1023) / 1024 * 1024);
         }
 
         /// <summary>Moves an instance. The change marks the shadow pages under its old and new bounds.</summary>
@@ -925,20 +1008,41 @@ namespace LoogaSoft.VirtualGeometry
 
         private void WriteTransform(int handle, Matrix4x4 localToWorld)
         {
-            GeometryVersion++;
-            Matrix4x4 worldToLocal = localToWorld.inverse;
+            WriteTransformRecord(handle, localToWorld, _instanceMeshes[handle].Bounds);
+            PlaceTransform(handle);
+        }
+
+        // Writes only the places of this instance, so several threads can write different instances.
+        private void WriteTransformRecord(int handle, Matrix4x4 localToWorld, Bounds meshBounds)
+        {
             int record = handle * InstanceWords;
-            for (int row = 0; row < 3; row++)
-            {
-                for (int column = 0; column < 4; column++)
-                {
-                    _records[record + row * 4 + column] = FloatBits(localToWorld[row, column]);
-                    _records[record + 12 + row * 4 + column] = FloatBits(worldToLocal[row, column]);
-                }
-            }
+            WriteRows(record, localToWorld);
+            WriteRows(record + 12, localToWorld.inverse);
             uint flags = _records[record + 26] & ~MirroredFlag;
             _records[record + 26] = flags | (localToWorld.determinant < 0f ? MirroredFlag : 0u);
-            _worldBounds[handle] = TransformBounds(_instanceMeshes[handle].Bounds, localToWorld);
+            _worldBounds[handle] = TransformBounds(meshBounds, localToWorld);
+        }
+
+        private void WriteRows(int word, in Matrix4x4 matrix)
+        {
+            _records[word] = FloatBits(matrix.m00);
+            _records[word + 1] = FloatBits(matrix.m01);
+            _records[word + 2] = FloatBits(matrix.m02);
+            _records[word + 3] = FloatBits(matrix.m03);
+            _records[word + 4] = FloatBits(matrix.m10);
+            _records[word + 5] = FloatBits(matrix.m11);
+            _records[word + 6] = FloatBits(matrix.m12);
+            _records[word + 7] = FloatBits(matrix.m13);
+            _records[word + 8] = FloatBits(matrix.m20);
+            _records[word + 9] = FloatBits(matrix.m21);
+            _records[word + 10] = FloatBits(matrix.m22);
+            _records[word + 11] = FloatBits(matrix.m23);
+        }
+
+        // Gives the instance its place for its new transform and queues the upload.
+        private void PlaceTransform(int handle)
+        {
+            GeometryVersion++;
             _wind.Moved(handle);
             PlaceInChunk(handle);
             QueueUpload(handle);
@@ -1031,7 +1135,7 @@ namespace LoogaSoft.VirtualGeometry
             }
 
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            VgClusterHierarchy hierarchy = VgClusterHierarchy.Build(data.Clusters);
+            VgClusterHierarchy hierarchy = data.TakeHierarchy() ?? VgClusterHierarchy.Build(data.Clusters);
             HierarchyBuildMilliseconds += (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 /
                 System.Diagnostics.Stopwatch.Frequency;
             return hierarchy.Depth <= MaximumHierarchyLevels ? hierarchy : null;

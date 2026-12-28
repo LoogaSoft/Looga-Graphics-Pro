@@ -23,6 +23,34 @@ namespace LoogaSoft.Instancing
         /// <summary>Adds an instance and returns its handle.</summary>
         int Add(in VgInstance instance);
 
+        /// <summary>
+        /// Adds one instance of each part for each row. The result is the same as one Add call for each instance, in the
+        /// order of the handles. An exception leaves no instance of the call in the sink.
+        /// </summary>
+        /// <param name="parts">The instances of a row. The method ignores LocalToWorld and CustomData.</param>
+        /// <param name="transforms">The transforms of the parts of each row, row after row.</param>
+        /// <param name="customData">The custom data of each row.</param>
+        /// <param name="handles">Receives the handles in the order of the transforms.</param>
+        void Add(ReadOnlySpan<VgInstance> parts, Matrix4x4[] transforms, Vector4[] customData, int[] handles)
+        {
+            int added = 0;
+            try
+            {
+                for (; added < transforms.Length; added++)
+                {
+                    VgInstance instance = parts[added % parts.Length];
+                    instance.LocalToWorld = transforms[added];
+                    instance.CustomData = customData[added / parts.Length];
+                    handles[added] = Add(instance);
+                }
+            }
+            catch
+            {
+                while (added > 0) Remove(handles[--added]);
+                throw;
+            }
+        }
+
         /// <summary>Moves an instance.</summary>
         void SetTransform(int handle, Matrix4x4 localToWorld);
 

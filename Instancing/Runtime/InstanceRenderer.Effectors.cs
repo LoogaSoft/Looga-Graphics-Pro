@@ -93,6 +93,8 @@ namespace LoogaSoft.Instancing
             private Material[] _effectorMaterials;
 
             private int EffectorChannels => _effectorChannels?.Count ?? 0;
+
+            internal bool HasEffectors => EffectorChannels > 0;
             private long EffectorBytesPerSlot => EffectorBlocks * (long)EffectorComponents * 4L;
 
             private int EffectorBlocks => EffectorMaterials.Length;

@@ -1,8 +1,10 @@
 #if UNITY_EDITOR
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using UnityEditor;
 using UnityEngine;
 
@@ -65,9 +67,13 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshData Data;
         }
 
-        // One entry for each mesh and settings variant (masked or not, wind grid, leaf slots, solid slots): a changed
-        // source replaces the entry.
-        private static readonly Dictionary<(Mesh, bool, Vector2, uint, uint), Entry> Loaded = new();
+        // One entry for each mesh, settings variant (masked or not, wind grid, leaf slots, solid slots) and leaf textures: a
+        // changed source mesh replaces the entry. Colour variants of a tree have other leaf textures, so each keeps its entry.
+        private static readonly Dictionary<(Mesh, bool, Vector2, uint, uint, Hash128), Entry> Loaded = new();
+
+        // The files that the threads read after a script reload (StartReadAhead).
+        private static readonly ConcurrentDictionary<Hash128, Task<VgMeshData>> ReadAhead = new();
+        private const string LoadedKeys = "LoogaSoft.VirtualGeometry.LoadedMeshKeys";
 
         private sealed class PendingBuild
         {
@@ -79,6 +85,7 @@ namespace LoogaSoft.VirtualGeometry
             public uint Slots;
             public VgMeshSettings Settings;
             public Vector2 Grid;
+            public Hash128 Leaves;
             public bool Requested;
             // The running build: the main thread writes these before the thread starts and reads them after it ends.
             public double Started;
@@ -184,7 +191,7 @@ namespace LoogaSoft.VirtualGeometry
             settings.RootBricks = VgMeshRule.GetRootBricks(mesh, settings);
             VgMeshSource source = null;
             Hash128 key = Key(mesh, settings, ref source);
-            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid, 0u, solidSlots), out Entry entry) &&
+            if (Loaded.TryGetValue((mesh, masked, windSkeletonGrid, 0u, solidSlots, default), out Entry entry) &&
                 entry.Key == key)
             {
                 data = entry.Data;
@@ -214,7 +221,7 @@ namespace LoogaSoft.VirtualGeometry
                 BuildSeconds += EditorApplication.timeSinceStartup - start;
                 WriteFile(key, data);
             }
-            Loaded[(mesh, masked, windSkeletonGrid, 0u, solidSlots)] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, masked, windSkeletonGrid, 0u, solidSlots, default)] = new Entry { Key = key, Data = data };
             return true;
         }
 
@@ -260,7 +267,9 @@ namespace LoogaSoft.VirtualGeometry
             Hash128 key = Key(mesh, settings, ref source);
             key.Append("opaque leaves");
             LeafCutout.AppendKey(ref key, materials, slots);
-            if (Loaded.TryGetValue((mesh, true, grid, slots, solidSlots), out Entry entry) && entry.Key == key)
+            var leaves = new Hash128();
+            LeafCutout.AppendKey(ref leaves, materials, slots);
+            if (Loaded.TryGetValue((mesh, true, grid, slots, solidSlots, leaves), out Entry entry) && entry.Key == key)
             {
                 data = entry.Data;
                 return true;
@@ -286,7 +295,8 @@ namespace LoogaSoft.VirtualGeometry
                     Materials = (Material[])materials.Clone(),
                     Slots = slots,
                     Settings = settings,
-                    Grid = grid
+                    Grid = grid,
+                    Leaves = leaves
                 };
                 if (missing == MissingLeaves.Queue)
                 {
@@ -311,7 +321,7 @@ namespace LoogaSoft.VirtualGeometry
                     LeafCutout.ReleaseInputs(build.Materials, slots);
                 }
             }
-            Loaded[(mesh, true, grid, slots, solidSlots)] = new Entry { Key = key, Data = data };
+            Loaded[(mesh, true, grid, slots, solidSlots, leaves)] = new Entry { Key = key, Data = data };
             return true;
         }
 
@@ -472,7 +482,7 @@ namespace LoogaSoft.VirtualGeometry
             BuildSeconds += EditorApplication.timeSinceStartup - build.Started;
             if (build.Mesh != null)
             {
-                Loaded[(build.Mesh, true, build.Grid, build.Slots, build.Settings.SolidSlots)] =
+                Loaded[(build.Mesh, true, build.Grid, build.Slots, build.Settings.SolidSlots, build.Leaves)] =
                     new Entry { Key = build.Key, Data = build.Result };
                 string kind = build.PlacedSlots == 0u ? "masked leaf cards" : build.ToleranceScale == 1f ?
                     "opaque leaf geometry" : $"opaque leaf geometry, {build.ToleranceScale:F2}x looser leaf outlines";
@@ -615,7 +625,11 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The Library file of a key.</summary>
         internal static string PathOf(Hash128 key)
         {
-            string name = key.ToString();
+            return PathOf(key.ToString());
+        }
+
+        private static string PathOf(string name)
+        {
             return $"{Folder}/{name.Substring(0, 2)}/{name}{Extension}";
         }
 
@@ -687,18 +701,80 @@ namespace LoogaSoft.VirtualGeometry
 
         private static VgMeshData ReadFile(Hash128 key)
         {
-            string path = PathOf(key);
+            return ReadAhead.TryRemove(key, out Task<VgMeshData> read) ? read.Result : ReadPath(PathOf(key), FindLoaded);
+        }
+
+        // Several files can hold the same data (colour variants with the same leaf outlines). They share one copy.
+        private static VgMeshData FindLoaded(Hash128 sourceHash)
+        {
+            foreach (Entry entry in Loaded.Values)
+            {
+                if (entry.Data.SourceHash == sourceHash) return entry.Data;
+            }
+            return null;
+        }
+
+        private static VgMeshData ReadPath(string path, Func<Hash128, VgMeshData> findLoaded = null)
+        {
             if (!File.Exists(path)) return null;
 
             try
             {
-                return VgMeshSerializer.Read(File.ReadAllBytes(path));
+                using var reader = new BinaryReader(File.OpenRead(path));
+                VgMeshData loaded = findLoaded?.Invoke(VgMeshSerializer.ReadSourceHash(reader));
+                if (loaded != null) return loaded;
+
+                reader.BaseStream.Position = 0;
+                return VgMeshSerializer.Read(reader);
             }
             catch (Exception exception) when (exception is IOException || exception is InvalidDataException)
             {
                 // A damaged or old file builds again.
                 return null;
             }
+        }
+
+        // A script reload loses the loaded data (Kubera World: 1.8 GB). The objects of the scene need the same data when they
+        // wake up, so the threads read it while Unity does the first part of the reload. The stored text has one item for each
+        // data object, with the keys of all files that hold it.
+        [InitializeOnLoadMethod]
+        private static void StartReadAhead()
+        {
+            AssemblyReloadEvents.beforeAssemblyReload += StoreLoadedKeys;
+            string keys = SessionState.GetString(LoadedKeys, string.Empty);
+            SessionState.EraseString(LoadedKeys);
+            if (keys.Length == 0) return;
+
+            foreach (string item in keys.Split(','))
+            {
+                string[] names = item.Split('=');
+                string path = PathOf(names[0]);
+                Task<VgMeshData> read = Task.Run(() =>
+                {
+                    VgMeshData data = ReadPath(path);
+                    data?.PrepareHierarchy();
+                    return data;
+                });
+                foreach (string name in names)
+                {
+                    ReadAhead[Hash128.Parse(name)] = read;
+                }
+            }
+            // Data that no object needed at the wake-up does not stay in memory.
+            EditorApplication.delayCall += ReadAhead.Clear;
+        }
+
+        private static void StoreLoadedKeys()
+        {
+            var keys = new Dictionary<VgMeshData, string>();
+            foreach (Entry entry in Loaded.Values)
+            {
+                Hash128 key = File.Exists(PathOf(entry.Key)) ? entry.Key : MaskedCardsKey(entry.Key);
+                if (!File.Exists(PathOf(key))) continue;
+
+                keys[entry.Data] = keys.TryGetValue(entry.Data, out string names) ? $"{names}={key}" : key.ToString();
+            }
+            SessionState.SetString(LoadedKeys, string.Join(",", keys.Values));
         }
 
         // Writes a temporary file first, so a stopped editor never leaves a partial file under the key.

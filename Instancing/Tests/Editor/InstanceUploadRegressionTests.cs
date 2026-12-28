@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
@@ -253,6 +254,57 @@ namespace LoogaSoft.Instancing.Tests
                 {
                     Object.DestroyImmediate(material);
                 }
+            }
+        }
+
+        // A batch gives the same handles and the same GPU data as single adds, also when it reuses free slots.
+        [Test]
+        public void BatchAddMatchesSingleAdds()
+        {
+            const int count = 5000;
+            GameObject source = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            using var single = new InstanceRenderer();
+            using var batch = new InstanceRenderer();
+            try
+            {
+                InstancePrototype prototype = InstancePrototype.FromPrefab(source);
+                var singleHandles = new List<InstanceHandle>();
+                var batchHandles = new List<InstanceHandle>();
+                single.Register(prototype);
+                batch.Register(prototype);
+                var transforms = new Matrix4x4[count];
+                for (int index = 0; index < count; index++) transforms[index] = Transform(index);
+
+                foreach (InstanceRenderer renderer in new[] { single, batch })
+                {
+                    InstanceHandle removed = renderer.Add(0, Transform(7));
+                    renderer.Add(0, Transform(8));
+                    renderer.Remove(removed);
+                }
+                foreach (Matrix4x4 transform in transforms) singleHandles.Add(single.Add(0, transform));
+                batch.Add(0, transforms, null, batchHandles);
+                single.Flush();
+                batch.Flush();
+
+                // A handle also holds its renderer, so the test compares the slots.
+                Assert.That(batchHandles.ConvertAll(handle => (handle.Slot, handle.Generation)),
+                    Is.EqualTo(singleHandles.ConvertAll(handle => (handle.Slot, handle.Generation))));
+                Assert.That(batch.InstanceCount, Is.EqualTo(single.InstanceCount));
+                float[] expected = ReadBuffer(GetPopulationBuffer(single, 0, out int singleCapacity));
+                float[] actual = ReadBuffer(GetPopulationBuffer(batch, 0, out int batchCapacity));
+                Assert.That(batchCapacity, Is.EqualTo(singleCapacity));
+                // The GPU memory of unused slots is not set. The first added slot stays, so the batch uses count + 1 slots.
+                foreach (int start in new[] { 16, 16 + batchCapacity * 12 })
+                {
+                    int length = (count + 1) * 12;
+                    Assert.That(actual.AsSpan(start, length).SequenceEqual(expected.AsSpan(start, length)), Is.True,
+                        "packed matrices");
+                }
+                Assert.That(batch.DeriveItems(0), Is.EqualTo(single.DeriveItems(0)), "bounds and slot states");
+            }
+            finally
+            {
+                Object.DestroyImmediate(source);
             }
         }
 

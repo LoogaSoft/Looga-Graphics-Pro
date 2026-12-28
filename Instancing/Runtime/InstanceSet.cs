@@ -654,15 +654,19 @@ namespace LoogaSoft.Instancing
                 handles = new List<InstanceHandle>(entry.Placements.Length);
                 _handles.Add(entry, handles);
             }
-            bool placementData = AcceptsPlacementData(prototype);
             int first = handles.Count;
-            foreach (Placement placement in entry.Placements)
+            Placement[] placements = entry.Placements;
+            var matrices = new Matrix4x4[placements.Length];
+            InstanceAppearance[] data = AcceptsPlacementData(prototype) ? new InstanceAppearance[placements.Length] : null;
+            InstanceRenderer.ForEachBlock(placements.Length, (start, end) =>
             {
-                Matrix4x4 matrix = world * LocalMatrix(placement);
-                handles.Add(placementData
-                    ? _renderer.Add(index, matrix, PlacementData(matrix, entry.Group))
-                    : _renderer.Add(index, matrix));
-            }
+                for (int placement = start; placement < end; placement++)
+                {
+                    matrices[placement] = world * LocalMatrix(placements[placement]);
+                    if (data != null) data[placement] = PlacementData(matrices[placement], entry.Group);
+                }
+            });
+            _renderer.Add(index, matrices, data, handles);
             if (entry.EffectorProperties.Length > 0 && first == 0)
             {
                 ApplyEffectors(entry, handles);
