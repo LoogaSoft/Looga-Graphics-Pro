@@ -51,6 +51,8 @@ Texture2D<float> _SunTrust;
 RWTexture2D<float> _SunLightOut;
 RWTexture2D<float> _SunNewOut;
 RWTexture2D<float2> _SunMomentsOut;
+// x: the view depth, y: the frames of the history. A minus sign before the frames = a settled pixel: full light or full shadow, and
+// its rays agree. It gets one ray in the next frame (IsNearEdge in LoogaSunRayTrace.compute).
 RWTexture2D<float2> _SunSurfaceOut;
 RWTexture2D<float> _SunTrustOut;
 RWTexture2D<float2> _SunTarget;
@@ -207,7 +209,7 @@ bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History histor
         if (!Fits(surface.xxxx, lastDepth, range).x) return false;
         history.light = _SunLast[pixel];
         history.moments = _SunLastMoments[pixel];
-        history.frames = surface.y;
+        history.frames = abs(surface.y);
         return true;
     }
     const float2 first = floor(place - 0.5);
@@ -227,8 +229,8 @@ bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History histor
     history.light = sharp ? saturate(LoadSharp(_SunLast, place)) : LoadWeighted(_SunLast, corner, weights);
     history.moments = _SunLastMoments[corner] * weights.x + _SunLastMoments[corner + int2(1, 0)] * weights.y +
         _SunLastMoments[corner + int2(0, 1)] * weights.z + _SunLastMoments[corner + int2(1, 1)] * weights.w;
-    history.frames = dot(weights, float4(_SwarmLastSurface[corner].y, _SwarmLastSurface[corner + int2(1, 0)].y,
-        _SwarmLastSurface[corner + int2(0, 1)].y, _SwarmLastSurface[corner + int2(1, 1)].y));
+    history.frames = dot(weights, abs(float4(_SwarmLastSurface[corner].y, _SwarmLastSurface[corner + int2(1, 0)].y,
+        _SwarmLastSurface[corner + int2(0, 1)].y, _SwarmLastSurface[corner + int2(1, 1)].y)));
     return true;
 }
 
@@ -297,6 +299,8 @@ void Accumulate(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
                 moments = lerp(history.moments, moments, 1.0 / frames);
                 surface.y = frames;
             }
+            const float deviation = sqrt(max(moments.y - moments.x * moments.x, 0.0));
+            if (deviation <= FILTER_DEVIATION && (light >= SETTLED_LIGHT || light <= SETTLED_SHADOW)) surface.y = -surface.y;
         }
     }
     if (inside)
@@ -388,7 +392,7 @@ void FilterPixels(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
     if (!exists || any(pixel >= _SwarmScreenSize)) return;
 
     float light = 1.0;
-    const float2 surface = _SunNewSurface[pixel];
+    const float2 surface = abs(_SunNewSurface[pixel]);
     if (surface.x > 0.0)
     {
         light = _SunNew[pixel];
@@ -527,7 +531,7 @@ void KeepCalm(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
         const float3 position = SwarmPosition(pixel, depth);
         light = (packed & DARK_TILE) != 0u ? 0.0 : 1.0;
         ray = light;
-        surface = float2(SwarmViewDepth(position), _SunSmooth.x);
+        surface = float2(SwarmViewDepth(position), -_SunSmooth.x);
         target = FadeFar(light, position);
     }
     _SunLightOut[pixel] = ray;

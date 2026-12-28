@@ -1,5 +1,6 @@
 // The rays of the sun shadows (SunRayPass.cs), with the method of MegaLights in Unreal Engine 5.8: half resolution, a few rays for
 // each pixel, first a short part on the screen and then the ray data of the world. A pixel far from a shadow edge gets one ray.
+// So does a settled pixel near an edge.
 #pragma kernel TraceHalf
 #pragma kernel MarkTiles
 #pragma kernel SpreadTiles
@@ -115,7 +116,7 @@ bool IsHidden(RaytracingAccelerationStructure structure, RayDesc ray)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
-// True when the pixel was near a shadow edge in the last frame, or when nothing is known about it.
+// True when the pixel was near a shadow edge in the last frame and not settled, or when nothing is known about it.
 bool IsNearEdge(uint2 halfPixel, uint2 pixel, float3 position, float3 normal)
 {
     if (_SwarmHasHistory == 0u) return true;
@@ -124,15 +125,18 @@ bool IsNearEdge(uint2 halfPixel, uint2 pixel, float3 position, float3 normal)
     if (!SwarmIsOnScreen(place)) return true;
 
     float lastDepth = SwarmLastDepth(position);
-    float before = _SwarmLastSurface[uint2(place)].x;
-    if (!(before > 0.0) || abs(before - lastDepth) >= SwarmDepthRange(lastDepth, position, normal)) return true;
+    float2 last = _SwarmLastSurface[uint2(place)];
+    if (!(last.x > 0.0) || abs(last.x - lastDepth) >= SwarmDepthRange(lastDepth, position, normal)) return true;
 
     // A random step to a tile beside it hides the edges of the tiles.
     uint frame = _SwarmFrame & 1023u;
     float2 random = float2(SunNoise(halfPixel, 2u, frame, 0.75487767), SunNoise(halfPixel, 3u, frame, 0.56984029));
     float2 beside = clamp(place + (random - 0.5) * 8.0, 0.0, float2(_SwarmScreenSize) - 1.0);
     uint2 tile = min(uint2(beside) / 8u, _SwarmSeenTiles - 1u);
-    return _SunTiles[tile.y * _SwarmSeenTiles.x + tile.x] == 3u;
+    if (_SunTiles[tile.y * _SwarmSeenTiles.x + tile.x] != 3u) return false;
+
+    // In a jungle, most tiles have an edge, but many of their pixels are in full light or full shadow.
+    return last.y > 0.0;
 }
 
 // The sun gives no light to a surface that faces away from it, unless light passes through it, as through a leaf.

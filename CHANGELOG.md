@@ -9,6 +9,9 @@
   limited number of voxels at a time, and their memory goes back to the system after each step. The builder does not reserve room for new
   vertices at the start. The result is the same. A plant with 1 million triangles needs 2.3 GB at most (before 4.9 GB) and 56 s (before
   48 s). A tree with 3.9 million triangles needs 4.7 GB.
+- Changed: the ray-traced sun shadows (Looga Sun Rays) send one ray, not four, for a pixel near a shadow edge that is itself in full light or
+  full shadow. The grain and the flicker stay the same. Kubera World at 4K in the editor (RTX 5080), whole camera: 0.1 to 0.35 ms less GPU time,
+  most in dense jungle.
 - Fixed: the canopy sky occlusion moved to the world origin when only a capture or preview camera rendered and the Game view had not
   rendered before. The crowns and the ground below them were then too light in that picture.
 - Fixed: in the editor, an import of any shader changed the look of the plants until the next script reload. The grouped plant shading lost
