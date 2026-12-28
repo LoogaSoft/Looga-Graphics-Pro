@@ -660,8 +660,11 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public float SoftwarePixels { get; set; } = 64f;
 
-        /// <summary>Software raster: the largest estimated screen area of one triangle, in pixels.</summary>
-        public float SoftwareTriangleArea { get; set; } = 16f;
+        /// <summary>
+        /// Software raster: the largest estimated screen area of one triangle, in pixels. Larger triangles are faster in the
+        /// hardware raster (Kubera World 2026-12-27, 4K, RTX 5080: 16 to 4 saves up to 0.3 ms, 32 costs 0.2 ms more).
+        /// </summary>
+        public float SoftwareTriangleArea { get; set; } = 4f;
 
         /// <summary>
         /// Two-pass occlusion: the main pass tests against the previous frame's depth pyramid, the post pass tests the

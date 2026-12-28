@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed: virtual geometry draws triangles of more than 4 pixels with the hardware raster (before 16 pixels). Plant edges change in less
+  than 0.01 % of the plant pixels. Kubera World at 4K in the editor (RTX 5080), whole camera: up to 0.3 ms less GPU time, most in dense
+  jungle.
 - Changed: the deferred lighting sorts the screen into tiles of 16 x 16 pixels. A short shader lights the tiles with only common surfaces and
   no local lights. The full shader lights the other tiles, for example with skin, lamps or materials that are not from Looga. The picture is
   the same. Kubera World at 4K in the editor (RTX 5080), whole camera: 0.2 to 0.3 ms less GPU time.
