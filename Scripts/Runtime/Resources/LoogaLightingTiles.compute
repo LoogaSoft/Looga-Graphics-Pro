@@ -1,0 +1,140 @@
+// Sorts the screen tiles for the lighting pass (LoogaLightingFeature): sky, simple surfaces, and all others.
+// A pixel is simple when the full lighting shader takes none of the paths that _LOOGA_SIMPLE_LIGHTING leaves out.
+#pragma kernel Clear
+#pragma kernel Classify
+#pragma target 4.5
+#pragma exclude_renderers gles3 glcore
+
+#define _CLUSTER_LIGHT_LOOP 1
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Clustering.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingTiles.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaScatteringPacking.hlsl"
+
+// LOOGA_MATERIAL_FLAG_MARKER.
+#define LOOGA_MATERIAL 128u
+#define NEEDS_LIGHTING 1u
+#define NEEDS_FULL_LIGHTING 2u
+
+Texture2D<float> _Depth;
+// Alpha: the material flags.
+Texture2D<float4> _MaterialFlags;
+Texture2D<float4> _Profile;
+Texture2D<float4> _ProfileExtra;
+// The kind of each tile.
+RWStructuredBuffer<uint> _TileKinds;
+// The tiles for the full shader: x in bits 0 to 15, y in bits 16 to 31.
+RWStructuredBuffer<uint> _Tiles;
+// The arguments of one draw.
+RWByteAddressBuffer _Arguments;
+int2 _TileCount;
+// The size of the screen in pixels.
+float2 _TargetSize;
+// The material flags that need the full shader.
+int _FullFlags;
+int _HasProfiles;
+// 0 when no sky draws over the empty pixels: they keep the color that the full shader gives them.
+int _SkyIsDrawn;
+
+// Modes of the lighting pass that only the full shader has.
+int _LoogaGTBNDebugMode;
+int _LoogaGiEnabled;
+int _LoogaLightSwarm;
+
+groupshared uint GroupNeeds;
+groupshared uint GroupSeesLights;
+
+[numthreads(1, 1, 1)]
+void Clear()
+{
+    _Arguments.Store4(0u, uint4(0u, 1u, 0u, 0u));
+}
+
+// True when a local light is in one of the light tiles of Unity that this tile covers, at any distance.
+bool SeesLights(uint2 tile)
+{
+    const uint lightCount = URP_FP_PROBES_BEGIN;
+    if (lightCount == 0u) return false;
+
+    const uint2 last = uint2(URP_FP_TILE_COUNT_X, URP_FP_TILE_COUNT_Y) - 1u;
+    const float2 scale = URP_FP_TILE_SCALE / _TargetSize;
+    const uint2 from = min((uint2)(float2(tile * LOOGA_LIGHTING_TILE_SIZE) * scale), last);
+    const uint2 to = min((uint2)(float2((tile + 1u) * LOOGA_LIGHTING_TILE_SIZE) * scale), last);
+    uint lights = 0u;
+    for (uint y = from.y; y <= to.y; y++)
+    {
+        for (uint x = from.x; x <= to.x; x++)
+        {
+            const uint firstWord = (y * URP_FP_TILE_COUNT_X + x) * URP_FP_WORDS_PER_TILE;
+            for (uint word = 0u; word * 32u < lightCount; word++)
+            {
+                // The bits after the lights are reflection probes.
+                const uint count = lightCount - word * 32u;
+                lights |= LoadTileWord(firstWord + word) & (count >= 32u ? 0xFFFFFFFFu : (1u << count) - 1u);
+            }
+        }
+    }
+    return lights != 0u;
+}
+
+// The same test as the light loop of the lighting shader.
+bool HasLocalLight(uint2 pixel, float depth)
+{
+    const float2 uv = (float2(pixel) + 0.5) / _TargetSize;
+    ClusterIterator lights = ClusterInit(uv, ComputeWorldSpacePosition(uv, depth, UNITY_MATRIX_I_VP), 0);
+    uint light;
+    return ClusterNext(lights, light);
+}
+
+// One group for each tile, one thread for each block of 2 x 2 pixels.
+[numthreads(LOOGA_LIGHTING_TILE_SIZE / 2u, LOOGA_LIGHTING_TILE_SIZE / 2u, 1)]
+void Classify(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    if (index == 0u)
+    {
+        const bool needsFull = _LoogaGTBNDebugMode != 0 || _LoogaGiEnabled == 2 || _LoogaLightSwarm != 0 ||
+            URP_FP_DIRECTIONAL_LIGHTS_COUNT > 0u;
+        GroupNeeds = needsFull ? NEEDS_FULL_LIGHTING : 0u;
+        GroupSeesLights = !needsFull && SeesLights(group.xy) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Pixels outside of the screen read the pixels at its edge.
+    const float2 uv = float2(id.xy * 2u + 1u) / _TargetSize;
+    const float4 depth = _Depth.Gather(sampler_PointClamp, uv);
+    const uint4 flags = (uint4)(_MaterialFlags.GatherAlpha(sampler_PointClamp, uv) * 255.0 + 0.5);
+    const bool4 isSurface = depth != UNITY_RAW_FAR_CLIP_VALUE;
+    bool4 isSpecial = (flags & (uint)_FullFlags) != 0u || (flags & LOOGA_MATERIAL) == 0u;
+    if (_HasProfiles != 0)
+    {
+        const float4 profile = _Profile.GatherAlpha(sampler_PointClamp, uv);
+        const float4 mode = _ProfileExtra.GatherAlpha(sampler_PointClamp, uv);
+        // IsLoogaThinLeafProfile.
+        isSpecial = isSpecial || profile > 0.001 || abs(mode - LOOGA_PROFILE_THIN_LEAF) < 0.1;
+    }
+
+    uint needs = any(isSurface) ? NEEDS_LIGHTING : 0u;
+    if (any(isSurface && isSpecial) || (_SkyIsDrawn == 0 && !all(isSurface))) needs |= NEEDS_FULL_LIGHTING;
+    if (GroupSeesLights != 0u && needs == NEEDS_LIGHTING)
+    {
+        // The order of the pixels in a gather.
+        const uint2 offsets[4] = { uint2(0u, 1u), uint2(1u, 1u), uint2(1u, 0u), uint2(0u, 0u) };
+        for (uint pixel = 0u; pixel < 4u; pixel++)
+        {
+            if (isSurface[pixel] && HasLocalLight(id.xy * 2u + offsets[pixel], depth[pixel])) needs |= NEEDS_FULL_LIGHTING;
+        }
+    }
+    if (needs != 0u) InterlockedOr(GroupNeeds, needs);
+    GroupMemoryBarrierWithGroupSync();
+    if (index != 0u) return;
+
+    const bool isFull = (GroupNeeds & NEEDS_FULL_LIGHTING) != 0u;
+    _TileKinds[group.y * (uint)_TileCount.x + group.x] = isFull ? LOOGA_LIGHTING_TILE_FULL :
+        GroupNeeds != 0u ? LOOGA_LIGHTING_TILE_SIMPLE : LOOGA_LIGHTING_TILE_EMPTY;
+    if (!isFull) return;
+
+    // Six vertices for each tile.
+    uint vertex;
+    _Arguments.InterlockedAdd(0u, 6u, vertex);
+    _Tiles[vertex / 6u] = group.x | (group.y << 16);
+}

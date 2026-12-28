@@ -11,8 +11,11 @@ Shader "Hidden/LoogaSoft/Lighting/MasterDeferred"
             HLSLPROGRAM
             #pragma target 4.5
             #pragma exclude_renderers gles3 glcore
-            #pragma vertex Vert
+            #pragma vertex LoogaLightingVert
             #pragma fragment LoogaDeferredLightingFrag
+            // The lighting pass sets these for each draw (LoogaLightingFeature.cs): the simple tiles, then the full tiles.
+            #pragma multi_compile_local_fragment _ _LOOGA_SIMPLE_LIGHTING
+            #pragma multi_compile_local_vertex _ _LOOGA_LIGHTING_TILES
             #define _CLUSTER_LIGHT_LOOP 1
             // No material has this keyword, so a build leaves the variant out (LoogaExactLightShadows.cs).
             #pragma shader_feature_fragment _ _LOOGA_EXACT_LIGHT_SHADOWS

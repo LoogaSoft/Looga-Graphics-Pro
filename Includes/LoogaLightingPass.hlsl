@@ -65,6 +65,46 @@ Light GetLoogaExactAdditionalLight(uint loopIndex, InputData inputData, half4 sh
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaMasterLighting.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightSwarm.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Atmosphere/Runtime/Shaders/LoogaCloudShadow.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingTiles.hlsl"
+
+// The simple shader has only the light of common surfaces and thin leaves: no local lights, no skin, no second specular lobe and no
+// debug view. It lights the tiles where the full shader takes none of these paths (LoogaLightingTiles.compute), so the light is the same.
+// The full shader costs more in all pixels, also where it does not take the paths. A new path that only the full shader has needs a test
+// in LoogaLightingTiles.compute.
+#if defined(_LOOGA_SIMPLE_LIGHTING)
+static const bool IsSimpleLighting = true;
+#else
+static const bool IsSimpleLighting = false;
+#endif
+
+// The kind of each screen tile, and the list of the full tiles.
+StructuredBuffer<uint> _LoogaLightingTileKinds;
+StructuredBuffer<uint> _LoogaLightingTiles;
+// xy: the size of the target in pixels. z: the tiles in a row.
+float4 _LoogaLightingTileParameters;
+
+// The full screen, or two triangles for each full tile.
+Varyings LoogaLightingVert(Attributes input)
+{
+#if defined(_LOOGA_LIGHTING_TILES)
+    Varyings output;
+    UNITY_SETUP_INSTANCE_ID(input);
+    UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+    uint tile = _LoogaLightingTiles[input.vertexID / 6u];
+    uint vertex = input.vertexID % 6u;
+    uint2 corner = uint2(vertex == 1u || vertex == 2u || vertex == 4u, vertex == 2u || vertex == 4u || vertex == 5u);
+    float2 pixel = float2((uint2(tile & 0xFFFFu, tile >> 16) + corner) * LOOGA_LIGHTING_TILE_SIZE);
+    float2 uv = min(pixel, _LoogaLightingTileParameters.xy) / _LoogaLightingTileParameters.xy;
+    output.positionCS = float4(uv * 2.0 - 1.0, UNITY_NEAR_CLIP_VALUE, 1.0);
+    #if UNITY_UV_STARTS_AT_TOP
+        output.positionCS.y = -output.positionCS.y;
+    #endif
+    output.texcoord = uv;
+    return output;
+#else
+    return Vert(input);
+#endif
+}
 
 TEXTURE2D_X_FLOAT(_LoogaLightingDepthTexture);
 
@@ -231,6 +271,12 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
     float2 uv = input.texcoord;
 
+#if defined(_LOOGA_SIMPLE_LIGHTING)
+    uint2 tile = uint2(input.positionCS.xy) / LOOGA_LIGHTING_TILE_SIZE;
+    [branch] if (_LoogaLightingTileKinds[tile.y * (uint)_LoogaLightingTileParameters.z + tile.x] != LOOGA_LIGHTING_TILE_SIMPLE)
+        return 0.0h;
+#endif
+
     float rawDepth = LOAD_TEXTURE2D_X(_LoogaLightingDepthTexture, input.positionCS.xy).x;
     #if UNITY_REVERSED_Z
         float depth = rawDepth;
@@ -259,7 +305,8 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         : half4(1.0h, 1.0h, 1.0h, 1.0h);
 
     half3 albedo = gBufferData.baseColor;
-    uint materialFlags = gBufferData.materialFlags;
+    // The simple tiles have only Looga materials without other flags that change the light.
+    uint materialFlags = IsSimpleLighting ? LOOGA_MATERIAL_FLAG_MARKER : gBufferData.materialFlags;
     bool isLoogaMaterial = (materialFlags & LOOGA_MATERIAL_FLAG_MARKER) != 0;
 
     bool isSpecularWorkflow = (materialFlags & kMaterialFlagSpecularSetup) != 0;
@@ -309,7 +356,8 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
 
     half4 ssssProfile = 0.0h;
     half4 ssssProfileExtra = 0.0h;
-    if (_LoogaHasSSSSProfileTexture != 0)
+    bool hasScatteringProfiles = !IsSimpleLighting && _LoogaHasSSSSProfileTexture != 0;
+    if (hasScatteringProfiles)
     {
         ssssProfile = SAMPLE_TEXTURE2D_X_LOD(_SSSSProfileTexture, sampler_LinearClamp, uv, 0);
         ssssProfileExtra = SAMPLE_TEXTURE2D_X_LOD(_SSSSProfileExtraTexture, sampler_LinearClamp, uv, 0);
@@ -323,7 +371,7 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         ? UnpackLoogaThinLeaf(gBufferData.specularColor.g, gBufferLeafContact)
         : 0.0h;
     bool isThinLeaf = gBufferLeafStrength > 0.004h ||
-        (_LoogaHasSSSSProfileTexture != 0 && IsLoogaThinLeafProfile(ssssProfileExtra.a));
+        (hasScatteringProfiles && IsLoogaThinLeafProfile(ssssProfileExtra.a));
     bool hasBacklighting = _LoogaBacklightingEnabled != 0 && transmissionMask > 0.0001h && ssssProfile.a > 0.001h &&
         !isThinLeaf;
     half3 ssssColor = ssssProfile.rgb;
@@ -351,22 +399,23 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
             bentNormalWS = SafeNormalize(lerp(normalWS, gtbnBentNormalWS, bentNormalStrength));
         }
 
-        if (_LoogaGTBNDebugMode == 1)
+        int debugMode = IsSimpleLighting ? 0 : _LoogaGTBNDebugMode;
+        if (debugMode == 1)
             return half4(half3(gtbnData.a, gtbnData.a, gtbnData.a), outputAlpha);
 
-        if (_LoogaGTBNDebugMode == 2)
+        if (debugMode == 2)
             return half4(half3(1.0 - gtbnData.a, 1.0 - gtbnData.a, 1.0 - gtbnData.a), outputAlpha);
 
-        if (_LoogaGTBNDebugMode == 3)
+        if (debugMode == 3)
             return half4(gtbnBentNormalWS * 0.5h + 0.5h, outputAlpha);
 
-        if (_LoogaGTBNDebugMode == 4)
+        if (debugMode == 4)
             return half4(saturate(abs(bentNormalWS - normalWS) * 4.0), outputAlpha);
 
-        if (_LoogaGTBNDebugMode == 5)
+        if (debugMode == 5)
             return half4(half3(materialOcclusion, materialOcclusion, materialOcclusion), outputAlpha);
 
-        if (_LoogaGTBNDebugMode == 6)
+        if (debugMode == 6)
         {
             half combinedOcclusionDebug = saturate(materialOcclusion * gtbnOcclusion);
             return half4(half3(combinedOcclusionDebug, combinedOcclusionDebug, combinedOcclusionDebug), outputAlpha);
@@ -444,13 +493,13 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
     }
 
     // LightSwarm already holds the light of all local lights. It has no light through leaves and thin skin yet.
-    bool hasLightSwarm = _LoogaLightSwarm != 0;
+    bool hasLightSwarm = !IsSimpleLighting && _LoogaLightSwarm != 0;
     [branch] if (hasLightSwarm)
     {
         finalColor += LoadLoogaLightSwarm(input.positionCS.xy, diffuseColor) * GetLoogaGTBNDirectOcclusion(directOcclusion) *
             aoFactor.directAmbientOcclusion;
     }
-    else
+    else if (!IsSimpleLighting)
     {
         finalColor += EvaluateLoogaAdditionalLights(diffuseColor, directF0, perceptualRoughness, normalWS, directOcclusion, viewDirectionWS, NoV, modelParameters, lightInput, shadowMask, aoFactor, meshRenderingLayers, receiveShadowsOff, isDualLobe, secondaryRoughness, lobeMix);
     }
@@ -475,7 +524,7 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
         half leafStrength = gBufferLeafStrength > 0.004h
             ? gBufferLeafStrength
             : ssssProfileExtra.r * LOOGA_THIN_LEAF_STRENGTH_RANGE;
-        [branch] if (!hasLightSwarm)
+        [branch] if (!IsSimpleLighting && !hasLightSwarm)
         {
             finalColor += EvaluateLoogaAdditionalLeafTransmissions(lightInput, shadowMask, aoFactor,
                 meshRenderingLayers, albedo * leafStrength, normalWS, viewDirectionWS, receiveShadowsOff);
@@ -523,7 +572,7 @@ half4 LoogaDeferredLightingFrag(Varyings input) : SV_Target
             half3 change = diffuseColor * materialOcclusion * (globalIllumination.rgb - ambientLight);
             bakedGIAndEmission = max(bakedGIAndEmission + change * globalIllumination.a, 0.0h);
         }
-        if (_LoogaGiEnabled == 2)
+        if (!IsSimpleLighting && _LoogaGiEnabled == 2)
             return half4(lerp(openLight * bakedSkyVisibility, globalIllumination.rgb, globalIllumination.a), 1.0h);
     }
 

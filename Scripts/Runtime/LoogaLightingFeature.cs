@@ -131,12 +131,22 @@ namespace LoogaSoft.Lighting
         private int _activeLightingMaterialModel = int.MinValue;
         private Material _ssssMaterial;
         private ComputeShader _subsurfaceTiles;
+        private ComputeShader _lightingTiles;
+        // The keywords of the draws of the lighting pass. They are not valid in a shader from before the tiles.
+        private LocalKeyword _simpleLightingKeyword;
+        private LocalKeyword _tileDrawKeyword;
 
         /// <summary>
         /// The skin blur draws only the screen tiles with skin (default on). Off: two full-screen passes, also without skin
         /// (for comparisons). The picture is the same.
         /// </summary>
         public static bool SubsurfaceTiles { get; set; } = true;
+
+        /// <summary>
+        /// The lighting pass uses a short shader in the screen tiles that have only simple surfaces and no local lights (default on).
+        /// Off: the full shader on the full screen (for comparisons). The picture is the same.
+        /// </summary>
+        internal static bool LightingTiles { get; set; } = true;
 
         private CustomLightingPass _customLightingPass;
 
@@ -309,12 +319,15 @@ namespace LoogaSoft.Lighting
                 out curveSamplesB);
         }
 
+        // True when the lighting model reads the model parameters of a material.
+        private bool HasModelParameters => activeLightingModel == LightingModel.Minnaert ||
+            activeLightingModel == LightingModel.Overwatch || activeLightingModel == LightingModel.OrenNayar ||
+            activeLightingModel == LightingModel.Arkane;
+
         // True when the material extras pass writes data that the lighting pass reads. Model parameters are
         // per-material only for these models. The other models encode zero, which equals their default. Material
         // extras carry only the secondary lobe of dual-lobe materials.
-        private bool DrawsMaterialExtras => enableAdvancedMaterialData && (dualLobeMaterials ||
-            activeLightingModel == LightingModel.Minnaert || activeLightingModel == LightingModel.Overwatch ||
-            activeLightingModel == LightingModel.OrenNayar || activeLightingModel == LightingModel.Arkane);
+        private bool DrawsMaterialExtras => enableAdvancedMaterialData && (dualLobeMaterials || HasModelParameters);
 
         private void UpdateLightingState()
         {
@@ -354,6 +367,8 @@ namespace LoogaSoft.Lighting
                 if (_activeLightingMaterial != null) CoreUtils.Destroy(_activeLightingMaterial);
                 _activeLightingMaterial = CoreUtils.CreateEngineMaterial(lightingShader);
                 _activeLightingMaterialModel = int.MinValue;
+                _simpleLightingKeyword = lightingShader.keywordSpace.FindKeyword("_LOOGA_SIMPLE_LIGHTING");
+                _tileDrawKeyword = lightingShader.keywordSpace.FindKeyword("_LOOGA_LIGHTING_TILES");
             }
 
             // Object.name allocates. Shader.Find returns the shader with this name, so a reference comparison
@@ -368,6 +383,7 @@ namespace LoogaSoft.Lighting
             }
 
             if (!_subsurfaceTiles) _subsurfaceTiles = Resources.Load<ComputeShader>("LoogaSubsurfaceTiles");
+            if (!_lightingTiles) _lightingTiles = Resources.Load<ComputeShader>("LoogaLightingTiles");
 
             if (_activeLightingMaterial != null)
             {
@@ -681,6 +697,11 @@ namespace LoogaSoft.Lighting
                 public int attenuationLightCount;
                 public bool hasSSSSProfileTexture;
                 public bool useAccurateGBufferNormals;
+                // The tiles of the screen. Without them the full shader covers the screen.
+                public bool hasTiles;
+                public BufferHandle tileKinds, tiles, tileArguments;
+                public Vector4 tileParameters;
+                public LocalKeyword simpleKeyword, tileDrawKeyword;
             }
 
             private class SSSSPassData
@@ -718,13 +739,14 @@ namespace LoogaSoft.Lighting
                 public int width, height;
             }
 
-            private bool UsesSubsurfaceTiles(in RenderTextureDescriptor target)
+            // True when a pass can draw this target in tiles.
+            private static bool SupportsTiles(in RenderTextureDescriptor target)
             {
                 // The lists hold pixels of one 2D image in its full size.
                 bool isScaled = target.useDynamicScale &&
                     (ScalableBufferManager.widthScaleFactor < 1f || ScalableBufferManager.heightScaleFactor < 1f);
-                return SubsurfaceTiles && _feature._subsurfaceTiles && SystemInfo.supportsComputeShaders &&
-                    SystemInfo.supportsIndirectArgumentsBuffer && target.dimension == TextureDimension.Tex2D && !isScaled;
+                return SystemInfo.supportsComputeShaders && SystemInfo.supportsIndirectArgumentsBuffer &&
+                    target.dimension == TextureDimension.Tex2D && !isScaled;
             }
 
             // Lists the screen tiles with skin, as the subsurface tiles of Unreal. The first list is for the vertical pass. The
@@ -800,6 +822,140 @@ namespace LoogaSoft.Lighting
                 // The tile passes follow the two full-screen passes.
                 cmd.DrawProceduralIndirect(Matrix4x4.identity, data.material, data.passIndex + 2, MeshTopology.Triangles,
                     data.arguments, data.argumentsOffset);
+            }
+            #endregion
+
+            #region Lighting Tiles
+            // LOOGA_LIGHTING_TILE_SIZE in LoogaLightingTiles.hlsl.
+            private const int LightingTileSize = 16;
+            // The material flags of LoogaLightingHelpers.hlsl and URP that change the light: receive shadows off (1), specular highlights
+            // off (2), specular workflow (8), environment reflections off (16) and dual lobe (32).
+            private const int FullLightingFlags = 1 | 2 | 8 | 16 | 32;
+            // LOOGA_MATERIAL_FLAG_ADVANCED_DATA: the material has parameters for some lighting models.
+            private const int ModelParameterFlag = 64;
+            private static readonly int TileDepthID = Shader.PropertyToID("_Depth");
+            private static readonly int TileMaterialFlagsID = Shader.PropertyToID("_MaterialFlags");
+            private static readonly int TileKindsID = Shader.PropertyToID("_TileKinds");
+            private static readonly int TileTargetSizeID = Shader.PropertyToID("_TargetSize");
+            private static readonly int TileFullFlagsID = Shader.PropertyToID("_FullFlags");
+            private static readonly int TileHasProfilesID = Shader.PropertyToID("_HasProfiles");
+            private static readonly int TileSkyIsDrawnID = Shader.PropertyToID("_SkyIsDrawn");
+            private static readonly int LightingTileKindsID = Shader.PropertyToID("_LoogaLightingTileKinds");
+            private static readonly int LightingTilesID = Shader.PropertyToID("_LoogaLightingTiles");
+            private static readonly int LightingTileParametersID = Shader.PropertyToID("_LoogaLightingTileParameters");
+
+            private class LightingTileData
+            {
+                public ComputeShader shader;
+                public TextureHandle depth, materialFlags, profile, profileExtra;
+                public BufferHandle kinds, tiles, arguments;
+                public int width, height, fullFlags;
+                public Vector2 targetSize;
+                public bool hasProfiles, skyIsDrawn;
+            }
+
+            private bool UsesLightingTiles(in RenderTextureDescriptor target)
+            {
+                return LightingTiles && _feature._lightingTiles && _feature._lightingTiles.HasKernel("Classify") &&
+                    _feature._simpleLightingKeyword.isValid && _feature._tileDrawKeyword.isValid && SupportsTiles(target);
+            }
+
+            // True when URP draws a sky over all pixels without a surface.
+            private static bool DrawsSky(UniversalCameraData cameraData)
+            {
+                Camera camera = cameraData.camera;
+                if (camera.clearFlags != CameraClearFlags.Skybox || cameraData.renderType != CameraRenderType.Base) return false;
+
+                return camera.TryGetComponent(out Skybox skybox) ? skybox.material : RenderSettings.skybox;
+            }
+
+            // Sorts the screen tiles by the light that they need (LoogaLightingTiles.compute).
+            private LightingTileData RecordLightingTiles(RenderGraph renderGraph, UniversalCameraData cameraData, TextureHandle depth,
+                TextureHandle materialFlags, TextureHandle profile, TextureHandle profileExtra, int width, int height)
+            {
+                using var builder = renderGraph.AddComputePass("Looga Lighting Tiles", out LightingTileData passData);
+                passData.shader = _feature._lightingTiles;
+                passData.depth = depth;
+                passData.materialFlags = materialFlags;
+                passData.hasProfiles = profile.IsValid();
+                passData.profile = passData.hasProfiles ? profile : renderGraph.defaultResources.blackTexture;
+                passData.profileExtra = passData.hasProfiles ? profileExtra : renderGraph.defaultResources.blackTexture;
+                passData.skyIsDrawn = DrawsSky(cameraData);
+                passData.fullFlags = FullLightingFlags | (_feature.HasModelParameters ? ModelParameterFlag : 0);
+                passData.targetSize = new Vector2(width, height);
+                passData.width = (width + LightingTileSize - 1) / LightingTileSize;
+                passData.height = (height + LightingTileSize - 1) / LightingTileSize;
+                int count = passData.width * passData.height;
+                passData.kinds = renderGraph.CreateBuffer(new BufferDesc(count, sizeof(uint)) { name = "Looga Lighting Tile Kinds" });
+                passData.tiles = renderGraph.CreateBuffer(new BufferDesc(count, sizeof(uint)) { name = "Looga Lighting Tiles" });
+                passData.arguments = renderGraph.CreateBuffer(new BufferDesc(4, sizeof(uint),
+                    GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw) { name = "Looga Lighting Tile Arguments" });
+                builder.UseTexture(passData.depth, AccessFlags.Read);
+                builder.UseTexture(passData.materialFlags, AccessFlags.Read);
+                builder.UseTexture(passData.profile, AccessFlags.Read);
+                builder.UseTexture(passData.profileExtra, AccessFlags.Read);
+                builder.UseBuffer(passData.kinds, AccessFlags.Write);
+                builder.UseBuffer(passData.tiles, AccessFlags.Write);
+                builder.UseBuffer(passData.arguments, AccessFlags.ReadWrite);
+                builder.SetRenderFunc(static (LightingTileData data, ComputeGraphContext context) =>
+                {
+                    ComputeCommandBuffer cmd = context.cmd;
+                    ComputeShader shader = data.shader;
+                    int clear = shader.FindKernel("Clear");
+                    cmd.SetComputeBufferParam(shader, clear, TileArgumentsID, data.arguments);
+                    cmd.DispatchCompute(shader, clear, 1, 1, 1);
+                    int classify = shader.FindKernel("Classify");
+                    cmd.SetComputeIntParams(shader, TileCountID, data.width, data.height);
+                    cmd.SetComputeVectorParam(shader, TileTargetSizeID, data.targetSize);
+                    cmd.SetComputeIntParam(shader, TileFullFlagsID, data.fullFlags);
+                    cmd.SetComputeIntParam(shader, TileHasProfilesID, data.hasProfiles ? 1 : 0);
+                    cmd.SetComputeIntParam(shader, TileSkyIsDrawnID, data.skyIsDrawn ? 1 : 0);
+                    cmd.SetComputeTextureParam(shader, classify, TileDepthID, data.depth);
+                    cmd.SetComputeTextureParam(shader, classify, TileMaterialFlagsID, data.materialFlags);
+                    cmd.SetComputeTextureParam(shader, classify, TileProfileID, data.profile);
+                    cmd.SetComputeTextureParam(shader, classify, TileProfileExtraID, data.profileExtra);
+                    cmd.SetComputeBufferParam(shader, classify, TileKindsID, data.kinds);
+                    cmd.SetComputeBufferParam(shader, classify, TileListID, data.tiles);
+                    cmd.SetComputeBufferParam(shader, classify, TileArgumentsID, data.arguments);
+                    cmd.DispatchCompute(shader, classify, data.width, data.height, 1);
+                });
+                return passData;
+            }
+
+            // Gives the lighting pass its tiles.
+            private void UseLightingTiles(IRasterRenderGraphBuilder builder, LightingPassData passData, LightingTileData tiles)
+            {
+                passData.hasTiles = tiles != null;
+                if (tiles == null) return;
+
+                passData.tileKinds = tiles.kinds;
+                passData.tiles = tiles.tiles;
+                passData.tileArguments = tiles.arguments;
+                passData.tileParameters = new Vector4(tiles.targetSize.x, tiles.targetSize.y, tiles.width, 0f);
+                passData.simpleKeyword = _feature._simpleLightingKeyword;
+                passData.tileDrawKeyword = _feature._tileDrawKeyword;
+                builder.UseBuffer(tiles.kinds, AccessFlags.Read);
+                builder.UseBuffer(tiles.tiles, AccessFlags.Read);
+                builder.UseBuffer(tiles.arguments, AccessFlags.Read);
+            }
+
+            private static void DrawLighting(LightingPassData data, RasterCommandBuffer cmd)
+            {
+                if (!data.hasTiles)
+                {
+                    Blitter.BlitTexture(cmd, new Vector4(1, 1, 0, 0), data.material, 0);
+                    return;
+                }
+                cmd.SetGlobalBuffer(LightingTileKindsID, data.tileKinds);
+                cmd.SetGlobalBuffer(LightingTilesID, data.tiles);
+                cmd.SetGlobalVector(LightingTileParametersID, data.tileParameters);
+                // One draw for all simple tiles: separate squares would light the pixels on their diagonals twice.
+                cmd.SetKeyword(data.material, data.simpleKeyword, true);
+                Blitter.BlitTexture(cmd, new Vector4(1, 1, 0, 0), data.material, 0);
+                cmd.SetKeyword(data.material, data.simpleKeyword, false);
+                cmd.SetKeyword(data.material, data.tileDrawKeyword, true);
+                cmd.DrawProceduralIndirect(Matrix4x4.identity, data.material, 0, MeshTopology.Triangles, data.tileArguments, 0);
+                cmd.SetKeyword(data.material, data.tileDrawKeyword, false);
             }
             #endregion
 
@@ -903,8 +1059,16 @@ namespace LoogaSoft.Lighting
                     }
                 }
 
+                bool hasTiles = UsesLightingTiles(desc) && hardwareDepth.IsValid() && resourceData.gBuffer is { Length: > 0 } &&
+                    resourceData.gBuffer[0].IsValid();
+                LightingTileData lightingTiles = hasTiles
+                    ? RecordLightingTiles(renderGraph, cameraData, hardwareDepth, resourceData.gBuffer[0], ssssProfileTarget,
+                        ssssProfileExtraTarget, desc.width, desc.height)
+                    : null;
+
                 using (var builder = renderGraph.AddRasterRenderPass<LightingPassData>("Looga Lighting Evaluation", out var passData))
                 {
+                    UseLightingTiles(builder, passData, lightingTiles);
                     passData.material = _feature._activeLightingMaterial;
                     passData.sourceColorTexture = activeColor;
                     passData.depthTexture = hardwareDepth;
@@ -1001,7 +1165,7 @@ namespace LoogaSoft.Lighting
                                 data.attenuationCurveB);
                         }
 
-                        Blitter.BlitTexture(cmd, new Vector4(1,1,0,0), data.material, 0);
+                        DrawLighting(data, cmd);
                         // Later cameras without this pass keep the sky visibility in their G-buffer passes.
                         cmd.SetGlobalInteger(DeferredSkyVisibilityID, 0);
                     });
@@ -1016,7 +1180,7 @@ namespace LoogaSoft.Lighting
                         name = "SSSS PingPong Target", enableRandomWrite = true
                     });
 
-                    SubsurfaceTileData tiles = UsesSubsurfaceTiles(desc)
+                    SubsurfaceTileData tiles = SubsurfaceTiles && _feature._subsurfaceTiles && SupportsTiles(desc)
                         ? RecordSubsurfaceTiles(renderGraph, ssssProfileTarget, ssssProfileExtraTarget, desc.width, desc.height)
                         : null;
 

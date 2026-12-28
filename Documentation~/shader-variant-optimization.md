@@ -32,6 +32,7 @@ Detection reads the default pipeline asset, the current pipeline asset, and pipe
 - Soft shadows compile URP's generic runtime-quality path when supported. That path selects hard, low, medium, or high filtering from each light's runtime shadow data without separate master-shader variants.
 - Screen-space occlusion retains both states only when an active SSAO renderer feature can request it.
 - Reflection-probe rotation is disabled because the package does not currently publish that keyword.
+- Each fragment variant has two forms: the full shader and the short shader for simple screen tiles (`_LOOGA_SIMPLE_LIGHTING`). Builds keep both. The estimated counts do not include this factor.
 
 ## Build Behavior
 

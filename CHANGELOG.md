@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed: the deferred lighting sorts the screen into tiles of 16 x 16 pixels. A short shader lights the tiles with only common surfaces and
+  no local lights. The full shader lights the other tiles, for example with skin, lamps or materials that are not from Looga. The picture is
+  the same. Kubera World at 4K in the editor (RTX 5080), whole camera: 0.2 to 0.3 ms less GPU time.
 - Changed: a tree whose real leaves have more than 4.5 million triangles gets simpler leaf outlines until it fits. Before, a tree with more
   than 6 million triangles kept cut-out leaf cards, which do not become voxels before a very large distance. Such a tree builds again once.
   Stored trees with real leaves do not change. The limit is lower because a build of 5.3 million triangles needed more than 14 GB of memory.
