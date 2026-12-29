@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using LoogaSoft.Instancing;
 using NUnit.Framework;
 using UnityEditor;
@@ -161,6 +162,96 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Draw(scene, RangeIndex(scene, range), out selection, out _, out statistics);
             Assert.That(statistics.VisibleInstances, Is.EqualTo(5), "the first six slots without the inactive one");
             Assert.That(Indices(selection), Is.EquivalentTo(new[] { 0, 1, 2, 4, 5 }), "the slots under the count");
+        }
+
+        // The camera leaves its place behind a rock: the ranges, the instance chunks and the instances that the pyramid of the
+        // last picture hides must draw in the post pass. The range has more slots than one entry of the visible ranges.
+        [Test]
+        public void ThePostPassFindsWhatTheLastPictureHid()
+        {
+            VgMeshData mesh = VgSceneTests.MakeMesh(3, 0.1f);
+            var random = new System.Random(3);
+            Matrix4x4 Place() => Matrix4x4.Translate(new Vector3((float)random.NextDouble() * 16f - 8f,
+                (float)random.NextDouble() * 16f - 8f, 15f + (float)random.NextDouble() * 15f));
+            Matrix4x4[] transforms = Enumerable.Range(0, 200).Select(_ => Place()).ToArray();
+            using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+            StoreOwner owner = WriteStore(transforms);
+            scene.AddRange(Range(mesh, owner, transforms, transforms.Length));
+            scene.Add(Instance(mesh, Matrix4x4.Scale(Vector3.one * 12f)));
+            for (int index = 0; index < 300; index++) scene.Add(Instance(mesh, Place()));
+            scene.Flush();
+
+            using var renderer = new VgCameraRenderer(scene);
+            if (!renderer.IsSupported) Assert.Ignore("virtual geometry is not supported on this device");
+
+            Pose from = new(new Vector3(0f, 0f, -30f), Quaternion.identity);
+            var place = new Vector3(45f, 0f, 22f);
+            Pose to = new(place, Quaternion.LookRotation(new Vector3(0f, 0f, 22f) - place));
+            var (covered, missing, selected) = ComparePostPass(renderer, _camera, from, to, Size, Size);
+            Assert.That(covered, Is.GreaterThan(Size * Size / 50), "the instances cover the view");
+            Assert.That(selected, Is.GreaterThan(50), "the post pass selects from the instances that were hidden");
+            Assert.That(missing, Is.Zero, "pixels without the geometry that a view without occlusion draws");
+        }
+
+        /// <summary>
+        /// Draws a camera at one pose, then at another pose with the pyramid of the first, and compares the depth with a picture
+        /// without occlusion. Also for a live scene. Covered: the pixels with geometry. Missing: the pixels where the picture with
+        /// occlusion is empty or farther. Selected: the instances of the post pass.
+        /// </summary>
+        public static (int Covered, int Missing, int Selected) ComparePostPass(VgCameraRenderer renderer, Camera camera, Pose from,
+            Pose to, int width, int height)
+        {
+            bool previousOcclusion = renderer.Occlusion;
+            bool previousBuffer = renderer.UseVisibilityBuffer;
+            var visibility = new RenderTexture(width, height, GraphicsFormat.R32G32_UInt, GraphicsFormat.None);
+            var depth = new RenderTexture(width, height, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            try
+            {
+                renderer.UseVisibilityBuffer = false;
+                ulong[] Draw(Pose pose, bool occlusion, out VgViewStatistics statistics)
+                {
+                    camera.transform.SetPositionAndRotation(pose.position, pose.rotation);
+                    renderer.Occlusion = occlusion;
+                    using var cmd = new CommandBuffer { name = "VgRangeTests post pass" };
+                    renderer.RecordStandalone(cmd, camera, width, height, visibility, depth, VgStandaloneSteps.All);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    AsyncGPUReadback.WaitAllRequests();
+                    renderer.TryGetStatistics(camera, out statistics);
+                    return ReadVisibility(visibility);
+                }
+
+                // The lists grow to the need of the view without occlusion.
+                ulong[] expected;
+                VgViewStatistics statistics;
+                int attempt = 0;
+                do expected = Draw(to, false, out statistics);
+                while (statistics.Overflow && ++attempt < 8);
+                Draw(from, true, out _);
+                Draw(from, true, out _);
+                ulong[] actual = Draw(to, true, out statistics);
+                int covered = 0;
+                int missing = 0;
+                for (int pixel = 0; pixel < expected.Length; pixel++)
+                {
+                    if ((uint)expected[pixel] == 0u) continue;
+
+                    covered++;
+                    // Reversed depth: a smaller value is farther.
+                    float near = BitConverter.Int32BitsToSingle((int)(expected[pixel] >> 32));
+                    float seen = BitConverter.Int32BitsToSingle((int)(actual[pixel] >> 32));
+                    if ((uint)actual[pixel] == 0u || seen < near * (1f - 1e-5f)) missing++;
+                }
+                return (covered, missing, statistics.DeferredInstances);
+            }
+            finally
+            {
+                renderer.Occlusion = previousOcclusion;
+                renderer.UseVisibilityBuffer = previousBuffer;
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+            }
         }
 
         [Test]
@@ -535,6 +626,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        private VgInstance Instance(VgMeshData mesh, Matrix4x4 matrix)
+        {
+            return new VgInstance { Mesh = mesh, LocalToWorld = matrix, Materials = new[] { _material } };
+        }
+
         private VgRange Range(VgMeshData mesh, StoreOwner owner, Matrix4x4[] transforms, int count)
         {
             Bounds bounds = default;
@@ -621,16 +717,17 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private static ulong[] ReadVisibility(RenderTexture visibility)
         {
             var readShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(VgResolveDecodeTests.TestShaderPath);
-            using var copy = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Size * Size, 8);
+            int count = visibility.width * visibility.height;
+            using var copy = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, 8);
             using var read = new CommandBuffer { name = "VgRangeTests read" };
             int kernel = readShader.FindKernel("VgReadVisibility");
             read.SetComputeTextureParam(readShader, kernel, "_VgTestVisibility", visibility);
             read.SetComputeBufferParam(readShader, kernel, "_VgTestVisibilityOut", copy);
-            read.SetComputeIntParam(readShader, "_VgTestDepthWidth", Size);
-            read.SetComputeIntParam(readShader, "_VgTestDepthCount", Size * Size);
-            read.DispatchCompute(readShader, kernel, (Size * Size + 63) / 64, 1, 1);
+            read.SetComputeIntParam(readShader, "_VgTestDepthWidth", visibility.width);
+            read.SetComputeIntParam(readShader, "_VgTestDepthCount", count);
+            read.DispatchCompute(readShader, kernel, (count + 63) / 64, 1, 1);
             Graphics.ExecuteCommandBuffer(read);
-            var target = new ulong[Size * Size];
+            var target = new ulong[count];
             copy.GetData(target);
             return target;
         }

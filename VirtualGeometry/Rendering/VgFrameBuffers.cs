@@ -66,6 +66,8 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _visibleInstances;
         private GraphicsBuffer _postInstances;
         private GraphicsBuffer _visibleRanges;
+        // The words before the entries of the visible ranges (LoogaVgCull.compute VG_RANGE_LIST_BYTES).
+        private const int VisibleRangeWords = 12;
         private GraphicsBuffer _rasterTarget;
         private GraphicsBuffer _tileMasks;
         private GraphicsBuffer _binTiles;
@@ -314,14 +316,14 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public void EnsureInstances(int instanceCount, int rangeCount, bool post = true)
         {
-            int ranges = 4 + Math.Max(64, rangeCount);
+            int ranges = VisibleRangeWords + 2 * Math.Max(64, rangeCount);
             if (_visibleRanges == null || _visibleRanges.count < ranges)
             {
                 _visibleRanges?.Release();
                 _visibleRanges = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
                     ranges + ranges / 2, 4) { name = "Looga VG Visible Ranges" };
                 // An empty dispatch until the first clear: a new buffer has undefined contents.
-                _visibleRanges.SetData(new uint[] { 0u, 1u, 1u, 0u });
+                _visibleRanges.SetData(new uint[] { 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u });
             }
             int instances = Math.Max(1024, instanceCount);
             if (_visibleInstances == null || _visibleInstances.count < instances)

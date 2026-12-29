@@ -102,7 +102,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The triangles of those clusters.</summary>
         public long SelectedTriangles;
 
-        /// <summary>Instances that the main pass deferred (hidden behind the previous frame's depth).</summary>
+        /// <summary>Instances of the post pass: hidden behind the previous frame's depth, but not behind this frame's.</summary>
         public int DeferredInstances;
 
         /// <summary>Clusters that the main pass deferred.</summary>

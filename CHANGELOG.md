@@ -10,6 +10,11 @@
   Low at 1080p with FSR 3 Quality (RTX 5080): 0.05 to 0.2 ms less GPU time.
 - New: the option Cloud Detail in the quality group Effects (`LoogaSkyCloudsRenderer.FastRays`). Low takes longer steps through the clouds and
   updates their shadows and their light in the sky in turns. Kubera World at 1280 x 720 pixels (RTX 5080): 0.1 to 0.2 ms less GPU time.
+- Changed: the virtual geometry selection of a camera leaves out hidden plants earlier, as the instance hierarchy of Unreal Nanite. The
+  main pass tests the box of each range and instance chunk against the last depth pyramid. The post pass tests the hidden ones and the hidden
+  instances against the new pyramid before it visits their clusters. Large ranges are culled in parts of 64 instances. The same clusters draw.
+  Kubera World (RTX 5080): 0.46 to 0.31 ms at Low, 0.53 to 0.39 ms at Ultra. `VgViewStatistics.DeferredInstances` now counts the instances
+  of the post pass that are visible.
 - Changed: the wind of virtual geometry plants works only on the plants near the camera. Each frame it visited every wind instance of the
   world, and all grass patches in which a move could cover one pixel, also past the distance at which they rest. The motion is the same.
   Kubera World, 455,073 wind instances (RTX 5080): 0.19 to 0.06 ms at Low, 0.17 to 0.07 ms at Ultra, and 12 MB less GPU memory.

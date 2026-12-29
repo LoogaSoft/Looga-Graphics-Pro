@@ -9,9 +9,9 @@
 //   (LoogaVgRaster.compute), else to the hardware bin of its size. VgFinish clamps the lists and writes the software
 //   raster dispatch and the merge draw.
 // Post pass (_VgPhase 1, lists 4 to 7), after VgBuildHzb* built this frame's pyramid from the main pass depth:
-//   VgPreparePost writes the dispatches of the post instances and the deferred clusters. VgSelectClusters selects the
-//   clusters of the post instances, VgPostClusters tests the deferred clusters, both against the new pyramid. VgFinish
-//   finishes the post lists.
+//   VgPreparePost writes the dispatches of VgCullPost and of the deferred clusters. VgCullPost tests the hidden ranges and
+//   the post instances again. VgSelectClusters selects the clusters of those that are visible, VgPostClusters tests the
+//   deferred clusters, all against the new pyramid. VgFinish finishes the post lists.
 // Assembly parts (both passes): a card reference in the cut (VgIsCardReference) adds a part instance (instance slot,
 //   record word) instead of a list entry. VgPrepareParts and VgSelectParts then select the clusters of each part
 //   instance with the transform of its record (one group each: the card corner map, or the 3 x 4 transform of a rigid
@@ -19,7 +19,8 @@
 //   pyramid as its card reference, so its clusters are not tested again.
 // Instance ranges (main pass, VgScene.AddRange): VgCullRanges tests the bounds of each range against the view, as
 //   Unreal culls instance groups before single instances. VgPrepareRangeSlots writes the dispatch of the visible ranges,
-//   and VgCullRangeSlots culls their slots (one group for each range) with the test of VgCullInstances.
+//   and VgCullRangeSlots culls their slots (one group for each range) with the test of VgCullInstances. A range behind the
+//   pyramid of the previous frame waits for the post pass.
 #pragma kernel VgClear
 #pragma kernel VgCullInstances
 #pragma kernel VgPrepareSelect
@@ -52,6 +53,7 @@
 #pragma kernel VgPrepareCandidatesViews
 #pragma kernel VgPrepareDeform
 #pragma kernel VgDeformVertices
+#pragma kernel VgCullPost
 // DXC (as LoogaVgRaster.compute): the cluster selection is about 10 % faster than with FXC, with the same code.
 // DXC applies only where Unity supports it (Direct3D 12); Direct3D 11 uses FXC. The kernels use no shader model 6
 // feature, so both compilers accept them.
@@ -104,7 +106,8 @@ RWByteAddressBuffer _VgPostInstances;
 RWByteAddressBuffer _VgDeferredClusters;
 RWByteAddressBuffer _VgVisible;
 // Words: 0 visible instances, 1 selected clusters, 2 selected triangles, 3 largest triangle list count (overflow when
-// larger than its list capacity), 4 post instances, 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters
+// larger than its list capacity), 4 the instances that wait for the post pass, then those of them that it selects from
+// (VgCullPost), 5 deferred clusters (overflow when more than _VgMaxDeferred), 6 clusters
 // drawn by the post pass, 7 clusters of the software lists of both passes, 8 largest brick list count (overflow when
 // larger than _VgMaxBricks), 9 part instances of the main pass, 10 part instances of the post pass, 11 dropped part
 // instances (more than _VgMaxPartInstances), 12 to 23 the count of each list (VgStatisticsListWord; a masked list also
@@ -136,8 +139,12 @@ float _VgChunkWindGrowth;
 #define VG_CHUNK_SLOTS 64u
 // Marks a chunk in the visible ranges.
 #define VG_VISIBLE_CHUNK 0x80000000u
-// The visible ranges of the main pass: words 0 to 2 the dispatch of VgCullRangeSlots, word 3 the count, then one word
-// for each visible range or instance chunk (at most _VgRangeCount + _VgChunkCount).
+// The visible ranges of the main pass: words 0 to 2 the dispatch of VgCullRangeSlots, word 3 the count, words 4 to 6 the
+// dispatch of VgCullPost, word 7 the count of the hidden entries, word 8 the count of the instances that wait for the post
+// pass. Then two words for each entry: a range and its part of VG_CHUNK_SLOTS slots, or an instance chunk and 0. The entries
+// that are hidden behind the last pyramid fill the list from its end (_VgRangeListCapacity entries).
+#define VG_RANGE_LIST_BYTES 48u
+uint _VgRangeListCapacity;
 RWByteAddressBuffer _VgVisibleRanges;
 // The same buffer for VgCullRangeSlots, read-only: it is also the dispatch arguments of that kernel.
 ByteAddressBuffer _VgVisibleRangesRead;
@@ -329,8 +336,9 @@ bool SphereVisible(VgViewState view, float3 center, float radius)
 }
 
 // True when the object-space box is behind the pyramid depth everywhere it covers. The screen rectangle comes from the
-// 8 box corners. Uses the D3D viewport (row 0 at the top) and reversed Z (near = 1).
-bool BoxOccluded(float4x4 objectToWorld, float3 center, float3 extent)
+// 8 box corners. Uses the D3D viewport (row 0 at the top) and reversed Z (near = 1). finer: the levels below the one at which
+// the box covers 2 x 2 texels (each level reads up to four times the texels and finds more hidden boxes).
+bool BoxOccludedAt(float4x4 objectToWorld, float3 center, float3 extent, float finer)
 {
     if (_VgHzbSize.w < 0.5) return false;
 
@@ -361,12 +369,12 @@ bool BoxOccluded(float4x4 objectToWorld, float3 center, float3 extent)
     float2 texelMinimum = max(minimumUv * _VgHzbSize.xy - 0.5, 0.0);
     float2 texelMaximum = min(maximumUv * _VgHzbSize.xy + 0.5, _VgHzbSize.xy - 1.0);
     float size = max(texelMaximum.x - texelMinimum.x, texelMaximum.y - texelMinimum.y);
-    uint mip = (uint)clamp(ceil(log2(max(size, 1.0))), 0.0, _VgHzbSize.z - 1.0);
+    uint mip = (uint)max(clamp(ceil(log2(max(size, 1.0))), 0.0, _VgHzbSize.z - 1.0) - finer, 0.0);
     uint2 mipSize = max(uint2(_VgHzbSize.xy) >> mip, 1u);
     uint2 first = min(uint2(texelMinimum) >> mip, mipSize - 1u);
     uint2 last = min(uint2(texelMaximum) >> mip, mipSize - 1u);
     float farthest = 1.0;
-    // At this mip the rectangle covers at most 2 x 2 texels.
+    // At this mip the rectangle covers at most 2 x 2 texels (5 x 5 with finer 2).
     for (uint y = first.y; y <= last.y; y++)
     {
         for (uint x = first.x; x <= last.x; x++)
@@ -375,6 +383,18 @@ bool BoxOccluded(float4x4 objectToWorld, float3 center, float3 extent)
         }
     }
     return nearest < farthest;
+}
+
+bool BoxOccluded(float4x4 objectToWorld, float3 center, float3 extent)
+{
+    return BoxOccludedAt(objectToWorld, center, extent, 0.0);
+}
+
+// The test of the world box of a range or an instance chunk. A box of many plants is large, so it takes a finer level.
+bool GroupOccluded(float3 center, float3 extent)
+{
+    return BoxOccludedAt(float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0), center,
+        extent, 2.0);
 }
 
 // The screen size of an error, as ClusterDagSelection.ProjectedError: the distance to the nearest point of the sphere.
@@ -710,6 +730,7 @@ void VgClear(uint3 id : SV_DispatchThreadID)
     _VgStatistics.Store4(80, uint4(0u, 0u, 0u, 0u));
     _VgStatistics.Store2(96, uint2(0u, 0u));
     _VgVisibleRanges.Store4(0, uint4(0u, 1u, 1u, 0u));
+    _VgVisibleRanges.Store4(16, uint4(0u, 1u, 1u, 0u));
 }
 
 // The camera view rules of a range slot (VgRangeView, the rules of the Looga Instancing mesh path SelectInstance and
@@ -779,8 +800,25 @@ bool CoarseCasterCulled(float radius)
     return _VgCoarseCasterPixels > 0.0 && _VgShadowView != 0u && 2.0 * radius * _VgLodCamera.w < _VgCoarseCasterPixels;
 }
 
+// The place of the first instance of the pass in the visible instance list, and the instances of the pass.
+uint PassFirstInstance()
+{
+    return _VgPhase == 0u ? 0u : _VgStatistics.Load(0);
+}
+
+uint PassInstanceCount()
+{
+    return _VgStatistics.Load(_VgPhase == 0u ? 0 : 16);
+}
+
+uint PassInstance(uint index)
+{
+    return _VgVisibleInstances.Load((PassFirstInstance() + index) * 4u);
+}
+
 // The instance cull of one slot (an instance slot or a range slot): a visible instance goes to the visible instance
-// list, an instance hidden behind last frame's pyramid to the post instance list.
+// list, an instance hidden behind last frame's pyramid to the post instance list. The post pass (VgCullPost) tests against
+// this frame's pyramid, and its visible instances follow those of the main pass in the visible instance list.
 void CullInstance(uint slot)
 {
     if (_VgMeshEntryWords != VG_MESH_ENTRY_WORDS) return;
@@ -814,12 +852,14 @@ void CullInstance(uint slot)
     // An instance hidden behind last frame's pyramid waits for the post pass.
     if (BoxOccluded(instance.objectToWorld, mesh.boxCenter, mesh.boxExtent + reach))
     {
+        if (_VgPhase != 0u) return;
+
         _VgStatistics.InterlockedAdd(16, 1u, entry);
         _VgPostInstances.Store(entry * 4u, slot);
         return;
     }
-    _VgStatistics.InterlockedAdd(0, 1u, entry);
-    _VgVisibleInstances.Store(entry * 4u, slot);
+    _VgStatistics.InterlockedAdd(_VgPhase == 0u ? 0 : 16, 1u, entry);
+    _VgVisibleInstances.Store((PassFirstInstance() + entry) * 4u, slot);
 }
 
 [numthreads(VG_GROUP, 1, 1)]
@@ -897,8 +937,8 @@ void RequestGroup(VgMeshEntry mesh, uint index, float priority, bool own)
 [numthreads(1, 1, 1)]
 void VgPrepareSelect(uint3 id : SV_DispatchThreadID)
 {
-    uint count = _VgStatistics.Load(0);
-    _VgSelectArguments.Store3(0, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
+    uint count = PassInstanceCount();
+    _VgSelectArguments.Store3(_VgPhase == 0u ? 0 : 24, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
 }
 
 // VG_DRAW when a cluster of the mesh is in the cut and in the view, VG_OCCLUDED when it is also hidden behind the
@@ -1138,9 +1178,9 @@ groupshared uint2 VgSharedSpanRest;
 void VgSelectClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint visible = group.y * VG_ROW + group.x;
-    if (visible >= _VgStatistics.Load(_VgPhase == 0u ? 0 : 16)) return;
+    if (visible >= PassInstanceCount()) return;
 
-    uint slot = _VgPhase == 0u ? _VgVisibleInstances.Load(visible * 4u) : _VgPostInstances.Load(visible * 4u);
+    uint slot = PassInstance(visible);
     VgInstanceRecord instance = VgLoadInstance(slot);
     VgMeshEntry mesh = VgLoadMesh(instance.mesh);
     float scale = VgMaximumScale(instance.objectToWorld);
@@ -1213,9 +1253,14 @@ void VgSelectParts(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 [numthreads(1, 1, 1)]
 void VgPreparePost(uint3 id : SV_DispatchThreadID)
 {
+    // The dispatch of VgCullPost: a group for each hidden range, then a group for each 64 instances that wait.
     uint instances = _VgStatistics.Load(16);
+    uint hidden = min(_VgVisibleRanges.Load(28), _VgRangeListCapacity);
+    uint tests = hidden + (instances + VG_GROUP - 1u) / VG_GROUP;
+    _VgVisibleRanges.Store4(16, uint4(min(tests, VG_ROW), (tests + VG_ROW - 1u) / VG_ROW, 1u, hidden));
+    _VgVisibleRanges.Store(32, instances);
+    _VgStatistics.Store(16, 0u);
     uint clusters = min(_VgStatistics.Load(20), _VgMaxDeferred);
-    _VgSelectArguments.Store3(24, uint3(min(instances, VG_ROW), (instances + VG_ROW - 1u) / VG_ROW, 1u));
     uint groups = (clusters + VG_GROUP - 1u) / VG_GROUP;
     _VgSelectArguments.Store3(36, uint3(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW, 1u));
 }
@@ -1696,17 +1741,6 @@ float FarthestProjectedError(VgViewState view, float error, float4 sphere, float
     return error * scale * view.lodCamera.w / max(distance, 1e-4);
 }
 
-// The instances of the current pass (main: visible, post: post instances).
-uint PassInstanceCount()
-{
-    return _VgStatistics.Load(_VgPhase == 0u ? 0 : 16);
-}
-
-uint PassInstance(uint index)
-{
-    return _VgPhase == 0u ? _VgVisibleInstances.Load(index * 4u) : _VgPostInstances.Load(index * 4u);
-}
-
 // An instance of a mesh without a hierarchy: the spans of its scan (VgSelectSpans), as VgSelectClusters lists the rest
 // of a long scan. Spans past the capacity are dropped.
 void ListScanSpans(uint slot, VgMeshEntry mesh, float4x4 toWorld, float scale)
@@ -2009,7 +2043,7 @@ void VgSelectCandidates(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 #endif
 }
 
-// The most slots of one range (VgScene.MaximumRangeSlots): the slot loop of VgCullRangeSlots never runs longer.
+// The most slots of one range (VgScene.MaximumRangeSlots): the loop of AddRange never runs longer.
 #define VG_RANGE_MAX_SLOTS 0x100000u
 
 // True when an axis-aligned world box is on the positive side of each view plane (or crosses it).
@@ -2030,23 +2064,62 @@ bool WorldBoxVisible(float3 center, float3 extent)
 // A chunk of near instances whose bounds are in the view (and touch a page to fill in a fill view) goes to the visible
 // ranges. Its bounds hold the culling spheres of its instances, so the slot cull finds the same instances as
 // VgCullInstances.
-void CullChunk(uint chunk)
+void ChunkBox(uint chunk, out float3 center, out float3 extent)
 {
     float4 centerWind = asfloat(_VgInstanceChunks.Load4(chunk * 32u));
-    float4 extentCaster = asfloat(_VgInstanceChunks.Load4(chunk * 32u + 16u));
-    if (_VgShadowView != 0u && (extentCaster.w <= 0.0 || CoarseCasterCulled(extentCaster.w))) return;
+    center = centerWind.xyz;
+    extent = asfloat(_VgInstanceChunks.Load3(chunk * 32u + 16u)) + centerWind.w * _VgChunkWindGrowth;
+}
 
-    float3 extent = extentCaster.xyz + centerWind.w * _VgChunkWindGrowth;
-    if (!WorldBoxVisible(centerWind.xyz, extent) ||
-        !TouchesFillPage(VgGlobalView(), centerWind.xyz, length(extent))) return;
+// The world box of a live range. A moving range: its bounds grow by the wind growth of its slots (VgWindReach) at the largest
+// instance scale.
+void RangeBox(uint range, out float3 center, out float3 extent)
+{
+    uint row = range * VG_RANGE_ROWS;
+    center = asfloat(_VgRanges[row + 2u].xyz);
+    float4 extentScale = asfloat(_VgRanges[row + 3u]);
+    extent = extentScale.xyz;
+    if ((_VgRanges[row].z & VG_WIND) != 0u)
+    {
+        extent += asfloat(VgRangeWind(row).z) * extentScale.w;
+    }
+}
 
-    uint entry;
-    _VgVisibleRanges.InterlockedAdd(12, 1u, entry);
-    _VgVisibleRanges.Store(16u + entry * 4u, chunk | VG_VISIBLE_CHUNK);
+// Adds a range or a chunk of slots that is in the view to the visible entries, or to the hidden entries for the post pass.
+// One entry for each VG_CHUNK_SLOTS slots, so each group of the slot cull has the same work: a grass range can have
+// thousands of slots, and the GPU waited for its one group.
+void AddRange(uint range, uint slots, float3 center, float3 extent)
+{
+    bool hidden = GroupOccluded(center, extent);
+    uint parts = (min(slots, VG_RANGE_MAX_SLOTS) + VG_CHUNK_SLOTS - 1u) / VG_CHUNK_SLOTS;
+    uint first;
+    _VgVisibleRanges.InterlockedAdd(hidden ? 28 : 12, parts, first);
+    for (uint part = 0u; part < parts; part++)
+    {
+        uint place = first + part;
+        if (place >= _VgRangeListCapacity) return;
+
+        if (hidden) place = _VgRangeListCapacity - 1u - place;
+        _VgVisibleRanges.Store2(VG_RANGE_LIST_BYTES + place * 8u, uint2(range, part));
+    }
+}
+
+void CullChunk(uint chunk)
+{
+    float caster = asfloat(_VgInstanceChunks.Load(chunk * 32u + 28u));
+    if (_VgShadowView != 0u && (caster <= 0.0 || CoarseCasterCulled(caster))) return;
+
+    float3 center;
+    float3 extent;
+    ChunkBox(chunk, center, extent);
+    if (!WorldBoxVisible(center, extent) || !TouchesFillPage(VgGlobalView(), center, length(extent))) return;
+
+    AddRange(chunk | VG_VISIBLE_CHUNK, VG_CHUNK_SLOTS, center, extent);
 }
 
 // One thread for each range entry, then for each instance chunk: a live range whose bounds are in the view (and touch a page
-// to fill in a fill view) goes to the visible ranges. The slot cull tests the occlusion of each instance.
+// to fill in a fill view) goes to the visible ranges. A camera view keeps a range behind last frame's pyramid for the post
+// pass (as the instance hierarchy cull of Unreal Nanite). The slot cull tests the occlusion of each instance.
 [numthreads(VG_GROUP, 1, 1)]
 void VgCullRanges(uint3 id : SV_DispatchThreadID)
 {
@@ -2071,17 +2144,13 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
     uint4 bounds = _VgRanges[row + 2u];
     if (bounds.w == 0u) return;
 
-    float3 center = asfloat(bounds.xyz);
+    float3 center;
+    float3 extent;
+    RangeBox(range, center, extent);
     float4 extentScale = asfloat(_VgRanges[row + 3u]);
     // Its largest instance is too small for this coarse shadow view: so is every slot (CullInstance). A largest scale of
     // 0 is not known (VgRange.MaximumScale is optional without wind): the slots test themselves.
     if (extentScale.w > 0.0 && CoarseCasterCulled(VgLoadMesh(tail.x).sphere.w * extentScale.w)) return;
-    float3 extent = extentScale.xyz;
-    // A moving range: its bounds grow by the wind growth of its slots (VgWindReach) at the largest instance scale.
-    if ((tail.z & VG_WIND) != 0u)
-    {
-        extent += asfloat(VgRangeWind(row).z) * extentScale.w;
-    }
     // A range past its view distance draws nothing in a camera view (RangeSlotViewCulled).
     float viewDistance = asfloat(_VgRanges[row + 5u].x);
     // With the plant shadow fade, a range with camera view rules (grass, detail plants) casts only into the finer levels,
@@ -2099,46 +2168,90 @@ void VgCullRanges(uint3 id : SV_DispatchThreadID)
         length(max(abs(_VgLodCamera.xyz - center) - extent, 0.0)) > viewDistance) return;
     if (!WorldBoxVisible(center, extent) || !TouchesFillPage(VgGlobalView(), center, length(extent))) return;
 
-    uint entry;
-    _VgVisibleRanges.InterlockedAdd(12, 1u, entry);
-    _VgVisibleRanges.Store(16u + entry * 4u, range);
+    AddRange(range, bounds.w, center, extent);
 }
 
 [numthreads(1, 1, 1)]
 void VgPrepareRangeSlots(uint3 id : SV_DispatchThreadID)
 {
-    uint count = min(_VgVisibleRanges.Load(12), _VgRangeCount + _VgChunkCount);
+    uint count = min(_VgVisibleRanges.Load(12), _VgRangeListCapacity);
     _VgVisibleRanges.Store3(0, uint3(min(count, VG_ROW), (count + VG_ROW - 1u) / VG_ROW, 1u));
 }
 
-// One group for each visible range or instance chunk: the threads cull its slots.
+// The slot that a thread culls of an entry of the visible ranges. False without one.
+bool RangeSlot(uint2 entry, uint thread, out uint slot)
+{
+    [branch]
+    if ((entry.x & VG_VISIBLE_CHUNK) != 0u)
+    {
+        slot = _VgInstanceChunkSlots.Load(((entry.x & ~VG_VISIBLE_CHUNK) * VG_CHUNK_SLOTS + thread) * 4u);
+        return slot < _VgInstanceCount;
+    }
+    uint row = entry.x * VG_RANGE_ROWS;
+    uint local = entry.y * VG_CHUNK_SLOTS + thread;
+    slot = VG_RANGE_BASE + _VgRanges[row + 1u].w + local;
+    return local < _VgRanges[row + 2u].w;
+}
+
+// One group for each visible entry: the threads cull its slots.
 [numthreads(VG_GROUP, 1, 1)]
 void VgCullRangeSlots(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint visible = group.y * VG_ROW + group.x;
-    if (visible >= min(_VgVisibleRangesRead.Load(12), _VgRangeCount + _VgChunkCount)) return;
+    if (visible >= min(_VgVisibleRangesRead.Load(12), _VgRangeListCapacity)) return;
 
     // One CullInstance call for both kinds: the compiler expands each call.
-    uint entry = _VgVisibleRangesRead.Load(16u + visible * 4u);
-    bool chunk = (entry & VG_VISIBLE_CHUNK) != 0u;
-    uint first = 0u;
-    uint count = VG_CHUNK_SLOTS;
-    [branch]
-    if (chunk)
+    uint slot;
+    if (!RangeSlot(_VgVisibleRangesRead.Load2(VG_RANGE_LIST_BYTES + visible * 8u), thread, slot)) return;
+
+    CullInstance(slot);
+}
+
+// The post pass, before its selection: what the main pass found behind last frame's pyramid is tested against this frame's.
+// First a group for each hidden entry (thread 0 tests the box of its range or chunk, then the threads cull its slots), then a
+// group for each 64 instances that wait. Most of them are still hidden, so the selection does not visit them.
+groupshared uint VgGroupHidden;
+
+[numthreads(VG_GROUP, 1, 1)]
+void VgCullPost(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint item = group.y * VG_ROW + group.x;
+    uint hidden = _VgVisibleRangesRead.Load(28);
+    uint2 entry = 0u;
+    if (item < hidden)
     {
-        first = _VgInstanceChunkSlots.Load(((entry & ~VG_VISIBLE_CHUNK) * VG_CHUNK_SLOTS + thread) * 4u);
-        if (first >= _VgInstanceCount) return;
+        entry = _VgVisibleRangesRead.Load2(VG_RANGE_LIST_BYTES + (_VgRangeListCapacity - 1u - item) * 8u);
+        if (thread == 0u)
+        {
+            float3 center;
+            float3 extent;
+            [branch]
+            if ((entry.x & VG_VISIBLE_CHUNK) != 0u) ChunkBox(entry.x & ~VG_VISIBLE_CHUNK, center, extent);
+            else RangeBox(entry.x, center, extent);
+            VgGroupHidden = GroupOccluded(center, extent) ? 1u : 0u;
+        }
+    }
+    else if (thread == 0u)
+    {
+        VgGroupHidden = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (VgGroupHidden != 0u) return;
+
+    uint slot;
+    [branch]
+    if (item < hidden)
+    {
+        if (!RangeSlot(entry, thread, slot)) return;
     }
     else
     {
-        uint row = entry * VG_RANGE_ROWS;
-        first = VG_RANGE_BASE + _VgRanges[row + 1u].w;
-        count = min(_VgRanges[row + 2u].w, VG_RANGE_MAX_SLOTS);
+        uint waiting = (item - hidden) * VG_GROUP + thread;
+        if (waiting >= _VgVisibleRangesRead.Load(32)) return;
+
+        slot = _VgPostInstances.Load(waiting * 4u);
     }
-    for (uint local = thread; local < count; local += VG_GROUP)
-    {
-        CullInstance(chunk ? first : first + local);
-    }
+    CullInstance(slot);
 }
 
 // One thread for each voxel cluster of the main brick list: its groups of VG_BRICK_GROUP bricks for the grouped brick shadow

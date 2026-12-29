@@ -119,6 +119,12 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         internal int VisibleInstanceCapacity => InstanceHighWater + _rangeSlots.Used;
 
+        /// <summary>
+        /// The most entries of the visible ranges of a view: one for each instance chunk, and one for each part of a range
+        /// (<see cref="ChunkSlots"/> slots, LoogaVgCull.compute AddRange).
+        /// </summary>
+        internal int VisibleRangeCapacity => ChunkHighWater + RangeHighWater + _rangeSlots.Used / ChunkSlots;
+
         #region Ranges
         /// <summary>
         /// Adds a range of GPU-written instances and returns its handle. The range draws from the flush that uploads its

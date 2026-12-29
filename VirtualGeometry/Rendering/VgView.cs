@@ -253,6 +253,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int StatisticsId = Shader.PropertyToID("_VgStatistics");
         private static readonly int InstanceCountId = Shader.PropertyToID("_VgInstanceCount");
         private static readonly int RangeCountId = Shader.PropertyToID("_VgRangeCount");
+        private static readonly int RangeListCapacityId = Shader.PropertyToID("_VgRangeListCapacity");
         private static readonly int ChunkCountId = Shader.PropertyToID("_VgChunkCount");
         private static readonly int ChunksId = Shader.PropertyToID("_VgInstanceChunks");
         private static readonly int ChunkSlotsId = Shader.PropertyToID("_VgInstanceChunkSlots");
@@ -374,6 +375,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int _prepareKernel;
         private readonly int _selectKernel;
         private readonly int _preparePostKernel;
+        private readonly int _cullPostKernel;
         private readonly int _postKernel;
         private readonly int _preparePartsKernel;
         private readonly int _partsKernel;
@@ -563,6 +565,7 @@ namespace LoogaSoft.VirtualGeometry
             _prepareKernel = shader.FindKernel("VgPrepareSelect");
             _selectKernel = shader.FindKernel("VgSelectClusters");
             _preparePostKernel = shader.FindKernel("VgPreparePost");
+            _cullPostKernel = shader.FindKernel("VgCullPost");
             _postKernel = shader.FindKernel("VgPostClusters");
             _preparePartsKernel = shader.FindKernel("VgPrepareParts");
             _partsKernel = shader.FindKernel("VgSelectParts");
@@ -864,7 +867,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             // Set again by the selection finish: a selection without it draws its masked list whole.
             MaskedBinPass = false;
-            _frame.EnsureInstances(scene.VisibleInstanceCapacity, scene.RangeHighWater + scene.ChunkHighWater,
+            _frame.EnsureInstances(scene.VisibleInstanceCapacity, scene.VisibleRangeCapacity,
                 view.Occlusion || !view.ShadowView);
             if (view.ListCapacities != null && VgFrameBuffers.PerListCapacities)
             {
@@ -958,6 +961,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_shader, InstanceCountId, scene.InstanceHighWater);
             bool ranges = _rangeSlotsKernel >= 0 && scene.RangeHighWater > 0;
             cmd.SetComputeIntParam(_shader, RangeCountId, ranges ? scene.RangeHighWater : 0);
+            cmd.SetComputeIntParam(_shader, RangeListCapacityId, scene.VisibleRangeCapacity);
             // The cull compares it with the stride that it reads (a shader import before the script reload).
             cmd.SetComputeIntParam(_shader, MeshEntryWordsId, VgScene.MeshEntryWords);
             SetListLayout(cmd, _shader);
@@ -1043,6 +1047,7 @@ namespace LoogaSoft.VirtualGeometry
             // Another view can record between the main pass and the post pass of this view.
             cmd.SetKeyword(_shader, _waveAppend, _waveAppendEnabled);
             Dispatch(cmd, _preparePostKernel, scene, 1);
+            RecordPostCull(cmd, scene);
             RecordSelect(cmd, scene, 24);
             BindKernel(cmd, _postKernel, scene);
             cmd.DispatchCompute(_shader, _postKernel, SelectArguments, 36);
@@ -2467,6 +2472,20 @@ namespace LoogaSoft.VirtualGeometry
             Ints4[2] = z;
             Ints4[3] = w;
             cmd.SetComputeIntParams(shader, id, Ints4);
+        }
+
+        // The post cull: the ranges, the chunks and the instances that the main pass found behind the last pyramid, against this
+        // frame's. The visible instances are those of the post selection.
+        private void RecordPostCull(CommandBuffer cmd, VgScene scene)
+        {
+            cmd.SetComputeBufferParam(_shader, _cullPostKernel, ChunksId, scene.ChunkRecords ?? _noMask);
+            cmd.SetComputeBufferParam(_shader, _cullPostKernel, ChunkSlotsId, scene.ChunkSlotBuffer ?? _noMask);
+            BindKernel(cmd, _cullPostKernel, scene);
+            // The cull reads its dispatch arguments through a read-only binding.
+            cmd.SetComputeBufferParam(_shader, _cullPostKernel, VisibleRangesReadId, _frame.VisibleRanges);
+            cmd.DispatchCompute(_shader, _cullPostKernel, _frame.VisibleRanges, 16);
+            // The arguments of the scan of meshes without a cluster hierarchy (RecordSelect).
+            if (scene.HierarchyLevels == 0 || _candidatesKernel < 0) Dispatch(cmd, _prepareKernel, scene, 1);
         }
 
         // The range cull: the visible ranges and the visible instance chunks (the first chunks of the scene, 0 for none), then
