@@ -86,6 +86,14 @@ namespace LoogaSoft.Instancing
             AddVirtualGeometry(population, slots);
         }
 
+        /// <summary>Makes space for instances of one prototype that several Add calls bring.</summary>
+        internal void Reserve(int prototype, int added)
+        {
+            CheckDisposed();
+            CheckCpuStorage();
+            _populations[prototype].Reserve(added);
+        }
+
         private AddedInstance[] Measure(Bounds local, Matrix4x4[] transforms)
         {
             var added = new AddedInstance[transforms.Length];

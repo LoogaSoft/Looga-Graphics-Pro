@@ -256,7 +256,7 @@ namespace LoogaSoft.Instancing
             UpdateColliders(entry);
             if (_renderer != null && !_rebuildRequested)
             {
-                AddHandles(entry, compiled, transform.localToWorldMatrix);
+                AddHandles(entry, compiled, _renderer.Register(compiled), transform.localToWorldMatrix);
                 _renderer.Flush();
                 return;
             }
@@ -634,17 +634,31 @@ namespace LoogaSoft.Instancing
                 VisibilityMode = _visibilityMode
             };
             _renderer = candidate;
+            // Many entries can share a prototype. The space for all of them first, so the storage grows only once.
+            var added = new List<(Entry Entry, InstancePrototype Prototype, int Index)>(_entries.Count);
+            var counts = new Dictionary<int, int>();
             foreach (Entry entry in _entries)
             {
                 if (entry.Prototype == null || entry.Placements.Length == 0) continue;
-                AddHandles(entry, InstancePrototype.FromPrefab(entry.Prototype, _materialProfile), _worldMatrix);
+                InstancePrototype prototype = InstancePrototype.FromPrefab(entry.Prototype, _materialProfile);
+                int index = _renderer.Register(prototype);
+                added.Add((entry, prototype, index));
+                counts.TryGetValue(index, out int count);
+                counts[index] = count + entry.Placements.Length;
+            }
+            foreach (KeyValuePair<int, int> pair in counts)
+            {
+                _renderer.Reserve(pair.Key, pair.Value);
+            }
+            foreach ((Entry entry, InstancePrototype prototype, int index) in added)
+            {
+                AddHandles(entry, prototype, index, _worldMatrix);
             }
             _renderer.Flush();
         }
 
-        private void AddHandles(Entry entry, InstancePrototype prototype, Matrix4x4 world)
+        private void AddHandles(Entry entry, InstancePrototype prototype, int index, Matrix4x4 world)
         {
-            int index = _renderer.Register(prototype);
             if (_registered.TryAdd(index, entry.Prototype))
             {
                 SetPrototypeQuality(index, entry.Prototype);

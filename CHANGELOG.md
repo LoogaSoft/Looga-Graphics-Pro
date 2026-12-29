@@ -11,7 +11,10 @@
   geometry file was read as one block. The files are now read in parts of 1 MB. This removed only a part of the growth.
 - Fixed: the script memory of the editor still grew by about 0.4 GB in each script reload. The large streams of `VgMeshData`, the instance
   records and the upload buffer are now outside the script heap (`VgWords`). Kubera World: no growth in 14 reloads, and 0.9 GB of script
-  memory in use in place of 2.6 GB. A script reload takes about 0.9 s longer, because Unity collects garbage more often.
+  memory in use in place of 2.6 GB. Unity then collects garbage more often in a script reload (Kubera World: 0.9 s). The change below
+  and the changes in Looga Terrain remove that time again.
+- Changed: `InstanceSet` makes space for all placements of a prototype at once when it builds. Before, the storage grew with each entry
+  of the same prototype, and each step left the old arrays as garbage.
 - Changed: `VgMeshData.Positions`, `Attributes`, `AttributeRanges` and `Triangles` have the type `VgWords` in place of `uint[]`. An array
   converts to `VgWords` (a copy). The file format is the same.
 - Fixed: each script reload left the specular energy texture of the lighting in memory.
