@@ -30,7 +30,6 @@
 #pragma kernel VgPrepareParts
 #pragma kernel VgSelectParts
 #pragma kernel VgFinish
-#pragma kernel VgMaskedBinStart
 #pragma kernel VgMaskedBinCount
 #pragma kernel VgMaskedBinPrefix
 #pragma kernel VgMaskedBinScatter
@@ -41,7 +40,6 @@
 #pragma kernel VgSelectSpans
 #pragma kernel VgPrepareNodes
 #pragma kernel VgSelectNodes
-#pragma kernel VgPrepareCandidates
 #pragma kernel VgSelectCandidates
 #pragma kernel VgCullRanges
 #pragma kernel VgPrepareRangeSlots
@@ -112,7 +110,7 @@ RWByteAddressBuffer _VgVisible;
 // larger than _VgMaxBricks), 9 part instances of the main pass, 10 part instances of the post pass, 11 dropped part
 // instances (more than _VgMaxPartInstances), 12 to 23 the count of each list (VgStatisticsListWord; a masked list also
 // takes the entries of its masked raster bins), 24 the largest node entry count and 25 the largest candidate cluster
-// count of the hierarchy traversal of a pass (VgPrepareCandidates). The counts are not clamped, so the renderer reads the
+// count of the hierarchy traversal of a pass (VgSelectNodes). The counts are not clamped, so the renderer reads the
 // capacity that a view needs (VgCameraRenderer grows each list from an asynchronous readback).
 // From word VG_STATISTICS_PEAKS: the largest value of each word since the renderer last read the view back (VgClear folds the
 // counts of the last frame in). A camera view is read back only every few frames, and its lists must hold the need of each frame.
@@ -1308,42 +1306,6 @@ void VgPostClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 #endif
 }
 
-[numthreads(1, 1, 1)]
-void VgFinish(uint3 id : SV_DispatchThreadID)
-{
-    uint largest = _VgStatistics.Load(12);
-    uint firstList = _VgPhase * VG_PASS_LISTS;
-    [unroll]
-    for (uint passList = 0; passList < VG_PASS_LISTS; passList++)
-    {
-        uint list = firstList + passList;
-        uint count = _VgDrawArguments.Load(list * 16u + 4u);
-        largest = max(largest, count);
-        StoreListCount(list, count);
-        _VgDrawArguments.Store(list * 16u + 4u, min(count, VgListCapacity(list)));
-    }
-    uint maskedList = MaskedList();
-    uint masked = _VgDrawArguments.Load(maskedList * 16u + 4u);
-    largest = max(largest, masked);
-    StoreListCount(maskedList, masked);
-    _VgDrawArguments.Store(maskedList * 16u + 4u, min(masked, VgListCapacity(maskedList)));
-    uint brickList = _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
-    uint bricks = _VgDrawArguments.Load(brickList * 16u + 4u);
-    _VgStatistics.Store(32, max(_VgStatistics.Load(32), bricks));
-    bricks = min(bricks, VgListCapacity(brickList));
-    _VgDrawArguments.Store(brickList * 16u + 4u, bricks);
-    // The brick raster runs one group for each voxel cluster (one thread for each brick; VgRasterBricks).
-    _VgSelectArguments.Store3(_VgPhase == 0u ? 60 : 72, VgDispatchGrid(bricks));
-    _VgStatistics.Store(12, largest);
-    uint software = min(_VgDrawArguments.Load((firstList + VG_SOFTWARE_LIST) * 16u + 4u),
-        VgListCapacity(firstList + VG_SOFTWARE_LIST));
-    _VgStatistics.Store(28, (_VgPhase == 0u ? 0u : _VgStatistics.Load(28)) + software);
-    _VgSelectArguments.Store3(_VgPhase == 0u ? 12 : 48, VgDispatchGrid(software));
-    // The merge copies the software raster target: also when only bricks wrote it.
-    uint brickCount = bricks;
-    _VgDrawArguments.Store4(VG_LISTS * 16u + _VgPhase * 16u, uint4(3u, software + brickCount > 0u ? 1u : 0u, 0u, 0u));
-}
-
 // Masked raster bins (as Nanite's raster bins; VgView.RecordMaskedBins): after a selection pass, the entries of the
 // masked list are sorted by size region (BinOf) and masked material bin, so the masked draw of a bin and region
 // (VgCameraRenderer.DrawMaskedBins) takes only the clusters with triangles of that bin and the vertices of their size.
@@ -1361,7 +1323,7 @@ void VgFinish(uint3 id : SV_DispatchThreadID)
 RWByteAddressBuffer _VgMaskedBinData;
 RWByteAddressBuffer _VgMaskedBinArguments;
 RWByteAddressBuffer _VgMaskedBinEntries;
-// The count and scatter dispatch (4 words): written by VgMaskedBinStart, read by those kernels for their row width
+// The count and scatter dispatch (4 words): written by VgFinish, read by those kernels for their row width
 // through a read-only binding (the buffer is also their dispatch arguments).
 RWByteAddressBuffer _VgMaskedBinDispatch;
 ByteAddressBuffer _VgMaskedBinDispatchRead;
@@ -1374,6 +1336,63 @@ uint _VgMaskedBinCapacity;
 uint MaskedBinRecord(uint phase, uint region, uint rank)
 {
     return (phase * VG_MASKED_BINS + region) * VG_MAX_MASKED_RASTER_BINS + rank;
+}
+
+// Empties the records of both passes at the start of a frame (the post pass may not run).
+void StartMaskedBins(uint thread)
+{
+    if (_VgPhase != 0u) return;
+
+    uint records = 2u * VG_MASKED_BINS * VG_MAX_MASKED_RASTER_BINS;
+    for (uint record = thread; record < records; record += 64u)
+    {
+        uint region = (record / VG_MAX_MASKED_RASTER_BINS) % VG_MASKED_BINS;
+        _VgMaskedBinData.Store4(record * 16u, uint4(0u, 0u, 0u, 0u));
+        _VgMaskedBinArguments.Store4(record * 16u, uint4((32u << region) * 3u, 0u, 0u, 0u));
+    }
+}
+
+// One group: the first thread finishes the lists, all threads start the masked raster bins of the pass.
+[numthreads(64, 1, 1)]
+void VgFinish(uint3 id : SV_DispatchThreadID)
+{
+    StartMaskedBins(id.x);
+    if (id.x != 0u) return;
+
+    uint largest = _VgStatistics.Load(12);
+    uint firstList = _VgPhase * VG_PASS_LISTS;
+    [unroll]
+    for (uint passList = 0; passList < VG_PASS_LISTS; passList++)
+    {
+        uint list = firstList + passList;
+        uint count = _VgDrawArguments.Load(list * 16u + 4u);
+        largest = max(largest, count);
+        StoreListCount(list, count);
+        _VgDrawArguments.Store(list * 16u + 4u, min(count, VgListCapacity(list)));
+    }
+    uint maskedList = MaskedList();
+    uint masked = _VgDrawArguments.Load(maskedList * 16u + 4u);
+    largest = max(largest, masked);
+    StoreListCount(maskedList, masked);
+    masked = min(masked, VgListCapacity(maskedList));
+    _VgDrawArguments.Store(maskedList * 16u + 4u, masked);
+    // The count and scatter of the masked bins: one group for each 64 clusters of the masked list.
+    _VgMaskedBinDispatch.Store4(0u, uint4(VgDispatchGrid((masked + 63u) / 64u), 0u));
+    uint brickList = _VgPhase == 0u ? _VgBrickLists.x : _VgBrickLists.y;
+    uint bricks = _VgDrawArguments.Load(brickList * 16u + 4u);
+    _VgStatistics.Store(32, max(_VgStatistics.Load(32), bricks));
+    bricks = min(bricks, VgListCapacity(brickList));
+    _VgDrawArguments.Store(brickList * 16u + 4u, bricks);
+    // The brick raster runs one group for each voxel cluster (one thread for each brick; VgRasterBricks).
+    _VgSelectArguments.Store3(_VgPhase == 0u ? 60 : 72, VgDispatchGrid(bricks));
+    _VgStatistics.Store(12, largest);
+    uint software = min(_VgDrawArguments.Load((firstList + VG_SOFTWARE_LIST) * 16u + 4u),
+        VgListCapacity(firstList + VG_SOFTWARE_LIST));
+    _VgStatistics.Store(28, (_VgPhase == 0u ? 0u : _VgStatistics.Load(28)) + software);
+    _VgSelectArguments.Store3(_VgPhase == 0u ? 12 : 48, VgDispatchGrid(software));
+    // The merge copies the software raster target: also when only bricks wrote it.
+    uint brickCount = bricks;
+    _VgDrawArguments.Store4(VG_LISTS * 16u + _VgPhase * 16u, uint4(3u, software + brickCount > 0u ? 1u : 0u, 0u, 0u));
 }
 
 // The rank of a material bin among the masked bins, or VG_MAX_MASKED_RASTER_BINS when no masked draw takes it.
@@ -1396,28 +1415,6 @@ uint MaskedRankOf(uint materialBin)
 uint MaskedRankOfSlot(uint materialSet, uint slots)
 {
     return MaskedRankOf(VgMaterialBin(materialSet, firstbitlow(slots)));
-}
-
-// One group: empties the records of the pass (the main pass also those of the post pass, which may not run) and writes
-// the count and scatter dispatch over the masked list.
-[numthreads(64, 1, 1)]
-void VgMaskedBinStart(uint3 id : SV_DispatchThreadID)
-{
-    uint passRecords = VG_MASKED_BINS * VG_MAX_MASKED_RASTER_BINS;
-    uint records = (_VgPhase == 0u ? 2u : 1u) * passRecords;
-    for (uint index = id.x; index < records; index += 64u)
-    {
-        uint record = _VgPhase * passRecords + index;
-        uint region = (record / VG_MAX_MASKED_RASTER_BINS) % VG_MASKED_BINS;
-        _VgMaskedBinData.Store4(record * 16u, uint4(0u, 0u, 0u, 0u));
-        _VgMaskedBinArguments.Store4(record * 16u, uint4((32u << region) * 3u, 0u, 0u, 0u));
-    }
-    if (id.x == 0u)
-    {
-        uint list = MaskedList();
-        uint count = min(_VgDrawArguments.Load(list * 16u + 4u), VgListCapacity(list));
-        _VgMaskedBinDispatch.Store4(0u, uint4(VgDispatchGrid((count + 63u) / 64u), 0u));
-    }
 }
 
 // The masked list entry of a binning thread, the size region of its cluster and the cluster's material set and slot
@@ -1668,8 +1665,9 @@ void VgSelectSpans(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         instance.flags, item.y, item.y + VG_SPAN_CHUNKS);
 }
 
-// Cluster hierarchy traversal (as the Unreal Nanite node culling, NANITE_CULLING_TYPE_NODES: one dispatch for each
-// hierarchy level, no persistent threads). VgScene writes the hierarchy of a mesh (VgClusterHierarchy) into the mesh pool
+// Cluster hierarchy traversal (as the Unreal Nanite node culling, NANITE_CULLING_TYPE_NODES: dispatches for the hierarchy
+// levels, no persistent threads). A level of the lists is one dispatch: one node level in the joint traversal of several
+// views, VG_GROUP_LEVELS node levels in VgSelectNodes. VgScene writes the hierarchy of a mesh (VgClusterHierarchy) into the mesh pool
 // after its streams: VG_HIERARCHY_FANOUT children of VG_HIERARCHY_CHILD_WORDS words for each node (culling sphere, LOD
 // sphere, parent sphere, then the smallest LOD error, the largest parent error, the child node or the first leaf entry,
 // and VG_HIERARCHY_NODE for a child node or the cluster count of a leaf; an unused child is zero), then the mesh cluster
@@ -1785,7 +1783,21 @@ void VgPrepareNodes(uint3 id : SV_DispatchThreadID)
     }
     uint count = PassInstanceCount();
     _VgLevelArgsEven.Store4(0, uint4(LevelGroups(count), 1u, count));
+    // VgSelectNodes raises the dispatch of the candidates.
+    _VgSelectArguments.Store3(VG_CANDIDATE_DISPATCH, uint3(0u, 0u, 1u));
 }
+
+// A group of VgSelectNodes visits up to three node levels, so a traversal needs a third of the dispatches: each dispatch
+// has a fixed cost (its barrier and its start), also with few entries. The child nodes of the first two levels stay in the
+// group: at most 16 entries * 4 children, and 4 times as many. The rounds of 64 children: 1, 4 and 16.
+#define VG_GROUP_ENTRIES (VG_GROUP / VG_HIERARCHY_FANOUT)
+#define VG_GROUP_LEVELS 3u
+#define VG_GROUP_ROUNDS 21u
+#define VG_GROUP_QUEUE 320u
+// The child nodes (instance slot, node) that the group visits itself: the first level from entry 0, the second from entry
+// VG_GROUP, and their counts.
+groupshared uint2 VgGroupQueue[VG_GROUP_QUEUE];
+groupshared uint VgGroupQueueCount[2];
 
 // The children that one group of VgSelectNodes adds: node entries and candidate clusters, and their first list entries.
 groupshared uint VgGroupNodes;
@@ -1858,8 +1870,9 @@ bool VisitChild(VgViewState view, bool spans, uint slot, uint node, uint child, 
     return true;
 }
 
-// One thread for each child of each entry of the level. Each group adds its node entries and candidate clusters with
-// one list atomic each, and the node entries also to the count and dispatch of the next level (as Unreal).
+// One thread for each child of each entry of the level, then the children of the nodes that the group found, for
+// VG_GROUP_LEVELS node levels. In each round, the group adds its candidate clusters, and in the rounds of the last level its
+// node entries, with one list atomic each, the entries also to the count and dispatch of the next level (as Unreal).
 [numthreads(VG_GROUP, 1, 1)]
 void VgSelectNodes(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
@@ -1867,117 +1880,141 @@ void VgSelectNodes(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint nextSlot = levelSlot + VG_LEVEL_SLOT_BYTES;
     // The entry count and the first entry of this level.
     uint2 level = _VgLevelArgsRead.Load2(levelSlot + 12u);
-    uint item = (group.y * VG_ROW + group.x) * VG_GROUP + thread;
-    uint entry = item / VG_HIERARCHY_FANOUT;
-    uint child = item % VG_HIERARCHY_FANOUT;
-    if (thread == 0u)
+    uint firstEntry = (group.y * VG_ROW + group.x) * VG_GROUP_ENTRIES;
+    uint threadEntry = thread / VG_HIERARCHY_FANOUT;
+    uint child = thread % VG_HIERARCHY_FANOUT;
+    if (thread < 2u)
     {
-        VgGroupNodes = 0u;
-        VgGroupCandidates = 0u;
-        // The entries of the next level follow those of this level (level 0 has no node entries).
-        if (group.x == 0u && group.y == 0u)
-        {
-            _VgLevelArgsNext.Store(nextSlot + 16u,
-                _VgHierarchyLevel == 0u ? 0u : min(level.y + level.x, _VgNodeCapacity));
-        }
+        VgGroupQueueCount[thread] = 0u;
     }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint slot = 0u;
-    uint childNode = 0u;
-    uint leafWord = 0u;
-    uint leafCount = 0u;
-    bool visit = false;
-    if (entry < level.x)
+    // The entries of the next level follow those of this level (level 0 has no node entries).
+    if (thread == 0u && group.x == 0u && group.y == 0u)
     {
-        uint node = 0u;
-        if (_VgHierarchyLevel == 0u)
+        _VgLevelArgsNext.Store(nextSlot + 16u, _VgHierarchyLevel == 0u ? 0u : min(level.y + level.x, _VgNodeCapacity));
+    }
+    [loop]
+    for (uint round = 0u; round < VG_GROUP_ROUNDS; round++)
+    {
+        if (thread == 0u)
         {
-            slot = PassInstance(entry);
+            VgGroupNodes = 0u;
+            VgGroupCandidates = 0u;
         }
-        else if (level.y + entry < _VgNodeCapacity)
+        GroupMemoryBarrierWithGroupSync();
+
+        uint depth = round == 0u ? 0u : round < 5u ? 1u : 2u;
+        uint slot = VG_DEAD_MESH;
+        uint node = 0u;
+        if (depth == 0u)
         {
-            uint2 nodeEntry = _VgNodes.Load2(VG_HIERARCHY_HEADER_BYTES + (level.y + entry) * 8u);
-            slot = nodeEntry.x;
-            node = nodeEntry.y;
+            uint entry = firstEntry + threadEntry;
+            if (entry < level.x)
+            {
+                if (_VgHierarchyLevel == 0u)
+                {
+                    slot = PassInstance(entry);
+                }
+                else if (level.y + entry < _VgNodeCapacity)
+                {
+                    uint2 nodeEntry = _VgNodes.Load2(VG_HIERARCHY_HEADER_BYTES + (level.y + entry) * 8u);
+                    slot = nodeEntry.x;
+                    node = nodeEntry.y;
+                }
+            }
         }
         else
         {
-            slot = VG_DEAD_MESH;
+            uint entry = (round - (depth == 1u ? 1u : 5u)) * VG_GROUP_ENTRIES + threadEntry;
+            if (entry < VgGroupQueueCount[depth - 1u])
+            {
+                uint2 nodeEntry = VgGroupQueue[(depth - 1u) * VG_GROUP + entry];
+                slot = nodeEntry.x;
+                node = nodeEntry.y;
+            }
         }
+        uint childNode = 0u;
+        uint leafWord = 0u;
+        uint leafCount = 0u;
+        bool visit = false;
         if (slot != VG_DEAD_MESH)
         {
             visit = VisitChild(VgGlobalView(), true, slot, node, child, childNode, leafWord, leafCount);
         }
-    }
-    uint nodeOffset = 0u;
-    uint candidateOffset = 0u;
-    if (visit && leafCount == 0u)
-    {
-        InterlockedAdd(VgGroupNodes, 1u, nodeOffset);
-    }
-    if (leafCount > 0u)
-    {
-        InterlockedAdd(VgGroupCandidates, leafCount, candidateOffset);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (thread == 0u)
-    {
-        uint nodes = VgGroupNodes;
-        if (nodes > 0u)
+        uint nodeOffset = 0u;
+        uint candidateOffset = 0u;
+        bool added = visit && leafCount == 0u;
+        if (added && depth < VG_GROUP_LEVELS - 1u)
         {
-            uint start;
-            _VgNodes.InterlockedAdd(0, nodes, start);
-            VgGroupNodeStart = start;
-            uint total;
-            _VgLevelArgsNext.InterlockedAdd(nextSlot + 12u, nodes, total);
-            uint2 groups = LevelGroups(total + nodes);
-            _VgLevelArgsNext.InterlockedMax(nextSlot, groups.x);
-            _VgLevelArgsNext.InterlockedMax(nextSlot + 4u, groups.y);
+            uint index;
+            InterlockedAdd(VgGroupQueueCount[depth], 1u, index);
+            VgGroupQueue[min(depth * VG_GROUP + index, VG_GROUP_QUEUE - 1u)] = uint2(slot, childNode);
+            added = false;
         }
-        if (VgGroupCandidates > 0u)
+        if (added)
         {
-            uint start;
-            _VgCandidates.InterlockedAdd(0, VgGroupCandidates, start);
-            VgGroupCandidateStart = start;
+            InterlockedAdd(VgGroupNodes, 1u, nodeOffset);
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (visit && leafCount == 0u)
-    {
-        uint index = VgGroupNodeStart + nodeOffset;
-        if (index < _VgNodeCapacity)
+        if (leafCount > 0u)
         {
-            _VgNodes.Store2(VG_HIERARCHY_HEADER_BYTES + index * 8u, uint2(slot, childNode));
+            InterlockedAdd(VgGroupCandidates, leafCount, candidateOffset);
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (thread == 0u)
+        {
+            uint nodes = VgGroupNodes;
+            if (nodes > 0u)
+            {
+                uint start;
+                _VgNodes.InterlockedAdd(0, nodes, start);
+                VgGroupNodeStart = start;
+                _VgStatistics.InterlockedMax(96, start + nodes);
+                uint total;
+                _VgLevelArgsNext.InterlockedAdd(nextSlot + 12u, nodes, total);
+                uint2 groups = LevelGroups(total + nodes);
+                _VgLevelArgsNext.InterlockedMax(nextSlot, groups.x);
+                _VgLevelArgsNext.InterlockedMax(nextSlot + 4u, groups.y);
+            }
+            uint candidates = VgGroupCandidates;
+            if (candidates > 0u)
+            {
+                uint start;
+                _VgCandidates.InterlockedAdd(0, candidates, start);
+                VgGroupCandidateStart = start;
+                _VgStatistics.InterlockedMax(100, start + candidates);
+                uint groups = (min(start + candidates, _VgCandidateCapacity) + VG_GROUP - 1u) / VG_GROUP;
+                _VgSelectArguments.InterlockedMax(VG_CANDIDATE_DISPATCH, min(groups, VG_ROW));
+                _VgSelectArguments.InterlockedMax(VG_CANDIDATE_DISPATCH + 4u, (groups + VG_ROW - 1u) / VG_ROW);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (added)
+        {
+            uint index = VgGroupNodeStart + nodeOffset;
+            if (index < _VgNodeCapacity)
+            {
+                _VgNodes.Store2(VG_HIERARCHY_HEADER_BYTES + index * 8u, uint2(slot, childNode));
+            }
+        }
+        if (leafCount > 0u)
+        {
+            uint start = VgGroupCandidateStart + candidateOffset;
+            uint fit = start < _VgCandidateCapacity ? min(leafCount, _VgCandidateCapacity - start) : 0u;
+            for (uint offset = 0u; offset < fit; offset++)
+            {
+                _VgCandidates.Store2(VG_HIERARCHY_HEADER_BYTES + (start + offset) * 8u,
+                    uint2(slot, VgMeshWord(leafWord + offset)));
+            }
         }
     }
-    uint start = VgGroupCandidateStart + candidateOffset;
-    uint fit = start < _VgCandidateCapacity ? min(leafCount, _VgCandidateCapacity - start) : 0u;
-    for (uint offset = 0u; offset < fit; offset++)
-    {
-        _VgCandidates.Store2(VG_HIERARCHY_HEADER_BYTES + (start + offset) * 8u,
-            uint2(slot, VgMeshWord(leafWord + offset)));
-    }
-}
-
-// One thread: the largest node and candidate counts of the passes (statistics words 24 and 25) and the candidate
-// dispatch.
-[numthreads(1, 1, 1)]
-void VgPrepareCandidates(uint3 id : SV_DispatchThreadID)
-{
-    uint count = _VgCandidates.Load(0);
-    _VgStatistics.Store2(96, max(_VgStatistics.Load2(96), uint2(_VgNodes.Load(0), count)));
-    uint groups = (min(count, _VgCandidateCapacity) + VG_GROUP - 1u) / VG_GROUP;
-    _VgSelectArguments.Store3(VG_CANDIDATE_DISPATCH, uint3(min(groups, VG_ROW), (groups + VG_ROW - 1u) / VG_ROW, 1u));
 }
 
 // One thread for each candidate cluster: the cut, view and occlusion test of the scan (SelectCluster), then the same
 // deferred, part instance or list append as SelectMeshClusters.
 // The candidates of a view of the joint traversal (VgSelectNodesViews): the byte of its count in the joint list header
 // and the bytes from the first entry of a list to the first entry of its region. 0 for a traversal of one view. With
-// _VgCandidateJoint 1 this kernel also writes statistics words 24 and 25 (VgPrepareCandidates for one view).
+// _VgCandidateJoint 1 this kernel also writes statistics words 24 and 25 (VgSelectNodes for one view).
 uint _VgCandidateCountByte;
 uint _VgCandidateEntryOffset;
 uint _VgCandidateJoint;

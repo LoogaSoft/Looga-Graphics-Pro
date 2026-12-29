@@ -10,6 +10,9 @@
   Low at 1080p with FSR 3 Quality (RTX 5080): 0.05 to 0.2 ms less GPU time.
 - New: the option Cloud Detail in the quality group Effects (`LoogaSkyCloudsRenderer.FastRays`). Low takes longer steps through the clouds and
   updates their shadows and their light in the sky in turns. Kubera World at 1280 x 720 pixels (RTX 5080): 0.1 to 0.2 ms less GPU time.
+- Changed: the cluster selection of virtual geometry uses fewer dispatches. A dispatch of the hierarchy traversal of one view visits three
+  node levels, and the selection steps write the arguments of the candidates and start the masked raster bins. The same clusters draw. Kubera World
+  (RTX 5080): 0.36 to 0.29 ms at Low.
 - Changed: the voxel bricks of virtual geometry draw faster in the cameras. The pixel rays are prepared once for each brick, the pixels need no
   integer division, and the bricks of plants at rest write no wind placement. The same bricks draw. Kubera World (RTX 5080): 0.31 to
   0.25 ms at Low, 1.24 to 0.95 ms at Ultra.

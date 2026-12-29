@@ -92,7 +92,7 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The steps of <see cref="RecordJointStartStep"/> and <see cref="RecordJointEndStep"/>.</summary>
         public const int JointStartSteps = CullSteps + 2;
-        public const int JointEndSteps = 7;
+        public const int JointEndSteps = 6;
 
         /// <summary>
         /// RecordJointMainStart in steps: step n of one view does not need step n of another view, so all views can record a step
@@ -160,7 +160,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             if (step == 2)
             {
-                Dispatch(cmd, _finishKernel, scene, 1);
+                RecordFinish(cmd, scene);
                 return;
             }
             // The masked bins and the brick arguments read the finished lists, and each writes its own buffers.

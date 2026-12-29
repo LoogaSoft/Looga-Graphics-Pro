@@ -165,7 +165,7 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// The statistics word of the largest node entry count of a hierarchy traversal pass; the next word holds the
-        /// largest candidate cluster count (LoogaVgCull.compute VgPrepareCandidates).
+        /// largest candidate cluster count (LoogaVgCull.compute VgSelectNodes).
         /// </summary>
         public const int HierarchyNodesWord = StatisticsListWord + VgFrameBuffers.MaximumLists;
 
@@ -201,6 +201,8 @@ namespace LoogaSoft.VirtualGeometry
         // 8 words each (x, y, z groups, entry count, first entry), one buffer for the even and one for the odd levels.
         private const int LevelSlots = VgScene.MaximumHierarchyLevels + 2;
         private const int LevelSlotWords = 8;
+        // The node levels that a dispatch of the traversal of one view visits (LoogaVgCull.compute VG_GROUP_LEVELS).
+        private const int GroupLevels = 3;
 
         // The first capacities of the node entry and candidate cluster lists of a view, and the largest. The lists grow
         // from the statistics readback (GrowHierarchyLists).
@@ -388,7 +390,6 @@ namespace LoogaSoft.VirtualGeometry
         // The hierarchy traversal kernels (-1 while a shader import and the script reload disagree).
         private readonly int _prepareNodesKernel;
         private readonly int _nodesKernel;
-        private readonly int _prepareCandidatesKernel;
         private readonly int _candidatesKernel;
         private GraphicsBuffer _nodes;
         private GraphicsBuffer _candidates;
@@ -475,7 +476,6 @@ namespace LoogaSoft.VirtualGeometry
         internal static bool DiagnosisTriangleAlpha = true;
         /// <summary>Diagnosis: false draws each masked bin over the whole size regions (no masked raster bins).</summary>
         internal static bool UseMaskedRasterBins = true;
-        private readonly int _maskedBinStartKernel;
         private readonly int _maskedBinCountKernel;
         private readonly int _maskedBinPrefixKernel;
         private readonly int _maskedBinScatterKernel;
@@ -578,14 +578,12 @@ namespace LoogaSoft.VirtualGeometry
             bool hierarchy = shader.HasKernel("VgSelectCandidates");
             _prepareNodesKernel = hierarchy ? shader.FindKernel("VgPrepareNodes") : -1;
             _nodesKernel = hierarchy ? shader.FindKernel("VgSelectNodes") : -1;
-            _prepareCandidatesKernel = hierarchy ? shader.FindKernel("VgPrepareCandidates") : -1;
             _candidatesKernel = hierarchy ? shader.FindKernel("VgSelectCandidates") : -1;
             bool joint = hierarchy && shader.HasKernel("VgPrepareCandidatesViews");
             _prepareNodesViewsKernel = joint ? shader.FindKernel("VgPrepareNodesViews") : -1;
             _nodesViewsKernel = joint ? shader.FindKernel("VgSelectNodesViews") : -1;
             _prepareCandidatesViewsKernel = joint ? shader.FindKernel("VgPrepareCandidatesViews") : -1;
             _finishKernel = shader.FindKernel("VgFinish");
-            _maskedBinStartKernel = shader.FindKernel("VgMaskedBinStart");
             _maskedBinCountKernel = shader.FindKernel("VgMaskedBinCount");
             _maskedBinPrefixKernel = shader.FindKernel("VgMaskedBinPrefix");
             _maskedBinScatterKernel = shader.FindKernel("VgMaskedBinScatter");
@@ -940,9 +938,16 @@ namespace LoogaSoft.VirtualGeometry
         {
             if ((steps & VgStandaloneSteps.SelectionFinish) == 0) return;
 
-            Dispatch(cmd, _finishKernel, scene, 1);
+            RecordFinish(cmd, scene);
             FindMaskedBinPass(scene);
             RecordMaskedBins(cmd, scene, 0);
+        }
+
+        // The finish of the lists of a pass, and the start of its masked raster bins (LoogaVgCull.compute VgFinish).
+        private void RecordFinish(CommandBuffer cmd, VgScene scene)
+        {
+            BindMaskedBinKernel(cmd, _finishKernel, scene);
+            cmd.DispatchCompute(_shader, _finishKernel, 1, 1, 1);
         }
 
         private void FindMaskedBinPass(VgScene scene)
@@ -1056,7 +1061,7 @@ namespace LoogaSoft.VirtualGeometry
             BindKernel(cmd, _postKernel, scene);
             cmd.DispatchCompute(_shader, _postKernel, SelectArguments, 36);
             RecordParts(cmd, scene);
-            Dispatch(cmd, _finishKernel, scene, 1);
+            RecordFinish(cmd, scene);
             RecordMaskedBins(cmd, scene, 1);
         }
 
@@ -1106,7 +1111,7 @@ namespace LoogaSoft.VirtualGeometry
             return true;
         }
 
-        // The masked raster bins of a pass (LoogaVgCull.compute VgMaskedBin*): start, count, prefix sum and scatter of
+        // The masked raster bins of a pass (LoogaVgCull.compute VgMaskedBin*, after VgFinish): count, prefix sum and scatter of
         // the masked list entries by size region and masked material bin (size region only without material bins). The
         // post pass takes the bins of the main pass.
         private void RecordMaskedBins(CommandBuffer cmd, VgScene scene, int phase)
@@ -1114,8 +1119,8 @@ namespace LoogaSoft.VirtualGeometry
             for (int step = 0; step < MaskedBinSteps; step++) RecordMaskedBinStep(cmd, scene, step);
         }
 
-        // The steps of the masked bins: start, count, prefix sum, scatter.
-        private const int MaskedBinSteps = 4;
+        // The steps of the masked bins: count, prefix sum, scatter.
+        private const int MaskedBinSteps = 3;
 
         private void RecordMaskedBinStep(CommandBuffer cmd, VgScene scene, int step)
         {
@@ -1126,14 +1131,13 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeIntParam(_shader, MaskedBinCapacityId, _frame.MaskedBinCapacity);
             int kernel = step switch
             {
-                0 => _maskedBinStartKernel,
-                1 => _maskedBinCountKernel,
-                2 => _maskedBinPrefixKernel,
+                0 => _maskedBinCountKernel,
+                1 => _maskedBinPrefixKernel,
                 _ => _maskedBinScatterKernel
             };
             BindMaskedBinKernel(cmd, kernel, scene);
             // The count and the scatter have one group for each 64 clusters of the masked list.
-            if ((step & 1) != 0) cmd.DispatchCompute(_shader, kernel, _maskedBinDispatch, 0);
+            if (step != 1) cmd.DispatchCompute(_shader, kernel, _maskedBinDispatch, 0);
             else cmd.DispatchCompute(_shader, kernel, 1, 1, 1);
         }
 
@@ -1144,7 +1148,10 @@ namespace LoogaSoft.VirtualGeometry
             BindKernel(cmd, kernel, scene);
             cmd.SetComputeBufferParam(_shader, kernel, MaskedBinDataId, _maskedBinData);
             cmd.SetComputeBufferParam(_shader, kernel, MaskedBinArgumentsId, _maskedBinArguments);
-            cmd.SetComputeBufferParam(_shader, kernel, MaskedBinEntriesId, _frame.MaskedBinEntries);
+            if (_frame.MaskedBinEntries != null)
+            {
+                cmd.SetComputeBufferParam(_shader, kernel, MaskedBinEntriesId, _frame.MaskedBinEntries);
+            }
             cmd.SetComputeBufferParam(_shader, kernel, MaskedBinDispatchId, _maskedBinDispatch);
             cmd.SetComputeBufferParam(_shader, kernel, MaskedBinDispatchReadId, _maskedBinDispatch);
             cmd.SetComputeBufferParam(_shader, kernel, MaskedBinFlagsId, _maskedBinFlags);
@@ -1225,10 +1232,10 @@ namespace LoogaSoft.VirtualGeometry
             cmd.DispatchCompute(_shader, _spansKernel, SelectArguments, (uint)SpanDispatchOffset);
         }
 
-        // The cluster hierarchy traversal of the instances of a pass (as Unreal Nanite: one dispatch for each node level,
-        // each level writes the arguments of the next), then the candidate clusters. The instances of meshes without a
-        // hierarchy list the spans of their scan in level 0. The kernels are bound once: only the level and its argument
-        // buffers change between the levels.
+        // The cluster hierarchy traversal of the instances of a pass (as Unreal Nanite, but one dispatch for each three node
+        // levels; each writes the arguments of the next one and of the candidates), then the candidate clusters. The
+        // instances of meshes without a hierarchy list the spans of their scan in level 0. The kernels are bound once: only
+        // the level and its argument buffers change between the levels.
         private void RecordHierarchy(CommandBuffer cmd, VgScene scene, int levels)
         {
             EnsureHierarchyLists();
@@ -1239,7 +1246,8 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, _prepareNodesKernel, LevelArgsOddId, _levelArguments[1]);
             cmd.DispatchCompute(_shader, _prepareNodesKernel, 1, 1, 1);
             BindHierarchyKernel(cmd, _nodesKernel, scene);
-            for (int level = 0; level < levels; level++)
+            // Each dispatch visits GroupLevels node levels.
+            for (int level = 0; level * GroupLevels < levels; level++)
             {
                 GraphicsBuffer current = _levelArguments[level & 1];
                 cmd.SetComputeIntParam(_shader, HierarchyLevelId, level);
@@ -1247,8 +1255,6 @@ namespace LoogaSoft.VirtualGeometry
                 cmd.SetComputeBufferParam(_shader, _nodesKernel, LevelArgsNextId, _levelArguments[(level + 1) & 1]);
                 cmd.DispatchCompute(_shader, _nodesKernel, current, (uint)(level * LevelSlotWords * 4));
             }
-            BindHierarchyKernel(cmd, _prepareCandidatesKernel, scene);
-            cmd.DispatchCompute(_shader, _prepareCandidatesKernel, 1, 1, 1);
             BindHierarchyKernel(cmd, _candidatesKernel, scene);
             SetCandidateRegion(cmd, 0, 0, false);
             cmd.SetComputeBufferParam(_shader, _candidatesKernel, CandidatesReadId, _candidates);
