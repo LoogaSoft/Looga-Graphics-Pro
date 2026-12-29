@@ -24,14 +24,10 @@ struct VgBrickSpan
     float leave;
 };
 
-// The part of the ray P(t) = start + t * direction (grid units of the brick, t >= 0) in the bounds of the occupied voxels.
-// False when the ray passes them. No voxel is nearer than enter.
-bool VgEnterBrick(VgBrick brick, float3 start, float3 direction, out VgBrickSpan span)
+// The part of the ray P(t) = start + t * direction (grid units of the brick, t >= 0) in the bounds of the occupied voxels
+// (VgMaskBounds, as the brick bounds of Unreal Nanite). False when the ray passes them. No voxel is nearer than enter.
+bool VgEnterBounds(float3 lowVoxel, float3 highVoxel, float3 start, float3 direction, out VgBrickSpan span)
 {
-    // The ray runs through the bounds of the occupied voxels (VgMaskBounds), as the brick bounds of Unreal Nanite.
-    float3 lowVoxel;
-    float3 highVoxel;
-    VgMaskBounds(brick.mask, lowVoxel, highVoxel);
     float3 inverse = 1.0 / (abs(direction) > 1e-12 ? direction : (direction >= 0.0 ? 1e-12 : -1e-12));
     float3 a = (lowVoxel - start) * inverse;
     float3 b = (highVoxel - start) * inverse;
@@ -43,6 +39,15 @@ bool VgEnterBrick(VgBrick brick, float3 start, float3 direction, out VgBrickSpan
     span.enter = enter;
     span.leave = leave;
     return leave > enter;
+}
+
+// VgEnterBounds for a brick.
+bool VgEnterBrick(VgBrick brick, float3 start, float3 direction, out VgBrickSpan span)
+{
+    float3 lowVoxel;
+    float3 highVoxel;
+    VgMaskBounds(brick.mask, lowVoxel, highVoxel);
+    return VgEnterBounds(lowVoxel, highVoxel, start, direction, span);
 }
 
 // Marches the ray through the span of VgEnterBrick. True when it stops in an occupied voxel: hitT is the ray entry into

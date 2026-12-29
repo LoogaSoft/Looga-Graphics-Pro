@@ -318,7 +318,11 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int RasterViewProjId = Shader.PropertyToID("_VgRasterViewProj");
         private static readonly int RasterSizeId = Shader.PropertyToID("_VgRasterSize");
         private static readonly int RasterCullSignId = Shader.PropertyToID("_VgRasterCullSign");
-        private static readonly int RasterInverseViewProjId = Shader.PropertyToID("_VgRasterInverseViewProj");
+        private static readonly int RasterRayStartId = Shader.PropertyToID("_VgRasterRayStart");
+        private static readonly int RasterRayDirectionId = Shader.PropertyToID("_VgRasterRayDirection");
+        private static readonly int RasterRayXId = Shader.PropertyToID("_VgRasterRayX");
+        private static readonly int RasterRayYId = Shader.PropertyToID("_VgRasterRayY");
+        private static readonly int RasterRayDepthId = Shader.PropertyToID("_VgRasterRayDepth");
         private static readonly int RasterBrickPassId = Shader.PropertyToID("_VgRasterBrickPass");
         // GPU timing of the software rasters (profiler markers).
         private static readonly ProfilingSampler TriangleRasterSampler = new("Looga VG Triangle Software Raster");
@@ -1699,7 +1703,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_rasterShader, _largeArgsKernel, BrickLargeArgsId, _brickLargeArgs);
             cmd.SetComputeIntParam(_rasterShader, RasterListId, _frame.BrickList(pass));
             cmd.SetComputeIntParam(_rasterShader, RasterBrickPassId, pass);
-            cmd.SetComputeMatrixParam(_rasterShader, RasterInverseViewProjId, view.RasterViewProjection.inverse);
+            SetBrickRays(cmd, view);
             int dispatchOffset = BrickDispatchOffset(pass);
             cmd.SetComputeIntParam(_rasterShader, RasterDispatchOffsetId, dispatchOffset);
             cmd.SetComputeIntParam(_rasterShader, RasterBinnedId, 0);
@@ -1710,6 +1714,39 @@ namespace LoogaSoft.VirtualGeometry
                 cmd.DispatchCompute(_rasterShader, _largeArgsKernel, 1, 1, 1);
                 cmd.DispatchCompute(_rasterShader, _largeBrickKernel, _brickLargeArgs, 0);
             }
+        }
+
+        // The rays of the raster pixels (LoogaVgRaster.compute _VgRasterRayStart). At one device depth, the world position
+        // changes by the same step for each pixel.
+        private void SetBrickRays(CommandBuffer cmd, in VgViewParameters view)
+        {
+            // The device depth of the second point of the rays: 1000 times the near distance (reversed Z), so it is far from
+            // the first point, but at a finite distance for any far plane.
+            const float FarDepth = 0.001f;
+            Matrix4x4 toWorld = view.RasterViewProjection.inverse;
+            Vector4 column = toWorld.GetColumn(2);
+            // The clip w of the points at the second depth.
+            float farW = 1f / (toWorld.m32 * FarDepth + toWorld.m33);
+            Vector3 far = (column * FarDepth + toWorld.GetColumn(3)) * farW;
+            Vector3 right = toWorld.GetColumn(0) * farW;
+            Vector3 up = toWorld.GetColumn(1) * farW;
+            // Perspective: the clip w of the camera position is 0, and all rays start there. Orthographic: at the near plane.
+            Vector3 start = view.Orthographic ? (Vector3)((column + toWorld.GetColumn(3)) * farW) : column / column.w;
+            Vector3 direction = far - start;
+            Vector3 stepX = right * (2f / view.Width);
+            Vector3 stepY = up * (-2f / view.Height);
+            // From the centre of the view to the centre of pixel (0, 0).
+            Vector3 toFirst = stepX * (0.5f - 0.5f * view.Width) + stepY * (0.5f - 0.5f * view.Height);
+            if (view.Orthographic) start += toFirst;
+            else direction += toFirst;
+            Vector4 depth = view.Orthographic
+                ? new Vector4(1f, FarDepth - 1f, 1f, 0f)
+                : new Vector4(1f / column.w, FarDepth * farW - 1f / column.w, 0f, farW);
+            cmd.SetComputeVectorParam(_rasterShader, RasterRayStartId, new Vector4(start.x, start.y, start.z, view.Orthographic ? 1f : 0f));
+            cmd.SetComputeVectorParam(_rasterShader, RasterRayDirectionId, direction);
+            cmd.SetComputeVectorParam(_rasterShader, RasterRayXId, stepX);
+            cmd.SetComputeVectorParam(_rasterShader, RasterRayYId, stepY);
+            cmd.SetComputeVectorParam(_rasterShader, RasterRayDepthId, depth);
         }
 
         // The buffers of a brick raster kernel.
