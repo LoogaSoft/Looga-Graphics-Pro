@@ -2,14 +2,17 @@
 
 ## Unreleased
 
-- New: the quality group Upscaling. Low draws 67 % of the width and height, and AMD FSR 3 makes the full picture (`LoogaUpscaling`). High draws
-  all pixels. The option also has the modes Balanced and Performance. It needs Unity 6.7, Direct3D 12, the package `com.unity.modules.amd`, and
-  FSR 3 in the upscaler list of the URP asset. Kubera World, Low at 1080p (RTX 5080), whole GPU frame: 5.3 to 4.4 ms, with the change below.
+- New: the quality group Upscaling. Low draws 59 % of the width and height (Balanced), and AMD FSR 3 makes the full picture (`LoogaUpscaling`). High draws
+  all pixels. The option also has the modes Quality (67 %) and Performance (50 %). It needs Unity 6.7, Direct3D 12, the package `com.unity.modules.amd`, and
+  FSR 3 in the upscaler list of the URP asset. Kubera World, Low at 1080p (RTX 5080), whole GPU frame: 5.3 to 4.1 ms, with the change below.
 - Fixed: with FSR 3 or STP, the ground, the plants and the rocks shaded each pixel, and the light from the last picture was missing. The
   finished picture of the upscaler is now kept for the next frame (`LoogaUpscaledPicturePass`, 7 MB at 1280 x 720 pixels). Kubera World,
   Low at 1080p with FSR 3 Quality (RTX 5080): 0.05 to 0.2 ms less GPU time.
 - New: the option Cloud Detail in the quality group Effects (`LoogaSkyCloudsRenderer.FastRays`). Low takes longer steps through the clouds and
   updates their shadows and their light in the sky in turns. Kubera World at 1280 x 720 pixels (RTX 5080): 0.1 to 0.2 ms less GPU time.
+- Changed: the wind of virtual geometry plants works only on the plants near the camera. Each frame it visited every wind instance of the
+  world, and all grass patches in which a move could cover one pixel, also past the distance at which they rest. The motion is the same.
+  Kubera World, 455,073 wind instances (RTX 5080): 0.19 to 0.06 ms at Low, 0.17 to 0.07 ms at Ultra, and 12 MB less GPU memory.
 - Changed: the tonemapping of a game camera writes the screen itself, in place of a copy by URP after it (`LoogaCombinedPost.WritesToScreen`,
   developer option Direct Screen Write, Unity 6.7). URP still copies when it has a final pass (FXAA, the sharpening of its TAA, and thus
   FSR 3 with that sharpening), for HDR output, and for captures. Set it to false for a render pass that reads the camera color after the
