@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New: the quality group Upscaling. Low draws 67 % of the width and height, and AMD FSR 3 makes the full picture (`LoogaUpscaling`). High draws
+  all pixels. The option also has the modes Balanced and Performance. It needs Unity 6.7, Direct3D 12, the package `com.unity.modules.amd`, and
+  FSR 3 in the upscaler list of the URP asset. Kubera World, Low at 1080p (RTX 5080), whole GPU frame: 5.3 to 4.4 ms, with the change below.
+- New: the option Cloud Detail in the quality group Effects (`LoogaSkyCloudsRenderer.FastRays`). Low takes longer steps through the clouds and
+  updates their shadows and their light in the sky in turns. Kubera World at 1280 x 720 pixels (RTX 5080): 0.1 to 0.2 ms less GPU time.
 - Changed: the menu commands of the package that were in Tools > Looga and Tools > LoogaSoft are now in LoogaSoft > Graphics Pro.
 - Removed: the menu commands for the shadow validation scene. Call `LoogaShadowValidationSceneBuilder` from an Editor script.
 - Changed: a script reload wakes the instances up faster. Instances are added and uploaded in batches on all cores

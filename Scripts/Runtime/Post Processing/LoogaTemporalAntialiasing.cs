@@ -76,7 +76,7 @@ namespace LoogaSoft.PostProcessing
             return Enabled && camera.cameraType == CameraType.Game && SystemInfo.supportsComputeShaders &&
                 camera.TryGetComponent(out data) && data.renderPostProcessing &&
                 data.antialiasing == AntialiasingMode.TemporalAntiAliasing &&
-                GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset && !LoogaUrpUpscaler.UsesStp;
+                GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset && !LoogaUrpUpscaler.ReplacesTemporalAntialiasing;
         }
 
         // URP runs its TAA after this pass. For the time of the render its settings let the picture through unchanged: no history, no

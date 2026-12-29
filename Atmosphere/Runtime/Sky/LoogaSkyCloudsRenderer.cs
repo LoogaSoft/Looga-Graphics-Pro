@@ -49,6 +49,8 @@ namespace LoogaSoft.Atmosphere
         private const float ScreenWeight = 0.1f;
         private const int CaptureSize = 64;
         private const float CaptureStepLength = 2f;
+        // The step length of the screen rays with FastRays.
+        private const float FastStepLength = 2f;
         // Part of a new capture in the mix. A face updates in each sixth frame, so the mix follows in about two seconds.
         private const float CaptureWeight = 0.06f;
         // A larger turn of the sun (cosine of about 2 degrees) starts the capture again.
@@ -130,6 +132,12 @@ namespace LoogaSoft.Atmosphere
 
         /// <summary>The sharpness of the clouds in this session.</summary>
         public static LoogaSkyCloudQuality Quality { get; set; } = LoogaSkyCloudQuality.Medium;
+
+        /// <summary>
+        /// Takes longer steps through the clouds, and updates the shadow map and the sky light capture in turns: one of them in each
+        /// frame. The place and the shape of the clouds and their shadows stay the same. The default is off.
+        /// </summary>
+        public static bool FastRays { get; set; }
 
         /// <summary>
         /// Computes the clouds on the async compute queue while the GPU filters the shadows and lights the scene. The clouds
@@ -456,6 +464,7 @@ namespace LoogaSoft.Atmosphere
             private bool _hasShadow;
             private int _shadowFirst;
             private int _shadowCount;
+            private bool _updatesCapture;
             private int _frame;
             private Vector3 _position;
             private double _windKm;
@@ -651,7 +660,10 @@ namespace LoogaSoft.Atmosphere
                 Vector3 position = camera.transform.position;
                 if ((position - _position).sqrMagnitude > JumpDistance * JumpDistance) _hasHistory = false;
 
-                BeginShadow();
+                // The number of the update of the shadow map and of the capture. FastRays updates one of them in each frame.
+                int update = FastRays ? _frame / 2 : _frame;
+                BeginShadow(update, !FastRays || _frame % 2 == 0);
+                _updatesCapture = !HasCapture || !FastRays || _frame % 2 != 0;
                 BeginScreen(camera, position, width, height);
                 _position = position;
                 _windKm = _parameters.WindKm;
@@ -708,7 +720,7 @@ namespace LoogaSoft.Atmosphere
             }
 
             // Selects the parts of the shadow map for this frame: all of them for a new map.
-            private void BeginShadow()
+            private void BeginShadow(int update, bool updates)
             {
                 // The glow around the sun needs the map too, also when the land shows no cloud shadows.
                 if (_parameters.SunDirection.y <= LowestSunHeight)
@@ -725,14 +737,14 @@ namespace LoogaSoft.Atmosphere
                 }
 
                 const int parts = ShadowBlock * ShadowBlock;
-                _shadowFirst = _hasShadow ? _frame % parts : 0;
-                _shadowCount = _hasShadow ? 1 : parts;
+                _shadowFirst = _hasShadow ? update % parts : 0;
+                _shadowCount = !_hasShadow ? parts : updates ? 1 : 0;
                 _hasShadow = true;
             }
 
             private void MarchShadow(CommandBuffer cmd)
             {
-                if (!_hasShadow) return;
+                if (!_hasShadow || _shadowCount == 0) return;
 
                 ComputeShader march = _owner._march;
                 int kernel = _owner._shadowKernel;
@@ -764,6 +776,8 @@ namespace LoogaSoft.Atmosphere
                     _captureSun = _parameters.SunDirection;
                 }
 
+                if (HasCapture && !_updatesCapture) return;
+
                 ComputeShader march = _owner._march;
                 int kernel = _owner._captureKernel;
                 Bind(cmd, kernel);
@@ -772,7 +786,7 @@ namespace LoogaSoft.Atmosphere
                 cmd.SetComputeVectorParam(march, TraceId,
                     new Vector4(0.5f * Mathf.PI / CaptureSize, CaptureStepLength, 0f, 0f));
                 cmd.SetComputeVectorParam(march, OutputSizeId, new Vector4(CaptureSize, CaptureSize, 0f, 0f));
-                int first = HasCapture ? _frame % 6 : 0;
+                int first = HasCapture ? (FastRays ? _frame / 2 : _frame) % 6 : 0;
                 int count = HasCapture ? 1 : 6;
                 for (int face = first; face < first + count; face++)
                 {
@@ -814,7 +828,7 @@ namespace LoogaSoft.Atmosphere
                 _screen.CameraPosition = position;
                 _screen.WindStep = _parameters.WindDirection * windStep;
                 _screen.LastViewProjection = _hasHistory ? _viewProjection : viewProjection;
-                _screen.Trace = new Vector4(camera.fieldOfView * Mathf.Deg2Rad / _screen.Height, 1f, 0f, 0f);
+                _screen.Trace = new Vector4(camera.fieldOfView * Mathf.Deg2Rad / _screen.Height, FastRays ? FastStepLength : 1f, 0f, 0f);
                 _viewProjection = viewProjection;
             }
 

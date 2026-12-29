@@ -22,14 +22,29 @@ namespace LoogaSoft.PostProcessing
         public const string Stp = nameof(UpscalingFilterSelection.STP);
 #endif
 
-        /// <summary>True when the URP STP upscaler is the upscaler. STP replaces the temporal antialiasing.</summary>
-        public static bool UsesStp
+#if UNITY_6000_7_OR_NEWER
+        // The upscalers that make the picture from one frame only. All others also do the work of the temporal antialiasing.
+        private static readonly string[] s_spatialUpscalers = { Auto, Linear, "unity.point", "amd.fsr1" };
+        private static string s_checkedName;
+        private static bool s_isTemporal;
+#endif
+
+        /// <summary>True when the upscaler replaces the temporal antialiasing, for example STP or FSR 3.</summary>
+        public static bool ReplacesTemporalAntialiasing
         {
             get
             {
 #if UNITY_6000_7_OR_NEWER
-                return RenderPipelineManager.currentPipeline is UniversalRenderPipeline pipeline &&
-                    pipeline.activeUpscalerName == STPIUpscaler.registeredName;
+                if (RenderPipelineManager.currentPipeline is not UniversalRenderPipeline pipeline) return false;
+
+                string name = pipeline.activeUpscalerName;
+                if (string.IsNullOrEmpty(name)) return false;
+                if (name == s_checkedName) return s_isTemporal;
+
+                s_checkedName = name;
+                s_isTemporal = !Array.Exists(s_spatialUpscalers, id =>
+                    UpscalerRegistry.s_RegisteredUpscalers.TryGetValue(id, out var upscaler) && upscaler.DisplayName == name);
+                return s_isTemporal;
 #else
                 return Current == Stp;
 #endif

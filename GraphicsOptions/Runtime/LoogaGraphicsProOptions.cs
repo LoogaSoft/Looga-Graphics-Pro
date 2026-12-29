@@ -103,6 +103,10 @@ namespace LoogaSoft.GraphicsOptions
                 "How sharp the volumetric clouds are. The clouds and their shadows stay the same for all players.\n" +
                 "Low: a third of the screen resolution.\nMedium: half.\nHigh: full.",
                 new[] { "Low", "Medium", "High" }, SetClouds));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.cloud-rays", LoogaQualityGroup.Effects, "Cloud Detail",
+                "How exactly the volumetric clouds are calculated. Their place and their shadows on the land stay the same.\n" +
+                "Low: longer steps through the clouds, and slower updates of their shadows and of their light in the sky.\nHigh: the full detail.",
+                new[] { "Low", "High" }, new[] { 0, 1 }, level => LoogaSkyCloudsRenderer.FastRays = level == 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.volumetric-fog", Developer, "Fog Detail",
                 "The size of the cells that calculate the volumetric fog. It changes nothing while the height fog has no volumetric fog.\n" +
                 "Low: cells twice as wide, high and deep.\nHigh: the project setting.",
@@ -120,6 +124,12 @@ namespace LoogaSoft.GraphicsOptions
                 "How the Game view calms the edges of leaves and grass over several frames. It needs a camera with TAA. The Scene " +
                 "view does not change.\nUnity: the TAA of the render pipeline.\nLooga: a longer memory, calmer and sharper.",
                 new[] { "Unity", "Looga" }, level => LoogaTemporalAntialiasing.Override = level < 0 ? null : level == 1));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaling", LoogaQualityGroup.Upscaling, "Upscaling",
+                "The Game view draws fewer pixels and AMD FSR 3 makes the full picture from several frames.\nPerformance: half the width " +
+                "and height.\nBalanced: 59 %.\nQuality: 67 %.\nOff: all pixels are drawn.",
+                new[] { "Performance", "Balanced", "Quality", "Off" }, new[] { 2, 3 },
+                level => LoogaUpscaling.SetMode(level < 0 ? LoogaUpscalingMode.Off : LoogaUpscalingMode.Performance - level),
+                () => LoogaUpscaling.IsAvailable));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.combined-post", Developer, "Combined Post Processing",
                 "One pass for bloom, exposure, vignette and tonemapping, in place of the effects pass of Unity. The picture is the same.\n" +
                 "Separate: always the separate passes.\nCombined: one pass when no other Unity effect is active.",
