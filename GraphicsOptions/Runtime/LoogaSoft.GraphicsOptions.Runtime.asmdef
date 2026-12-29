@@ -5,6 +5,7 @@
     "LoogaSoft.Atmosphere.Runtime",
     "LoogaSoft.GlobalIllumination.Runtime",
     "LoogaSoft.Instancing.Runtime",
+    "LoogaSoft.Latency.Runtime",
     "LoogaSoft.Lighting.Runtime",
     "LoogaSoft.LightSwarm.Runtime",
     "LoogaSoft.Shadows.Runtime",

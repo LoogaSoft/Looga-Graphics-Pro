@@ -15,6 +15,10 @@
 - New: players choose the upscaler and its mode (Automatic, Ultra Performance, Performance, Balanced, Quality, Native, Off). Low uses Automatic:
   Performance with DLSS, Balanced with FSR 3. A menu shows these options with `LoogaGraphicsOptions.GetPlayerOptions` and
   `LoogaGraphicsOptions.ShowsLevel`. `LoogaGraphicsOption.ForPlayers` makes an option a setting for players, and `SaveChoices` saves it.
+- New: the option Low Latency for players (`LoogaLatency`, folder Latency): NVIDIA Reflex Low Latency (GeForce 900 and newer) and AMD Radeon
+  Anti-Lag 2 (RX 5000 and newer). The game waits before it reads the input, so finished frames do not wait for the GPU. The default is
+  On. It needs a Windows build with Direct3D 12. Other cards do not show the option. Test program without Unity (RTX 5080, GPU-bound):
+  12.6 to 5.1 ms from the input to the finished picture, with the same frame rate. Anti-Lag 2 was not tested on an AMD card.
 - Changed: with DLSS or FSR 3, URP does not sharpen the picture again (the sharpening of the TAA of the camera). It made the grid of the drawn pixels
   visible.
 - Changed: with a temporal upscaler, the pattern of the soft shadow rays moves in each frame (`LoogaShadowRendererFeature.MovesRaysWithUpscaler`).

@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 
 namespace LoogaSoft.GraphicsOptions
 {
     /// <summary>
     /// The graphics settings of the game. A menu shows an overall quality and the <see cref="Groups"/>. Below each group it shows the options
-    /// that players set themselves (<see cref="GetPlayerOptions"/>). Packages and the project register the options, so a menu needs no change
+    /// that players set themselves (<see cref="GetPlayerOptions"/>), then the <see cref="GetOtherPlayerOptions"/>. Packages and the project register the options, so a menu needs no change
     /// for a new option.
     /// </summary>
     public static class LoogaGraphicsOptions
@@ -41,6 +42,15 @@ namespace LoogaSoft.GraphicsOptions
             foreach (LoogaGraphicsOption option in s_options)
             {
                 if (option.IsForPlayers && option.Category == group.Name && option.IsAvailable) yield return option;
+            }
+        }
+
+        /// <summary>The options for players that belong to no group, for example the input delay. A menu shows them after the groups.</summary>
+        public static IEnumerable<LoogaGraphicsOption> GetOtherPlayerOptions()
+        {
+            foreach (LoogaGraphicsOption option in s_options)
+            {
+                if (option.IsForPlayers && option.IsAvailable && !LoogaQualityGroup.All.Any(group => group.Name == option.Category)) yield return option;
             }
         }
 

@@ -2,6 +2,7 @@ using System;
 using LoogaSoft.Atmosphere;
 using LoogaSoft.GlobalIllumination;
 using LoogaSoft.Instancing;
+using LoogaSoft.Latency;
 using LoogaSoft.Lighting;
 using LoogaSoft.LightSwarm;
 using LoogaSoft.PostProcessing;
@@ -136,6 +137,14 @@ namespace LoogaSoft.GraphicsOptions
                 "smooths the edges.\nOff: 100 % without the upscaler.",
                 s_upscalingModes, new[] { 0, s_upscalingModes.Length - 1 }, level => LoogaUpscaling.SetMode(GetUpscalingMode(level)),
                 () => LoogaUpscaling.IsAvailable).ForPlayers());
+            // The levels are in the order of LoogaLatencyMode.
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.low-latency", "Input", "Low Latency",
+                "Shortens the time from an input to the picture that shows it (NVIDIA Reflex or AMD Anti-Lag 2). It helps most when the graphics " +
+                "card is the slowest part. It works only in the built game.\nAutomatic: On.\nOff: the game does not wait for the graphics card.\n" +
+                "On: the game reads the input as late as possible.\nOn + Boost: the graphics card also keeps its highest clock. It needs more power " +
+                "(only NVIDIA).",
+                new[] { "Off", "On", "On + Boost" }, level => LoogaLatency.Mode = level < 0 ? LoogaLatency.DefaultMode : (LoogaLatencyMode)level,
+                () => LoogaLatency.Technology != LoogaLatencyTechnology.None).ForPlayers(level => LoogaLatency.IsSupported((LoogaLatencyMode)level)));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.combined-post", Developer, "Combined Post Processing",
                 "One pass for bloom, exposure, vignette and tonemapping, in place of the effects pass of Unity. The picture is the same.\n" +
                 "Separate: always the separate passes.\nCombined: one pass when no other Unity effect is active.",

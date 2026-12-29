@@ -146,19 +146,25 @@ namespace LoogaSoft.GraphicsOptions.Editor
                     _options.Add(CreateFoldout("Details", group.Id,
                         LoogaGraphicsOptions.Options.Where(option => option.Group == group && !option.IsForPlayers)));
                 }
-                foreach (LoogaGraphicsOption option in LoogaGraphicsOptions.GetPlayerOptions(group))
-                {
-                    DropdownField row = CreateOptionRow(option);
-                    row.style.marginTop = 6f;
-                    _options.Add(row);
-                }
+                AddPlayerOptions(LoogaGraphicsOptions.GetPlayerOptions(group));
             }
+            AddPlayerOptions(LoogaGraphicsOptions.GetOtherPlayerOptions());
             foreach (IGrouping<string, LoogaGraphicsOption> category in LoogaGraphicsOptions.Options
                 .Where(option => option.Group == null && !option.IsForPlayers).GroupBy(option => option.Category).OrderBy(category => category.Key))
             {
                 Foldout foldout = CreateFoldout(category.Key, category.Key, category);
                 foldout.style.marginTop = 10f;
                 _options.Add(foldout);
+            }
+        }
+
+        private void AddPlayerOptions(IEnumerable<LoogaGraphicsOption> options)
+        {
+            foreach (LoogaGraphicsOption option in options)
+            {
+                DropdownField row = CreateOptionRow(option);
+                row.style.marginTop = 6f;
+                _options.Add(row);
             }
         }
 
