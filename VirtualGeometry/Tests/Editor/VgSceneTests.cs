@@ -711,7 +711,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             int clusterWords = VgCluster.Stride / 4;
             var expected = new List<uint>(MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters).ToArray());
 
-            int AddStream(uint[] stream)
+            int AddStream(IEnumerable<uint> stream)
             {
                 int start = expected.Count;
                 expected.AddRange(stream);
@@ -816,11 +816,10 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         // The words of a cluster stream at its new start equal the words at its start in the mesh data.
-        private static void CheckSlice(VgScene scene, uint[] stream, uint start, uint gpuStart, int count, string label)
+        private static void CheckSlice(VgScene scene, VgWords stream, uint start, uint gpuStart, int count, string label)
         {
             if (count == 0) return;
-            var expected = new uint[count];
-            Array.Copy(stream, start, expected, 0, count);
+            uint[] expected = stream.AsSpan(start, count).ToArray();
             Assert.That(ReadWords(scene, (int)gpuStart, count), Is.EqualTo(expected), label);
         }
 

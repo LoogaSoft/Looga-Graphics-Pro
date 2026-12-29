@@ -233,11 +233,9 @@ namespace LoogaSoft.VirtualGeometry.Tests
             };
         }
 
-        private static uint[] Slice(uint[] words, uint start, int count)
+        private static uint[] Slice(VgWords words, uint start, int count)
         {
-            var slice = new uint[count];
-            System.Array.Copy(words, start, slice, 0, count);
-            return slice;
+            return words.AsSpan(start, count).ToArray();
         }
     }
 }

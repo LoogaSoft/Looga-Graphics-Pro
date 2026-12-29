@@ -1280,12 +1280,12 @@ namespace LoogaSoft.VirtualGeometry
             {
                 _rangeBuffer?.Release();
                 _rangeBuffer = CreateRows(Math.Max(MinimumRanges, _ranges.Length) * RangeWords, "Looga VG Ranges");
-                var dead = new uint[WordCount(_rangeBuffer)];
+                using var dead = new VgWords(WordCount(_rangeBuffer));
                 for (int word = 0; word < dead.Length; word += RangeWords)
                 {
                     dead[word] = DeadMesh;
                 }
-                _rangeBuffer.SetData(dead);
+                _rangeBuffer.SetData(dead.AsNativeArray());
                 // The new buffer gets every range entry, also the ones that the GPU had before.
                 for (int range = 0; range < RangeHighWater; range++)
                 {

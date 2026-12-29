@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using Unity.Collections;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
@@ -58,10 +59,10 @@ namespace LoogaSoft.VirtualGeometry
                 writer.Write(field.Precision);
             }
             WriteArray(writer, data.Clusters);
-            WriteArray(writer, data.Positions);
-            WriteArray(writer, data.Attributes);
-            WriteArray(writer, data.AttributeRanges);
-            WriteArray(writer, data.Triangles);
+            WriteWords(writer, data.Positions);
+            WriteWords(writer, data.Attributes);
+            WriteWords(writer, data.AttributeRanges);
+            WriteWords(writer, data.Triangles);
             if (version == VgMeshData.PagedFormatVersion) WritePaged(writer, data.Paged);
         }
 
@@ -132,10 +133,10 @@ namespace LoogaSoft.VirtualGeometry
                     };
                 }
                 data.Clusters = ReadArray<VgCluster>(reader);
-                data.Positions = ReadArray<uint>(reader);
-                data.Attributes = ReadArray<uint>(reader);
-                data.AttributeRanges = ReadArray<uint>(reader);
-                data.Triangles = ReadArray<uint>(reader);
+                data.Positions = ReadWords(reader);
+                data.Attributes = ReadWords(reader);
+                data.AttributeRanges = ReadWords(reader);
+                data.Triangles = ReadWords(reader);
                 if (version == VgMeshData.PagedFormatVersion) data.Paged = ReadPaged(reader);
                 string damage = data.FindDamage();
                 if (damage == null && version == VgMeshData.FormatVersion && data.HasBricks)
@@ -219,13 +220,32 @@ namespace LoogaSoft.VirtualGeometry
             writer.Write(MemoryMarshal.AsBytes(array.AsSpan()));
         }
 
+        private static void WriteWords(BinaryWriter writer, VgWords words)
+        {
+            writer.Write(words.Length);
+            writer.Write(MemoryMarshal.AsBytes(words.AsSpan()));
+        }
+
         private static T[] ReadArray<T>(BinaryReader reader) where T : unmanaged
         {
             int size = Marshal.SizeOf<T>();
             long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
             var array = new T[ReadCount(reader, remaining / size)];
-            Span<byte> bytes = MemoryMarshal.AsBytes(array.AsSpan());
-            // In blocks, so a file reader needs no second copy of a large array.
+            ReadBytes(reader, MemoryMarshal.AsBytes(array.AsSpan()));
+            return array;
+        }
+
+        private static VgWords ReadWords(BinaryReader reader)
+        {
+            long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
+            var words = new VgWords(ReadCount(reader, remaining / sizeof(uint)), NativeArrayOptions.UninitializedMemory);
+            ReadBytes(reader, MemoryMarshal.AsBytes(words.AsSpan()));
+            return words;
+        }
+
+        // In blocks, so a file reader needs no second copy of a large array.
+        private static void ReadBytes(BinaryReader reader, Span<byte> bytes)
+        {
             for (int offset = 0; offset < bytes.Length;)
             {
                 int read = reader.Read(bytes.Slice(offset, Math.Min(ReadBlock, bytes.Length - offset)));
@@ -233,8 +253,6 @@ namespace LoogaSoft.VirtualGeometry
 
                 offset += read;
             }
-
-            return array;
         }
 
         // A count that cannot be larger than the data that is left, so damaged bytes do not allocate huge arrays.

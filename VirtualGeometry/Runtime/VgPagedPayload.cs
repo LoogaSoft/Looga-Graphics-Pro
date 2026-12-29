@@ -229,9 +229,9 @@ namespace LoogaSoft.VirtualGeometry
             }
 
             VgMeshData paged = data.ShallowCopy();
-            paged.Positions = Array.Empty<uint>();
-            paged.Attributes = Array.Empty<uint>();
-            paged.Triangles = Array.Empty<uint>();
+            paged.Positions = VgWords.Empty;
+            paged.Attributes = VgWords.Empty;
+            paged.Triangles = VgWords.Empty;
             paged.Paged = payload;
             payload.Layout = layout;
             return paged;
@@ -259,9 +259,9 @@ namespace LoogaSoft.VirtualGeometry
                 attributes += VgPageLayout.AttributeWords(cluster);
                 triangles += VgPageLayout.TriangleWords(cluster);
             }
-            var positionStream = new uint[positions];
-            var attributeStream = new uint[attributes];
-            var triangleStream = new uint[triangles];
+            var positionStream = new VgWords(checked((int)positions));
+            var attributeStream = new VgWords(checked((int)attributes));
+            var triangleStream = new VgWords(checked((int)triangles));
             int positionCursor = 0;
             int attributeCursor = 0;
             int triangleCursor = 0;
@@ -282,16 +282,16 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     VgCluster cluster = clusters[index];
                     int count = VgPageLayout.PositionWords(cluster);
-                    Array.Copy(words, layout.PositionOffsets[index], positionStream, positionCursor, count);
+                    words.AsSpan(layout.PositionOffsets[index], count).CopyTo(positionStream.AsSpan(positionCursor, count));
                     // A cluster without positions keeps the word: a voxel cluster keeps its voxel steps there.
                     if (count > 0) cluster.PositionStart = (uint)positionCursor;
                     positionCursor += count;
                     count = VgPageLayout.AttributeWords(cluster);
-                    Array.Copy(words, layout.AttributeOffsets[index], attributeStream, attributeCursor, count);
+                    words.AsSpan(layout.AttributeOffsets[index], count).CopyTo(attributeStream.AsSpan(attributeCursor, count));
                     cluster.AttributeStart = (uint)attributeCursor;
                     attributeCursor += count;
                     count = VgPageLayout.TriangleWords(cluster);
-                    Array.Copy(words, layout.TriangleOffsets[index], triangleStream, triangleCursor, count);
+                    words.AsSpan(layout.TriangleOffsets[index], count).CopyTo(triangleStream.AsSpan(triangleCursor, count));
                     cluster.TriangleStart = (uint)triangleCursor;
                     triangleCursor += count;
                     clusters[index] = cluster;

@@ -46,7 +46,7 @@ namespace LoogaSoft.VirtualGeometry
     /// rank of a voxel (the first rank of its brick plus the set mask bits before its bit) gives its attribute codes and
     /// its voxel word. A brick holds geometry only: the renderer runs the material at the voxel
     /// attributes (as Unreal Nanite voxels), so a material change needs no build.
-    /// <see cref="VgMeshDecoder"/> is the CPU reference of the decoding.
+    /// <see cref="VgMeshDecoder"/> is the CPU reference of the decoding. The streams are in native memory (<see cref="VgWords"/>).
     /// </remarks>
     [Serializable]
     public sealed class VgMeshData
@@ -192,16 +192,16 @@ namespace LoogaSoft.VirtualGeometry
         public VgCluster[] Clusters;
 
         /// <summary>Bit-packed grid offsets of the cluster vertices.</summary>
-        public uint[] Positions;
+        [NonSerialized] public VgWords Positions;
 
         /// <summary>Bit-packed attribute codes of the cluster vertices.</summary>
-        public uint[] Attributes;
+        [NonSerialized] public VgWords Attributes;
 
         /// <summary>The minimum code and the bits of each component, for each cluster.</summary>
-        public uint[] AttributeRanges;
+        [NonSerialized] public VgWords AttributeRanges;
 
         /// <summary>Bit-packed triangles of the clusters.</summary>
-        public uint[] Triangles;
+        [NonSerialized] public VgWords Triangles;
 
         /// <summary>
         /// The parts and cards of an assembly (<see cref="VgMeshBuilder.BuildAssembly"/>), or null for a plain mesh.

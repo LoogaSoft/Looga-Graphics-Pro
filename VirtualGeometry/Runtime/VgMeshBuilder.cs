@@ -678,7 +678,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // Appends a word range to a stream; returns its new start.
-        private static int CopyWords(uint[] source, int start, int count, List<uint> target)
+        private static int CopyWords(VgWords source, int start, int count, List<uint> target)
         {
             int first = target.Count;
             for (int word = 0; word < count; word++)
@@ -2316,10 +2316,9 @@ namespace LoogaSoft.VirtualGeometry
                         TriangleStream = triangleStream
                     }.Schedule(clusterCount, 16).Complete();
                     WriteBricks(dag, voxelShapes, layout, triangleStream);
-                    data.Positions = positionStream.ToArray();
-                    data.Attributes = attributeStream.ToArray();
-                    data.Triangles = triangleStream.ToArray();
-                    data.AttributeRanges = ranges;
+                    data.Positions = new VgWords(positionStream.AsReadOnlySpan());
+                    data.Attributes = new VgWords(attributeStream.AsReadOnlySpan());
+                    data.Triangles = new VgWords(triangleStream.AsReadOnlySpan());
                 }
                 finally
                 {
@@ -2399,11 +2398,11 @@ namespace LoogaSoft.VirtualGeometry
                 // The attribute ranges of a cluster are found by its index, so they follow the new order.
                 int[] order = ClusterOrder(dag);
                 var sorted = new VgCluster[clusterCount];
-                var sortedRanges = new uint[data.AttributeRanges.Length];
+                var sortedRanges = new uint[ranges.Length];
                 for (int index = 0; index < clusterCount; index++)
                 {
                     sorted[index] = data.Clusters[order[index]];
-                    Array.Copy(data.AttributeRanges, order[index] * data.RangeStride, sortedRanges,
+                    Array.Copy(ranges, order[index] * data.RangeStride, sortedRanges,
                         index * data.RangeStride, data.RangeStride);
                 }
                 data.Clusters = sorted;

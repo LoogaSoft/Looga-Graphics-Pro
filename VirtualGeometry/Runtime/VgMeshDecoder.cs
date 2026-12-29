@@ -15,9 +15,9 @@ namespace LoogaSoft.VirtualGeometry
             int bitsY = cluster.PositionBitsY;
             int bitsZ = cluster.PositionBitsZ;
             long bit = cluster.PositionStart * 32L + (long)local * (bitsX + bitsY + bitsZ);
-            uint x = ReadBits(data.Positions, ref bit, bitsX);
-            uint y = ReadBits(data.Positions, ref bit, bitsY);
-            uint z = ReadBits(data.Positions, ref bit, bitsZ);
+            uint x = data.Positions.ReadBits(ref bit, bitsX);
+            uint y = data.Positions.ReadBits(ref bit, bitsY);
+            uint z = data.Positions.ReadBits(ref bit, bitsZ);
             return new Vector3(cluster.GridMin.x + (int)x, cluster.GridMin.y + (int)y, cluster.GridMin.z + (int)z) *
                 data.PositionStep;
         }
@@ -133,11 +133,11 @@ namespace LoogaSoft.VirtualGeometry
             int indexBits = cluster.IndexBits;
             int materialBits = cluster.MaterialBits;
             long bit = cluster.TriangleStart * 32L + (long)triangle * (3 * indexBits + materialBits);
-            a = (int)ReadBits(data.Triangles, ref bit, indexBits);
-            b = (int)ReadBits(data.Triangles, ref bit, indexBits);
-            c = (int)ReadBits(data.Triangles, ref bit, indexBits);
+            a = (int)data.Triangles.ReadBits(ref bit, indexBits);
+            b = (int)data.Triangles.ReadBits(ref bit, indexBits);
+            c = (int)data.Triangles.ReadBits(ref bit, indexBits);
             // A cluster with one material stores no material bits: the mask has the one slot.
-            material = materialBits > 0 ? (int)ReadBits(data.Triangles, ref bit, materialBits) :
+            material = materialBits > 0 ? (int)data.Triangles.ReadBits(ref bit, materialBits) :
                 TrailingZeros(cluster.MaterialMask);
         }
 
@@ -205,7 +205,7 @@ namespace LoogaSoft.VirtualGeometry
                 for (int code = 0; code < codes.Length; code++)
                 {
                     int bits = ComponentBits(data, rangeStart, components, component);
-                    codes[code] = data.AttributeRanges[rangeStart + component] + ReadBits(data.Attributes, ref bit, bits);
+                    codes[code] = data.AttributeRanges[rangeStart + component] + data.Attributes.ReadBits(ref bit, bits);
                     component++;
                 }
                 value = Decode(field, codes);
@@ -245,21 +245,6 @@ namespace LoogaSoft.VirtualGeometry
         private static int ComponentBits(VgMeshData data, int rangeStart, int components, int component)
         {
             return (int)(data.AttributeRanges[rangeStart + components + component / 4] >> (component % 4 * 8) & 255);
-        }
-
-        private static uint ReadBits(uint[] words, ref long bit, int count)
-        {
-            if (count == 0) return 0;
-
-            int word = (int)(bit >> 5);
-            int shift = (int)(bit & 31);
-            ulong value = words[word] >> shift;
-            if (shift + count > 32)
-            {
-                value |= (ulong)words[word + 1] << (32 - shift);
-            }
-            bit += count;
-            return (uint)(value & ((1UL << count) - 1));
         }
 
         private static uint UnorderedHalf(uint code)

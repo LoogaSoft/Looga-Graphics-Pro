@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using LoogaSoft.Instancing;
 using LoogaSoft.Shadows;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -293,11 +294,12 @@ namespace LoogaSoft.VirtualGeometry
         // Material sets whose bin words the next flush uploads.
         private readonly List<int> _dirtySets = new();
         private readonly uint[] _setWords = new uint[MaterialSetWords];
+        private readonly uint[] _lastRow = new uint[RowWords];
         private readonly List<Material> _newMaterials = new();
         private readonly List<Material> _newOpaqueLeaves = new();
 
         // CPU state of each instance slot.
-        private uint[] _records = Array.Empty<uint>();
+        private VgWords _records = VgWords.Empty;
         private MeshEntry[] _instanceMeshes = Array.Empty<MeshEntry>();
         private int[] _instanceMaterialSets = Array.Empty<int>();
         private Bounds[] _worldBounds = Array.Empty<Bounds>();
@@ -321,7 +323,7 @@ namespace LoogaSoft.VirtualGeometry
         private GraphicsBuffer _materialBins;
         private GraphicsBuffer _uploads;
         private int _meshTableSlots;
-        private uint[] _uploadWords = Array.Empty<uint>();
+        private VgWords _uploadWords = VgWords.Empty;
         private bool _disposed;
 
         /// <summary>Creates an empty scene.</summary>
@@ -678,7 +680,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     int like = handles[index % row];
                     int record = handles[index] * InstanceWords;
-                    Array.Copy(_records, like * InstanceWords + 24, _records, record + 24, 4);
+                    _records.AsSpan(like * InstanceWords + 24, 4).CopyTo(_records.AsSpan(record + 24, 4));
                     _records[record + 26] &= ~MirroredFlag;
                     WriteCustomData(record, customData[index / row]);
                     WriteTransformRecord(handles[index], transforms[index], _instanceMeshes[like].Bounds);
@@ -942,7 +944,7 @@ namespace LoogaSoft.VirtualGeometry
             ReleaseMaterialSet(_instanceMaterialSets[handle]);
             _instanceMeshes[handle] = null;
             int record = handle * InstanceWords;
-            Array.Clear(_records, record, InstanceWords);
+            _records.AsSpan(record, InstanceWords).Clear();
             _records[record + 24] = DeadMesh;
             _worldBounds[handle] = default;
             QueueUpload(handle);
@@ -978,7 +980,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The CPU copy of an instance record (<see cref="InstanceWords"/> words).</summary>
         internal ReadOnlySpan<uint> GetRecord(int handle)
         {
-            return new ReadOnlySpan<uint>(_records, handle * InstanceWords, InstanceWords);
+            return _records.AsSpan(handle * InstanceWords, InstanceWords);
         }
 
         /// <summary>The mesh slot of the resident copy of a mesh, or -1 when no instance uses the mesh.</summary>
@@ -1058,7 +1060,10 @@ namespace LoogaSoft.VirtualGeometry
 
         private void GrowInstances(int capacity)
         {
-            Array.Resize(ref _records, capacity * InstanceWords);
+            VgWords records = _records;
+            _records = new VgWords(capacity * InstanceWords);
+            records.AsSpan().CopyTo(_records.AsSpan());
+            records.Dispose();
             Array.Resize(ref _instanceMeshes, capacity);
             Array.Resize(ref _instanceMaterialSets, capacity);
             Array.Resize(ref _worldBounds, capacity);
@@ -1643,21 +1648,19 @@ namespace LoogaSoft.VirtualGeometry
 
         // Writes a stream from the row at the cursor. A buffer with 16-byte rows takes whole rows only, so the stream ends
         // with zero padding.
-        private int WriteStream(uint[] stream, ref int cursor)
+        private int WriteStream(VgWords stream, ref int cursor)
         {
             int start = cursor;
-            int words = RowAligned(stream.Length);
-            if (words > 0)
+            int wholeRows = stream.Length / RowWords * RowWords;
+            if (wholeRows > 0) _meshData.SetData(stream.AsNativeArray(), 0, cursor, wholeRows);
+            if (wholeRows < stream.Length)
             {
-                uint[] rows = stream;
-                if (words != stream.Length)
-                {
-                    rows = new uint[words];
-                    Array.Copy(stream, rows, stream.Length);
-                }
-                _meshData.SetData(rows, 0, cursor, words);
+                Array.Clear(_lastRow, 0, RowWords);
+                stream.AsSpan(wholeRows, stream.Length - wholeRows).CopyTo(_lastRow);
+                _meshData.SetData(_lastRow, 0, cursor + wholeRows, RowWords);
             }
-            cursor += words;
+            GC.KeepAlive(stream);
+            cursor += RowAligned(stream.Length);
             return start;
         }
 
@@ -2001,7 +2004,9 @@ namespace LoogaSoft.VirtualGeometry
             int words = writes * 2 * RowWords;
             if (_uploadWords.Length < words)
             {
-                _uploadWords = new uint[Math.Max(words, _uploadWords.Length * 2)];
+                int length = Math.Max(words, _uploadWords.Length * 2);
+                _uploadWords.Dispose();
+                _uploadWords = new VgWords(length, NativeArrayOptions.UninitializedMemory);
             }
             int batchRows = Math.Min(writes, UploadBatchWrites) * 2;
             if (_uploads == null || _uploads.count < batchRows)
@@ -2018,6 +2023,8 @@ namespace LoogaSoft.VirtualGeometry
                 ResizeInstanceBuffer();
             }
 
+            Span<uint> records = _records.AsSpan();
+            Span<uint> uploadWords = _uploadWords.AsSpan();
             int upload = 0;
             for (int index = 0; index < _pendingUploads.Count && upload < count; index++)
             {
@@ -2030,17 +2037,18 @@ namespace LoogaSoft.VirtualGeometry
                 for (int row = 0; row < RowsPerInstance; row++)
                 {
                     int write = target + row * 2 * RowWords;
-                    _uploadWords[write] = (uint)(slot * RowsPerInstance + row);
-                    _uploadWords[write + 1] = 0;
-                    _uploadWords[write + 2] = 0;
-                    _uploadWords[write + 3] = 0;
-                    Array.Copy(_records, slot * InstanceWords + row * RowWords, _uploadWords, write + RowWords, RowWords);
+                    uploadWords[write] = (uint)(slot * RowsPerInstance + row);
+                    uploadWords[write + 1] = 0;
+                    uploadWords[write + 2] = 0;
+                    uploadWords[write + 3] = 0;
+                    records.Slice(slot * InstanceWords + row * RowWords, RowWords)
+                        .CopyTo(uploadWords.Slice(write + RowWords, RowWords));
                 }
                 bool live = !waiting && _instanceMeshes[slot] != null;
                 if (waiting)
                 {
                     // Word 24 (the mesh) is the first word of row 6.
-                    _uploadWords[target + 24 / RowWords * 2 * RowWords + RowWords + 24 % RowWords] = DeadMesh;
+                    uploadWords[target + 24 / RowWords * 2 * RowWords + RowWords + 24 % RowWords] = DeadMesh;
                 }
                 else
                 {
@@ -2048,7 +2056,7 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 _gpuLive[slot] = live;
 
-                bool casts = live && (_records[slot * InstanceWords + 26] & CastShadowsFlag) != 0;
+                bool casts = live && (records[slot * InstanceWords + 26] & CastShadowsFlag) != 0;
                 Bounds bounds = live ? _worldBounds[slot] : default;
                 if (_gpuCasts[slot] && (!casts || _gpuBounds[slot] != bounds))
                 {
@@ -2061,7 +2069,8 @@ namespace LoogaSoft.VirtualGeometry
                 _gpuBounds[slot] = bounds;
                 _gpuCasts[slot] = casts;
             }
-            _uploads.SetData(_uploadWords, 0, 0, batchRows * RowWords);
+            NativeArray<uint> uploads = _uploadWords.AsNativeArray();
+            _uploads.SetData(uploads, 0, 0, batchRows * RowWords);
 
             _commands.Clear();
             _commands.SetComputeBufferParam(_shader, _scatterRowsKernel, ScatterUploadsId, _uploads);
@@ -2073,7 +2082,7 @@ namespace LoogaSoft.VirtualGeometry
                 // Each dispatch reads its writes from the start of the buffer: move the batch there first.
                 if (start > 0)
                 {
-                    _commands.SetBufferData(_uploads, _uploadWords, start * 2 * RowWords, 0, batch * 2 * RowWords);
+                    _commands.SetBufferData(_uploads, uploads, start * 2 * RowWords, 0, batch * 2 * RowWords);
                 }
                 _commands.SetComputeIntParam(_shader, ScatterCountId, batch);
                 _commands.DispatchCompute(_shader, _scatterRowsKernel, (batch + GroupSize - 1) / GroupSize, 1, 1);
@@ -2081,7 +2090,8 @@ namespace LoogaSoft.VirtualGeometry
             Graphics.ExecuteCommandBuffer(_commands);
             if (_uploadWords.Length > KeptUploadWords)
             {
-                _uploadWords = Array.Empty<uint>();
+                _uploadWords.Dispose();
+                _uploadWords = VgWords.Empty;
                 // The command buffer keeps a copy of the batches until its next clear.
                 _commands.Clear();
             }
@@ -2249,14 +2259,14 @@ namespace LoogaSoft.VirtualGeometry
                 CopyRows(source, _instances, WordCount(source));
                 source.Release();
             }
-            var dead = new uint[(_instanceCapacity - firstNew) * InstanceWords];
+            using var dead = new VgWords((_instanceCapacity - firstNew) * InstanceWords);
             for (int slot = 0; slot < _instanceCapacity - firstNew; slot++)
             {
                 dead[slot * InstanceWords + 24] = DeadMesh;
             }
             if (dead.Length > 0)
             {
-                _instances.SetData(dead, 0, firstNew * InstanceWords, dead.Length);
+                _instances.SetData(dead.AsNativeArray(), 0, firstNew * InstanceWords, dead.Length);
             }
         }
 
@@ -2348,6 +2358,8 @@ namespace LoogaSoft.VirtualGeometry
             ReleaseNearest();
             ReleaseHeights();
             _commands.Release();
+            _uploadWords.Dispose();
+            _uploadWords = VgWords.Empty;
             _meshData = null;
             _meshTable = null;
             _instances = null;

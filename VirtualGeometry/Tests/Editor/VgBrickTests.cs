@@ -465,7 +465,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             data.Triangles = triangles.ToArray();
 
             var ranges = new uint[data.RangeStride];
-            Array.Copy(data.AttributeRanges, ranges, data.ComponentCount);
+            data.AttributeRanges.AsSpan(0, data.ComponentCount).CopyTo(ranges);
             var allRanges = new List<uint>(data.AttributeRanges);
             allRanges.AddRange(ranges);
             data.AttributeRanges = allRanges.ToArray();

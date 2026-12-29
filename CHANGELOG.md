@@ -8,7 +8,12 @@
 - Fixed: colour variants of a tree with the same mesh replaced the virtual geometry data of each other in the editor cache,
   so each prefab read its file again and kept its own copy in memory. Files with equal data now share one copy.
 - Fixed: the script memory of the editor grew by about 0.5 GB or more in many script reloads and stayed until a restart. Each virtual
-  geometry file was read as one block. The files are now read in parts of 1 MB. Kubera World: no growth in 8 reloads.
+  geometry file was read as one block. The files are now read in parts of 1 MB. This removed only a part of the growth.
+- Fixed: the script memory of the editor still grew by about 0.4 GB in each script reload. The large streams of `VgMeshData`, the instance
+  records and the upload buffer are now outside the script heap (`VgWords`). Kubera World: no growth in 14 reloads, and 0.9 GB of script
+  memory in use in place of 2.6 GB. A script reload takes about 0.9 s longer, because Unity collects garbage more often.
+- Changed: `VgMeshData.Positions`, `Attributes`, `AttributeRanges` and `Triangles` have the type `VgWords` in place of `uint[]`. An array
+  converts to `VgWords` (a copy). The file format is the same.
 - Fixed: each script reload left the specular energy texture of the lighting in memory.
 - Changed: virtual geometry prepares the wind data of a plant on all processor cores. The data is the same. Kubera World: the freeze after a
   script reload falls from 20 to 11 s.

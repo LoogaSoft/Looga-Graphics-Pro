@@ -415,12 +415,11 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
-        private static void CheckSlice(VgScene scene, uint[] stream, uint start, uint gpuStart, int count, string label)
+        private static void CheckSlice(VgScene scene, VgWords stream, uint start, uint gpuStart, int count, string label)
         {
             if (count == 0) return;
 
-            var expected = new uint[count];
-            Array.Copy(stream, start, expected, 0, count);
+            uint[] expected = stream.AsSpan(start, count).ToArray();
             Assert.That(ReadWords(scene, (int)gpuStart, count), Is.EqualTo(expected), label);
         }
 

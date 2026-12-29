@@ -1034,8 +1034,8 @@ namespace LoogaSoft.VirtualGeometry
             for (int local = 0; local < decoded; local++)
             {
                 long bit = cluster.AttributeStart * 32L + (long)local * cluster.AttributeBits + offset;
-                uint codeU = minimumU + ReadBits(data.Attributes, ref bit, bitsU);
-                uint codeV = minimumV + ReadBits(data.Attributes, ref bit, bitsV);
+                uint codeU = minimumU + data.Attributes.ReadBits(ref bit, bitsU);
+                uint codeV = minimumV + data.Attributes.ReadBits(ref bit, bitsV);
                 float u = (int)(codeU ^ 0x80000000u) * inputs.Step;
                 float v = hasV ? (int)(codeV ^ 0x80000000u) * inputs.Step : 0f;
                 int x = Mathf.FloorToInt(u * inputs.Width);
@@ -1068,18 +1068,6 @@ namespace LoogaSoft.VirtualGeometry
         private static int ComponentBits(VgMeshData data, int rangeStart, int components, int component)
         {
             return (int)(data.AttributeRanges[rangeStart + components + component / 4] >> (component % 4 * 8) & 255);
-        }
-
-        private static uint ReadBits(uint[] words, ref long bit, int count)
-        {
-            if (count == 0) return 0;
-
-            int word = (int)(bit >> 5);
-            int shift = (int)(bit & 31);
-            ulong value = words[word] >> shift;
-            if (shift + count > 32) value |= (ulong)words[word + 1] << (32 - shift);
-            bit += count;
-            return (uint)(value & ((1UL << count) - 1));
         }
         #endregion
 

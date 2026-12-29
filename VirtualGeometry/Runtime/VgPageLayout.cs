@@ -217,12 +217,12 @@ namespace LoogaSoft.VirtualGeometry
             foreach (int index in source.Clusters)
             {
                 VgCluster cluster = data.Clusters[index];
-                Array.Copy(data.Positions, cluster.PositionStart, target, PositionOffsets[index],
-                    PositionWords(cluster));
-                Array.Copy(data.Attributes, cluster.AttributeStart, target, AttributeOffsets[index],
-                    AttributeWords(cluster));
-                Array.Copy(data.Triangles, cluster.TriangleStart, target, TriangleOffsets[index],
-                    TriangleWords(cluster));
+                data.Positions.AsSpan(cluster.PositionStart, PositionWords(cluster))
+                    .CopyTo(target.AsSpan(PositionOffsets[index]));
+                data.Attributes.AsSpan(cluster.AttributeStart, AttributeWords(cluster))
+                    .CopyTo(target.AsSpan(AttributeOffsets[index]));
+                data.Triangles.AsSpan(cluster.TriangleStart, TriangleWords(cluster))
+                    .CopyTo(target.AsSpan(TriangleOffsets[index]));
             }
         }
 
