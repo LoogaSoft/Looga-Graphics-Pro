@@ -475,7 +475,7 @@ namespace LoogaSoft.VirtualGeometry
                         _owner.ShadowErrorLimit, shadowView.TexelSize),
                     // The moving casters draw each frame: their cut is coarser (Unreal clamps the Nanite LOD of close
                     // moving foliage in virtual shadow maps). Cached fills keep the full detail.
-                    WindErrorPixels = windCasters == VgWindCasters.Only ? VgCameraRenderer.GetShadowErrorTexels(
+                    TriangleErrorPixels = windCasters == VgWindCasters.Only ? VgCameraRenderer.GetShadowErrorTexels(
                         _owner.ShadowErrorTexels * _owner.WindShadowDetailCap, _owner.ShadowErrorLimit,
                         shadowView.TexelSize) : 0f,
                     // Their meshes already in voxel clusters cut coarser again (VgCameraRenderer.MovingBrickShadowCoarseness).

@@ -307,6 +307,10 @@ namespace LoogaSoft.GraphicsOptions
                 "(comparisons).",
                 new[] { "Unmatched", "40 m", "60 m", "100 m", "180 m" },
                 new[] { 1, 2, 3, 4 }, ApplyTreeWindDistance));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.geometry-detail", LoogaQualityGroup.Foliage, "Plant and Rock Detail",
+                "How exact the shapes of near plants and rocks are.\nLow: they can differ by 4 pixels (a little faster).\n" +
+                "High (default): by 1 pixel. Far plants are the same in both.",
+                new[] { "Low", "High" }, new[] { 0, 1, 1, 1 }, level => VgCameraRenderer.TriangleErrorScale = level == 0 ? 4f : 1f));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.direct-gbuffer-writes", Developer, "Direct G-Buffer Writes",
                 "How the plants and rocks that shade in compute reach the picture buffers.\nOn (default): written directly (needs Looga " +
                 "lighting; less GPU memory).\nOff: through a shade target and a copy pass (comparisons). The picture is the same.",

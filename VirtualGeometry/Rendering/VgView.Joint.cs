@@ -309,7 +309,7 @@ namespace LoogaSoft.VirtualGeometry
             target[offset + 57] = view.Orthographic ? 1u : 0u;
             target[offset + 58] = view.ShadowView ? (uint)view.WindCasters : 0u;
             target[offset + 59] = 0u;
-            WriteVector(target, offset + 60, new Vector4(view.ErrorPixels, view.WindErrorPixels, view.WindBrickErrorPixels,
+            WriteVector(target, offset + 60, new Vector4(view.ErrorPixels, view.TriangleErrorPixels, view.WindBrickErrorPixels,
                 0f));
             target[offset + 64] = (uint)PageMaskWindowPages(view);
             target[offset + 65] = (uint)Mathf.Max(view.PageMaskLevel, 0);

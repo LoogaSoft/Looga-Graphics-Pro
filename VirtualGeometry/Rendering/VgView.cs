@@ -29,9 +29,9 @@ namespace LoogaSoft.VirtualGeometry
         public float PixelsPerUnit;
         public bool Orthographic;
         public float ErrorPixels;
-        // Dynamic wind views (VgWindCasters.Only): the largest error of their coarser cut, which stays above the voxel
-        // clusters of each mesh (LoogaVgCull.compute, MeshErrorLimit). At most ErrorPixels = no coarser cut.
-        public float WindErrorPixels;
+        // The largest error of a coarser cut that stays above the voxel clusters of each mesh (LoogaVgCull.compute,
+        // MeshErrorLimit): dynamic wind views (VgWindCasters.Only) and cameras at low quality. At most ErrorPixels = none.
+        public float TriangleErrorPixels;
         // Dynamic wind views: the error of the cut of a mesh whose cut is already in its voxel clusters (fewer, larger
         // bricks, LoogaVgCull.compute MeshErrorLimit). At most ErrorPixels = no coarser voxel cut.
         public float WindBrickErrorPixels;
@@ -296,7 +296,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int LodCameraId = Shader.PropertyToID("_VgLodCamera");
         private static readonly int OrthographicId = Shader.PropertyToID("_VgOrthographic");
         private static readonly int ErrorPixelsId = Shader.PropertyToID("_VgErrorPixels");
-        private static readonly int WindErrorPixelsId = Shader.PropertyToID("_VgWindErrorPixels");
+        private static readonly int TriangleErrorPixelsId = Shader.PropertyToID("_VgTriangleErrorPixels");
         private static readonly int WindBrickErrorPixelsId = Shader.PropertyToID("_VgWindBrickErrorPixels");
         private static readonly int CoarseCasterPixelsId = Shader.PropertyToID("_VgCoarseCasterPixels");
         private static readonly int MeshEntryWordsId = Shader.PropertyToID("_VgMeshEntryWords");
@@ -993,7 +993,7 @@ namespace LoogaSoft.VirtualGeometry
                 view.LodPosition.z, view.PixelsPerUnit));
             cmd.SetComputeIntParam(_shader, OrthographicId, view.Orthographic ? 1 : 0);
             cmd.SetComputeFloatParam(_shader, ErrorPixelsId, view.ErrorPixels);
-            cmd.SetComputeFloatParam(_shader, WindErrorPixelsId, view.WindErrorPixels);
+            cmd.SetComputeFloatParam(_shader, TriangleErrorPixelsId, view.TriangleErrorPixels);
             cmd.SetComputeFloatParam(_shader, WindBrickErrorPixelsId, view.WindBrickErrorPixels);
             cmd.SetComputeFloatParam(_shader, CoarseCasterPixelsId, view.ShadowView ? view.CoarseCasterPixels : 0f);
             cmd.SetComputeFloatParam(_shader, SoftwarePixelsId, view.SoftwarePixels);

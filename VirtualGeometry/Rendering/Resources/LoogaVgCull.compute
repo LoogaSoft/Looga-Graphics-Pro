@@ -170,9 +170,9 @@ uint _VgWindCasters;
 float4 _VgLodCamera;
 uint _VgOrthographic;
 float _VgErrorPixels;
-// The dynamic wind views (_VgWindCasters = 2): the largest error of their coarser cut (MeshErrorLimit). At most
-// _VgErrorPixels = no coarser cut.
-float _VgWindErrorPixels;
+// The largest error of a coarser cut that stays above the voxel clusters of each mesh (MeshErrorLimit): the dynamic wind
+// views (_VgWindCasters = 2) and the camera at low quality. At most _VgErrorPixels (also 0) = no coarser cut.
+float _VgTriangleErrorPixels;
 // The dynamic wind views: the error of the cut of a mesh whose cut is already in its voxel clusters (MeshErrorLimit).
 // At most _VgErrorPixels (also 0, when the renderer does not set it) = no coarser voxel cut.
 float _VgWindBrickErrorPixels;
@@ -254,7 +254,7 @@ struct VgViewState
     float4 lodCamera;
     uint orthographic;
     float errorPixels;
-    float windErrorPixels;
+    float triangleErrorPixels;
     float windBrickErrorPixels;
     uint windCasters;
     int4 pageMaskParameters;
@@ -275,7 +275,7 @@ VgViewState VgGlobalView()
     view.lodCamera = _VgLodCamera;
     view.orthographic = _VgOrthographic;
     view.errorPixels = _VgErrorPixels;
-    view.windErrorPixels = _VgWindErrorPixels;
+    view.triangleErrorPixels = _VgTriangleErrorPixels;
     view.windBrickErrorPixels = _VgWindBrickErrorPixels;
     view.windCasters = _VgWindCasters;
     view.pageMaskParameters = _VgPageMaskParameters;
@@ -1025,9 +1025,9 @@ void DeferCluster(uint slot, uint clusterId)
 }
 
 // The error limit of the cut of one mesh (one value for all its clusters, so the cut stays closed). The dynamic wind
-// views (moving casters, drawn each frame) cut coarser, at most _VgWindErrorPixels: Unreal clamps the Nanite LOD of close
-// moving foliage in its virtual shadow maps. The coarser cut stays above the voxel clusters of the mesh, whose shadow
-// pass marches each texel, so a voxel cut near the camera costs more than the triangles it replaces: the limit stays
+// views (moving casters, drawn each frame) cut coarser, at most _VgTriangleErrorPixels: Unreal clamps the Nanite LOD of close
+// moving foliage in its virtual shadow maps. The camera does so at low quality. The coarser cut stays above the voxel
+// clusters of the mesh. Near the camera they cost more than the triangles they replace, and show as cubes: the limit stays
 // under the smallest voxel error, projected from the farthest point of the mesh sphere (a lower bound for every voxel
 // cluster). Never finer than _VgErrorPixels.
 // A mesh whose base cut is already in its voxel clusters (far plants of the plant shadow fade band) cuts at
@@ -1044,11 +1044,11 @@ float MeshErrorLimit(VgViewState view, VgMeshEntry mesh, float3 meshCenter, floa
         // The base cut is in the voxel clusters when the projected voxel error is under the base limit.
         if (brickError <= view.errorPixels) return view.windBrickErrorPixels;
     }
-    if (view.windCasters == 2u && view.windErrorPixels > view.errorPixels)
+    if (view.triangleErrorPixels > view.errorPixels)
     {
         float farthest = view.orthographic != 0u ? 1.0 : length(meshCenter - view.lodCamera.xyz) + mesh.sphere.w * scale;
         float brick = mesh.brickError * scale * view.lodCamera.w / max(farthest, 1e-4) * VG_BRICK_LIMIT_MARGIN;
-        limit = max(view.errorPixels, min(view.windErrorPixels, brick));
+        limit = max(view.errorPixels, min(view.triangleErrorPixels, brick));
     }
     return limit;
 }
@@ -2444,7 +2444,7 @@ VgViewState VgLoadViewState(uint view)
     state.windCasters = flags.z;
     float4 errors = asfloat(_VgViewStates[first + 15u]);
     state.errorPixels = errors.x;
-    state.windErrorPixels = errors.y;
+    state.triangleErrorPixels = errors.y;
     state.windBrickErrorPixels = errors.z;
     state.pageMaskWindow = _VgViewStates[first + 16u].xy;
     return state;

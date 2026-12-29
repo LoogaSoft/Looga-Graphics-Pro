@@ -378,6 +378,13 @@ namespace LoogaSoft.VirtualGeometry
         public float ErrorPixels { get; set; } = 1f;
 
         /// <summary>
+        /// The factor on <see cref="ErrorPixels"/> for the triangle clusters that the cameras draw, for the quality levels. 1: full
+        /// detail, 2: triangles can be wrong by twice the pixels. The voxel clusters of far plants do not come nearer, because
+        /// they show as cubes. The shadows have their own error.
+        /// </summary>
+        public static float TriangleErrorScale { get; set; } = 1f;
+
+        /// <summary>
         /// The first capacity of each visible cluster list and of the deferred list (64 to
         /// <see cref="MaximumClusterCapacity"/>). The lists grow when a frame needs more and keep that size. A change
         /// restarts the lists at this capacity in the next frame. Each entry costs 8 bytes in 9 lists.
@@ -1972,6 +1979,7 @@ namespace LoogaSoft.VirtualGeometry
                 PixelsPerUnit = pixelsPerUnit,
                 Orthographic = orthographic,
                 ErrorPixels = ErrorPixels,
+                TriangleErrorPixels = ErrorPixels * TriangleErrorScale,
                 CullingMatrix = camera.cullingMatrix,
                 SoftwarePixels = UsesSoftwareRaster ? Mathf.Min(SoftwarePixels, 64f) : 0f,
                 SoftwareTriangleArea = SoftwareTriangleArea,
