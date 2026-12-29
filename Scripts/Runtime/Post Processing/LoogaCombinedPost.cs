@@ -19,6 +19,13 @@ namespace LoogaSoft.PostProcessing
         public static bool Enabled { get; set; } = true;
 
         /// <summary>
+        /// True: the tonemap pass writes the back buffer of a game camera, so URP does not copy the finished picture to it. False:
+        /// always the copy of URP. A project with a render pass that reads the camera color after the tonemapping, or with the
+        /// backdrop filters of UI Toolkit, needs false. It needs Unity 6.7.
+        /// </summary>
+        public static bool WritesToScreen { get; set; } = true;
+
+        /// <summary>
         /// Turns the post-processing of URP off for this render when the Looga passes can draw all active effects. The caller must then
         /// draw the vignette and the dithering. temporal: the Looga temporal pass runs.
         /// </summary>

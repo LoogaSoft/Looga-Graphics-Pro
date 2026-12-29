@@ -90,6 +90,7 @@ namespace LoogaSoft.PostProcessing
         private sealed class PassData
         {
             public TextureHandle source;
+            public TextureHandle destination;
             public Material material;
             public BufferHandle exposure;
             public TextureHandle bloom;
@@ -128,14 +129,16 @@ namespace LoogaSoft.PostProcessing
             UniversalResourceData resourceData = frameData.Get<UniversalResourceData>();
             TextureHandle sourceTexture = resourceData.activeColorTexture;
             TextureDesc copyDesc = renderGraph.GetTextureDesc(sourceTexture);
-            // The apply writes a new texture that becomes the camera color (no full-screen copy, 0.09 ms at 4K). Only a
-            // back buffer target cannot be replaced: then the source is copied first and the apply writes it back.
-            bool swap = !resourceData.isActiveTargetBackBuffer;
+            // The apply writes the back buffer when it can. Otherwise it writes a new texture that becomes the camera color (no
+            // full-screen copy, 0.09 ms at 4K). Only a back buffer source cannot be replaced: then the source is copied first and
+            // the apply writes it back.
+            bool direct = CanWriteBackBuffer(renderGraph, resourceData, frameData.Get<UniversalCameraData>(), copyDesc);
+            bool swap = !direct && !resourceData.isActiveTargetBackBuffer;
             copyDesc.name = swap ? "Looga Tonemap Target" : "Looga Tonemap Source Copy";
             copyDesc.clearBuffer = false;
-            TextureHandle copyTexture = renderGraph.CreateTexture(copyDesc);
-            TextureHandle readTexture = swap ? sourceTexture : copyTexture;
-            TextureHandle writeTexture = swap ? copyTexture : sourceTexture;
+            TextureHandle copyTexture = direct ? resourceData.backBufferColor : renderGraph.CreateTexture(copyDesc);
+            TextureHandle readTexture = direct || swap ? sourceTexture : copyTexture;
+            TextureHandle writeTexture = direct || swap ? copyTexture : sourceTexture;
 
             _material.SetInteger(ModeId, (int)_settings.tonemapMode.value);
             _material.SetFloat(PostExposureId, Mathf.Pow(2.0f, _settings.postExposure.value));
@@ -157,7 +160,7 @@ namespace LoogaSoft.PostProcessing
             }
             SetLensEffects(frameData.Get<UniversalCameraData>());
 
-            if (!swap)
+            if (!direct && !swap)
             {
                 using (IRasterRenderGraphBuilder builder =
                        renderGraph.AddRasterRenderPass("Looga Tonemap Copy", out PassData passData))
@@ -188,6 +191,7 @@ namespace LoogaSoft.PostProcessing
                    renderGraph.AddRasterRenderPass("Looga Tonemap Apply", out PassData passData))
             {
                 passData.source = readTexture;
+                passData.destination = writeTexture;
                 passData.material = _material;
                 passData.exposure = exposure;
                 passData.bloom = bloomData != null ? bloomData.Bloom : TextureHandle.nullHandle;
@@ -202,7 +206,7 @@ namespace LoogaSoft.PostProcessing
                     builder.UseTexture(grid, AccessFlags.Read);
                     builder.UseTexture(blurred, AccessFlags.Read);
                 }
-                builder.SetRenderAttachment(writeTexture, 0, AccessFlags.Write);
+                builder.SetRenderAttachment(writeTexture, 0, direct ? AccessFlags.WriteAll : AccessFlags.Write);
                 builder.SetRenderFunc((PassData data, RasterGraphContext context) =>
                 {
                     data.material.SetBuffer(LoogaBloomKernels.ExposureId, (GraphicsBuffer)data.exposure);
@@ -212,11 +216,53 @@ namespace LoogaSoft.PostProcessing
                         data.material.SetTexture(LocalExposureGridId, (RTHandle)data.grid);
                         data.material.SetTexture(LocalExposureBlurredId, (RTHandle)data.blurred);
                     }
-                    Blitter.BlitTexture(context.cmd, data.source, new Vector4(1f, 1f, 0f, 0f), data.material, 0);
+                    Blitter.BlitTexture(context.cmd, data.source, GetScaleBias(context, data), data.material, 0);
                 });
             }
 
-            if (swap) resourceData.cameraColor = writeTexture;
+            // URP then draws the user interface on the back buffer and records no final blit.
+            if (direct) resourceData.SwitchActiveTexturesToBackbuffer();
+            else if (swap) resourceData.cameraColor = writeTexture;
+        }
+
+        // The conditions under which the final blit of URP only copies the picture. No later pass may need the camera color.
+        private static bool CanWriteBackBuffer(RenderGraph renderGraph, UniversalResourceData resourceData,
+            UniversalCameraData cameraData, TextureDesc source)
+        {
+#if UNITY_6000_7_OR_NEWER
+            if (!LoogaCombinedPost.WritesToScreen || resourceData.isActiveTargetBackBuffer || cameraData.cameraType != CameraType.Game ||
+                cameraData.renderType != CameraRenderType.Base || !cameraData.resolveFinalTarget || !cameraData.isDefaultViewport ||
+                cameraData.xr.enabled || cameraData.isHDROutputActive || cameraData.captureActions != null ||
+                HasFinalPass(cameraData) ||
+                cameraData.targetTexture == null && Display.main.requiresSrgbBlitToBackbuffer ||
+                UniversalRenderPipelineDebugDisplaySettings.Instance.AreAnySettingsActive)
+            {
+                return false;
+            }
+            RenderTargetInfo target = renderGraph.GetRenderTargetInfo(resourceData.backBufferColor);
+            return target.msaaSamples == 1 && target.width == source.width && target.height == source.height;
+#else
+            return false;
+#endif
+        }
+
+        // URP records its final pass after this one, from the camera color: for FXAA, and for the sharpening of its TAA. With an
+        // upscaler that sharpens itself (FSR 3) the pass still runs, for the dithering.
+        private static bool HasFinalPass(UniversalCameraData cameraData)
+        {
+            return cameraData.antialiasing == AntialiasingMode.FastApproximateAntialiasing ||
+                cameraData.antialiasing == AntialiasingMode.TemporalAntiAliasing &&
+                cameraData.camera.TryGetComponent(out UniversalAdditionalCameraData data) &&
+                data.taaSettings.contrastAdaptiveSharpening > 0f;
+        }
+
+        // The back buffer can be upside down.
+        private static Vector4 GetScaleBias(RasterGraphContext context, PassData data)
+        {
+#if UNITY_6000_7_OR_NEWER
+            if (context.GetTextureUVOrigin(data.source) != context.GetTextureUVOrigin(data.destination)) return new Vector4(1f, -1f, 0f, 1f);
+#endif
+            return new Vector4(1f, 1f, 0f, 0f);
         }
 
         // The vignette and the dithering of URP, which does not draw them for a combined camera. The vignette has the values and the

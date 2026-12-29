@@ -134,6 +134,10 @@ namespace LoogaSoft.GraphicsOptions
                 "One pass for bloom, exposure, vignette and tonemapping, in place of the effects pass of Unity. The picture is the same.\n" +
                 "Separate: always the separate passes.\nCombined: one pass when no other Unity effect is active.",
                 new[] { "Separate", "Combined" }, level => LoogaCombinedPost.Enabled = level != 0));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.direct-screen", Developer, "Direct Screen Write",
+                "The tonemapping writes the screen itself, in place of a copy by Unity after it. The picture is the same.\n" +
+                "Off: always the copy.\nOn (default): no copy when nothing else needs the picture (faster).",
+                new[] { "Off", "On" }, level => LoogaCombinedPost.WritesToScreen = level != 0));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.gpu-overlap", Developer, "Overlapping GPU Jobs",
                 "Lets GPU jobs that do not need each other run at the same time (plants, rocks and their shadows). The picture is the " +
                 "same. It needs Windows and Direct3D 12, and does nothing without them.\nOff: each job waits for the one before it, " +

@@ -1,7 +1,7 @@
 // Looga local exposure. A bilateral grid of log luminance (Chen et al. 2007), as in Unreal Engine's local exposure.
 // LoogaTonemapPass dispatches the kernels in this order:
-// 1. BuildGrid (BuildGridWithBloom in the combined pass): one group per 32 x 32 pixel tile splats each pixel's log luminance into 32 luminance bins of its
-//    tile, and writes the tile's mean log luminance.
+// 1. BuildGrid (BuildGridWithBloom in the combined pass): one group per 32 x 32 pixel tile splats the log luminance of a quarter of
+//    its pixels into 32 luminance bins of its tile, and writes the mean log luminance of the tile.
 // 2. BlurGrid: blurs the grid across neighbouring tiles and bins.
 // 3. BlurLuminanceRows, BlurLuminance: blur the tile means with a wide Gaussian, first along rows, then along columns.
 // The tonemapper then reads the edge-aware local luminance of each pixel from the grid at its own luminance.
@@ -90,36 +90,30 @@ void WriteTile(uint2 tile, uint index)
     }
 }
 
+// One pixel of each 2 x 2, in turn a different one. Unreal reads its half-size picture here, but the mean of a bright and a dark leaf
+// has a higher log luminance than the two leaves have on average, so foliage would get darker.
+uint2 PixelOfBlock(uint2 block)
+{
+    return block * 2 + uint2((block.x + block.y) & 1, block.y & 1);
+}
+
 [numthreads(16, 16, 1)]
 void BuildGrid(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     ClearBins(index);
-
-    // Each thread covers 2 x 2 pixels.
-    for (uint y = 0; y < 2; y++)
-    {
-        for (uint x = 0; x < 2; x++)
-        {
-            uint2 pixel = group.xy * TILE_SIZE + thread * 2 + uint2(x, y);
-            if (any(pixel >= (uint2)_SourceSize.xy))
-                continue;
-
-            AddPixel(_Source[pixel].rgb);
-        }
-    }
+    uint2 pixel = PixelOfBlock(group.xy * (TILE_SIZE / 2) + thread);
+    if (all(pixel < (uint2)_SourceSize.xy))
+        AddPixel(_Source[pixel].rgb);
     WriteTile(group.xy, index);
 }
 
-// The same tiles from the picture and the bloom that the tonemapper adds. It reads one pixel of each 2 x 2, in turn a different one.
-// Unreal reads its half-size picture here, but the mean of a bright and a dark leaf has a higher log luminance than the two leaves
-// have on average, so foliage would get darker.
+// The same tiles from the picture and the bloom that the tonemapper adds.
 [numthreads(16, 16, 1)]
 void BuildGridWithBloom(uint3 group : SV_GroupID, uint2 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     ClearBins(index);
-
     uint2 block = group.xy * (TILE_SIZE / 2) + thread;
-    uint2 pixel = block * 2 + uint2((block.x + block.y) & 1, block.y & 1);
+    uint2 pixel = PixelOfBlock(block);
     if (all(pixel < (uint2)_SourceSize.xy))
         AddPixel(_Source[pixel].rgb + _Bloom[block].rgb);
     WriteTile(group.xy, index);

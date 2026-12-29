@@ -10,6 +10,12 @@
   Low at 1080p with FSR 3 Quality (RTX 5080): 0.05 to 0.2 ms less GPU time.
 - New: the option Cloud Detail in the quality group Effects (`LoogaSkyCloudsRenderer.FastRays`). Low takes longer steps through the clouds and
   updates their shadows and their light in the sky in turns. Kubera World at 1280 x 720 pixels (RTX 5080): 0.1 to 0.2 ms less GPU time.
+- Changed: the tonemapping of a game camera writes the screen itself, in place of a copy by URP after it (`LoogaCombinedPost.WritesToScreen`,
+  developer option Direct Screen Write, Unity 6.7). URP still copies when it has a final pass (FXAA, the sharpening of its TAA, and thus
+  FSR 3 with that sharpening), for HDR output, and for captures. Set it to false for a render pass that reads the camera color after the
+  tonemapping, and for backdrop filters of UI Toolkit. Kubera World, Ultra at 4K (RTX 5080): 0.10 to 0.13 ms less GPU time.
+- Changed: the local exposure reads a quarter of the pixels also without the combined pass, for example with FSR 3. Kubera World, Low at
+  1080p (RTX 5080): 0.033 to 0.020 ms.
 - Changed: the menu commands of the package that were in Tools > Looga and Tools > LoogaSoft are now in LoogaSoft > Graphics Pro.
 - Removed: the menu commands for the shadow validation scene. Call `LoogaShadowValidationSceneBuilder` from an Editor script.
 - Changed: a script reload wakes the instances up faster. Instances are added and uploaded in batches on all cores
