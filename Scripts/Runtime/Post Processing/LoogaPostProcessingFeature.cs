@@ -48,6 +48,7 @@ namespace LoogaSoft.PostProcessing
         private LoogaBloomPass _bloomPass;
         private LoogaTonemapPass _tonemapPass;
         private LoogaTemporalAntialiasingPass _temporalPass;
+        private LoogaUpscaledPicturePass _upscaledPicturePass;
         private bool _listens;
 
         #region Built-in
@@ -128,6 +129,18 @@ namespace LoogaSoft.PostProcessing
                 renderer.EnqueuePass(_bloomPass);
             }
 
+            // Before the tonemapping, which runs at the same event.
+            Camera camera = renderingData.cameraData.camera;
+            if (!temporal && LoogaUpscaledPicturePass.IsNeeded(renderingData.cameraData))
+            {
+                _upscaledPicturePass ??= new LoogaUpscaledPicturePass();
+                if (_upscaledPicturePass.Setup(_exposurePass.GetBuffer(camera))) renderer.EnqueuePass(_upscaledPicturePass);
+            }
+            else
+            {
+                _upscaledPicturePass?.Release(camera);
+            }
+
             if (tonemap)
             {
                 _tonemapPass ??= new LoogaTonemapPass();
@@ -163,6 +176,8 @@ namespace LoogaSoft.PostProcessing
             _tonemapPass = null;
             _temporalPass?.Dispose();
             _temporalPass = null;
+            _upscaledPicturePass?.Dispose();
+            _upscaledPicturePass = null;
             if (_listens)
             {
                 _listens = false;

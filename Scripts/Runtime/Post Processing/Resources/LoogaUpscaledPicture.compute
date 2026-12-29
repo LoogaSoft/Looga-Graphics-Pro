@@ -1,0 +1,18 @@
+// The finished picture of an upscaler at the size at which the camera draws, before the exposure (LoogaUpscaledPicturePass.cs).
+#pragma kernel Store
+
+Texture2D<float4> _Source;
+SamplerState sampler_LinearClamp;
+// x of element 0 = the exposure of the frame.
+StructuredBuffer<float4> _Exposure;
+// x = 1: the source has the exposure, zw = 1 / size of the picture.
+float4 _Size;
+RWTexture2D<float4> _Picture;
+
+[numthreads(8, 8, 1)]
+void Store(uint2 pixel : SV_DispatchThreadID)
+{
+    float exposure = _Size.x > 0.5 ? max(_Exposure[0].x, 1e-6) : 1.0;
+    float3 color = _Source.SampleLevel(sampler_LinearClamp, (pixel + 0.5) * _Size.zw, 0.0).rgb;
+    _Picture[pixel] = float4(min(color / exposure, 65000.0), 1.0);
+}
