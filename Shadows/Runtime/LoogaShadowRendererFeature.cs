@@ -524,6 +524,12 @@ namespace LoogaSoft.Shadows
         /// </summary>
         public static bool EvenQuickRays { get; set; } = true;
 
+        /// <summary>
+        /// True (default): the even pattern of the quick rays moves in each frame when a temporal upscaler (DLSS, FSR 3 or STP) makes the picture
+        /// of the camera. The upscaler takes the mean of the frames, so the errors of few rays make no grid. It costs nothing.
+        /// </summary>
+        public static bool MovesRaysWithUpscaler { get; set; } = true;
+
         /// <summary>Quick rays: x the width of the texel dither in texels, y 1 for the early end, z the rays before full shadow can
         /// end a pixel, w the largest height in meters that a caster changes where the map is blind.</summary>
         public static Vector4 QuickRayOptions { get; set; } = new(4f, 1f, 1f, 0.05f);
@@ -6491,7 +6497,8 @@ namespace LoogaSoft.Shadows
                 passData.Denoise = computeDenoise ? _denoise : null;
                 passData.QuickRays = quickRays ? _quickRays : null;
                 passData.HasSunShadows = hasSunShadows;
-                passData.QuickRayTrace = new Vector4(Mathf.Clamp(QuickShadowRays, 1, 16), EvenQuickRays ? 1f : 0f,
+                passData.QuickRayTrace = new Vector4(Mathf.Clamp(QuickShadowRays, 1, 16),
+                    EvenQuickRays ? 1f + GetPatternShift(cameraData, descriptor) : 0f,
                     Mathf.Max(QuickRayLength, 0.01f), QuickRayMinimumLength);
                 passData.QuickRayOptions = QuickRayOptions;
                 passData.ThreeRaySteps = QuickRaySteps <= 3;
@@ -6619,6 +6626,14 @@ namespace LoogaSoft.Shadows
             private static readonly ProfilingSampler BlockerSampler = new("Looga Shadows Blocker Search");
             private static readonly ProfilingSampler FilterSampler = new("Looga Shadows Filter");
             private static readonly ProfilingSampler DenoiseSampler = new("Looga Shadows Filter Denoise");
+
+            // The place of the ray pattern in this frame, 0 to 15. The golden ratio keeps the order out of step with the jitter of the
+            // upscalers, which repeats after 18 to 32 frames.
+            private static int GetPatternShift(UniversalCameraData cameraData, in RenderTextureDescriptor descriptor)
+            {
+                bool upscales = cameraData.antialiasing == AntialiasingMode.TemporalAntiAliasing && descriptor.width < cameraData.camera.pixelWidth;
+                return MovesRaysWithUpscaler && upscales ? (int)(Time.frameCount * 0.6180339887498949 % 1.0 * 16.0) : 0;
+            }
 
             private static void Resolve(
                 UnsafeCommandBuffer command,

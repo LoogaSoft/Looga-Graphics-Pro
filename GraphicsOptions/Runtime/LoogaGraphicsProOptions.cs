@@ -125,11 +125,16 @@ namespace LoogaSoft.GraphicsOptions
                 "view does not change.\nUnity: the TAA of the render pipeline.\nLooga: a longer memory, calmer and sharper.",
                 new[] { "Unity", "Looga" }, level => LoogaTemporalAntialiasing.Override = level < 0 ? null : level == 1));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaling", LoogaQualityGroup.Upscaling, "Upscaling",
-                "The Game view draws fewer pixels and AMD FSR 3 makes the full picture from several frames.\nPerformance: half the width " +
-                "and height.\nBalanced: 59 %.\nQuality: 67 %.\nOff: all pixels are drawn.",
+                "The Game view draws fewer pixels, and NVIDIA DLSS (RTX cards) or AMD FSR 3 makes the full picture from several " +
+                "frames.\nPerformance: half the width and height.\nBalanced: 59 %.\nQuality: 67 %.\nOff: all pixels are drawn.",
                 new[] { "Performance", "Balanced", "Quality", "Off" }, new[] { 1, 3 },
                 level => LoogaUpscaling.SetMode(level < 0 ? LoogaUpscalingMode.Off : LoogaUpscalingMode.Performance - level),
                 () => LoogaUpscaling.IsAvailable));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaler", Developer, "Upscaler",
+                "The upscaler of the option Upscaling. The default is DLSS on cards that have it, else FSR 3.\nFSR 3: also on cards with DLSS.\n" +
+                "DLSS: NVIDIA RTX cards.", new[] { "FSR 3", "DLSS" },
+                level => LoogaUpscaling.Preferred = level == 0 ? LoogaUpscalingMethod.Fsr : LoogaUpscalingMethod.Dlss,
+                () => LoogaUpscaling.IsSupported(LoogaUpscalingMethod.Dlss)));
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.combined-post", Developer, "Combined Post Processing",
                 "One pass for bloom, exposure, vignette and tonemapping, in place of the effects pass of Unity. The picture is the same.\n" +
                 "Separate: always the separate passes.\nCombined: one pass when no other Unity effect is active.",

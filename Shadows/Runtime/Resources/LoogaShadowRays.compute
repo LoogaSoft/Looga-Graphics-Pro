@@ -22,8 +22,8 @@ float4 _LoogaPenumbraTexture_TexelSize;
 #define LOOGA_PENUMBRA_TEXEL_SIZE _LoogaPenumbraTexture_TexelSize
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaScreenSpaceShadowFilter.hlsl"
 
-// x: the most rays of a pixel, y: 1 for the even ray pattern, z: the length of a ray as a share of the camera distance, w: the
-// shortest length of a ray in meters.
+// x: the most rays of a pixel, y: 0 for the spiral pattern, 1 to 16 for the even ray pattern (more than 1 moves the pattern inside its tile),
+// z: the length of a ray as a share of the camera distance, w: the shortest length of a ray in meters.
 float4 _LoogaRayTrace;
 // x: the width of the texel dither in texels, y: 1 for the early end, z: the rays before a wave can end in full shadow, w: the
 // largest height that a caster gains or loses along a ray where the map is blind, in meters.
@@ -237,7 +237,7 @@ LoogaPixelRays LoogaGetPixelRays(uint2 pixel)
         [branch]
         if (level >= 0)
         {
-            rays.phase = LoogaTilePhase(pixel);
+            rays.phase = (LoogaTilePhase(pixel) + (uint)max(_LoogaRayTrace.y - 1.0, 0.0)) & 15u;
             rays.oddTile = ((pixel.x ^ pixel.y) >> 2) & 1u;
             // The handoff to the next level: a share of the pixels takes it.
             float4 coordinate = LoogaGetShadowCoordinate(positionWS, level);
@@ -277,6 +277,8 @@ LoogaPixelRays LoogaGetPixelRays(uint2 pixel)
 // The 16 pixels of a 4 x 4 tile share one set of rays, spread evenly over the sun disk, the texel and the steps. The denoise takes the
 // mean of one tile, so its result has no grain, and the pattern is the same in each frame: nothing flickers. Noise that changes each
 // frame flickers in leaves (Kubera World 2026-12-21: 14 to 24 % more).
+// With an upscaler the pattern moves in each frame. The few rays leave small errors, and a pattern that stands still puts them at the same
+// places of the larger picture: DLSS then shows the grid of the drawn pixels.
 bool LoogaTracePixelRay(LoogaPixelRays rays, uint ray, uint rayCount, inout int section, out float height)
 {
     float angle;

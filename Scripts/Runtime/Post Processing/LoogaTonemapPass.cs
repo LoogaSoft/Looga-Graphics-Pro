@@ -246,8 +246,7 @@ namespace LoogaSoft.PostProcessing
 #endif
         }
 
-        // URP records its final pass after this one, from the camera color: for FXAA, and for the sharpening of its TAA. With an
-        // upscaler that sharpens itself (FSR 3) the pass still runs, for the dithering.
+        // URP records its final pass after this one, from the camera color: for FXAA, and for the sharpening of its TAA.
         private static bool HasFinalPass(UniversalCameraData cameraData)
         {
             return cameraData.antialiasing == AntialiasingMode.FastApproximateAntialiasing ||

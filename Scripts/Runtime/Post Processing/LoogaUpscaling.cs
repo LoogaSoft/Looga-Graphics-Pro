@@ -1,8 +1,18 @@
+#if UNITY_6000_7_OR_NEWER && ENABLE_AMD && ENABLE_AMD_MODULE
+#define LOOGA_FSR
+#endif
+#if UNITY_6000_7_OR_NEWER && ENABLE_NVIDIA && ENABLE_NVIDIA_MODULE
+#define LOOGA_DLSS
+#endif
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
-#if UNITY_6000_7_OR_NEWER && ENABLE_AMD && ENABLE_AMD_MODULE
-using UnityEngine.AMD;
+#if LOOGA_FSR
+using FSR3Quality = UnityEngine.AMD.FSR3Quality;
+#endif
+#if LOOGA_DLSS
+using DLSSPreset = UnityEngine.NVIDIA.DLSSPreset;
+using DLSSQuality = UnityEngine.NVIDIA.DLSSQuality;
 #endif
 
 namespace LoogaSoft.PostProcessing
@@ -20,31 +30,79 @@ namespace LoogaSoft.PostProcessing
         Performance
     }
 
+    /// <summary>The upscaler that makes the full picture from several frames.</summary>
+    public enum LoogaUpscalingMethod
+    {
+        None,
+        /// <summary>AMD FSR 3. It runs on nearly all graphics cards.</summary>
+        Fsr,
+        /// <summary>NVIDIA DLSS. It needs an NVIDIA RTX card.</summary>
+        Dlss
+    }
+
     /// <summary>
-    /// Draws the game cameras at a lower resolution. AMD FSR 3 makes the full picture from several frames, so it also replaces the temporal
-    /// antialiasing (<see cref="LoogaTemporalAntialiasing"/>). It runs after the exposure and the bloom, and before the tonemapping. It
-    /// needs Unity 6.7, Direct3D 12, the AMD module of Unity, and FSR 3 in the upscaler list of the URP asset below the normal
-    /// upscaler. The list also makes sure that a build contains FSR 3.
+    /// Draws the game cameras at a lower resolution. NVIDIA DLSS or AMD FSR 3 makes the full picture from several frames, so it also
+    /// replaces the temporal antialiasing (<see cref="LoogaTemporalAntialiasing"/>). It runs after the exposure and the bloom, and before
+    /// the tonemapping. It needs Unity 6.7 and Direct3D 12. Each upscaler also needs its module of Unity (NVIDIA or AMD) and an entry in the
+    /// upscaler list of the URP asset below the normal upscaler. The list also makes sure that a build contains the upscaler.
     /// </summary>
     public static class LoogaUpscaling
     {
-#if UNITY_6000_7_OR_NEWER && ENABLE_AMD && ENABLE_AMD_MODULE
-        private static bool? s_supported;
+#if LOOGA_FSR || LOOGA_DLSS
+#if LOOGA_FSR
+        private static bool? s_fsrSupported;
+#endif
+        private static LoogaUpscalingMethod s_preferred = LoogaUpscalingMethod.Dlss;
         private static string s_projectUpscaler;
 
         /// <summary>The mode now. A mode does nothing while <see cref="IsAvailable"/> is false.</summary>
         public static LoogaUpscalingMode Mode { get; private set; }
 
-        /// <summary>True when this computer and the URP asset support the modes.</summary>
-        public static bool IsAvailable
+        /// <summary>The upscaler of the modes: <see cref="Preferred"/>, or the other one when this computer or the URP asset does not support it.</summary>
+        public static LoogaUpscalingMethod Method
         {
             get
             {
-                if (GetOptions() == null) return false;
-
-                s_supported ??= SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12 && new FSR3IUpscaler().isSupportedOnDevice;
-                return s_supported.Value;
+                LoogaUpscalingMethod other = s_preferred == LoogaUpscalingMethod.Dlss ? LoogaUpscalingMethod.Fsr : LoogaUpscalingMethod.Dlss;
+                return IsSupported(s_preferred) ? s_preferred : IsSupported(other) ? other : LoogaUpscalingMethod.None;
             }
+        }
+
+        /// <summary>DLSS by default, because its picture is steadier and sharper than that of FSR 3 on the cards that have it.</summary>
+        public static LoogaUpscalingMethod Preferred
+        {
+            get => s_preferred;
+            set
+            {
+                if (value == s_preferred) return;
+
+                s_preferred = value;
+                if (Mode != LoogaUpscalingMode.Off) Apply();
+            }
+        }
+
+        /// <summary>True when this computer and the URP asset support the modes.</summary>
+        public static bool IsAvailable => Method != LoogaUpscalingMethod.None;
+
+        /// <summary>True when this computer and the URP asset support the upscaler.</summary>
+        public static bool IsSupported(LoogaUpscalingMethod method)
+        {
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D12) return false;
+#if LOOGA_DLSS
+            // The render pipeline makes the NVIDIA device when it starts. Without an RTX card the device or the feature is missing.
+            if (method == LoogaUpscalingMethod.Dlss)
+            {
+                return GetOptions<DLSSOptions>(DLSSIUpscaler.registeredId) != null && UnityEngine.NVIDIA.GraphicsDevice.device != null &&
+                    UnityEngine.NVIDIA.GraphicsDevice.device.IsFeatureAvailable(UnityEngine.NVIDIA.GraphicsDeviceFeature.DLSS);
+            }
+#endif
+#if LOOGA_FSR
+            if (method == LoogaUpscalingMethod.Fsr)
+            {
+                return GetOptions<FSR3Options>(FSR3IUpscaler.registeredId) != null && (s_fsrSupported ??= new FSR3IUpscaler().isSupportedOnDevice);
+            }
+#endif
+            return false;
         }
 
         public static void SetMode(LoogaUpscalingMode mode)
@@ -69,9 +127,44 @@ namespace LoogaSoft.PostProcessing
         // A new pipeline starts with the first upscaler of the asset, so this also runs for each new pipeline.
         private static void Apply()
         {
-            if (!IsAvailable) return;
+            switch (Method)
+            {
+#if LOOGA_DLSS
+                case LoogaUpscalingMethod.Dlss:
+                    ApplyDlss();
+                    break;
+#endif
+#if LOOGA_FSR
+                case LoogaUpscalingMethod.Fsr:
+                    ApplyFsr();
+                    break;
+#endif
+            }
+        }
 
-            FSR3Options options = GetOptions();
+#if LOOGA_DLSS
+        private static void ApplyDlss()
+        {
+            DLSSOptions options = GetOptions<DLSSOptions>(DLSSIUpscaler.registeredId);
+            options.resolutionMode = UpscalerResolutionMode.QualityMode;
+            options.dlssQualityMode = Mode switch
+            {
+                LoogaUpscalingMode.Balanced => DLSSQuality.Balanced,
+                LoogaUpscalingMode.Performance => DLSSQuality.MaximumPerformance,
+                _ => DLSSQuality.MaximumQuality
+            };
+            // Model K in all modes. The default model of Performance (M) costs about twice as much on RTX 20 and 30 cards.
+            options.dlssRenderPresetQuality = DLSSPreset.Preset_K;
+            options.dlssRenderPresetBalanced = DLSSPreset.Preset_K;
+            options.dlssRenderPresetPerformance = DLSSPreset.Preset_K;
+            LoogaUrpUpscaler.Set(DLSSIUpscaler.registeredId);
+        }
+#endif
+
+#if LOOGA_FSR
+        private static void ApplyFsr()
+        {
+            FSR3Options options = GetOptions<FSR3Options>(FSR3IUpscaler.registeredId);
             options.resolutionMode = UpscalerResolutionMode.QualityMode;
             options.fsr3QualityMode = Mode switch
             {
@@ -81,16 +174,19 @@ namespace LoogaSoft.PostProcessing
             };
             LoogaUrpUpscaler.Set(FSR3IUpscaler.registeredId);
         }
+#endif
 
-        private static FSR3Options GetOptions()
+        private static T GetOptions<T>(string upscaler) where T : UpscalerOptions
         {
-            return GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset asset
-                ? asset.GetUpscalerOptions(FSR3IUpscaler.registeredId) as FSR3Options
-                : null;
+            return GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset asset ? asset.GetUpscalerOptions(upscaler) as T : null;
         }
 #else
         public static LoogaUpscalingMode Mode => LoogaUpscalingMode.Off;
+        public static LoogaUpscalingMethod Method => LoogaUpscalingMethod.None;
+        public static LoogaUpscalingMethod Preferred { get; set; }
         public static bool IsAvailable => false;
+
+        public static bool IsSupported(LoogaUpscalingMethod method) => false;
 
         public static void SetMode(LoogaUpscalingMode mode)
         {

@@ -92,13 +92,34 @@ namespace LoogaSoft.PostProcessing
                 return;
             }
 #endif
-            if (!Replaces(camera, out UniversalAdditionalCameraData data)) return;
+            if (!Replaces(camera, out UniversalAdditionalCameraData data))
+            {
+                StopSharpening(camera);
+                return;
+            }
 
             s_Suspended = data;
             s_Settings = data.taaSettings;
             TemporalAA.Settings settings = s_Settings;
             settings.quality = TemporalAAQuality.VeryLow;
             settings.baseBlendFactor = 0f;
+            settings.contrastAdaptiveSharpening = 0f;
+            data.taaSettings = settings;
+        }
+
+        // URP sharpens the picture of an upscaler without its own sharpening, for example DLSS. This makes the grid of the drawn pixels
+        // visible on smooth surfaces. The picture of our upscalers is sharp without it.
+        private static void StopSharpening(Camera camera)
+        {
+            if (camera.cameraType != CameraType.Game || LoogaUpscaling.Mode == LoogaUpscalingMode.Off ||
+                !LoogaUrpUpscaler.ReplacesTemporalAntialiasing || !camera.TryGetComponent(out UniversalAdditionalCameraData data))
+            {
+                return;
+            }
+
+            s_Suspended = data;
+            s_Settings = data.taaSettings;
+            TemporalAA.Settings settings = s_Settings;
             settings.contrastAdaptiveSharpening = 0f;
             data.taaSettings = settings;
         }
