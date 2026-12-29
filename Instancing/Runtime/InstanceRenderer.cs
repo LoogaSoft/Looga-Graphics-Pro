@@ -728,6 +728,41 @@ namespace LoogaSoft.Instancing
             InstanceShadowSplits.SetFreezeDistances(this, distances.ToArray());
         }
 
+        // The classes of the splits of a shadow view, one bit for each split (InstanceShadowSplits).
+        private struct SplitClassification
+        {
+            internal InstanceShadowSplits.ViewCull ViewCull;
+            // The splits have texel sizes: their shadow renderer publishes its splits.
+            internal bool TexelRules;
+            internal int DynamicOnly;
+            internal int Persistent;
+            internal int WindCached;
+            internal int CameraFree;
+            // The splits of a light cull that a view cull draws.
+            internal int InViewCull;
+            internal float[] WindSafeDistances;
+        }
+
+        // The splits that draw nothing of a population: the levels that the shadow renderer draws from its cache, and the
+        // cache strips that must not hold this population. A static population is cached in all of them (cacheable); a
+        // static one with shader motion (wind) only where the shadow renderer allows it or its freeze distance is safe
+        // (InstanceShadowMotion); a dynamic one in none.
+        private int SkippedSplits(Population population, in SplitClassification splits, int outputSplits, int splitCount,
+            out int cacheable)
+        {
+            cacheable = !population.StaticCaster ? 0 :
+                GetCacheableSplits(population, splits.WindCached, splits.WindSafeDistances, splitCount);
+            int skipped = outputSplits > 0 && splits.TexelRules ?
+                (splits.DynamicOnly & cacheable) | (splits.Persistent & ~cacheable) | splits.InViewCull |
+                BeyondShadowRangeSplits(population, splits.CameraFree, splits.WindSafeDistances, splitCount) : 0;
+            // A view cull admits the views of the first ShadowSplits levels (cascades).
+            if (splits.ViewCull != null && population.Quality.ShadowSplits > 0)
+            {
+                skipped |= ViewsBeyondLevel(splits.ViewCull, population.Quality.ShadowSplits);
+            }
+            return skipped;
+        }
+
         // The splits where a static population stays cached (see InstanceShadowSplits.SetTexelSizes). Without wind
         // safe distances, FreezeBeyond caches only where the distance is zero.
         private static int GetCacheableSplits(Population population, int windCachedSplits, float[] windSafeDistances,
@@ -2040,10 +2075,21 @@ namespace LoogaSoft.Instancing
                 {
                     cmd.SetComputeMatrixArrayParam(_shader, CullIds.BakedOccluders, _bakedOccluders);
                 }
+                var splitClassification = new SplitClassification
+                {
+                    ViewCull = viewCull,
+                    TexelRules = texelRules,
+                    DynamicOnly = dynamicOnlySplits,
+                    Persistent = persistentSplits,
+                    WindCached = windCachedSplits,
+                    CameraFree = cameraFreeSplits,
+                    InViewCull = viewCullSplits,
+                    WindSafeDistances = windSafeDistances
+                };
                 // The renderer-wide passes need the list layout of all populations before the first draw command.
                 CullBatchPlanMarker.Begin();
                 BatchView batch = UseBatchedCulling ? BeginBatch(cmd, context, shadow, splitOutput, planeCount,
-                    splitCount, measure, ref work) : null;
+                    splitCount, splitClassification, measure, ref work) : null;
                 CullBatchPlanMarker.End();
                 _lastCullBatched = batch != null;
                 _lastCullClusterLists = false;
@@ -2106,28 +2152,16 @@ namespace LoogaSoft.Instancing
                     int admittedSplits = limitSplits ? Mathf.Min(splitCount, quality.ShadowSplits) : splitCount;
                     int outputSplits = splitOutput ? admittedSplits : 0;
                     int listSplits = Mathf.Max(1, outputSplits);
-                    // Skipped splits: the levels that the shadow renderer draws from its cache, and the cache strips that
-                    // must not hold this population. A static population is cached in all of them; a static one with
-                    // shader motion (wind) only where the shadow renderer allows it or its freeze distance is safe
-                    // (InstanceShadowMotion); a dynamic one in none. The split rules cull skipped splits to zero
-                    // instances, so they get no draw commands.
+                    // The split rules cull skipped splits to zero instances, so they get no draw commands.
                     CullRulesMarker.Begin();
-                    int cacheable = !population.StaticCaster ? 0 :
-                        GetCacheableSplits(population, windCachedSplits, windSafeDistances, splitCount);
-                    int cachedSplits = outputSplits > 0 && texelRules ?
-                        (dynamicOnlySplits & cacheable) | (persistentSplits & ~cacheable) | viewCullSplits |
-                        BeyondShadowRangeSplits(population, cameraFreeSplits, windSafeDistances, splitCount) : 0;
-                    // A view cull admits the views of the first ShadowSplits levels (cascades).
-                    if (viewCull != null && quality.ShadowSplits > 0)
-                    {
-                        cachedSplits |= ViewsBeyondLevel(viewCull, quality.ShadowSplits);
-                    }
+                    int cachedSplits = SkippedSplits(population, splitClassification, outputSplits, splitCount,
+                        out int cacheable);
                     // A population outside a split gets no draw commands for it, and one outside all splits no culling
                     // work. Each part, bucket and split was one indirect draw, also when it drew nothing.
                     int visibleSplits = batch != null ? batch.PlannedVisibleSplits[populationIndex] :
                         VisibleSplits(population, planeCount, splitCount, splitOutput);
                     CullRulesMarker.End();
-                    if (visibleSplits == 0) continue;
+                    if ((visibleSplits & ~cachedSplits) == 0) continue;
                     work.Populations++;
                     work.ResidentInstances += population.ResidentCount;
                     work.Parts += population.Prototype.PartCount;

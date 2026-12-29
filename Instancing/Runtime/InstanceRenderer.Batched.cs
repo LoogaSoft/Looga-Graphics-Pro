@@ -314,7 +314,7 @@ namespace LoogaSoft.Instancing
         // Plans the populations and splits that the view culls, lays out the view buffers for them and clears their
         // draw counts. CullViews then records the populations, and EndBatch records the renderer-wide passes.
         private BatchView BeginBatch(CommandBuffer cmd, BatchCullingContext context, bool shadow, bool splitOutput,
-            int planeCount, int splitCount, bool measure, ref InstanceCullStats work)
+            int planeCount, int splitCount, in SplitClassification splits, bool measure, ref InstanceCullStats work)
         {
             EnsureBatchArena();
             EnsureDemandBuffer();
@@ -333,7 +333,12 @@ namespace LoogaSoft.Instancing
                 int admittedSplits = limitSplits ? Mathf.Min(splitCount, quality.ShadowSplits) : splitCount;
                 int visibleSplits = VisibleSplits(population, planeCount, splitCount, splitOutput);
                 if (visibleSplits == 0) continue;
-                view.PlannedSplits[index] = Mathf.Max(1, splitOutput ? admittedSplits : 0);
+                int outputSplits = splitOutput ? admittedSplits : 0;
+                view.LayoutSplits[index] = Mathf.Max(1, outputSplits);
+                // A population draws nothing when the shadow cache holds it in each split that sees it. It keeps its
+                // lists, so the frames that fill the cache again need no new layout.
+                if ((visibleSplits & ~SkippedSplits(population, splits, outputSplits, splitCount, out _)) == 0) continue;
+                view.PlannedSplits[index] = view.LayoutSplits[index];
                 view.PlannedVisibleSplits[index] = visibleSplits;
             }
             view.Layout(_populations);
@@ -676,7 +681,9 @@ namespace LoogaSoft.Instancing
             internal int OcclusionPopulations;
             internal readonly GraphicsBuffer OcclusionStatistics = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 2, 4);
             internal int[] ArgumentBase = Array.Empty<int>();
+            // The splits that each population culls in this frame, and the splits that it needs lists for.
             internal int[] PlannedSplits = Array.Empty<int>();
+            internal int[] LayoutSplits = Array.Empty<int>();
             internal int[] PlannedVisibleSplits = Array.Empty<int>();
             // Diagnostics: the latest cull of each population in this view.
             internal int[] PopulationSplits = Array.Empty<int>();
@@ -697,7 +704,7 @@ namespace LoogaSoft.Instancing
             internal int BucketCount;
             internal GraphicsBuffer History;
             private int[] _allocatedSplits = Array.Empty<int>();
-            // The largest planned split count of each population since the window start (Layout).
+            // The largest layout split count of each population since the window start (Layout).
             private int[] _peakSplits = Array.Empty<int>();
             private double _windowStart = double.NaN;
             private const double ShrinkSeconds = 30;
@@ -725,6 +732,7 @@ namespace LoogaSoft.Instancing
                 {
                     Array.Resize(ref ArgumentBase, populations);
                     Array.Resize(ref PlannedSplits, populations);
+                    Array.Resize(ref LayoutSplits, populations);
                     Array.Resize(ref PlannedVisibleSplits, populations);
                     Array.Resize(ref PopulationSplits, populations);
                     Array.Resize(ref PopulationFrames, populations);
@@ -733,6 +741,7 @@ namespace LoogaSoft.Instancing
                     Array.Resize(ref PopulationCameras, populations);
                 }
                 Array.Clear(PlannedSplits, 0, PlannedSplits.Length);
+                Array.Clear(LayoutSplits, 0, LayoutSplits.Length);
                 Array.Clear(PlannedVisibleSplits, 0, PlannedVisibleSplits.Length);
                 Array.Clear(PopulationSplits, 0, PopulationSplits.Length);
                 TableCount = 0;
@@ -768,9 +777,9 @@ namespace LoogaSoft.Instancing
                 for (int index = 0; index < count; index++)
                 {
                     Population population = populations[index];
-                    _peakSplits[index] = Math.Max(_peakSplits[index], PlannedSplits[index]);
-                    int splits = shrink ? _peakSplits[index] : Math.Max(_allocatedSplits[index], PlannedSplits[index]);
-                    if (shrink) _peakSplits[index] = PlannedSplits[index];
+                    _peakSplits[index] = Math.Max(_peakSplits[index], LayoutSplits[index]);
+                    int splits = shrink ? _peakSplits[index] : Math.Max(_allocatedSplits[index], LayoutSplits[index]);
+                    if (shrink) _peakSplits[index] = LayoutSplits[index];
                     arguments |= splits != _allocatedSplits[index];
                     _allocatedSplits[index] = splits;
                     regions |= _layoutVersions[index] != population.LayoutVersion ||
