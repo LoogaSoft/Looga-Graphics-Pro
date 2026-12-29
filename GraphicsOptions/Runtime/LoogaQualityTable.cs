@@ -62,11 +62,7 @@ namespace LoogaSoft.GraphicsOptions
             Entry entry = _entries.Find(item => item.OptionId == option.Id);
             if (entry == null || (int)quality >= entry.Levels.Length || string.IsNullOrEmpty(entry.Levels[(int)quality])) return -1;
 
-            for (int level = 0; level < option.Levels.Count; level++)
-            {
-                if (option.Levels[level] == entry.Levels[(int)quality]) return level;
-            }
-            return -1;
+            return option.FindLevel(entry.Levels[(int)quality]);
         }
     }
 }

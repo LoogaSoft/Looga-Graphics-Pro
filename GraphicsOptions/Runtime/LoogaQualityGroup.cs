@@ -34,7 +34,8 @@ namespace LoogaSoft.GraphicsOptions
         public static readonly LoogaQualityGroup Foliage = new("foliage", "Foliage",
             "How dense the grass is, and how far away trees move in the wind.", Low, Medium, High, Ultra);
         public static readonly LoogaQualityGroup Upscaling = new("upscaling", "Upscaling",
-            "Whether the game draws fewer pixels and makes the full picture from several frames. This is much faster and a little softer.",
+            "Whether the game draws fewer pixels and makes the full picture from several frames. This is much faster and a little softer. " +
+            "Players choose the upscaler and its mode.",
             Low, High);
         public static readonly LoogaQualityGroup AntiAliasing = new("anti-aliasing", "Anti-Aliasing",
             "How smooth and calm edges look.", Low, Medium, High, Ultra);

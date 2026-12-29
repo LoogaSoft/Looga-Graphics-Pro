@@ -8,10 +8,13 @@
 - Fixed: with FSR 3 or STP, the ground, the plants and the rocks shaded each pixel, and the light from the last picture was missing. The
   finished picture of the upscaler is now kept for the next frame (`LoogaUpscaledPicturePass`, 7 MB at 1280 x 720 pixels). Kubera World,
   Low at 1080p with FSR 3 Quality (RTX 5080): 0.05 to 0.2 ms less GPU time.
-- New: NVIDIA DLSS for the option Upscaling. It is the default on RTX cards, and all other cards use FSR 3 (`LoogaUpscaling.Preferred`, developer
-  option Upscaler). It uses model K in all modes, because the default model of Performance costs about twice as much on RTX 20 and 30 cards. It
+- New: NVIDIA DLSS for the option Upscaling. It is the default on RTX cards, and all other cards use FSR 3 (`LoogaUpscaling.Preferred`).
+  It uses model K in all modes, because the default model of Performance costs about twice as much on RTX 20 and 30 cards. It
   needs Unity 6.7, Direct3D 12, the package `com.unity.modules.nvidia`, and DLSS in the upscaler list of the URP asset. Kubera World, Low at 1080p
   (RTX 5080): 0.48 ms, FSR 3 0.21 ms, with 8 to 18 % less flicker than FSR 3.
+- New: players choose the upscaler and its mode (Automatic, Ultra Performance, Performance, Balanced, Quality, Native, Off). Low uses Automatic:
+  Performance with DLSS, Balanced with FSR 3. A menu shows these options with `LoogaGraphicsOptions.GetPlayerOptions` and
+  `LoogaGraphicsOptions.ShowsLevel`. `LoogaGraphicsOption.ForPlayers` makes an option a setting for players, and `SaveChoices` saves it.
 - Changed: with DLSS or FSR 3, URP does not sharpen the picture again (the sharpening of the TAA of the camera). It made the grid of the drawn pixels
   visible.
 - Changed: with a temporal upscaler, the pattern of the soft shadow rays moves in each frame (`LoogaShadowRendererFeature.MovesRaysWithUpscaler`).

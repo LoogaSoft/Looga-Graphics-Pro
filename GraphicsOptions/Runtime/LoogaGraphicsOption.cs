@@ -15,6 +15,7 @@ namespace LoogaSoft.GraphicsOptions
         private readonly Action<int> _apply;
         private readonly int[] _qualityLevels;
         private readonly Func<bool> _isAvailable;
+        private Func<int, bool> _isLevelAvailable;
 
         /// <summary>Creates a developer option. It does nothing until it is registered and gets a level.</summary>
         /// <param name="id">A stable name for saved choices.</param>
@@ -64,21 +65,50 @@ namespace LoogaSoft.GraphicsOptions
             _qualityLevels = qualityLevels;
         }
 
+        /// <summary>
+        /// Makes this option a setting for players. A menu shows it with its own levels, and <see cref="LoogaGraphicsOptions.SaveChoices"/> saves it.
+        /// </summary>
+        /// <param name="isLevelAvailable">False: this computer cannot use the level. Null: it can use all levels.</param>
+        public LoogaGraphicsOption ForPlayers(Func<int, bool> isLevelAvailable = null)
+        {
+            IsForPlayers = true;
+            _isLevelAvailable = isLevelAvailable;
+            return this;
+        }
+
         public string Id { get; }
         public string Category { get; }
         public string Name { get; }
         public string Tooltip { get; }
         public IReadOnlyList<string> Levels { get; }
-        /// <summary>The setting of the player that sets this option, or null: a developer option.</summary>
+        /// <summary>The setting of the player that sets this option, or null: a developer option, or a choice of the player without quality.</summary>
         public LoogaQualityGroup Group { get; }
         /// <summary>
         /// False when this computer cannot use the option, for example without ray tracing hardware. Its levels then change nothing.
         /// </summary>
         public bool IsAvailable => _isAvailable == null || _isAvailable();
+        /// <summary>True when a menu shows this option itself (<see cref="ForPlayers"/>).</summary>
+        public bool IsForPlayers { get; private set; }
         /// <summary>The level that replaces the group, or <see cref="ProjectLevel"/>.</summary>
         public int Level { get; private set; } = ProjectLevel;
         /// <summary>The level that applies now, or <see cref="ProjectLevel"/>: the project setting.</summary>
         public int ActiveLevel { get; private set; } = ProjectLevel;
+
+        /// <summary>False when this computer cannot use the level. A menu does not show it.</summary>
+        public bool IsLevelAvailable(int level)
+        {
+            return _isLevelAvailable == null || _isLevelAvailable(level);
+        }
+
+        /// <summary>The level with the name, or <see cref="ProjectLevel"/>.</summary>
+        public int FindLevel(string name)
+        {
+            for (int level = 0; level < Levels.Count; level++)
+            {
+                if (Levels[level] == name) return level;
+            }
+            return ProjectLevel;
+        }
 
         /// <summary>The level that the package gives to a quality level. The quality table can replace it.</summary>
         public int GetDefaultLevel(LoogaQualityLevel quality)

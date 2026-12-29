@@ -137,14 +137,24 @@ namespace LoogaSoft.GraphicsOptions.Editor
             _options.Clear();
             foreach (LoogaQualityGroup group in LoogaGraphicsOptions.Groups)
             {
-                DropdownField row = CreateQualityRow(group.Name, group.Description, group.Levels, level => LoogaGraphicsOptions.SetQuality(group, level));
-                row.SetValueWithoutNotify(group.Level?.ToString() ?? ProjectChoice);
-                row.style.marginTop = 6f;
-                _options.Add(row);
-                _options.Add(CreateFoldout("Details", group.Id, LoogaGraphicsOptions.Options.Where(option => option.Group == group)));
+                if (LoogaGraphicsOptions.ShowsLevel(group))
+                {
+                    DropdownField row = CreateQualityRow(group.Name, group.Description, group.Levels, level => LoogaGraphicsOptions.SetQuality(group, level));
+                    row.SetValueWithoutNotify(group.Level?.ToString() ?? ProjectChoice);
+                    row.style.marginTop = 6f;
+                    _options.Add(row);
+                    _options.Add(CreateFoldout("Details", group.Id,
+                        LoogaGraphicsOptions.Options.Where(option => option.Group == group && !option.IsForPlayers)));
+                }
+                foreach (LoogaGraphicsOption option in LoogaGraphicsOptions.GetPlayerOptions(group))
+                {
+                    DropdownField row = CreateOptionRow(option);
+                    row.style.marginTop = 6f;
+                    _options.Add(row);
+                }
             }
             foreach (IGrouping<string, LoogaGraphicsOption> category in LoogaGraphicsOptions.Options
-                .Where(option => option.Group == null).GroupBy(option => option.Category).OrderBy(category => category.Key))
+                .Where(option => option.Group == null && !option.IsForPlayers).GroupBy(option => option.Category).OrderBy(category => category.Key))
             {
                 Foldout foldout = CreateFoldout(category.Key, category.Key, category);
                 foldout.style.marginTop = 10f;
@@ -181,11 +191,12 @@ namespace LoogaSoft.GraphicsOptions.Editor
 
         private static DropdownField CreateOptionRow(LoogaGraphicsOption option)
         {
-            string automatic = option.Group?.Level == null ? ProjectChoice :
+            string automatic = option.Group == null && option.IsForPlayers ? "Automatic" : option.Group?.Level == null ? ProjectChoice :
                 option.Level == LoogaGraphicsOption.ProjectLevel ? $"From Quality ({option.Levels[option.ActiveLevel]})" : "From Quality";
-            List<string> choices = option.Levels.Prepend(automatic).ToList();
-            // The first choice is no override, so a level is one less than its index.
-            var row = new DropdownField(option.Name, choices, option.Level + 1) { tooltip = option.Tooltip };
+            // The first choice is no override.
+            List<int> levels = Enumerable.Range(0, option.Levels.Count).Where(option.IsLevelAvailable).Prepend(LoogaGraphicsOption.ProjectLevel).ToList();
+            List<string> choices = levels.ConvertAll(level => level == LoogaGraphicsOption.ProjectLevel ? automatic : option.Levels[level]);
+            var row = new DropdownField(option.Name, choices, Math.Max(levels.IndexOf(option.Level), 0)) { tooltip = option.Tooltip };
             row.labelElement.style.minWidth = LabelWidth;
             if (!option.IsAvailable)
             {
@@ -193,7 +204,7 @@ namespace LoogaSoft.GraphicsOptions.Editor
                 row.SetEnabled(false);
                 return row;
             }
-            row.RegisterValueChangedCallback(_ => LoogaGraphicsOptions.SetLevel(option, row.index - 1));
+            row.RegisterValueChangedCallback(_ => LoogaGraphicsOptions.SetLevel(option, levels[row.index]));
             return row;
         }
 

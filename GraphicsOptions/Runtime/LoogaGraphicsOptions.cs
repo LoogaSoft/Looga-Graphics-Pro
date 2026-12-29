@@ -5,8 +5,9 @@ using UnityEngine;
 namespace LoogaSoft.GraphicsOptions
 {
     /// <summary>
-    /// The graphics settings of the game. A menu shows the <see cref="Groups"/> and an overall quality. Packages and the project register
-    /// the options that the groups set, so a menu needs no change for a new option.
+    /// The graphics settings of the game. A menu shows an overall quality and the <see cref="Groups"/>. Below each group it shows the options
+    /// that players set themselves (<see cref="GetPlayerOptions"/>). Packages and the project register the options, so a menu needs no change
+    /// for a new option.
     /// </summary>
     public static class LoogaGraphicsOptions
     {
@@ -29,6 +30,24 @@ namespace LoogaSoft.GraphicsOptions
                     if (s_options.Exists(option => option.Group == group)) yield return group;
                 }
             }
+        }
+
+        /// <summary>
+        /// The options that a menu shows below the heading of a group, for example the upscaler and its mode. An option that this computer
+        /// cannot use is not in the list.
+        /// </summary>
+        public static IEnumerable<LoogaGraphicsOption> GetPlayerOptions(LoogaQualityGroup group)
+        {
+            foreach (LoogaGraphicsOption option in s_options)
+            {
+                if (option.IsForPlayers && option.Category == group.Name && option.IsAvailable) yield return option;
+            }
+        }
+
+        /// <summary>False when players set all options of the group themselves. A menu then shows only these options, not the level of the group.</summary>
+        public static bool ShowsLevel(LoogaQualityGroup group)
+        {
+            return s_options.Exists(option => option.Group == group && !option.IsForPlayers);
         }
 
         /// <summary>The quality table of the project, or null: the levels of the packages apply.</summary>
@@ -65,25 +84,43 @@ namespace LoogaSoft.GraphicsOptions
         #region Quality
         /// <summary>
         /// Sets the level of one group. A level that the group does not offer becomes the nearest one
-        /// (<see cref="LoogaQualityGroup.GetNearest"/>). Null: the project settings.
+        /// (<see cref="LoogaQualityGroup.GetNearest"/>). Null: the project settings. The options of the group for players follow it again.
         /// </summary>
         public static void SetQuality(LoogaQualityGroup group, LoogaQualityLevel? level)
         {
             if (level != null) level = group.GetNearest(level.Value);
-            if (group.Level == level) return;
+            if (group.Level == level && !s_options.Exists(option => IsChosen(option, group))) return;
 
-            group.Level = level;
+            ApplyQuality(group, level);
             Refresh();
         }
 
-        /// <summary>Sets all groups to a level, or to the nearest one that they offer. Null: the project settings.</summary>
+        /// <summary>
+        /// Sets all groups to a level, or to the nearest one that they offer. Null: the project settings. A choice without quality, for example
+        /// the upscaler, stays.
+        /// </summary>
         public static void SetOverallQuality(LoogaQualityLevel? level)
         {
             foreach (LoogaQualityGroup group in LoogaQualityGroup.All)
             {
-                group.Level = level != null ? group.GetNearest(level.Value) : null;
+                ApplyQuality(group, level != null ? group.GetNearest(level.Value) : null);
             }
             Refresh();
+        }
+
+        private static void ApplyQuality(LoogaQualityGroup group, LoogaQualityLevel? level)
+        {
+            group.Level = level;
+            foreach (LoogaGraphicsOption option in s_options)
+            {
+                if (IsChosen(option, group)) option.SetLevel(LoogaGraphicsOption.ProjectLevel);
+            }
+        }
+
+        // True when the player gave the option a level of its own.
+        private static bool IsChosen(LoogaGraphicsOption option, LoogaQualityGroup group)
+        {
+            return option.Group == group && option.IsForPlayers && option.Level != LoogaGraphicsOption.ProjectLevel;
         }
 
         /// <summary>True when all groups of the menu have the levels of one overall quality. False: "Custom", or the project settings.</summary>
@@ -102,7 +139,7 @@ namespace LoogaSoft.GraphicsOptions
         {
             foreach (LoogaQualityGroup group in Groups)
             {
-                if (group.Level != group.GetNearest(level)) return false;
+                if (group.Level != group.GetNearest(level) || s_options.Exists(option => IsChosen(option, group))) return false;
             }
             return s_options.Exists(option => option.Group != null);
         }
@@ -119,7 +156,7 @@ namespace LoogaSoft.GraphicsOptions
         }
         #endregion
 
-        #region Developer
+        #region Options
         /// <summary>The static settings without an option that are only for developers, as "Type.Property".</summary>
         public static IReadOnlyCollection<string> DeveloperSettings => s_developerSettings;
 
@@ -154,7 +191,7 @@ namespace LoogaSoft.GraphicsOptions
         #endregion
 
         #region Saved Choices
-        /// <summary>Saves the level of each group for this player. A menu calls it when the player confirms.</summary>
+        /// <summary>Saves the level of each group and of each option for players. A menu calls it when the player confirms.</summary>
         public static void SaveChoices()
         {
             var choices = new List<string>();
@@ -162,25 +199,37 @@ namespace LoogaSoft.GraphicsOptions
             {
                 if (group.Level != null) choices.Add(group.Id + "=" + group.Level);
             }
+            foreach (LoogaGraphicsOption option in s_options)
+            {
+                if (option.IsForPlayers && option.Level != LoogaGraphicsOption.ProjectLevel) choices.Add(option.Id + "=" + option.Levels[option.Level]);
+            }
             PlayerPrefs.SetString(SavedChoicesKey, string.Join(";", choices));
             PlayerPrefs.Save();
         }
 
         /// <summary>
-        /// Applies the saved levels. A group without a saved level gets the project settings. A build does this at its start.
+        /// Applies the saved levels. A group or an option without a saved level gets the project settings. A build does this at its start.
         /// </summary>
         public static void LoadChoices()
         {
             string[] choices = PlayerPrefs.GetString(SavedChoicesKey, string.Empty).Split(';');
             foreach (LoogaQualityGroup group in LoogaQualityGroup.All)
             {
-                string choice = Array.Find(choices, item => item.StartsWith(group.Id + "=", StringComparison.Ordinal));
-                group.Level = choice != null && Enum.TryParse(choice.Substring(group.Id.Length + 1), out LoogaQualityLevel level) &&
+                group.Level = Enum.TryParse(FindChoice(choices, group.Id), out LoogaQualityLevel level) &&
                     Enum.IsDefined(typeof(LoogaQualityLevel), level)
                         ? group.GetNearest(level)
                         : null;
             }
+            foreach (LoogaGraphicsOption option in s_options)
+            {
+                if (option.IsForPlayers) option.SetLevel(option.FindLevel(FindChoice(choices, option.Id)));
+            }
             Refresh();
+        }
+
+        private static string FindChoice(string[] choices, string id)
+        {
+            return Array.Find(choices, item => item.StartsWith(id + "=", StringComparison.Ordinal))?.Substring(id.Length + 1);
         }
 
 #if !UNITY_EDITOR

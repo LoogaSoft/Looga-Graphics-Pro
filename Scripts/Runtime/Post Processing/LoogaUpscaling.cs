@@ -22,12 +22,18 @@ namespace LoogaSoft.PostProcessing
     {
         /// <summary>The upscaler and the render scale of the URP asset.</summary>
         Off,
+        /// <summary>A fast mode that fits the upscaler: Performance for DLSS, Balanced for the others.</summary>
+        Automatic,
+        /// <summary>100 %. The upscaler only smooths the edges.</summary>
+        Native,
         /// <summary>67 %.</summary>
         Quality,
         /// <summary>59 %.</summary>
         Balanced,
         /// <summary>50 %.</summary>
-        Performance
+        Performance,
+        /// <summary>33 %.</summary>
+        UltraPerformance
     }
 
     /// <summary>The upscaler that makes the full picture from several frames.</summary>
@@ -52,23 +58,27 @@ namespace LoogaSoft.PostProcessing
 #if LOOGA_FSR
         private static bool? s_fsrSupported;
 #endif
-        private static LoogaUpscalingMethod s_preferred = LoogaUpscalingMethod.Dlss;
+        private static LoogaUpscalingMethod s_preferred;
         private static string s_projectUpscaler;
 
         /// <summary>The mode now. A mode does nothing while <see cref="IsAvailable"/> is false.</summary>
         public static LoogaUpscalingMode Mode { get; private set; }
 
-        /// <summary>The upscaler of the modes: <see cref="Preferred"/>, or the other one when this computer or the URP asset does not support it.</summary>
+        /// <summary>
+        /// The upscaler of the modes: <see cref="Preferred"/> when this computer and the URP asset support it, else the best one that they support.
+        /// </summary>
         public static LoogaUpscalingMethod Method
         {
             get
             {
-                LoogaUpscalingMethod other = s_preferred == LoogaUpscalingMethod.Dlss ? LoogaUpscalingMethod.Fsr : LoogaUpscalingMethod.Dlss;
-                return IsSupported(s_preferred) ? s_preferred : IsSupported(other) ? other : LoogaUpscalingMethod.None;
+                if (IsSupported(s_preferred)) return s_preferred;
+                // The picture of DLSS is steadier and sharper than that of FSR 3.
+                if (IsSupported(LoogaUpscalingMethod.Dlss)) return LoogaUpscalingMethod.Dlss;
+                return IsSupported(LoogaUpscalingMethod.Fsr) ? LoogaUpscalingMethod.Fsr : LoogaUpscalingMethod.None;
             }
         }
 
-        /// <summary>DLSS by default, because its picture is steadier and sharper than that of FSR 3 on the cards that have it.</summary>
+        /// <summary>The upscaler that the player chose. None (default): the best one for the graphics card.</summary>
         public static LoogaUpscalingMethod Preferred
         {
             get => s_preferred;
@@ -80,6 +90,10 @@ namespace LoogaSoft.PostProcessing
                 if (Mode != LoogaUpscalingMode.Off) Apply();
             }
         }
+
+        // The mode with a share of the output size.
+        private static LoogaUpscalingMode SizeMode => Mode != LoogaUpscalingMode.Automatic ? Mode :
+            Method == LoogaUpscalingMethod.Dlss ? LoogaUpscalingMode.Performance : LoogaUpscalingMode.Balanced;
 
         /// <summary>True when this computer and the URP asset support the modes.</summary>
         public static bool IsAvailable => Method != LoogaUpscalingMethod.None;
@@ -147,16 +161,20 @@ namespace LoogaSoft.PostProcessing
         {
             DLSSOptions options = GetOptions<DLSSOptions>(DLSSIUpscaler.registeredId);
             options.resolutionMode = UpscalerResolutionMode.QualityMode;
-            options.dlssQualityMode = Mode switch
+            options.dlssQualityMode = SizeMode switch
             {
+                LoogaUpscalingMode.Native => DLSSQuality.DLAA,
                 LoogaUpscalingMode.Balanced => DLSSQuality.Balanced,
                 LoogaUpscalingMode.Performance => DLSSQuality.MaximumPerformance,
+                LoogaUpscalingMode.UltraPerformance => DLSSQuality.UltraPerformance,
                 _ => DLSSQuality.MaximumQuality
             };
             // Model K in all modes. The default model of Performance (M) costs about twice as much on RTX 20 and 30 cards.
+            options.dlssRenderPresetDLAA = DLSSPreset.Preset_K;
             options.dlssRenderPresetQuality = DLSSPreset.Preset_K;
             options.dlssRenderPresetBalanced = DLSSPreset.Preset_K;
             options.dlssRenderPresetPerformance = DLSSPreset.Preset_K;
+            options.dlssRenderPresetUltraPerformance = DLSSPreset.Preset_K;
             LoogaUrpUpscaler.Set(DLSSIUpscaler.registeredId);
         }
 #endif
@@ -166,10 +184,12 @@ namespace LoogaSoft.PostProcessing
         {
             FSR3Options options = GetOptions<FSR3Options>(FSR3IUpscaler.registeredId);
             options.resolutionMode = UpscalerResolutionMode.QualityMode;
-            options.fsr3QualityMode = Mode switch
+            options.fsr3QualityMode = SizeMode switch
             {
+                LoogaUpscalingMode.Native => FSR3Quality.NativeAA,
                 LoogaUpscalingMode.Balanced => FSR3Quality.Balanced,
                 LoogaUpscalingMode.Performance => FSR3Quality.Performance,
+                LoogaUpscalingMode.UltraPerformance => FSR3Quality.UltraPerformance,
                 _ => FSR3Quality.Quality
             };
             LoogaUrpUpscaler.Set(FSR3IUpscaler.registeredId);

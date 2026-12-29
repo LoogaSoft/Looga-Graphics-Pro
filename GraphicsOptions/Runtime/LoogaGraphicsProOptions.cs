@@ -26,6 +26,7 @@ namespace LoogaSoft.GraphicsOptions
         private static bool s_stillTreeShadows = true;
         private static bool s_stillPlantShadows = true;
         private static float s_movingShadowDistance = VgCameraRenderer.DefaultMovingShadowDistance;
+        private static readonly string[] s_upscalingModes = { "Automatic", "Ultra Performance", "Performance", "Balanced", "Quality", "Native", "Off" };
 
 #if UNITY_EDITOR
         [UnityEditor.InitializeOnLoadMethod]
@@ -124,17 +125,17 @@ namespace LoogaSoft.GraphicsOptions
                 "How the Game view calms the edges of leaves and grass over several frames. It needs a camera with TAA. The Scene " +
                 "view does not change.\nUnity: the TAA of the render pipeline.\nLooga: a longer memory, calmer and sharper.",
                 new[] { "Unity", "Looga" }, level => LoogaTemporalAntialiasing.Override = level < 0 ? null : level == 1));
-            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaling", LoogaQualityGroup.Upscaling, "Upscaling",
-                "The Game view draws fewer pixels, and NVIDIA DLSS (RTX cards) or AMD FSR 3 makes the full picture from several " +
-                "frames.\nPerformance: half the width and height.\nBalanced: 59 %.\nQuality: 67 %.\nOff: all pixels are drawn.",
-                new[] { "Performance", "Balanced", "Quality", "Off" }, new[] { 1, 3 },
-                level => LoogaUpscaling.SetMode(level < 0 ? LoogaUpscalingMode.Off : LoogaUpscalingMode.Performance - level),
-                () => LoogaUpscaling.IsAvailable));
-            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaler", Developer, "Upscaler",
-                "The upscaler of the option Upscaling. The default is DLSS on cards that have it, else FSR 3.\nFSR 3: also on cards with DLSS.\n" +
-                "DLSS: NVIDIA RTX cards.", new[] { "FSR 3", "DLSS" },
-                level => LoogaUpscaling.Preferred = level == 0 ? LoogaUpscalingMethod.Fsr : LoogaUpscalingMethod.Dlss,
-                () => LoogaUpscaling.IsSupported(LoogaUpscalingMethod.Dlss)));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaler", LoogaQualityGroup.Upscaling.Name, "Upscaler",
+                "Makes the full picture from several smaller frames.\nAutomatic: the best one for this graphics card.\nFSR 3: AMD, for nearly all " +
+                "graphics cards.\nDLSS: NVIDIA, sharper and calmer, only for RTX cards.",
+                new[] { "FSR 3", "DLSS" }, level => LoogaUpscaling.Preferred = GetUpscaler(level), () => LoogaUpscaling.IsAvailable)
+                .ForPlayers(level => LoogaUpscaling.IsSupported(GetUpscaler(level))));
+            LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.upscaling", LoogaQualityGroup.Upscaling, "Upscaling Mode",
+                "The share of the width and height that the game draws.\nAutomatic: fast, Performance with DLSS and Balanced with the others.\n" +
+                "Ultra Performance: 33 %, for 4K screens.\nPerformance: 50 %.\nBalanced: 59 %.\nQuality: 67 %.\nNative: 100 %, the upscaler only " +
+                "smooths the edges.\nOff: 100 % without the upscaler.",
+                s_upscalingModes, new[] { 0, s_upscalingModes.Length - 1 }, level => LoogaUpscaling.SetMode(GetUpscalingMode(level)),
+                () => LoogaUpscaling.IsAvailable).ForPlayers());
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.combined-post", Developer, "Combined Post Processing",
                 "One pass for bloom, exposure, vignette and tonemapping, in place of the effects pass of Unity. The picture is the same.\n" +
                 "Separate: always the separate passes.\nCombined: one pass when no other Unity effect is active.",
@@ -413,7 +414,7 @@ namespace LoogaSoft.GraphicsOptions
                 "LoogaTemporalAntialiasing.StillFrames", "LoogaTemporalAntialiasing.Trend");
             LoogaGraphicsOptions.MarkDeveloperSettings(
                 "LoogaShadowCasterTracking.EditModeSaveGuards", "LoogaShadowRendererFeature.AdaptiveReach",
-                "LoogaShadowRendererFeature.DynamicCasterDistance", "LoogaShadowRendererFeature.EvenQuickRays",
+                "LoogaShadowRendererFeature.DynamicCasterDistance", "LoogaShadowRendererFeature.EvenQuickRays", "LoogaShadowRendererFeature.MovesRaysWithUpscaler",
                 "LoogaShadowRendererFeature.ForceComputeFilter", "LoogaShadowRendererFeature.GpuPageMarkMargin",
                 "LoogaShadowRendererFeature.GpuShowStalePages", "LoogaShadowRendererFeature.MatchedWindDistance",
                 "LoogaShadowRendererFeature.QuickRayDenoise", "LoogaShadowRendererFeature.QuickRayLength",
@@ -462,6 +463,31 @@ namespace LoogaSoft.GraphicsOptions
                 0 => true,
                 1 => false,
                 _ => null
+            };
+        }
+
+        private static LoogaUpscalingMethod GetUpscaler(int level)
+        {
+            return level switch
+            {
+                0 => LoogaUpscalingMethod.Fsr,
+                1 => LoogaUpscalingMethod.Dlss,
+                _ => LoogaUpscalingMethod.None
+            };
+        }
+
+        // The levels are in the order of s_upscalingModes.
+        private static LoogaUpscalingMode GetUpscalingMode(int level)
+        {
+            return level switch
+            {
+                0 => LoogaUpscalingMode.Automatic,
+                1 => LoogaUpscalingMode.UltraPerformance,
+                2 => LoogaUpscalingMode.Performance,
+                3 => LoogaUpscalingMode.Balanced,
+                4 => LoogaUpscalingMode.Quality,
+                5 => LoogaUpscalingMode.Native,
+                _ => LoogaUpscalingMode.Off
             };
         }
 
