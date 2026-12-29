@@ -38,8 +38,10 @@ static float4 _InteractionParams;
 
 // Words: 0 the palette entries in use, 1 the moving instances, 2 the instances past the capacity.
 RWByteAddressBuffer _VgWindCounters;
-// The wind instances: instance slot and wind mesh.
+// The wind instances near the camera: instance slot and wind mesh. The other instances rest: an instance that was in the last
+// list and is not near now has the wind mesh VG_WIND_REST, which sets it back.
 StructuredBuffer<uint2> _VgWindList;
+#define VG_WIND_REST 0xFFFFFFFFu
 uint _VgWindListCount;
 // The moving instances: instance slot, header entry, bone count, wind mesh.
 RWStructuredBuffer<uint4> _VgWindActive;
@@ -149,15 +151,27 @@ VgWindLevels VgWindLevelsAt(VgInstanceRecord instance, uint meshRow, float stren
 
 VgWindLevels VgWindLoadLevels(uint2 item)
 {
-    VgInstanceRecord instance = VgLoadInstance(item.x);
-    uint meshRow = item.y * VG_WIND_MESH_ROWS;
-    float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
-    float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
-    VgWindWorldToObject = instance.worldToObject;
-    float strength, lean, baseStrength;
-    float2 flow = direction.xy / max(length(direction.xy), 0.001);
-    VegetationField(flow, pivot, VgWindMaterialTime(direction), false, strength, lean, baseStrength);
-    return VgWindLevelsAt(instance, meshRow, strength * VgWindInstanceFade(instance));
+    // At rest or past the wind distance no level moves, and the wind field is not evaluated.
+    VgWindLevels levels = (VgWindLevels)0;
+    [branch]
+    if (item.y != VG_WIND_REST)
+    {
+        VgInstanceRecord instance = VgLoadInstance(item.x);
+        float fade = VgWindInstanceFade(instance);
+        [branch]
+        if (fade > 0.0)
+        {
+            uint meshRow = item.y * VG_WIND_MESH_ROWS;
+            float4 direction = asfloat(_VgWindMeshes[meshRow + 6u]);
+            float3 pivot = float3(instance.objectToWorld._m03, instance.objectToWorld._m13, instance.objectToWorld._m23);
+            VgWindWorldToObject = instance.worldToObject;
+            float strength, lean, baseStrength;
+            float2 flow = direction.xy / max(length(direction.xy), 0.001);
+            VegetationField(flow, pivot, VgWindMaterialTime(direction), false, strength, lean, baseStrength);
+            levels = VgWindLevelsAt(instance, meshRow, strength * fade);
+        }
+    }
+    return levels;
 }
 
 // The deepest level that moves at least threshold pixels (the 1 pixel rule), or -1.

@@ -70,6 +70,8 @@ namespace LoogaSoft.VirtualGeometry
         private const float StrengthMargin = 1.02f;
         // A dynamic instance leaves the set only below this share of the pixel threshold (no flicker at the border).
         private const float LeaveShare = 0.8f;
+        // The wind mesh of an instance in the GPU list that goes back to rest. Keep the same as VG_WIND_REST.
+        private const uint RestMesh = 0xFFFFFFFFu;
         // The shadow of a part follows the wind when the part moves at least this fast for the camera, in radians per second
         // (about half a degree). A giant tree moves far but slowly, so its shadow stands still except beside its crown.
         // Internal for comparisons.
@@ -251,8 +253,9 @@ namespace LoogaSoft.VirtualGeometry
             public float Interaction;
             public int MapStart;
             public int RestStart;
-            // The ranges that use the mesh, and the first entry of its phase slices (LayoutSlices).
+            // The ranges that use the mesh, those of them that move, and the first entry of its phase slices (LayoutSlices).
             public int RangeReferences;
+            public int MovingRanges;
             public int SliceStart;
         }
 
@@ -346,9 +349,16 @@ namespace LoogaSoft.VirtualGeometry
         // The largest reach (bounds extents length) of a placed instance: the cell search margin.
         private float _largestReach;
         private readonly List<int> _candidates = new();
+        // The instances that can move for the camera of the latest Record, their bits by instance slot, the palette entries that
+        // they need at full depth, and the words of the GPU list (UploadList).
+        private List<int> _near = new();
+        private List<int> _lastNear = new();
+        private ulong[] _nearBits = Array.Empty<ulong>();
+        private long _nearEntryBound;
+        private uint[] _listWords = Array.Empty<uint>();
+        private int _listCount;
         // The palette entries that all wind instances need at full depth (the palette size bound).
         private long _entryBound;
-        private bool _listDirty;
         private bool _staticDirty;
         private readonly Dictionary<int, WindRange> _ranges = new();
         private readonly List<WindRange> _rangeList = new();
@@ -517,7 +527,6 @@ namespace LoogaSoft.VirtualGeometry
             _listIndex[handle] = _list.Count;
             _list.Add(handle);
             _unplaced.Add(handle);
-            _listDirty = true;
         }
 
         /// <summary>The bounds of a wind instance changed (VgScene.SetTransform): it takes its cell again.</summary>
@@ -548,7 +557,6 @@ namespace LoogaSoft.VirtualGeometry
             SetInDynamicList(handle, false);
             RemoveFromCell(handle);
             _wantedFrames[handle] = 0;
-            _listDirty = true;
         }
 
         /// <summary>The first material with a Looga wind skeleton, or null.</summary>
@@ -657,8 +665,6 @@ namespace LoogaSoft.VirtualGeometry
             last.Index = index;
             _meshList.RemoveAt(_meshList.Count - 1);
             _staticDirty = true;
-            // The list holds wind mesh indices.
-            _listDirty = true;
         }
         #endregion
 
@@ -1139,7 +1145,7 @@ namespace LoogaSoft.VirtualGeometry
             CopyFieldGlobals(cmd);
             if (_list.Count > 0)
             {
-                RecordInstances(cmd, scene);
+                RecordInstances(cmd, scene, camera);
             }
             RecordRanges(cmd, scene);
             BindGlobals(cmd);
@@ -1150,10 +1156,10 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // The bone palettes of the wind instances.
-        private void RecordInstances(CommandBuffer cmd, VgScene scene)
+        private void RecordInstances(CommandBuffer cmd, VgScene scene, Vector3 camera)
         {
             EnsureInstances(scene.InstanceHighWater);
-            UploadList();
+            UploadList(cmd, camera);
             // The palette holds the instances that move now, not every wind instance: far ones take no entries, and all
             // instances at full depth need a hundred times more memory. A frame that needs more takes a larger threshold step
             // (LastThresholdStep), and past the last step the instances that the select reaches last keep their rest pose
@@ -1172,19 +1178,20 @@ namespace LoogaSoft.VirtualGeometry
             if (_motion) EnsurePrevious(ref _previousTurns, _paletteEntries, "Looga VG Wind Previous Turns");
 
             cmd.SetComputeIntParam(_shader, CapacityId, _paletteEntries);
-            cmd.SetComputeIntParam(_shader, ListCountId, _list.Count);
+            cmd.SetComputeIntParam(_shader, ListCountId, _listCount);
             cmd.SetComputeBufferParam(_shader, _resetKernel, CountersId, _counters);
             cmd.DispatchCompute(_shader, _resetKernel, 1, 1, 1);
+            if (_listCount == 0) return;
 
             // Past the capacity, VgWindCount gives the entries at each threshold step: VgWindSelect takes the first step
             // that fits.
-            if (_entryBound > _paletteEntries)
+            if (_nearEntryBound > _paletteEntries)
             {
                 BindSceneBuffers(cmd, _countKernel, scene);
                 cmd.SetComputeBufferParam(_shader, _countKernel, ListId, _listBuffer);
                 cmd.SetComputeBufferParam(_shader, _countKernel, CountersId, _counters);
                 BindStatic(cmd, _shader, _countKernel);
-                cmd.DispatchCompute(_shader, _countKernel, (_list.Count + Group - 1) / Group, 1, 1);
+                cmd.DispatchCompute(_shader, _countKernel, (_listCount + Group - 1) / Group, 1, 1);
             }
 
             BindSceneBuffers(cmd, _selectKernel, scene);
@@ -1194,7 +1201,7 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_shader, _selectKernel, InstancesId, _instances);
             cmd.SetComputeBufferParam(_shader, _selectKernel, PaletteId, _palette);
             BindStatic(cmd, _shader, _selectKernel);
-            cmd.DispatchCompute(_shader, _selectKernel, (_list.Count + Group - 1) / Group, 1, 1);
+            cmd.DispatchCompute(_shader, _selectKernel, (_listCount + Group - 1) / Group, 1, 1);
 
             cmd.SetComputeBufferParam(_shader, _argsKernel, CountersId, _counters);
             cmd.SetComputeBufferParam(_shader, _argsKernel, ArgsId, _args);
@@ -1277,7 +1284,7 @@ namespace LoogaSoft.VirtualGeometry
             PlaceUnplaced(scene);
             _candidates.Clear();
             _candidates.AddRange(_dynamicList);
-            AddCellInstances(camera, MatchShadowDistance ? UsesRestShadows ? ShadowPoseDistance : LargestDistance : ShadowDistance);
+            AddCellInstances(camera, MatchShadowDistance ? UsesRestShadows ? ShadowPoseDistance : LargestDistance : ShadowDistance, _candidates);
             foreach (int handle in _candidates)
             {
                 WindMesh mesh = _instanceMeshes[handle];
@@ -1396,7 +1403,8 @@ namespace LoogaSoft.VirtualGeometry
 
         // The moving and dynamic sets of the ranges, per range by its bounds (about 800 ranges, no grid): a range moves
         // while the largest move of one level of its mesh at the strongest wind and its largest scale covers the pixel
-        // threshold at the distance of its bounds, for a camera of this or the last frame. A moving range within
+        // threshold at the distance of its bounds, for a camera of this or the last frame. Past PlantDistance all its slots
+        // rest (VgWindFadeAt), so it does not move. A moving range within
         // ShadowDistance is in the dynamic set. VgWindRangeStates applies the 1 pixel rule to each slot of a moving range.
         private void UpdateRanges(VgScene scene, Vector3 camera, float pixelsPerRadian, float threshold, int frame)
         {
@@ -1409,7 +1417,8 @@ namespace LoogaSoft.VirtualGeometry
                 float distance = Mathf.Max(Mathf.Sqrt(range.Bounds.SqrDistance(camera)), 1f);
                 float pixels = pixelsPerRadian > 0f ?
                     pixelsPerRadian * mesh.MaxLevelMove * range.MaximumScale / distance : float.MaxValue;
-                if (pixels >= threshold * (range.Moving ? LeaveShare : 1f))
+                bool sways = !MatchShadowDistance || distance * (range.Moving ? LeaveShare : 1f) <= PlantDistance;
+                if (sways && pixels >= threshold * (range.Moving ? LeaveShare : 1f))
                 {
                     range.MovingFrame = frame;
                     if (distance <= ShadowDistance * (range.Dynamic ? 1f / LeaveShare : 1f) &&
@@ -1431,6 +1440,7 @@ namespace LoogaSoft.VirtualGeometry
                 range.Written = wind;
                 scene.SetRangeWind(range.Handle, wind, frame);
             }
+            UploadSliceMeshes();
         }
 
         // A range that starts to move gets a block of state entries, one for each slot. The state buffer grows in
@@ -1438,6 +1448,7 @@ namespace LoogaSoft.VirtualGeometry
         private void SetMoving(WindRange range, bool moving)
         {
             range.Moving = moving;
+            range.Mesh.MovingRanges += moving ? 1 : -1;
             if (moving)
             {
                 if (!_stateSlots.TryAllocate(range.SlotCapacity, out int start))
@@ -1455,31 +1466,48 @@ namespace LoogaSoft.VirtualGeometry
             MovingRangeCount--;
         }
 
-        // The phase slices of each wind mesh that a range uses, in mesh order. The mesh indices change when a mesh leaves,
-        // so the layout runs each frame (a few meshes).
+        // The place of the phase slices of each wind mesh that a range uses, in mesh order. The mesh indices change when a mesh
+        // leaves, so the layout runs each frame (a few meshes).
         private void LayoutSlices()
         {
-            int count = 0;
             int entries = 0;
-            int largestBones = 0;
-            if (_sliceMeshWords.Length < _meshList.Count * 2) _sliceMeshWords = new uint[_meshList.Count * 2];
-            bool changed = false;
             foreach (WindMesh mesh in _meshList)
             {
                 if (mesh.RangeReferences == 0) continue;
 
                 mesh.SliceStart = entries;
-                changed |= _sliceMeshWords[count * 2] != (uint)mesh.Index ||
-                    _sliceMeshWords[count * 2 + 1] != (uint)entries;
-                _sliceMeshWords[count * 2] = (uint)mesh.Index;
-                _sliceMeshWords[count * 2 + 1] = (uint)entries;
                 entries += Slices * mesh.BoneCount;
+            }
+            _sliceEntries = entries;
+            if (entries == 0 || _slices != null && _slices.count >= entries) return;
+
+            _slices?.Dispose();
+            _slices = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.NextPowerOfTwo(Math.Max(1024, entries)), 8)
+            {
+                name = "Looga VG Wind Slices"
+            };
+        }
+
+        // The wind meshes of the moving ranges: only their slices are read in this frame.
+        private void UploadSliceMeshes()
+        {
+            int count = 0;
+            int largestBones = 0;
+            if (_sliceMeshWords.Length < _meshList.Count * 2) _sliceMeshWords = new uint[_meshList.Count * 2];
+            bool changed = false;
+            foreach (WindMesh mesh in _meshList)
+            {
+                if (mesh.MovingRanges == 0) continue;
+
+                changed |= _sliceMeshWords[count * 2] != (uint)mesh.Index ||
+                    _sliceMeshWords[count * 2 + 1] != (uint)mesh.SliceStart;
+                _sliceMeshWords[count * 2] = (uint)mesh.Index;
+                _sliceMeshWords[count * 2 + 1] = (uint)mesh.SliceStart;
                 largestBones = Math.Max(largestBones, mesh.BoneCount);
                 count++;
             }
             changed |= count != _sliceMeshCount;
             _sliceMeshCount = count;
-            _sliceEntries = entries;
             _sliceGroups = (Slices * largestBones + Group - 1) / Group;
             if (count == 0) return;
 
@@ -1494,28 +1522,19 @@ namespace LoogaSoft.VirtualGeometry
                 changed = true;
             }
             if (changed) _sliceMeshes.SetData(_sliceMeshWords, 0, 0, count * 2);
-            if (_slices == null || _slices.count < entries)
-            {
-                _slices?.Dispose();
-                int capacity = Mathf.NextPowerOfTwo(Math.Max(1024, entries));
-                _slices = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 8)
-                {
-                    name = "Looga VG Wind Slices"
-                };
-            }
         }
 
         // Adds the instances of the cells whose instances can be within the distance of the camera (by the horizontal
         // distance to the cell and the reach of its instances). A distance that covers too many cells takes every
         // instance.
-        private void AddCellInstances(Vector3 camera, float distance)
+        private void AddCellInstances(Vector3 camera, float distance, List<int> handles)
         {
             if (!(distance > 0f)) return;
 
             float margin = distance + _largestReach;
             if (float.IsInfinity(margin) || margin > CellSize * 64f)
             {
-                _candidates.AddRange(_list);
+                handles.AddRange(_list);
                 return;
             }
             int x0 = Mathf.FloorToInt((camera.x - margin) / CellSize);
@@ -1531,7 +1550,7 @@ namespace LoogaSoft.VirtualGeometry
                     float dx = Mathf.Max(Mathf.Max(x * CellSize - camera.x, camera.x - (x + 1) * CellSize), 0f);
                     float dz = Mathf.Max(Mathf.Max(z * CellSize - camera.z, camera.z - (z + 1) * CellSize), 0f);
                     float reach = distance + cell.Reach;
-                    if (dx * dx + dz * dz <= reach * reach) _candidates.AddRange(cell.Handles);
+                    if (dx * dx + dz * dz <= reach * reach) handles.AddRange(cell.Handles);
                 }
             }
         }
@@ -1620,6 +1639,12 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>The phase slice entries of the range wind meshes (VgWindSlices).</summary>
         public int SliceEntries => _sliceEntries;
+
+        /// <summary>The instances in the latest GPU list: near the camera, or near it in the list before.</summary>
+        public int ListedInstances => _listCount;
+
+        /// <summary>The wind meshes whose phase slices are written in this frame (those of the moving ranges).</summary>
+        public int SliceMeshCount => _sliceMeshCount;
 
         /// <summary>Binds the wind buffers of the position sites to a compute kernel.</summary>
         public void Bind(CommandBuffer cmd, ComputeShader shader, int kernel)
@@ -1905,28 +1930,49 @@ namespace LoogaSoft.VirtualGeometry
             return (uint)BitConverter.SingleToInt32Bits(value);
         }
 
-        private void UploadList()
+        // The instances that can move for this camera (VgWindInstanceFade), then those of the last list that are not in it: only
+        // these can hold a state that is not at rest. The camera of the last list can be a different one. A world has hundreds of
+        // thousands of wind instances, and some hundred of them move.
+        private void UploadList(CommandBuffer cmd, Vector3 camera)
         {
-            if (_listBuffer == null || _listBuffer.count < _list.Count)
+            (_near, _lastNear) = (_lastNear, _near);
+            _near.Clear();
+            AddCellInstances(camera, MatchShadowDistance ? LargestDistance : float.PositiveInfinity, _near);
+            int words = (_instanceMeshes.Length + 63) / 64;
+            if (_nearBits.Length < words) Array.Resize(ref _nearBits, words);
+            words = (_near.Count + _lastNear.Count) * 2;
+            if (_listWords.Length < words) _listWords = new uint[Mathf.NextPowerOfTwo(words)];
+            _nearEntryBound = 0;
+            _listCount = 0;
+            foreach (int handle in _near)
+            {
+                WindMesh mesh = _instanceMeshes[handle];
+                _nearBits[handle >> 6] |= 1ul << (handle & 63);
+                _nearEntryBound += HeaderEntries + mesh.BoneCount;
+                AddToList(handle, (uint)mesh.Index);
+            }
+            foreach (int handle in _lastNear)
+            {
+                if ((_nearBits[handle >> 6] & 1ul << (handle & 63)) == 0ul) AddToList(handle, RestMesh);
+            }
+            foreach (int handle in _near) _nearBits[handle >> 6] = 0ul;
+            if (_listBuffer == null || _listBuffer.count < _listCount)
             {
                 _listBuffer?.Dispose();
                 _active?.Dispose();
-                int capacity = Mathf.NextPowerOfTwo(Math.Max(256, _list.Count));
+                int capacity = Mathf.NextPowerOfTwo(Math.Max(256, _listCount));
                 _listBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 8) { name = "Looga VG Wind List" };
                 _active = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, 16) { name = "Looga VG Wind Moving" };
-                _listDirty = true;
             }
-            if (!_listDirty) return;
+            // In the order of the commands: each camera of a frame has its own list.
+            if (_listCount > 0) cmd.SetBufferData(_listBuffer, _listWords, 0, 0, _listCount * 2);
+        }
 
-            _listDirty = false;
-            var words = new uint[Math.Max(2, _list.Count * 2)];
-            for (int index = 0; index < _list.Count; index++)
-            {
-                int handle = _list[index];
-                words[index * 2] = (uint)handle;
-                words[index * 2 + 1] = (uint)_instanceMeshes[handle].Index;
-            }
-            _listBuffer.SetData(words, 0, 0, words.Length);
+        private void AddToList(int handle, uint mesh)
+        {
+            _listWords[_listCount * 2] = (uint)handle;
+            _listWords[_listCount * 2 + 1] = mesh;
+            _listCount++;
         }
         #endregion
 
