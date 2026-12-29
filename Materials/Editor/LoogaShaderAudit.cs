@@ -78,7 +78,7 @@ namespace LoogaSoft.Materials.Editor
             return text.ToString();
         }
 
-        [MenuItem("Tools/Looga/Audit Shaders In Open Scenes")]
+        [MenuItem("LoogaSoft/Graphics Pro/Audit Shaders In Open Scenes")]
         private static void AuditOpenScenes()
         {
             LoogaShaderAuditSettings settings = LoogaShaderAuditSettings.Find();

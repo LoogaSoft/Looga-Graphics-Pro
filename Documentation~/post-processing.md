@@ -108,7 +108,7 @@ A compute pass builds a bilateral grid of log luminance: one cell per 32 × 32 p
 
 Version 1.4.0 replaces the **Looga Tonemapper** override with **Looga Post Processing**. The Looga Lighting renderer feature no longer applies tonemapping.
 
-Select **Tools > LoogaSoft > Migrate Tonemapper To Post Processing**. The command does these steps:
+Select **LoogaSoft > Graphics Pro > Migrate Tonemapper To Post Processing**. The command does these steps:
 
 - It replaces each Looga Tonemapper override in the volume profiles under Assets with a Looga Post Processing override. Values and override checkboxes stay the same.
 - It adds the Looga Post Processing feature to each Universal Renderer that has the Looga Lighting feature.

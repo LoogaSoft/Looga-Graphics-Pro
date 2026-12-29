@@ -265,7 +265,7 @@ namespace LoogaSoft.PostProcessing.Editor
             if (!_rendererHasFeature)
             {
                 EditorGUILayout.HelpBox("No renderer of the active URP asset has the Looga Post Processing feature. " +
-                    "Add it to the renderer, or run Tools > LoogaSoft > Migrate Tonemapper To Post Processing.",
+                    "Add it to the renderer, or run LoogaSoft > Graphics Pro > Migrate Tonemapper To Post Processing.",
                     MessageType.Warning);
             }
 

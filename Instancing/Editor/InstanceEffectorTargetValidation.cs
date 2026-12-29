@@ -42,7 +42,7 @@ namespace LoogaSoft.Instancing.Editor
             return missing;
         }
 
-        [MenuItem("Tools/Looga/Instancing/Validate Effector Targets")]
+        [MenuItem("LoogaSoft/Graphics Pro/Instancing/Validate Effector Targets")]
         private static void ValidateAll()
         {
             int shaders = 0;

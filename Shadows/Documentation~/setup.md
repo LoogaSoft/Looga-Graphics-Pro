@@ -43,11 +43,12 @@ transparents use URP's world-space cascade receiver path so each fragment evalua
 position instead of the opaque surface behind it. Transparent reception uses URP's compact
 atlas filter rather than the opaque PCSS resolve.
 
-Use **LoogaSoft > Shadows > Debugger** to inspect atlas resolution, clipmap count, active camera,
+Use **LoogaSoft > Graphics Pro > Shadows > Debugger** to inspect atlas resolution, clipmap count, active camera,
 settings source, and debug output. Debug views are selected on the renderer feature or active
 light override profile.
 
-Use **LoogaSoft > Shadows > Create Validation Scene** for repeatable visual testing. First verify
+Call `LoogaShadowValidationSceneBuilder.CreateValidationScene()` from an Editor script for repeatable
+visual testing. First verify
 **Raw Visibility** and **Clipmap Levels** with TAA and dynamic resolution disabled. Clipmap origins
 are quantized to world texels, so translating the camera by less than one texel must not move the
 underlying shadow samples.

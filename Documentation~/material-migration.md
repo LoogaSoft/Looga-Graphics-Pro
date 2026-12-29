@@ -21,7 +21,7 @@ shaders pass when they have these parts. The check reads passes and tags. It doe
 
 `LoogaShaderAudit.Run` lists the materials that break the contract, with the objects that use them. The audit reads
 enabled renderers, terrain prototypes when Unity draws them, and the live prototypes of Looga instance renderers.
-Use **Tools > Looga > Audit Shaders In Open Scenes** to write the report to the console.
+Use **LoogaSoft > Graphics Pro > Audit Shaders In Open Scenes** to write the report to the console.
 
 Create one **Looga > Shader Audit Settings** asset in the project to set the scope:
 

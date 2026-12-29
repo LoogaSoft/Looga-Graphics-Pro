@@ -752,7 +752,7 @@ namespace LoogaSoft.Instancing.Editor
         [SerializeField] private GameObject _source;
         [SerializeField] private InstanceImpostorBakeSettings _settings = InstanceImpostorBakeSettings.Default;
 
-        [MenuItem("Tools/Looga/Instancing/Bake Impostor")]
+        [MenuItem("LoogaSoft/Graphics Pro/Instancing/Bake Impostor")]
         private static void Open() => GetWindow<InstanceImpostorBakerWindow>("Looga Impostor Baker");
 
         private void OnGUI()

@@ -6,7 +6,7 @@ namespace LoogaSoft.Instancing.Editor
 {
     internal static class BakedInstanceOcclusionMenu
     {
-        [MenuItem("Tools/Looga/Instancing/Bake Selected Box Occluders")]
+        [MenuItem("LoogaSoft/Graphics Pro/Instancing/Bake Selected Box Occluders")]
         private static void Bake()
         {
             var sources = Selection.gameObjects.SelectMany(item => item.GetComponentsInChildren<MeshRenderer>()).Distinct().ToArray();

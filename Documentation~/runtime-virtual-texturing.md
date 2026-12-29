@@ -39,7 +39,7 @@ Graphics Pro does not depend on MicroSplat or Looga Terrain assemblies. Its **Te
 When Looga Terrain's optional MicroSplat editor integration is available:
 
 1. Use an existing MicroSplat page producer exported by Looga Terrain.
-2. Open **Tools > Looga Terrain > Export Graphics Pro Clipmap Writer**.
+2. Open **LoogaSoft > Terrain > Export Graphics Pro Clipmap Writer**.
 3. Select that producer and its matching native MicroSplat material.
 4. Export to a new asset path and assign the writer material to **Terrain Writers**.
 

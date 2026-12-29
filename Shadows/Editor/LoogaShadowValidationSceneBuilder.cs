@@ -5,12 +5,13 @@ using UnityEngine.SceneManagement;
 
 namespace LoogaSoft.Shadows.Editor
 {
-    internal static class LoogaShadowValidationSceneBuilder
+    /// <summary>Builds the validation scene of the Looga shadows.</summary>
+    public static class LoogaShadowValidationSceneBuilder
     {
         private static readonly Vector3 ValidationGroundScale = new(60f, 1f, 60f);
 
-        [MenuItem("LoogaSoft/Graphics Pro/Shadows/Create Validation Scene", priority = 24)]
-        private static void CreateValidationScene()
+        /// <summary>Asks for a path, then builds and saves the scene.</summary>
+        public static void CreateValidationScene()
         {
             string path = EditorUtility.SaveFilePanelInProject(
                 "Create Looga Shadows Validation Scene",
@@ -29,8 +30,8 @@ namespace LoogaSoft.Shadows.Editor
             Selection.activeObject = AssetDatabase.LoadAssetAtPath<SceneAsset>(path);
         }
 
-        [MenuItem("LoogaSoft/Graphics Pro/Shadows/Expand Validation Ground Coverage", priority = 24)]
-        private static void ExpandValidationGroundCoverage()
+        /// <summary>Gives the ground of an older validation scene the current size.</summary>
+        public static void ExpandValidationGroundCoverage()
         {
             GameObject ground = GameObject.Find("Ground Receiver");
             if (ground == null)

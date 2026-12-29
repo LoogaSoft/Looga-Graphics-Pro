@@ -1,6 +1,6 @@
 # Shadow Validation
 
-Use **LoogaSoft > Shadows > Create Validation Scene** to generate an editable project scene.
+Call `LoogaShadowValidationSceneBuilder.CreateValidationScene()` from an Editor script to generate an editable project scene.
 
 The generated scene covers:
 

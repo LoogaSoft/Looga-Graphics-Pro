@@ -9,7 +9,7 @@ namespace LoogaSoft.Instancing.Editor
         [SerializeField] private GameObject _prototype;
         private string _diagnostic;
 
-        [MenuItem("Tools/Looga/Instancing/Bake Selected Instance Snapshot")]
+        [MenuItem("LoogaSoft/Graphics Pro/Instancing/Bake Selected Instance Snapshot")]
         private static void Open() => GetWindow<InstanceSnapshotWindow>("Instance Snapshot");
 
         private void OnGUI()

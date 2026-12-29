@@ -62,7 +62,7 @@ The session cache reuses derived prototype data when another unchanged hierarchy
 
 Use `InstanceContainer` for authored populations. Assign its prefab, optional material profile and placement data in the Inspector.
 Use **GameObject > Looga > Render Selected Roots With BRG** for reversible scene ownership.
-Use **Tools > Looga > Instancing > Bake Selected Instance Snapshot** to review a placement snapshot before enabling it.
+Use **LoogaSoft > Graphics Pro > Instancing > Bake Selected Instance Snapshot** to review a placement snapshot before enabling it.
 Standalone prototype export preserves native mesh, LOD and collider references. It rejects unresolved external scene and vendor dependencies.
 
 ## Source adapters and fallback
@@ -160,7 +160,7 @@ small enough for the target gameplay frame.
 
 ## Relightable impostors
 
-Open **Tools > Looga > Instancing > Bake Impostor** to create derived cross-card
+Open **LoogaSoft > Graphics Pro > Instancing > Bake Impostor** to create derived cross-card
 or octahedral impostor assets from an ordinary prefab. Choose an output asset,
 tile resolution, view layout, alpha threshold, and LOD transition distances.
 The baker writes the atlas textures, generated mesh, material, and compiled
@@ -222,7 +222,7 @@ No universal speedup or production qualification is implied by enabling these op
 
 ## Optional baked box occlusion
 
-Select solid Unity cube renderers, then use **Tools > Looga > Instancing > Bake Selected Box Occluders**.
+Select solid Unity cube renderers, then use **LoogaSoft > Graphics Pro > Instancing > Bake Selected Box Occluders**.
 The new BakedInstanceOcclusion component stores source references, transforms and a topology signature.
 Save that component with its scene or prefab. Bake replaces its entries atomically; Invalidate clears them.
 No source mesh, material or terrain asset is changed.

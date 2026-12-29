@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changed: the menu commands of the package that were in Tools > Looga and Tools > LoogaSoft are now in LoogaSoft > Graphics Pro.
+- Removed: the menu commands for the shadow validation scene. Call `LoogaShadowValidationSceneBuilder` from an Editor script.
 - Changed: a script reload wakes the instances up faster. Instances are added and uploaded in batches on all cores
   (`InstanceRenderer.Add` with arrays), and the virtual geometry scene registers them in batches. The virtual geometry
   data that was in use before the reload is read ahead on threads.

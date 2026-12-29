@@ -8,7 +8,7 @@ namespace LoogaSoft.Tonemapper.Runtime
 {
     /// <summary>
     /// Former tonemapping override. It stays only so that existing profiles load and can be migrated.
-    /// Use Tools > LoogaSoft > Migrate Tonemapper To Post Processing to convert profiles to LoogaPostProcessing.
+    /// Use LoogaSoft > Graphics Pro > Migrate Tonemapper To Post Processing to convert profiles to LoogaPostProcessing.
     /// </summary>
     /// <remarks>
     /// The Volume framework hides obsolete components from the Add Override menu and from the Volume stack.
@@ -16,7 +16,7 @@ namespace LoogaSoft.Tonemapper.Runtime
     /// </remarks>
     [Serializable]
     [SupportedOnRenderPipeline(typeof(UniversalRenderPipelineAsset))]
-    [Obsolete("Use LoogaPostProcessing. Tools > LoogaSoft > Migrate Tonemapper To Post Processing converts profiles.")]
+    [Obsolete("Use LoogaPostProcessing. LoogaSoft > Graphics Pro > Migrate Tonemapper To Post Processing converts profiles.")]
     public sealed class LoogaTonemapper : VolumeComponent
     {
         public LoogaTonemapModeParameter tonemapMode = new LoogaTonemapModeParameter(LoogaTonemapMode.None);

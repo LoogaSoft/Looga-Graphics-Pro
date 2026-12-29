@@ -15,7 +15,7 @@ namespace LoogaSoft.PostProcessing.Editor
     /// </summary>
     public static class LoogaPostProcessingMigration
     {
-        private const string MenuPath = "Tools/LoogaSoft/Migrate Tonemapper To Post Processing";
+        private const string MenuPath = "LoogaSoft/Graphics Pro/Migrate Tonemapper To Post Processing";
 
         [MenuItem(MenuPath)]
         private static void MigrateFromMenu()
