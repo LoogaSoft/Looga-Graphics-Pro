@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed: the canopy sky occlusion keeps its placement lists in native memory and reads the placements with Burst jobs
+  (`CanopySourceJobs`). A load reads them many times. Kubera World (177,000 placements): one read 250 to 13 ms, a load 2 s less, and no lists of
+  some 40 MB in the script heap for each read.
 - New: the quality group Upscaling. Low draws 59 % of the width and height (Balanced), and AMD FSR 3 makes the full picture (`LoogaUpscaling`). High draws
   all pixels. The option also has the modes Quality (67 %) and Performance (50 %). It needs Unity 6.7, Direct3D 12, the package `com.unity.modules.amd`, and
   FSR 3 in the upscaler list of the URP asset. Kubera World, Low at 1080p (RTX 5080), whole GPU frame: 5.3 to 4.1 ms, with the change below.

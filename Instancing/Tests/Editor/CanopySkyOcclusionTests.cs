@@ -1,5 +1,8 @@
 using System.Collections.Generic;
 using NUnit.Framework;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -130,6 +133,51 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         [Test]
+        public void MovedPlacementReportsBothAreas()
+        {
+            using var oldRead = new PlacementRead(new[] { At(0f, 0f), At(50f, 0f) }, null);
+            using var newRead = new PlacementRead(new[] { At(0f, 0f), At(50f, 40f) }, oldRead);
+
+            Assert.That(newRead.Changed.Length, Is.EqualTo(2));
+            Assert.That(newRead.Changed[0].center, Is.EqualTo(new Vector2(50f, 0f)));
+            Assert.That(newRead.Changed[1].center, Is.EqualTo(new Vector2(50f, 40f)));
+        }
+
+        [Test]
+        public void EqualPlacementsKeepTheirNumber()
+        {
+            using var oldRead = new PlacementRead(new[] { At(0f, 0f), At(0f, 0f) }, null);
+            using var same = new PlacementRead(new[] { At(0f, 0f), At(0f, 0f) }, oldRead);
+            using var fewer = new PlacementRead(new[] { At(0f, 0f) }, oldRead);
+
+            Assert.That(same.Changed.Length, Is.EqualTo(0));
+            Assert.That(fewer.Changed.Length, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void QueryListsEachOverlappingPlacementOnce()
+        {
+            // The second placement lies over four cells of the index.
+            using var read = new PlacementRead(new[] { At(-100f, 5f), At(32f, 32f), At(40f, 40f) }, null);
+            using var blocks = new NativeArray<Rect>(new[]
+            {
+                new Rect(0f, 0f, 64f, 64f), new Rect(-104f, 0f, 8f, 8f), new Rect(300f, 300f, 8f, 8f)
+            }, Allocator.TempJob);
+            using var result = new NativeList<int>(Allocator.TempJob);
+            using var ranges = new NativeArray<int2>(blocks.Length, Allocator.TempJob);
+            using var overflow = new NativeReference<bool>(Allocator.TempJob);
+            new CanopySourceJobs.QueryJob
+            {
+                Blocks = blocks, Footprints = read.Footprints, Buckets = read.Buckets, Entries = read.Entries.AsArray(),
+                Maximum = 2, Result = result, Ranges = ranges, Overflow = overflow
+            }.Run();
+
+            Assert.That(ranges.ToArray(), Is.EqualTo(new[] { new int2(0, 2), new int2(2, 1), new int2(3, 0) }));
+            Assert.That(result.AsArray().ToArray(), Is.EqualTo(new[] { 1, 2, 0 }));
+            Assert.That(overflow.Value, Is.False);
+        }
+
+        [Test]
         public void EmptyFieldSeesTheWholeSky()
         {
             float visibility = TraceUniformSlab(0f, 0, 0);
@@ -155,6 +203,60 @@ namespace LoogaSoft.Instancing.Tests
         }
 
         #region Helpers
+        private static float4x4 At(float x, float z) => float4x4.Translate(new float3(x, 0f, z));
+
+        // One read of placements of a profile with a box of 4 m.
+        private sealed unsafe class PlacementRead : System.IDisposable
+        {
+            public NativeArray<CanopySourceJobs.Footprint> Footprints;
+            public NativeHashSet<ulong> Hashes;
+            public NativeHashMap<int2, int2> Buckets;
+            public NativeList<int> Entries;
+            public NativeList<Rect> Changed;
+
+            public PlacementRead(float4x4[] transforms, PlacementRead old)
+            {
+                Footprints = new NativeArray<CanopySourceJobs.Footprint>(transforms.Length, Allocator.TempJob);
+                Hashes = new NativeHashSet<ulong>(transforms.Length, Allocator.TempJob);
+                Buckets = new NativeHashMap<int2, int2>(8, Allocator.TempJob);
+                Entries = new NativeList<int>(Allocator.TempJob);
+                Changed = new NativeList<Rect>(Allocator.TempJob);
+                using var placements = new NativeArray<CanopySourceJobs.Placement>(transforms.Length, Allocator.TempJob);
+                using var instances = new NativeArray<CanopySourceJobs.InstanceGpu>(transforms.Length, Allocator.TempJob);
+                using var profiles = new NativeArray<CanopySourceJobs.ProfileBox>(
+                    new[] { new CanopySourceJobs.ProfileBox { Extents = 2f } }, Allocator.TempJob);
+                fixed (float4x4* start = transforms)
+                {
+                    NativeArray<CanopySourceJobs.Placement> target = placements;
+                    for (int i = 0; i < transforms.Length; i++)
+                    {
+                        target[i] = new CanopySourceJobs.Placement { Transform = start + i };
+                    }
+                    new CanopySourceJobs.CreateJob
+                    {
+                        Placements = placements, Profiles = profiles, Instances = instances, Footprints = Footprints
+                    }.Run(transforms.Length);
+                }
+                new CanopySourceJobs.IndexJob { Footprints = Footprints, Buckets = Buckets, Entries = Entries }.Run();
+                using var none = new NativeHashSet<ulong>(1, Allocator.TempJob);
+                using var empty = new NativeArray<CanopySourceJobs.Footprint>(0, Allocator.TempJob);
+                new CanopySourceJobs.CompareJob
+                {
+                    Footprints = Footprints, Hashes = Hashes, OldFootprints = old?.Footprints ?? empty,
+                    OldHashes = old?.Hashes ?? none, HasOld = old != null, ChangedAreas = Changed
+                }.Run();
+            }
+
+            public void Dispose()
+            {
+                Footprints.Dispose();
+                Hashes.Dispose();
+                Buckets.Dispose();
+                Entries.Dispose();
+                Changed.Dispose();
+            }
+        }
+
         private CanopyProfile BuildCard(float cull, Texture2D alpha, float uvHeight = 1f)
         {
             var mesh = new Mesh

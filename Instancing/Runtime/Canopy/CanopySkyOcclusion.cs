@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Profiling;
@@ -68,7 +70,6 @@ namespace LoogaSoft.Instancing
 
         private readonly Level[] _levels = new Level[LevelCount];
         private readonly CanopySources _sources = new CanopySources();
-        private readonly List<int> _tileInstances = new List<int>();
         private readonly List<GraphicsBuffer> _retired = new List<GraphicsBuffer>();
         private ComputeShader _shader;
         private CommandBuffer _commands;
@@ -88,7 +89,7 @@ namespace LoogaSoft.Instancing
         private string _failure;
 
         /// <summary>Placements that the field holds.</summary>
-        public int InstanceCount => _sources.Instances.Count;
+        public int InstanceCount => _sources.InstanceCount;
         /// <summary>Prototypes with a canopy profile.</summary>
         public int ProfileCount => _sources.ProfileCount;
         /// <summary>Density and visibility tiles that wait for an update.</summary>
@@ -192,9 +193,13 @@ namespace LoogaSoft.Instancing
             if (!SelectObserver(cameras, out Vector3 observer)) return;
 
             _sources.Refresh();
-            foreach (Rect area in _sources.TakeChangedAreas())
+            if (_sources.HasChangedAreas)
             {
-                MarkChanged(area);
+                foreach (Rect area in _sources.ChangedAreas)
+                {
+                    MarkChanged(area);
+                }
+                _sources.ClearChangedAreas();
             }
             if (!_sources.Ready)
             {
@@ -333,24 +338,13 @@ namespace LoogaSoft.Instancing
         #region Tiles
         private void DispatchDensity(Level level, List<Vector2Int> tiles)
         {
-            int blocks = tiles.Count * 16;
-            var ranges = new Vector2Int[blocks];
-            _tileInstances.Clear();
-            float blockWorld = 4 * level.Cell;
-            for (int t = 0; t < tiles.Count; t++)
-            {
-                Vector2 tileOrigin = (Vector2)tiles[t] * level.TileWorld;
-                for (int b = 0; b < 16; b++)
-                {
-                    var block = new Rect(tileOrigin.x + (b % 4) * blockWorld, tileOrigin.y + (b / 4) * blockWorld,
-                        blockWorld, blockWorld);
-                    int start = _tileInstances.Count;
-                    _sources.Query(block, _tileInstances, MaxBlockInstances);
-                    ranges[t * 16 + b] = new Vector2Int(start, _tileInstances.Count - start);
-                }
-            }
+            using NativeArray<Rect> blocks = BlocksOf(level, tiles);
+            using var ranges = new NativeArray<int2>(blocks.Length, Allocator.TempJob);
+            using var instances = new NativeList<int>(Allocator.TempJob);
+            _sources.Query(blocks, MaxBlockInstances, instances, ranges);
 
-            UploadJobs(tiles, ranges);
+            UploadJobs(tiles);
+            UploadBlocks(ranges, instances.AsArray());
             _commands.SetComputeVectorParam(_shader, "_LevelParams", new Vector4(level.Cell, level.LayerHeight));
             _commands.SetComputeTextureParam(_shader, _densityKernel, "_GroundTexture", level.Ground);
             _commands.SetComputeTextureParam(_shader, _densityKernel, "_DensityOut", level.Density, 0);
@@ -370,9 +364,26 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        // The world xz areas of the 4 x 4 blocks of each tile.
+        private static NativeArray<Rect> BlocksOf(Level level, List<Vector2Int> tiles)
+        {
+            var blocks = new NativeArray<Rect>(tiles.Count * 16, Allocator.TempJob);
+            float blockWorld = 4 * level.Cell;
+            for (int t = 0; t < tiles.Count; t++)
+            {
+                Vector2 tileOrigin = (Vector2)tiles[t] * level.TileWorld;
+                for (int b = 0; b < 16; b++)
+                {
+                    blocks[t * 16 + b] = new Rect(tileOrigin.x + (b % 4) * blockWorld,
+                        tileOrigin.y + (b / 4) * blockWorld, blockWorld, blockWorld);
+                }
+            }
+            return blocks;
+        }
+
         private void DispatchVisibility(Level level, List<Vector2Int> tiles)
         {
-            UploadJobs(tiles, null);
+            UploadJobs(tiles);
             Level near = _levels[0];
             Level far = _levels[1];
             // The cone reaches at least the first cell above the traced cell of the coarse level.
@@ -393,7 +404,7 @@ namespace LoogaSoft.Instancing
             _commands.DispatchCompute(_shader, _visibilityKernel, 4, 4, tiles.Count * (Layers / 4));
         }
 
-        private void UploadJobs(List<Vector2Int> tiles, Vector2Int[] ranges)
+        private void UploadJobs(List<Vector2Int> tiles)
         {
             EnsureBuffer(ref _jobs, tiles.Count, 16);
             var jobs = new Vector4Int[tiles.Count];
@@ -402,14 +413,16 @@ namespace LoogaSoft.Instancing
                 jobs[i] = new Vector4Int(tiles[i].x, tiles[i].y);
             }
             _commands.SetBufferData(_jobs, jobs);
-            if (ranges == null) return;
+        }
 
+        private void UploadBlocks(NativeArray<int2> ranges, NativeArray<int> instances)
+        {
             EnsureBuffer(ref _blockRanges, ranges.Length, 8);
-            EnsureBuffer(ref _blockInstances, Mathf.Max(1, _tileInstances.Count), 4);
+            EnsureBuffer(ref _blockInstances, Mathf.Max(1, instances.Length), 4);
             _commands.SetBufferData(_blockRanges, ranges);
-            if (_tileInstances.Count > 0)
+            if (instances.Length > 0)
             {
-                _commands.SetBufferData(_blockInstances, _tileInstances);
+                _commands.SetBufferData(_blockInstances, instances);
             }
         }
 

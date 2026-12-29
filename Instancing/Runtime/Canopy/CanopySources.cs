@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -18,32 +22,12 @@ namespace LoogaSoft.Instancing
         /// a little more than 1 m take part: they cover the ground in large numbers.
         /// </summary>
         public const float MinHeight = 1f;
-        private const float BucketSize = 32f;
         // Milliseconds of editor profile builds in one frame. One build always runs, so a large prototype finishes.
         private const double BuildBudgetMilliseconds = 8.0;
         // Realtime seconds between two checks of the prototypes that wait for their textures.
         private const float WaitingCheckSeconds = 0.5f;
 
         private static readonly ProfilerMarker RefreshMarker = new ProfilerMarker("Canopy Sky Occlusion Sources");
-
-        internal struct Instance
-        {
-            public Matrix4x4 WorldToLocal;
-            public Bounds Bounds;
-            public int Profile;
-            public float Scale;
-            public ulong Hash;
-        }
-
-        private struct InstanceGpu
-        {
-            public Vector4 Row0;
-            public Vector4 Row1;
-            public Vector4 Row2;
-            public Vector4 BoundsMin;
-            public Vector4 BoundsMax;
-            public Vector4 Data;
-        }
 
         private struct ProfileGpu
         {
@@ -62,16 +46,12 @@ namespace LoogaSoft.Instancing
             public int Pad1;
         }
 
-        public readonly List<Instance> Instances = new List<Instance>();
-
         private readonly Dictionary<InstancePrototype, int> _profileIndex = new Dictionary<InstancePrototype, int>();
         private readonly List<CanopyProfile> _profiles = new List<CanopyProfile>();
         private readonly Dictionary<Material, CanopyProfileBuilder.AlphaMap> _alphaMaps =
             new Dictionary<Material, CanopyProfileBuilder.AlphaMap>();
         private readonly Dictionary<InstanceRenderer, uint[]> _revisions = new Dictionary<InstanceRenderer, uint[]>();
-        private readonly Dictionary<long, List<int>> _buckets = new Dictionary<long, List<int>>();
-        private readonly List<Rect> _changedAreas = new List<Rect>();
-        private readonly List<Matrix4x4> _transforms = new List<Matrix4x4>();
+        private readonly List<GCHandle> _pins = new List<GCHandle>();
         private readonly List<GraphicsBuffer> _retired = new List<GraphicsBuffer>();
         private readonly List<string> _missing = new List<string>();
         // Prototypes without a profile until their alpha textures stream in.
@@ -83,12 +63,18 @@ namespace LoogaSoft.Instancing
         private bool _libraryChanged;
 #pragma warning restore 0414
         private bool _warnedMissing;
-        private Dictionary<ulong, Bounds> _hashes = new Dictionary<ulong, Bounds>();
-        private int[] _queryMarks = Array.Empty<int>();
-        private int _queryStamp;
+        // The placements of the last read and their hashes. The next read swaps them with the second pair and compares.
+        private NativeList<CanopySourceJobs.Footprint> _footprints;
+        private NativeList<CanopySourceJobs.Footprint> _oldFootprints;
+        private NativeHashSet<ulong> _hashes;
+        private NativeHashSet<ulong> _oldHashes;
+        private NativeHashMap<int2, int2> _buckets;
+        private NativeList<int> _bucketEntries;
+        private NativeList<Rect> _changedAreas;
+        // The GPU data of the placements, from a read to the next upload.
+        private NativeArray<CanopySourceJobs.InstanceGpu> _instances;
         private bool _retry;
         private bool _hasRefreshed;
-        private bool _instancesChanged;
         private bool _profilesChanged;
         private GraphicsBuffer _instanceBuffer;
         private GraphicsBuffer _profileBuffer;
@@ -96,7 +82,11 @@ namespace LoogaSoft.Instancing
 
         /// <summary>True after the first complete read of the placements.</summary>
         public bool Ready => _hasRefreshed && !_retry;
+        public int InstanceCount => _footprints.IsCreated ? _footprints.Length : 0;
         public int ProfileCount => _profiles.Count;
+        public bool HasChangedAreas => _changedAreas.IsCreated && _changedAreas.Length > 0;
+        /// <summary>World xz areas whose placements changed since the last clear.</summary>
+        public NativeArray<Rect> ChangedAreas => _changedAreas.AsArray();
         /// <summary>Milliseconds of the last profile builds.</summary>
         public double LastProfileMilliseconds { get; private set; }
         /// <summary>Time split of the last editor profile builds, or null.</summary>
@@ -106,17 +96,12 @@ namespace LoogaSoft.Instancing
         public void Reset()
         {
             Dispose();
-            Instances.Clear();
             _profileIndex.Clear();
             _profiles.Clear();
             _alphaMaps.Clear();
             _revisions.Clear();
-            _buckets.Clear();
-            _changedAreas.Clear();
-            _hashes.Clear();
             _missing.Clear();
             _waiting.Clear();
-            _hasRefreshed = false;
             _retry = false;
             _building = false;
             _libraryChanged = false;
@@ -129,6 +114,7 @@ namespace LoogaSoft.Instancing
         {
             if (!HasChanges()) return;
 
+            CreateStorage();
             using (RefreshMarker.Auto())
             {
                 // All profiles first. The placements follow when every prototype has its profile, so the field
@@ -141,89 +127,36 @@ namespace LoogaSoft.Instancing
 
                 _retry = false;
                 long start = Stopwatch.GetTimestamp();
-                var instances = new List<Instance>(Instances.Count);
-                var hashes = new Dictionary<ulong, Bounds>(_hashes.Count);
-                _revisions.Clear();
-                foreach (InstanceRenderer renderer in InstanceOcclusion.Renderers)
-                {
-                    if (!TakesPart(renderer)) continue;
-                    var revisions = new uint[renderer.PrototypeCount];
-                    for (int p = 0; p < revisions.Length; p++)
-                    {
-                        revisions[p] = renderer.GetPlacementRevision(p);
-                        InstancePrototype prototype = renderer.GetPrototype(p);
-                        if (prototype == null || !_profileIndex.TryGetValue(prototype, out int profile) || profile < 0)
-                        {
-                            continue;
-                        }
-                        renderer.CopyPlacements(p, _transforms);
-                        foreach (Matrix4x4 transform in _transforms)
-                        {
-                            Instance instance = CreateInstance(transform, profile);
-                            // Equal placements of one prototype add their density. The hash keeps one key for each.
-                            while (hashes.ContainsKey(instance.Hash)) instance.Hash++;
-                            hashes.Add(instance.Hash, instance.Bounds);
-                            instances.Add(instance);
-                        }
-                    }
-                    _revisions[renderer] = revisions;
-                }
-
-                if (_hasRefreshed)
-                {
-                    AddDifferences(_hashes, hashes);
-                    AddDifferences(hashes, _hashes);
-                }
-                _hashes = hashes;
-                Instances.Clear();
-                Instances.AddRange(instances);
-                BuildBuckets();
-                _instancesChanged = true;
+                ReadPlacements();
                 _hasRefreshed = true;
                 FinishProfiles(Milliseconds(Stopwatch.GetTimestamp() - start));
             }
         }
 
-        /// <summary>World xz areas whose placements changed since the last call.</summary>
-        public List<Rect> TakeChangedAreas()
+        public void ClearChangedAreas()
         {
-            var areas = new List<Rect>(_changedAreas);
             _changedAreas.Clear();
-            return areas;
         }
 
-        /// <summary>Add the indices of the instances whose bounds overlap the area. Each index is added once.</summary>
-        public void Query(Rect area, List<int> result, int maximum)
+        /// <summary>
+        /// List the indices of the placements whose bounds overlap each block. The ranges receive the first index in the
+        /// result and the number of placements of each block.
+        /// </summary>
+        public void Query(NativeArray<Rect> blocks, int maximum, NativeList<int> result, NativeArray<int2> ranges)
         {
-            if (++_queryStamp == int.MaxValue)
+            using var overflow = new NativeReference<bool>(Allocator.TempJob);
+            new CanopySourceJobs.QueryJob
             {
-                Array.Clear(_queryMarks, 0, _queryMarks.Length);
-                _queryStamp = 1;
-            }
-            int start = result.Count;
-            int x0 = Mathf.FloorToInt(area.xMin / BucketSize);
-            int x1 = Mathf.FloorToInt(area.xMax / BucketSize);
-            int z0 = Mathf.FloorToInt(area.yMin / BucketSize);
-            int z1 = Mathf.FloorToInt(area.yMax / BucketSize);
-            for (int z = z0; z <= z1; z++)
-            for (int x = x0; x <= x1; x++)
-            {
-                if (!_buckets.TryGetValue(Key(x, z), out List<int> bucket)) continue;
-                foreach (int index in bucket)
-                {
-                    if (_queryMarks[index] == _queryStamp) continue;
-                    _queryMarks[index] = _queryStamp;
-                    Bounds bounds = Instances[index].Bounds;
-                    if (bounds.max.x < area.xMin || bounds.min.x > area.xMax ||
-                        bounds.max.z < area.yMin || bounds.min.z > area.yMax) continue;
-                    if (result.Count - start >= maximum)
-                    {
-                        Diagnostic = "A field block holds more than " + maximum + " canopy placements.";
-                        return;
-                    }
-                    result.Add(index);
-                }
-            }
+                Blocks = blocks,
+                Footprints = _footprints.AsArray(),
+                Buckets = _buckets,
+                Entries = _bucketEntries.AsArray(),
+                Maximum = maximum,
+                Result = result,
+                Ranges = ranges,
+                Overflow = overflow
+            }.Run();
+            if (overflow.Value) Diagnostic = "A field block holds more than " + maximum + " canopy placements.";
         }
 
         /// <summary>Record the uploads of changed instances and profiles.</summary>
@@ -242,10 +175,11 @@ namespace LoogaSoft.Instancing
                 UploadProfiles(commands);
                 _profilesChanged = false;
             }
-            if (_instancesChanged || _instanceBuffer == null)
+            if (_instances.IsCreated || _instanceBuffer == null)
             {
-                UploadInstances(commands);
-                _instancesChanged = false;
+                Ensure(ref _instanceBuffer, math.max(1, _instances.Length), CanopySourceJobs.InstanceGpu.Stride);
+                if (_instances.Length > 0) commands.SetBufferData(_instanceBuffer, _instances);
+                if (_instances.IsCreated) _instances.Dispose();
             }
         }
 
@@ -270,8 +204,37 @@ namespace LoogaSoft.Instancing
             _profileBuffer = null;
             _profileDataBuffer = null;
             _profilesChanged = _profiles.Count > 0;
-            _instancesChanged = Instances.Count > 0;
+            ReleaseStorage();
         }
+
+        #region Storage
+        private void CreateStorage()
+        {
+            if (_footprints.IsCreated) return;
+            _footprints = new NativeList<CanopySourceJobs.Footprint>(Allocator.Persistent);
+            _oldFootprints = new NativeList<CanopySourceJobs.Footprint>(Allocator.Persistent);
+            _hashes = new NativeHashSet<ulong>(0, Allocator.Persistent);
+            _oldHashes = new NativeHashSet<ulong>(0, Allocator.Persistent);
+            _buckets = new NativeHashMap<int2, int2>(0, Allocator.Persistent);
+            _bucketEntries = new NativeList<int>(Allocator.Persistent);
+            _changedAreas = new NativeList<Rect>(Allocator.Persistent);
+        }
+
+        // The next refresh reads all placements again.
+        private void ReleaseStorage()
+        {
+            _hasRefreshed = false;
+            if (_instances.IsCreated) _instances.Dispose();
+            if (!_footprints.IsCreated) return;
+            _footprints.Dispose();
+            _oldFootprints.Dispose();
+            _hashes.Dispose();
+            _oldHashes.Dispose();
+            _buckets.Dispose();
+            _bucketEntries.Dispose();
+            _changedAreas.Dispose();
+        }
+        #endregion
 
         #region Read
         private static bool TakesPart(InstanceRenderer renderer)
@@ -455,117 +418,113 @@ namespace LoogaSoft.Instancing
             return ticks * 1000.0 / Stopwatch.Frequency;
         }
 
-        private Instance CreateInstance(Matrix4x4 localToWorld, int profileIndex)
+        // Reads the placements of all renderers in place, compares them with the last read and builds the spatial index.
+        private unsafe void ReadPlacements()
         {
-            CanopyProfile profile = _profiles[profileIndex];
-            Vector3 min = profile.Origin;
-            Vector3 max = profile.Origin + profile.Cell * (Vector3)profile.Size;
-            var bounds = new Bounds(localToWorld.MultiplyPoint3x4(min), Vector3.zero);
-            for (int corner = 1; corner < 8; corner++)
+            (_footprints, _oldFootprints) = (_oldFootprints, _footprints);
+            (_hashes, _oldHashes) = (_oldHashes, _hashes);
+            _hashes.Clear();
+            _revisions.Clear();
+            using var sources = new NativeList<CanopySourceJobs.Source>(Allocator.TempJob);
+            using var placements = new NativeList<CanopySourceJobs.Placement>(_oldFootprints.Length, Allocator.TempJob);
+            using NativeArray<CanopySourceJobs.ProfileBox> profiles = ProfileBoxes();
+            try
             {
-                var point = new Vector3((corner & 1) != 0 ? max.x : min.x, (corner & 2) != 0 ? max.y : min.y,
-                    (corner & 4) != 0 ? max.z : min.z);
-                bounds.Encapsulate(localToWorld.MultiplyPoint3x4(point));
-            }
-
-            ulong hash = 1469598103934665603UL;
-            unchecked
-            {
-                hash = (hash ^ (ulong)profileIndex) * 1099511628211UL;
-                for (int i = 0; i < 12; i++)
+                foreach (InstanceRenderer renderer in InstanceOcclusion.Renderers)
                 {
-                    hash = (hash ^ (uint)BitConverter.SingleToInt32Bits(localToWorld[i])) * 1099511628211UL;
+                    if (TakesPart(renderer)) AddSources(renderer, sources);
                 }
-            }
-            return new Instance
-            {
-                WorldToLocal = localToWorld.inverse,
-                Bounds = bounds,
-                Profile = profileIndex,
-                Scale = Mathf.Pow(Mathf.Abs(localToWorld.determinant), 1f / 3f),
-                Hash = hash
-            };
-        }
+                new CanopySourceJobs.CollectJob { Sources = sources, Placements = placements }.Run();
 
-        private void AddDifferences(Dictionary<ulong, Bounds> from, Dictionary<ulong, Bounds> other)
-        {
-            foreach (KeyValuePair<ulong, Bounds> pair in from)
-            {
-                if (other.ContainsKey(pair.Key)) continue;
-                Bounds bounds = pair.Value;
-                _changedAreas.Add(new Rect(bounds.min.x, bounds.min.z, bounds.size.x, bounds.size.z));
-            }
-        }
-
-        private void BuildBuckets()
-        {
-            foreach (List<int> bucket in _buckets.Values)
-            {
-                bucket.Clear();
-            }
-            for (int i = 0; i < Instances.Count; i++)
-            {
-                Bounds bounds = Instances[i].Bounds;
-                int x0 = Mathf.FloorToInt(bounds.min.x / BucketSize);
-                int x1 = Mathf.FloorToInt(bounds.max.x / BucketSize);
-                int z0 = Mathf.FloorToInt(bounds.min.z / BucketSize);
-                int z1 = Mathf.FloorToInt(bounds.max.z / BucketSize);
-                for (int z = z0; z <= z1; z++)
-                for (int x = x0; x <= x1; x++)
+                int count = placements.Length;
+                _footprints.ResizeUninitialized(count);
+                if (_hashes.Capacity < count) _hashes.Capacity = count;
+                if (_instances.IsCreated) _instances.Dispose();
+                _instances = new NativeArray<CanopySourceJobs.InstanceGpu>(count, Allocator.Persistent,
+                    NativeArrayOptions.UninitializedMemory);
+                JobHandle create = new CanopySourceJobs.CreateJob
                 {
-                    long key = Key(x, z);
-                    if (!_buckets.TryGetValue(key, out List<int> bucket))
-                    {
-                        bucket = new List<int>();
-                        _buckets.Add(key, bucket);
-                    }
-                    bucket.Add(i);
-                }
+                    Placements = placements.AsArray(), Profiles = profiles, Instances = _instances,
+                    Footprints = _footprints.AsArray()
+                }.Schedule(count, 512);
+                JobHandle index = new CanopySourceJobs.IndexJob
+                {
+                    Footprints = _footprints.AsArray(), Buckets = _buckets, Entries = _bucketEntries
+                }.Schedule(create);
+                // It changes the hashes in the footprints, so it runs after the index.
+                new CanopySourceJobs.CompareJob
+                {
+                    Footprints = _footprints.AsArray(), Hashes = _hashes, OldFootprints = _oldFootprints.AsArray(),
+                    OldHashes = _oldHashes, HasOld = _hasRefreshed, ChangedAreas = _changedAreas
+                }.Schedule(index).Complete();
             }
-            if (_queryMarks.Length < Instances.Count)
+            finally
             {
-                _queryMarks = new int[Mathf.NextPowerOfTwo(Instances.Count)];
-                _queryStamp = 0;
+                foreach (GCHandle pin in _pins)
+                {
+                    pin.Free();
+                }
+                _pins.Clear();
             }
         }
 
-        private static long Key(int x, int z)
+        private unsafe void AddSources(InstanceRenderer renderer, NativeList<CanopySourceJobs.Source> sources)
         {
-            return ((long)x << 32) ^ (uint)z;
+            var revisions = new uint[renderer.PrototypeCount];
+            for (int p = 0; p < revisions.Length; p++)
+            {
+                revisions[p] = renderer.GetPlacementRevision(p);
+                InstancePrototype prototype = renderer.GetPrototype(p);
+                if (prototype == null || !_profileIndex.TryGetValue(prototype, out int profile) || profile < 0) continue;
+                int slots = renderer.GetPlacementStorage(p, out Matrix4x4[] transforms, out bool[] active);
+                if (slots == 0) continue;
+
+                sources.Add(new CanopySourceJobs.Source
+                {
+                    Transforms = (float4x4*)Pin(transforms), Active = (bool*)Pin(active), Slots = slots, Profile = profile
+                });
+            }
+            _revisions[renderer] = revisions;
+        }
+
+        // The jobs read the arrays of the renderers in place, so the arrays must not move until the jobs end.
+        private unsafe void* Pin(Array array)
+        {
+            GCHandle pin = GCHandle.Alloc(array, GCHandleType.Pinned);
+            _pins.Add(pin);
+            return (void*)pin.AddrOfPinnedObject();
+        }
+
+        private NativeArray<CanopySourceJobs.ProfileBox> ProfileBoxes()
+        {
+            var boxes = new NativeArray<CanopySourceJobs.ProfileBox>(_profiles.Count, Allocator.TempJob);
+            for (int i = 0; i < boxes.Length; i++)
+            {
+                CanopyProfile profile = _profiles[i];
+                Vector3 extents = 0.5f * profile.Cell * (Vector3)profile.Size;
+                boxes[i] = new CanopySourceJobs.ProfileBox { Center = profile.Origin + extents, Extents = extents };
+            }
+            return boxes;
         }
         #endregion
 
         #region Upload
-        private void UploadInstances(CommandBuffer commands)
-        {
-            var data = new InstanceGpu[Mathf.Max(1, Instances.Count)];
-            for (int i = 0; i < Instances.Count; i++)
-            {
-                Instance instance = Instances[i];
-                Matrix4x4 m = instance.WorldToLocal;
-                data[i] = new InstanceGpu
-                {
-                    Row0 = m.GetRow(0),
-                    Row1 = m.GetRow(1),
-                    Row2 = m.GetRow(2),
-                    BoundsMin = instance.Bounds.min,
-                    BoundsMax = instance.Bounds.max,
-                    Data = new Vector4(instance.Profile, 1f / instance.Scale, instance.Scale, 0f)
-                };
-            }
-            Ensure(ref _instanceBuffer, data.Length, 96);
-            commands.SetBufferData(_instanceBuffer, data);
-        }
-
         private void UploadProfiles(CommandBuffer commands)
         {
             var info = new ProfileGpu[Mathf.Max(1, _profiles.Count)];
-            var voxels = new List<float>();
+            int voxelCount = 0;
+            foreach (CanopyProfile profile in _profiles)
+            {
+                voxelCount += profile.Extinction.Length;
+            }
+            using var voxels = new NativeArray<float>(Mathf.Max(1, voxelCount), Allocator.Persistent);
+            int next = 0;
             for (int i = 0; i < _profiles.Count; i++)
             {
                 CanopyProfile profile = _profiles[i];
-                int start = voxels.Count;
-                voxels.AddRange(profile.Extinction);
+                int start = next;
+                NativeArray<float>.Copy(profile.Extinction, 0, voxels, start, profile.Extinction.Length);
+                next += profile.Extinction.Length;
                 var offsets = new int[CanopyProfile.MaxLevels];
                 for (int level = 0; level < CanopyProfile.MaxLevels; level++)
                 {
@@ -586,9 +545,8 @@ namespace LoogaSoft.Instancing
                     Offset5 = offsets[5]
                 };
             }
-            if (voxels.Count == 0) voxels.Add(0f);
             Ensure(ref _profileBuffer, info.Length, 64);
-            Ensure(ref _profileDataBuffer, voxels.Count, 4);
+            Ensure(ref _profileDataBuffer, voxels.Length, 4);
             commands.SetBufferData(_profileBuffer, info);
             commands.SetBufferData(_profileDataBuffer, voxels);
         }

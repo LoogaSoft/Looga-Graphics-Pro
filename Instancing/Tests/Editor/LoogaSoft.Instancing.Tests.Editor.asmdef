@@ -3,6 +3,8 @@
   "references": [
     "LoogaSoft.Instancing.Runtime",
     "LoogaSoft.Instancing.Editor",
+    "Unity.Collections",
+    "Unity.Mathematics",
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.RenderPipelines.Universal.Runtime"
   ],
@@ -15,5 +17,6 @@
   "defineConstraints": [
     "UNITY_INCLUDE_TESTS"
   ],
+  "allowUnsafeCode": true,
   "autoReferenced": false
 }
