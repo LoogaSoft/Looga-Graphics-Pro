@@ -311,7 +311,11 @@ namespace LoogaSoft.VirtualGeometry
         private bool[] _gpuLive = Array.Empty<bool>();
         private readonly List<int> _pendingUploads = new();
         private readonly Stack<int> _freeInstances = new();
-        private readonly List<Bounds> _reports = new();
+        // The first reports of a flush, at most MaximumReportsPerFlush, and the union and count of all of them. A script
+        // reload reports each instance: a list of all would grow the script heap by tens of megabytes for good.
+        private readonly List<Bounds> _firstReports = new(MaximumReportsPerFlush);
+        private Bounds _reportUnion;
+        private int _reportCount;
         // The instances that joined the wind dynamic set: they leave only the levels that draw the moving casters
         // (MovingCasterTexel).
         private readonly List<Bounds> _windJoinReports = new();
@@ -769,7 +773,7 @@ namespace LoogaSoft.VirtualGeometry
             if (flags != _records[record + 26] && (flags & CastShadowsFlag) != 0)
             {
                 // The shadow shape of the instance changes (clipped or not, one or both faces).
-                _reports.Add(_worldBounds[handle]);
+                AddReport(_worldBounds[handle]);
             }
             _records[record + 26] = flags;
             MarkChunk(_chunkPlaces[handle] / ChunkSlots);
@@ -807,7 +811,14 @@ namespace LoogaSoft.VirtualGeometry
             Bounds bounds = _worldBounds[handle];
             bounds.Expand(2f * Mathf.Max(growth, 0f));
             bool limited = dynamic && VgCameraRenderer.ShadowRingRedraws && !float.IsPositiveInfinity(MovingCasterTexel);
-            (limited ? _windJoinReports : _reports).Add(bounds);
+            if (limited)
+            {
+                _windJoinReports.Add(bounds);
+            }
+            else
+            {
+                AddReport(bounds);
+            }
         }
 
         /// <summary>
@@ -1928,7 +1939,7 @@ namespace LoogaSoft.VirtualGeometry
             LastFlushReports = 0;
             LastFlushRanges = 0;
             if (_pendingMeshes.Count == 0 && _pendingUploads.Count == 0 && _dirtySets.Count == 0 && !RangesPending &&
-                _reports.Count == 0 && _plantReports.Count == 0 && _windJoinReports.Count == 0)
+                _reportCount == 0 && _plantReports.Count == 0 && _windJoinReports.Count == 0)
             {
                 if (_streamer != null && IsSupported) StreamStep();
                 return;
@@ -2060,11 +2071,11 @@ namespace LoogaSoft.VirtualGeometry
                 Bounds bounds = live ? _worldBounds[slot] : default;
                 if (_gpuCasts[slot] && (!casts || _gpuBounds[slot] != bounds))
                 {
-                    _reports.Add(_gpuBounds[slot]);
+                    AddReport(_gpuBounds[slot]);
                 }
                 if (casts && (!_gpuCasts[slot] || _gpuBounds[slot] != bounds))
                 {
-                    _reports.Add(bounds);
+                    AddReport(bounds);
                 }
                 _gpuBounds[slot] = bounds;
                 _gpuCasts[slot] = casts;
@@ -2110,30 +2121,39 @@ namespace LoogaSoft.VirtualGeometry
                 }
             }
             _windJoinReports.Clear();
-            if (_reports.Count == 0 || sink == null)
+            int count = _reportCount;
+            _reportCount = 0;
+            if (count > 0 && sink != null)
             {
-                _reports.Clear();
-                return;
-            }
-            if (_reports.Count > MaximumReportsPerFlush)
-            {
-                Bounds union = _reports[0];
-                foreach (Bounds bounds in _reports)
+                if (count > MaximumReportsPerFlush)
                 {
-                    union.Encapsulate(bounds);
+                    sink(_reportUnion);
+                    LastFlushReports = 1;
                 }
-                sink(union);
-                LastFlushReports = 1;
-            }
-            else
-            {
-                foreach (Bounds bounds in _reports)
+                else
                 {
-                    sink(bounds);
+                    foreach (Bounds bounds in _firstReports)
+                    {
+                        sink(bounds);
+                    }
+                    LastFlushReports = count;
                 }
-                LastFlushReports = _reports.Count;
             }
-            _reports.Clear();
+            _firstReports.Clear();
+        }
+
+        private void AddReport(Bounds bounds)
+        {
+            if (_reportCount == 0)
+            {
+                _reportUnion = bounds;
+            }
+            _reportUnion.Encapsulate(bounds);
+            if (_reportCount < MaximumReportsPerFlush)
+            {
+                _firstReports.Add(bounds);
+            }
+            _reportCount++;
         }
 
         // The Looga Shadows caster scene logs the change for its dirty page trackers and level caches. Without a

@@ -64,6 +64,8 @@
   records and the upload buffer are now outside the script heap (`VgWords`). Kubera World: no growth in 14 reloads, and 0.9 GB of script
   memory in use in place of 2.6 GB. Unity then collects garbage more often in a script reload (Kubera World: 0.9 s). The change below
   and the changes in Looga Terrain remove that time again.
+- Changed: a script reload no longer makes a list of 24 MB with the bounds of all new virtual geometry instances. `VgScene` keeps the first 64
+  bounds and the union of all of them. The change reports are the same.
 - Changed: `InstanceSet` makes space for all placements of a prototype at once when it builds. Before, the storage grew with each entry
   of the same prototype, and each step left the old arrays as garbage.
 - Changed: `VgMeshData.Positions`, `Attributes`, `AttributeRanges` and `Triangles` have the type `VgWords` in place of `uint[]`. An array

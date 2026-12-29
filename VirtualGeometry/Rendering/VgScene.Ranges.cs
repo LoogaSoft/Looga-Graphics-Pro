@@ -288,7 +288,7 @@ namespace LoogaSoft.VirtualGeometry
 
             Bounds bounds = entry.Bounds;
             bounds.Expand(2f * Mathf.Max(previous.Reach, wind.Reach) * entry.MaximumScale);
-            _reports.Add(bounds);
+            AddReport(bounds);
         }
 
         // The ranges with WindLeaving (SetRangeWind).
@@ -685,7 +685,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     Bounds bounds = entry.Bounds;
                     bounds.Expand(2f * entry.Wind.Reach * entry.MaximumScale);
-                    _reports.Add(bounds);
+                    AddReport(bounds);
                 }
             }
         }
@@ -956,7 +956,7 @@ namespace LoogaSoft.VirtualGeometry
 
                 Bounds bounds = entry.Bounds;
                 bounds.Expand(2f * entry.Wind.Reach * entry.MaximumScale);
-                _reports.Add(bounds);
+                AddReport(bounds);
             }
         }
 
@@ -1123,7 +1123,7 @@ namespace LoogaSoft.VirtualGeometry
         private void AddRangeReport(Bounds bounds, float end)
         {
             if (end > 0f) _plantReports.Add((bounds, end));
-            else _reports.Add(bounds);
+            else AddReport(bounds);
         }
 
         // A new patch of plants has one range for each kind of plant, and each range can report two times (its upload and its GPU
