@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Unity.Collections;
 using Unity.Profiling;
 using UnityEngine;
@@ -132,6 +133,7 @@ namespace LoogaSoft.VirtualGeometry
         private int _streamRequests;
         private int _streamRequestOverflows;
         private int _streamResidentMeshes;
+        private readonly List<MeshEntry> _layoutEntries = new();
         private readonly uint[] _pageWords = new uint[VgPageLayout.PageWords];
         // The asynchronous reads of paged player data (VgPagedPayload), made for the first page read: the slot and the
         // load id of the read of each staging slot.
@@ -271,9 +273,7 @@ namespace LoogaSoft.VirtualGeometry
         // stream reads its pages from the page file first (VgPagedPayload.CompleteFromFile).
         private bool DecideStreaming(MeshEntry entry)
         {
-            bool streams = StreamsGeometry || ReferenceEquals(this, s_Default) && StreamGeometry;
-            if (!streams || !PagedMeshData || _scatterRowsKernel < 0 || entry.Parts != null || entry.IsPart ||
-                entry.Data == null || entry.Data.Clusters.Length == 0)
+            if (!MayStream(entry))
             {
                 CompletePagedData(entry);
                 return false;
@@ -288,6 +288,32 @@ namespace LoogaSoft.VirtualGeometry
                 CompletePagedData(entry);
             }
             return stream;
+        }
+
+        private bool MayStream(MeshEntry entry)
+        {
+            bool streams = StreamsGeometry || ReferenceEquals(this, s_Default) && StreamGeometry;
+            return streams && PagedMeshData && _scatterRowsKernel >= 0 && entry.Parts == null && !entry.IsPart &&
+                entry.Data != null && entry.Data.Clusters.Length > 0;
+        }
+
+        // Builds the page layouts that the decisions need. A load adds many meshes in one flush, so they build in
+        // parallel. A layout reads only its own mesh data.
+        private void BuildPendingLayouts()
+        {
+            _layoutEntries.Clear();
+            foreach (MeshEntry entry in _pendingMeshes)
+            {
+                if (entry.Stream == null && entry.Layout == null && MayStream(entry) && entry.Data.Paged == null)
+                {
+                    _layoutEntries.Add(entry);
+                }
+            }
+            if (_layoutEntries.Count > 1)
+            {
+                Parallel.ForEach(_layoutEntries, entry => entry.Layout = VgPageLayout.Build(entry.Data));
+            }
+            _layoutEntries.Clear();
         }
 
         // Gives paged player data its payload streams for an upload with all pages resident (a blocking read of its page

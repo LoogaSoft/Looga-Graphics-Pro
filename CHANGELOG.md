@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Changed: a load builds the streaming page layouts of its virtual geometry meshes in parallel (`VgPageLayout`), with the same pages.
 - Changed: the editor keeps the decoded skeleton data of the plant wind over a script reload (`VgWind`). It decoded all vertices of each
   tree again after each reload. A changed mesh or skeleton is decoded again. Kubera World: 0.5 s less for each script reload.
 - Changed: `InstanceSet` reads each shader only once when it builds its renderer, and the first batch of an empty renderer counts its world

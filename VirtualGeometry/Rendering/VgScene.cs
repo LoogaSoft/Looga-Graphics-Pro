@@ -1271,6 +1271,7 @@ namespace LoogaSoft.VirtualGeometry
         // grows the pool in UploadMesh.
         private void ReserveMeshWords()
         {
+            BuildPendingLayouts();
             long need = _meshAllocator.Used;
             bool newStreamer = false;
             foreach (MeshEntry entry in _pendingMeshes)
