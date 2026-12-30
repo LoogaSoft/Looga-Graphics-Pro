@@ -23,7 +23,7 @@ namespace LoogaSoft.PostProcessing
         public static bool? Override { get; set; }
 
         /// <summary>The setting of the active <see cref="LoogaPostProcessingFeature"/>.</summary>
-        internal static bool FeatureSetting { get; set; }
+        public static bool FeatureSetting { get; internal set; }
 
         // The GPU time of the resolve (LoogaTemporalAntialiasingPass). A pass without a sampler gets a marker without GPU time; the
         // name differs from the pass name so that the GPU recorders find this marker.

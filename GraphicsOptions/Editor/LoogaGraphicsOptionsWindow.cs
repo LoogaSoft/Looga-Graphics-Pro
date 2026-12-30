@@ -2,27 +2,32 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
+using UnityEditor.UIElements;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.UIElements;
 
 namespace LoogaSoft.GraphicsOptions.Editor
 {
     /// <summary>
-    /// Shows the graphics settings as a game options menu: an overall quality, one level for each group and the GPU time of the Game
-    /// view before and after a change. Each group shows its options below it, and the developer options are last. The choices are
-    /// temporary and change no project settings.
+    /// Shows the graphics settings as a game options menu: an overall quality, the settings for players below their headings, and the GPU
+    /// time of the Game view before and after a change. The developer options are last. A second tab shows the quality table. The choices
+    /// are temporary and change no project settings.
     /// </summary>
     internal sealed class LoogaGraphicsOptionsWindow : EditorWindow
     {
-        private const string ProjectChoice = "Project Setting";
         private const string CustomChoice = "Custom";
+        private const string ChangedMark = " *";
         private const string MeasureAfterChangeKey = "LoogaSoft.GraphicsOptions.MeasureAfterChange";
-        private const string FoldoutKeyPrefix = "LoogaSoft.GraphicsOptions.Foldout.";
-        private const float LabelWidth = 150f;
+        private const string DeveloperKey = "LoogaSoft.GraphicsOptions.Developer";
 
         private readonly GameViewGpuTimer _timer = new();
-        private DropdownField _overall;
-        private VisualElement _options;
+        private VisualElement _overall;
+        private VisualElement _playerOptions;
+        private VisualElement _developerOptions;
+        private VisualElement _table;
+        private UnityEditor.Editor _tableEditor;
+        private string _developerFilter = string.Empty;
         private Label _gpuTime;
         private Label _gpuTimeDetail;
         private Button _measure;
@@ -41,37 +46,93 @@ namespace LoogaSoft.GraphicsOptions.Editor
             minSize = new Vector2(290f, 180f);
             LoogaGraphicsOptions.Changed += OnOptionsChanged;
             _timer.Changed += UpdateGpuTime;
+            // The pipeline starts DLSS, so the upscalers of this computer are only known then.
+            RenderPipelineManager.activeRenderPipelineCreated += Rebuild;
         }
 
         private void OnDisable()
         {
             LoogaGraphicsOptions.Changed -= OnOptionsChanged;
             _timer.Changed -= UpdateGpuTime;
+            RenderPipelineManager.activeRenderPipelineCreated -= Rebuild;
             _timer.Dispose();
+            DestroyImmediate(_tableEditor);
         }
 
         private void CreateGUI()
         {
-            rootVisualElement.style.paddingLeft = 8f;
-            rootVisualElement.style.paddingRight = 8f;
-            rootVisualElement.style.paddingTop = 8f;
-
-            _overall = CreateQualityRow("Overall Quality", "Sets the level of all groups, or the nearest level that a group offers. Single options that you changed " +
-                "stay as they are.", (LoogaQualityLevel[])Enum.GetValues(typeof(LoogaQualityLevel)),
-                LoogaGraphicsOptions.SetOverallQuality);
-            _overall.labelElement.style.unityFontStyleAndWeight = FontStyle.Bold;
-            rootVisualElement.Add(_overall);
-
-            _options = new ScrollView();
-            _options.style.flexGrow = 1f;
-            _options.style.marginTop = 6f;
-            rootVisualElement.Add(_options);
-
-            rootVisualElement.Add(CreateMeasurement());
+            var tabs = new TabView { viewDataKey = "LoogaSoft.GraphicsOptions.Tabs" };
+            Fill(tabs);
+            Fill(tabs.contentContainer);
+            tabs.Add(CreateTab("Settings", CreateSettings()));
+            _table = new ScrollView();
+            tabs.Add(CreateTab("Quality Table", _table));
+            rootVisualElement.Add(tabs);
+            RebuildTable();
             Rebuild();
             UpdateGpuTime();
         }
         #endregion
+
+        #region Layout
+        private static Tab CreateTab(string name, VisualElement content)
+        {
+            var tab = new Tab(name) { viewDataKey = name };
+            Fill(tab);
+            Fill(tab.contentContainer);
+            Fill(content);
+            content.style.marginLeft = 8f;
+            content.style.marginRight = 8f;
+            content.style.marginTop = 8f;
+            tab.Add(content);
+            return tab;
+        }
+
+        // Takes the free height, so only the list inside scrolls.
+        private static void Fill(VisualElement element)
+        {
+            element.style.flexGrow = 1f;
+            element.style.flexShrink = 1f;
+            element.style.flexBasis = 0f;
+            element.style.minHeight = 0f;
+        }
+
+        private VisualElement CreateSettings()
+        {
+            var area = new VisualElement();
+            _overall = new VisualElement();
+            _overall.style.flexShrink = 0f;
+            area.Add(_overall);
+            area.Add(CreateNote("* Changed: not the project setting. Changes are temporary and do not go into the project or a build."));
+
+            var list = new ScrollView();
+            Fill(list);
+            _playerOptions = new VisualElement();
+            list.Add(_playerOptions);
+            list.Add(CreateDeveloperArea());
+            area.Add(list);
+            area.Add(CreateMeasurement());
+            return area;
+        }
+
+        private VisualElement CreateDeveloperArea()
+        {
+            var foldout = new Foldout { text = "Developer", value = SessionState.GetBool(DeveloperKey, false) };
+            foldout.style.marginTop = 16f;
+            foldout.RegisterValueChangedCallback(change => SessionState.SetBool(DeveloperKey, change.newValue));
+            foldout.Add(CreateNote("For tuning and comparisons. Players do not see these."));
+            var search = new ToolbarSearchField { value = _developerFilter };
+            search.style.width = StyleKeyword.Auto;
+            search.RegisterValueChangedCallback(change =>
+            {
+                _developerFilter = change.newValue;
+                RebuildDeveloperOptions();
+            });
+            foldout.Add(search);
+            _developerOptions = new VisualElement();
+            foldout.Add(_developerOptions);
+            return foldout;
+        }
 
         private VisualElement CreateMeasurement()
         {
@@ -83,30 +144,25 @@ namespace LoogaSoft.GraphicsOptions.Editor
             _gpuTime.style.fontSize = 14f;
             _gpuTime.style.unityFontStyleAndWeight = FontStyle.Bold;
             _gpuTimeDetail = CreateNote(string.Empty);
-            _measure = new Button(_timer.Start) { text = "Measure Game View" };
-            var automatic = new Toggle("Measure after each change")
+            var automatic = new Toggle
             {
+                text = "Measure after each change",
                 value = EditorPrefs.GetBool(MeasureAfterChangeKey, true),
                 tooltip = "Renders the Game view for a short time after each change."
             };
-            automatic.labelElement.style.minWidth = LabelWidth;
             automatic.RegisterValueChangedCallback(change => EditorPrefs.SetBool(MeasureAfterChangeKey, change.newValue));
-            area.Add(_gpuTime);
-            area.Add(_gpuTimeDetail);
-            area.Add(_measure);
-            area.Add(automatic);
             var buttons = new VisualElement();
             buttons.style.flexDirection = FlexDirection.Row;
-            buttons.Add(new Button(LoogaQualityTableEditor.OpenTable)
-            {
-                text = "Edit Quality Table", tooltip = "What each quality level sets."
-            });
+            _measure = new Button(_timer.Start) { text = "Measure Game View" };
+            buttons.Add(_measure);
             buttons.Add(new Button(LoogaGraphicsOptions.UseProjectSettings)
             {
                 text = "Reset All", tooltip = "Back to the project settings, also for the developer options."
             });
+            area.Add(_gpuTime);
+            area.Add(_gpuTimeDetail);
+            area.Add(automatic);
             area.Add(buttons);
-            area.Add(CreateNote("Choices are temporary. They do not change the project settings or a build."));
             return area;
         }
 
@@ -117,8 +173,22 @@ namespace LoogaSoft.GraphicsOptions.Editor
             note.style.opacity = 0.6f;
             note.style.marginTop = 2f;
             note.style.marginBottom = 4f;
+            note.style.flexShrink = 0f;
             return note;
         }
+
+        private static Label CreateHeader(string text, string tooltip = null)
+        {
+            var header = new Label(text) { tooltip = tooltip };
+            header.style.unityFontStyleAndWeight = FontStyle.Bold;
+            header.style.marginTop = 10f;
+            header.style.marginBottom = 2f;
+            header.style.paddingBottom = 2f;
+            header.style.borderBottomWidth = 1f;
+            header.style.borderBottomColor = new Color(0.5f, 0.5f, 0.5f, 0.4f);
+            return header;
+        }
+        #endregion
 
         private void OnOptionsChanged()
         {
@@ -131,94 +201,163 @@ namespace LoogaSoft.GraphicsOptions.Editor
 
         private void Rebuild()
         {
-            if (_options == null) return;
+            if (_playerOptions == null) return;
 
-            _overall.SetValueWithoutNotify(OverallChoice());
-            _options.Clear();
+            _overall.Clear();
+            _overall.Add(CreateOverallRow());
+            _playerOptions.Clear();
             foreach (LoogaQualityGroup group in LoogaGraphicsOptions.Groups)
             {
-                if (LoogaGraphicsOptions.ShowsLevel(group))
-                {
-                    DropdownField row = CreateQualityRow(group.Name, group.Description, group.Levels, level => LoogaGraphicsOptions.SetQuality(group, level));
-                    row.SetValueWithoutNotify(group.Level?.ToString() ?? ProjectChoice);
-                    row.style.marginTop = 6f;
-                    _options.Add(row);
-                    _options.Add(CreateFoldout("Details", group.Id,
-                        LoogaGraphicsOptions.Options.Where(option => option.Group == group && !option.IsForPlayers)));
-                }
-                AddPlayerOptions(LoogaGraphicsOptions.GetPlayerOptions(group));
+                List<VisualElement> rows = LoogaGraphicsOptions.GetPlayerOptions(group).Select(CreateOptionRow).ToList();
+                if (LoogaGraphicsOptions.ShowsLevel(group)) rows.Insert(0, CreateGroupRow(group));
+                AddSection(_playerOptions, CreateHeader(group.Name, group.Description), rows);
             }
-            AddPlayerOptions(LoogaGraphicsOptions.GetOtherPlayerOptions());
-            foreach (IGrouping<string, LoogaGraphicsOption> category in LoogaGraphicsOptions.Options
-                .Where(option => option.Group == null && !option.IsForPlayers).GroupBy(option => option.Category).OrderBy(category => category.Key))
+            foreach (IGrouping<string, LoogaGraphicsOption> category in LoogaGraphicsOptions.GetOtherPlayerOptions().GroupBy(option => option.Category))
             {
-                Foldout foldout = CreateFoldout(category.Key, category.Key, category);
-                foldout.style.marginTop = 10f;
-                _options.Add(foldout);
+                AddSection(_playerOptions, CreateHeader(category.Key), category.Select(CreateOptionRow).ToList());
+            }
+            RebuildDeveloperOptions();
+        }
+
+        private static void AddSection(VisualElement parent, VisualElement header, List<VisualElement> rows)
+        {
+            if (rows.Count == 0) return;
+
+            parent.Add(header);
+            rows.ForEach(parent.Add);
+        }
+
+        private void RebuildDeveloperOptions()
+        {
+            _developerOptions.Clear();
+            AddDeveloperPart("Picture", "These change how the picture looks.", false);
+            AddDeveloperPart("Speed Only", "These change the speed or the memory. The picture is the same.", true);
+            if (_developerOptions.childCount == 0) _developerOptions.Add(CreateNote("No setting has this name."));
+        }
+
+        private void AddDeveloperPart(string name, string note, bool keepsPicture)
+        {
+            List<IGrouping<string, LoogaGraphicsOption>> topics = LoogaGraphicsOptions.Options
+                .Where(option => !option.IsForPlayers && option.KeepsPicture == keepsPicture && MatchesFilter(option))
+                .GroupBy(option => option.Category).OrderBy(topic => topic.Key).ToList();
+            if (topics.Count == 0) return;
+
+            var title = new Label(name);
+            title.style.fontSize = 14f;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.marginTop = 14f;
+            _developerOptions.Add(title);
+            _developerOptions.Add(CreateNote(note));
+            foreach (IGrouping<string, LoogaGraphicsOption> topic in topics)
+            {
+                AddSection(_developerOptions, CreateHeader(topic.Key), topic.Select(CreateOptionRow).ToList());
             }
         }
 
-        private void AddPlayerOptions(IEnumerable<LoogaGraphicsOption> options)
+        private bool MatchesFilter(LoogaGraphicsOption option)
         {
-            foreach (LoogaGraphicsOption option in options)
-            {
-                DropdownField row = CreateOptionRow(option);
-                row.style.marginTop = 6f;
-                _options.Add(row);
-            }
+            string filter = _developerFilter.Trim();
+            return option.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) || option.Category.Contains(filter, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static DropdownField CreateQualityRow(string name, string tooltip, IEnumerable<LoogaQualityLevel> levels,
-            Action<LoogaQualityLevel?> apply)
+        #region Rows
+        private static VisualElement CreateOverallRow()
         {
-            List<string> choices = levels.Select(level => level.ToString()).Prepend(ProjectChoice).ToList();
-            var row = new DropdownField(name, choices, 0) { tooltip = tooltip };
-            row.labelElement.style.minWidth = LabelWidth;
-            row.RegisterValueChangedCallback(change =>
-                apply(Enum.TryParse(change.newValue, out LoogaQualityLevel level) ? level : null));
+            LoogaQualityLevel? shown = LoogaGraphicsOptions.TryGetOverallQuality(out LoogaQualityLevel level) ? level : null;
+            LoogaQualityLevel? project = LoogaGraphicsOptions.TryGetProjectQuality(out level) ? level : null;
+            DropdownField row = CreateQualityRow("Overall Quality", "Sets all settings with a quality. Choices without one stay, for example the upscaler " +
+                "and the developer options.", (LoogaQualityLevel[])Enum.GetValues(typeof(LoogaQualityLevel)), shown, project,
+                LoogaGraphicsOptions.Options.Any(option => option.Group != null && option.IsAvailable && option.IsChanged),
+                LoogaGraphicsOptions.SetOverallQuality);
+            row.labelElement.style.unityFontStyleAndWeight = FontStyle.Bold;
             return row;
         }
 
-        private static Foldout CreateFoldout(string name, string id, IEnumerable<LoogaGraphicsOption> options)
+        private static VisualElement CreateGroupRow(LoogaQualityGroup group)
         {
-            var foldout = new Foldout { text = name, value = SessionState.GetBool(FoldoutKeyPrefix + id, false) };
-            foldout.style.marginLeft = 12f;
-            foldout.RegisterValueChangedCallback(change =>
-            {
-                // The rows in the foldout send their changes through it.
-                if (change.target == foldout) SessionState.SetBool(FoldoutKeyPrefix + id, change.newValue);
-            });
-            foreach (LoogaGraphicsOption option in options)
-            {
-                foldout.Add(CreateOptionRow(option));
-            }
-            return foldout;
+            LoogaQualityLevel? shown = LoogaGraphicsOptions.TryFindQuality(group, option => option.ShownLevel, out LoogaQualityLevel level)
+                ? group.GetNearest(level) : null;
+            LoogaQualityLevel? project = LoogaGraphicsOptions.TryFindQuality(group, option => option.ProjectSettingLevel, out level)
+                ? group.GetNearest(level) : null;
+            return CreateQualityRow(group.Name + " Quality", group.Description, group.Levels, shown, project,
+                LoogaGraphicsOptions.Options.Any(option => option.Group == group && option.IsAvailable && option.IsChanged),
+                quality => LoogaGraphicsOptions.SetQuality(group, quality));
         }
 
-        private static DropdownField CreateOptionRow(LoogaGraphicsOption option)
+        // No level: the settings are not the same as one quality.
+        private static DropdownField CreateQualityRow(string name, string tooltip, IReadOnlyList<LoogaQualityLevel> levels, LoogaQualityLevel? shown,
+            LoogaQualityLevel? project, bool isChanged, Action<LoogaQualityLevel?> apply)
         {
-            string automatic = option.Group == null && option.IsForPlayers ? "Automatic" : option.Group?.Level == null ? ProjectChoice :
-                option.Level == LoogaGraphicsOption.ProjectLevel ? $"From Quality ({option.Levels[option.ActiveLevel]})" : "From Quality";
-            // The first choice is no override.
-            List<int> levels = Enumerable.Range(0, option.Levels.Count).Where(option.IsLevelAvailable).Prepend(LoogaGraphicsOption.ProjectLevel).ToList();
-            List<string> choices = levels.ConvertAll(level => level == LoogaGraphicsOption.ProjectLevel ? automatic : option.Levels[level]);
-            var row = new DropdownField(option.Name, choices, Math.Max(levels.IndexOf(option.Level), 0)) { tooltip = option.Tooltip };
-            row.labelElement.style.minWidth = LabelWidth;
+            List<string> choices = levels.Select(level => level.ToString()).ToList();
+            if (shown == null || project == null) choices.Add(CustomChoice);
+            string projectChoice = project?.ToString() ?? CustomChoice;
+            return CreateRow(name, tooltip, choices, shown?.ToString() ?? CustomChoice, projectChoice, isChanged, choice =>
+            {
+                if (choice == projectChoice) apply(null);
+                else if (Enum.TryParse(choice, out LoogaQualityLevel level)) apply(level);
+            });
+        }
+
+        private static VisualElement CreateOptionRow(LoogaGraphicsOption option)
+        {
+            int shown = option.ShownLevel;
+            int project = option.ProjectSettingLevel;
+            List<string> choices = Enumerable.Range(0, option.Levels.Count)
+                .Where(level => level == shown || level == project || option.IsLevelAvailable(level)).Select(level => option.Levels[level]).ToList();
+            DropdownField row = CreateRow(option.Name, option.Tooltip, choices, option.Levels[shown], option.Levels[project], option.IsChanged,
+                choice => LoogaGraphicsOptions.ChooseLevel(option, option.FindLevel(choice)));
             if (!option.IsAvailable)
             {
-                row.SetValueWithoutNotify("Not supported by this graphics card");
+                row.tooltip = "This graphics card does not support this setting.\n" + option.Tooltip;
                 row.SetEnabled(false);
-                return row;
             }
-            row.RegisterValueChangedCallback(_ => LoogaGraphicsOptions.SetLevel(option, levels[row.index]));
             return row;
         }
 
-        private static string OverallChoice()
+        private static DropdownField CreateRow(string name, string tooltip, List<string> choices, string shown, string project, bool isChanged,
+            Action<string> choose)
         {
-            if (LoogaGraphicsOptions.TryGetOverallQuality(out LoogaQualityLevel level)) return level.ToString();
+            var row = new DropdownField(name, choices, choices.IndexOf(shown), choice => isChanged ? choice + ChangedMark : choice,
+                choice => choice == project ? choice + "  (project setting)" : choice) { tooltip = tooltip };
+            row.style.marginTop = 3f;
+            // Half of the width for all names, so the dropdowns are in one line.
+            row.labelElement.style.width = Length.Percent(50f);
+            row.labelElement.style.minWidth = 0f;
+            row.labelElement.style.overflow = Overflow.Hidden;
+            row.labelElement.style.textOverflow = TextOverflow.Ellipsis;
+            row.RegisterValueChangedCallback(change => choose(change.newValue));
+            return row;
+        }
+        #endregion
 
-            return LoogaGraphicsOptions.Groups.All(group => group.Level == null) ? ProjectChoice : CustomChoice;
+        private void RebuildTable()
+        {
+            _table.Clear();
+            DestroyImmediate(_tableEditor);
+            LoogaQualityTable table = LoogaGraphicsOptions.Table;
+            if (table == null)
+            {
+                _table.Add(CreateNote("This project has no quality table, so the quality levels are those of the packages. Make a table to change them."));
+                _table.Add(new Button(() =>
+                {
+                    LoogaQualityTableEditor.CreateTable();
+                    RebuildTable();
+                }) { text = "Create Quality Table" });
+                return;
+            }
+            _tableEditor = UnityEditor.Editor.CreateEditor(table);
+            _table.Add(new IMGUIContainer(DrawTable));
+        }
+
+        private void DrawTable()
+        {
+            if (_tableEditor != null && _tableEditor.target != null)
+            {
+                _tableEditor.OnInspectorGUI();
+                return;
+            }
+            // The asset was deleted.
+            rootVisualElement.schedule.Execute(RebuildTable);
         }
 
         private void UpdateGpuTime()

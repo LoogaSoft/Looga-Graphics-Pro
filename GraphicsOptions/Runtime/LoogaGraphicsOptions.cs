@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 namespace LoogaSoft.GraphicsOptions
 {
@@ -133,25 +135,33 @@ namespace LoogaSoft.GraphicsOptions
             return option.Group == group && option.IsForPlayers && option.Level != LoogaGraphicsOption.ProjectLevel;
         }
 
-        /// <summary>True when all groups of the menu have the levels of one overall quality. False: "Custom", or the project settings.</summary>
+        /// <summary>
+        /// The overall quality whose levels all apply now, also when they come from the project settings. False: "Custom".
+        /// </summary>
         public static bool TryGetOverallQuality(out LoogaQualityLevel level)
         {
-            foreach (LoogaQualityLevel overall in Enum.GetValues(typeof(LoogaQualityLevel)))
+            return TryFindQuality(null, option => option.ShownLevel, out level);
+        }
+
+        /// <summary>The overall quality that is the same as the project settings. False: no quality is the same.</summary>
+        public static bool TryGetProjectQuality(out LoogaQualityLevel level)
+        {
+            return TryFindQuality(null, option => option.ProjectSettingLevel, out level);
+        }
+
+        // The best quality whose levels are the same as the given levels. Null: for all groups.
+        internal static bool TryFindQuality(LoogaQualityGroup group, Func<LoogaGraphicsOption, int> getLevel, out LoogaQualityLevel level)
+        {
+            LoogaQualityTable table = Table;
+            List<LoogaGraphicsOption> options = s_options.FindAll(option => option.IsAvailable && option.Group != null &&
+                (group == null || option.Group == group));
+            for (level = LoogaQualityLevel.Ultra; level >= LoogaQualityLevel.Low; level--)
             {
-                level = overall;
-                if (IsOverallQuality(overall)) return true;
+                LoogaQualityLevel quality = level;
+                if (options.TrueForAll(option => getLevel(option) == option.GetLevel(table, option.Group.GetNearest(quality)))) return options.Count > 0;
             }
             level = default;
             return false;
-        }
-
-        private static bool IsOverallQuality(LoogaQualityLevel level)
-        {
-            foreach (LoogaQualityGroup group in Groups)
-            {
-                if (group.Level != group.GetNearest(level) || s_options.Exists(option => IsChosen(option, group))) return false;
-            }
-            return s_options.Exists(option => option.Group != null);
         }
 
         /// <summary>Applies the levels again, for example after a change of the quality table.</summary>
@@ -187,6 +197,31 @@ namespace LoogaSoft.GraphicsOptions
 
             option.Refresh(Table);
             Changed?.Invoke();
+        }
+
+        /// <summary>
+        /// Sets the level that a person chose in a menu. The level that applies anyway, from the group or the project setting, removes the override.
+        /// </summary>
+        public static void ChooseLevel(LoogaGraphicsOption option, int level)
+        {
+            SetLevel(option, level == option.GetFollowedLevel(Table) ? LoogaGraphicsOption.ProjectLevel : level);
+        }
+
+        /// <summary>The renderer feature of the active render pipeline, or null. It holds the project setting of some options.</summary>
+        public static T FindRendererFeature<T>() where T : ScriptableRendererFeature
+        {
+            if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) return null;
+
+            foreach (ScriptableRendererData renderer in pipeline.rendererDataList)
+            {
+                if (renderer == null) continue;
+
+                foreach (ScriptableRendererFeature feature in renderer.rendererFeatures)
+                {
+                    if (feature is T { isActive: true } found) return found;
+                }
+            }
+            return null;
         }
 
         /// <summary>Removes the levels of all groups and options.</summary>

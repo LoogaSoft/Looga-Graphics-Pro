@@ -16,10 +16,12 @@ namespace LoogaSoft.GraphicsOptions
         private readonly int[] _qualityLevels;
         private readonly Func<bool> _isAvailable;
         private Func<int, bool> _isLevelAvailable;
+        private int? _projectLevel;
+        private Func<int> _findProjectLevel;
 
         /// <summary>Creates a developer option. It does nothing until it is registered and gets a level.</summary>
         /// <param name="id">A stable name for saved choices.</param>
-        /// <param name="category">The heading in the Graphics Options window.</param>
+        /// <param name="category">The heading in the Graphics Options window, for example one of <see cref="LoogaDeveloperTopics"/>.</param>
         /// <param name="name">The name in the window.</param>
         /// <param name="tooltip">What the option changes.</param>
         /// <param name="levels">The level names, from fastest to best.</param>
@@ -76,6 +78,31 @@ namespace LoogaSoft.GraphicsOptions
             return this;
         }
 
+        /// <summary>
+        /// Tells which level is the project setting, so a menu can show it. Without this it is the last level, or for an option of a group the
+        /// level of the best quality.
+        /// </summary>
+        public LoogaGraphicsOption WithProjectLevel(int level)
+        {
+            _projectLevel = level;
+            return this;
+        }
+
+        /// <inheritdoc cref="WithProjectLevel(int)"/>
+        /// <param name="findLevel">Reads the level from the project, for example from a renderer feature.</param>
+        public LoogaGraphicsOption WithProjectLevel(Func<int> findLevel)
+        {
+            _findProjectLevel = findLevel;
+            return this;
+        }
+
+        /// <summary>Marks a developer option that changes only the speed or the memory. The picture is the same in all levels.</summary>
+        public LoogaGraphicsOption WithSamePicture()
+        {
+            KeepsPicture = true;
+            return this;
+        }
+
         public string Id { get; }
         public string Category { get; }
         public string Name { get; }
@@ -93,6 +120,16 @@ namespace LoogaSoft.GraphicsOptions
         public int Level { get; private set; } = ProjectLevel;
         /// <summary>The level that applies now, or <see cref="ProjectLevel"/>: the project setting.</summary>
         public int ActiveLevel { get; private set; } = ProjectLevel;
+        /// <summary>The level that is the same as the project setting (<see cref="WithProjectLevel(int)"/>).</summary>
+        public int ProjectSettingLevel => _findProjectLevel?.Invoke() ?? _projectLevel ?? (Group != null ? _qualityLevels[_qualityLevels.Length - 1] : Levels.Count - 1);
+        /// <summary>True when <see cref="ProjectSettingLevel"/> comes from the project, not from the code.</summary>
+        internal bool ReadsProjectLevel => _findProjectLevel != null;
+        /// <summary>The level for a menu: the one that applies now, also when it comes from the project setting.</summary>
+        public int ShownLevel => ActiveLevel != ProjectLevel ? ActiveLevel : ProjectSettingLevel;
+        /// <summary>True when the level that applies now is not the project setting.</summary>
+        public bool IsChanged => ShownLevel != ProjectSettingLevel;
+        /// <summary>True for a developer option that changes only the speed or the memory (<see cref="WithSamePicture"/>).</summary>
+        public bool KeepsPicture { get; private set; }
 
         /// <summary>False when this computer cannot use the level. A menu does not show it.</summary>
         public bool IsLevelAvailable(int level)
@@ -116,6 +153,17 @@ namespace LoogaSoft.GraphicsOptions
             return _qualityLevels != null ? _qualityLevels[Math.Max(Group.IndexOf(quality), 0)] : ProjectLevel;
         }
 
+        // The level that applies without an override.
+        internal int GetFollowedLevel(LoogaQualityTable table)
+        {
+            return Group?.Level is { } quality ? GetLevel(table, quality) : ProjectSettingLevel;
+        }
+
+        internal int GetLevel(LoogaQualityTable table, LoogaQualityLevel quality)
+        {
+            return table != null ? table.GetLevel(this, quality) : GetDefaultLevel(quality);
+        }
+
         internal bool SetLevel(int level)
         {
             if (level < ProjectLevel || level >= Levels.Count) throw new ArgumentOutOfRangeException(nameof(level));
@@ -137,7 +185,7 @@ namespace LoogaSoft.GraphicsOptions
             int level = Level;
             if (level == ProjectLevel && Group?.Level is { } quality)
             {
-                level = table != null ? table.GetLevel(this, quality) : GetDefaultLevel(quality);
+                level = GetLevel(table, quality);
             }
             if (level == ActiveLevel) return;
 

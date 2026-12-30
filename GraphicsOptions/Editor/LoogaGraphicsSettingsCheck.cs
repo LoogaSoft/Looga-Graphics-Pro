@@ -62,11 +62,37 @@ namespace LoogaSoft.GraphicsOptions.Editor
                     text.AppendLine($"{group.Name}: {group.Levels[index - 1]} and {group.Levels[index]} are the same. Remove one of them.");
                 }
             }
+            foreach (LoogaGraphicsOption option in LoogaGraphicsOptions.Options.Where(option => !ShowsProjectSetting(option, settings)))
+            {
+                text.AppendLine($"{option.Name}: the project setting is not {option.Levels[option.ProjectSettingLevel]}. Correct WithProjectLevel.");
+            }
             if (gone.Count > 0)
             {
                 text.AppendLine("Marked developer settings that do not exist: " + string.Join(", ", gone));
             }
             return text.ToString();
+        }
+
+        // An empty setting reads the project, so only its own values can be compared.
+        private static bool ShowsProjectSetting(LoogaGraphicsOption option, List<PropertyInfo> settings)
+        {
+            if (option.ReadsProjectLevel) return true;
+
+            try
+            {
+                option.Probe(LoogaGraphicsOption.ProjectLevel);
+                List<object> project = settings.ConvertAll(setting => setting.GetValue(null));
+                option.Probe(option.ProjectSettingLevel);
+                return settings.TrueForAll(setting =>
+                {
+                    object value = project[settings.IndexOf(setting)];
+                    return value == null || Equals(value, setting.GetValue(null));
+                });
+            }
+            finally
+            {
+                option.Probe(option.ActiveLevel);
+            }
         }
 
         private static bool IsSame(LoogaQualityGroup group, LoogaQualityLevel first, LoogaQualityLevel second)

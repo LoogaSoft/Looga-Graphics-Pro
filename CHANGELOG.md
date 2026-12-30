@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Changed: the Graphics Options window shows the settings for players below plain headings, without foldouts, and always shows the level that
+  applies. A `*` marks a level that is not the project setting. The developer options have topics and a search, and are split into those that
+  change the picture and those that change only the speed. The quality table is a second tab.
+- Changed: more options are settings for players with their own level (`ForPlayers`): shadows, foliage, texture detail, global illumination,
+  reflections, effects and post processing. An overall quality sets them all. The quality levels set the same values as before.
+- New: `LoogaGraphicsOption.ShownLevel`, `IsChanged` and `WithProjectLevel`, `LoogaGraphicsOptions.ChooseLevel` and `TryGetProjectQuality` for menus.
+  `TryGetOverallQuality` now also finds the quality when the project settings give the levels.
+- Changed: Soft Shadow Ray Steps follows Soft Shadow Rays. Tree Shadow Motion, Fast Movement Shadows and Moving Shadow Error are developer
+  options, because all quality levels had the same value. Matched Wind Distance is an option of its own, before a level of Tree Wind Distance.
 - Changed: the cells of the global illumination cache use a quarter of the graphics memory, with the same light: 20 MB, before 81 MB. A cell keeps
   its patch in 16 bits, and the same value marks a cell while a thread makes its patch. The cache has room for 65,534 patches, before 65,536.
 - Changed: an instance renderer frees the storage of its meshes while virtual geometry draws the instances in all views (after 300 frames).
