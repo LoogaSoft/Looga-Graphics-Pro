@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changed: the editor keeps the measured UV densities of the texture streaming over a script reload (`MeshUvDensity`). It copied each mesh without
+  Read/Write from the GPU again after each reload. A changed mesh is measured again. Kubera World: 2.2 s less for each script reload.
 - Changed: the canopy sky occlusion keeps its placement lists in native memory and reads the placements with Burst jobs
   (`CanopySourceJobs`). A load reads them many times. Kubera World (177,000 placements): one read 250 to 13 ms, a load 2 s less, and no lists of
   some 40 MB in the script heap for each read.

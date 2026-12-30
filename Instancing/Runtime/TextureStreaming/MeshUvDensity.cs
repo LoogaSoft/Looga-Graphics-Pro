@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 using LoogaSoft.VirtualGeometry;
 using Unity.Burst;
 using Unity.Collections;
@@ -29,6 +31,7 @@ namespace LoogaSoft.Instancing
     /// because the editor drops the CPU copy of such a mesh when it loads the mesh again. Players measure only meshes
     /// with Read/Write enabled and use the values that the editor stored in a <see cref="UvDensityTable"/> for the
     /// other meshes. Unreal stores UV densities with the mesh too.
+    /// The editor keeps the measured values over a script reload, because the copies of the meshes take seconds.
     /// </remarks>
     internal static class MeshUvDensity
     {
@@ -37,6 +40,18 @@ namespace LoogaSoft.Instancing
 
         private static readonly Dictionary<(EntityId Mesh, int Submesh, int Channel), (float Value, UvDensitySource Source)>
             Cache = new();
+
+        // The meshes with measured values, and their fingerprints at that time.
+        private static readonly Dictionary<(EntityId Mesh, int Channel), (Hash128 Fingerprint, int Submeshes)> MeasuredMeshes = new();
+
+        // The values from before the script reload, for meshes that nothing asked for yet.
+        private static readonly Dictionary<(EntityId Mesh, int Channel), KeptMesh> KeptMeshes = new();
+
+        private struct KeptMesh
+        {
+            public Hash128 Fingerprint;
+            public (float Value, UvDensitySource Source)[] Submeshes;
+        }
 
         /// <summary>
         /// Returns the UV density of a submesh: measured in the editor or when the mesh is readable, else from the
@@ -83,6 +98,8 @@ namespace LoogaSoft.Instancing
         // Caches the densities of all submeshes of a mesh for a channel from one read of the mesh.
         private static void ResolveSubmeshes(Mesh mesh, int channel, UvDensityTable table, bool canMeasure)
         {
+            if (canMeasure && TryUseKept(mesh, channel)) return;
+
             Mesh readable = null;
             if (canMeasure)
             {
@@ -100,14 +117,16 @@ namespace LoogaSoft.Instancing
             try
             {
                 EntityId id = mesh.GetEntityId();
+                bool isMeasured = false;
                 for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
                 {
                     // The copy of a mesh without Read/Write has no mesh LODs, so the LOD0 index count is the source's.
+                    bool hasValue = TryMeasure(readable, submesh, channel, mesh.GetIndexCount(submesh), out float value);
                     Cache[(id, submesh, channel)] =
-                        readable && TryMeasure(readable, submesh, channel, mesh.GetIndexCount(submesh), out float value)
-                            ? (value, UvDensitySource.Measured)
-                            : Fallback(mesh, submesh, channel, table);
+                        hasValue ? (value, UvDensitySource.Measured) : Fallback(mesh, submesh, channel, table);
+                    isMeasured |= hasValue;
                 }
+                if (isMeasured) MeasuredMeshes[(id, channel)] = (UvDensityTable.Fingerprint(mesh), mesh.subMeshCount);
             }
             finally
             {
@@ -133,7 +152,7 @@ namespace LoogaSoft.Instancing
         private static bool TryMeasure(Mesh mesh, int submesh, int channel, uint lod0IndexCount, out float metersPerUv)
         {
             metersPerUv = 0f;
-            if (channel < 0 || channel > 7) return false;
+            if (!mesh || channel < 0 || channel > 7) return false;
             if (mesh.GetTopology(submesh) != MeshTopology.Triangles) return false;
 
             using Mesh.MeshDataArray data = Mesh.AcquireReadOnlyMeshData(mesh);
@@ -172,7 +191,85 @@ namespace LoogaSoft.Instancing
         internal static void ClearCache()
         {
             Cache.Clear();
+            MeasuredMeshes.Clear();
+            KeptMeshes.Clear();
         }
+
+        #region Script reload
+        // A mesh keeps its entity ID over a script reload. A changed mesh has a different fingerprint, and the values do not count.
+        private static bool TryUseKept(Mesh mesh, int channel)
+        {
+            EntityId id = mesh.GetEntityId();
+            if (!KeptMeshes.Remove((id, channel), out KeptMesh kept)) return false;
+            if (kept.Submeshes.Length != mesh.subMeshCount || kept.Fingerprint != UvDensityTable.Fingerprint(mesh)) return false;
+
+            for (int submesh = 0; submesh < kept.Submeshes.Length; submesh++)
+            {
+                Cache[(id, submesh, channel)] = kept.Submeshes[submesh];
+            }
+            MeasuredMeshes[(id, channel)] = (kept.Fingerprint, kept.Submeshes.Length);
+            return true;
+        }
+
+        /// <summary>
+        /// Writes the measured values as text: one line for each mesh, with the entity ID, the channel, the fingerprint, and
+        /// the bits of the value and the source of each submesh.
+        /// </summary>
+        internal static string WriteKept()
+        {
+            var text = new StringBuilder();
+            foreach (var ((id, channel), (fingerprint, submeshes)) in MeasuredMeshes)
+            {
+                text.Append(EntityIdValues.ToValue(id).ToString(CultureInfo.InvariantCulture)).Append(' ').Append(channel).Append(' ')
+                    .Append(fingerprint);
+                for (int submesh = 0; submesh < submeshes; submesh++)
+                {
+                    var (value, source) = Cache[(id, submesh, channel)];
+                    text.Append(' ').Append(math.asuint(value)).Append(' ').Append((int)source);
+                }
+                text.Append('\n');
+            }
+            return text.ToString();
+        }
+
+        /// <summary>Reads the text of <see cref="WriteKept"/>. A mesh uses its values when something asks for them.</summary>
+        internal static void ReadKept(string text)
+        {
+            foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] items = line.Split(' ');
+                var submeshes = new (float, UvDensitySource)[(items.Length - 3) / 2];
+                for (int submesh = 0; submesh < submeshes.Length; submesh++)
+                {
+                    submeshes[submesh] = (math.asfloat(uint.Parse(items[3 + submesh * 2], CultureInfo.InvariantCulture)),
+                        (UvDensitySource)int.Parse(items[4 + submesh * 2], CultureInfo.InvariantCulture));
+                }
+                EntityId id = EntityIdValues.FromValue(ulong.Parse(items[0], CultureInfo.InvariantCulture));
+                KeptMeshes[(id, int.Parse(items[1], CultureInfo.InvariantCulture))] =
+                    new KeptMesh { Fingerprint = Hash128.Parse(items[2]), Submeshes = submeshes };
+            }
+        }
+
+#if UNITY_EDITOR
+        private const string ReloadKey = "LoogaSoft.Instancing.MeshUvDensity.Kept";
+
+        [UnityEditor.InitializeOnLoadMethod]
+        private static void RestoreAfterReload()
+        {
+            // An import can follow directly after the reload, before the texture streaming starts.
+            InstancePrototypeCompiler.SourceAssetsChanged += _ => ClearCache();
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += KeepForReload;
+            ReadKept(UnityEditor.SessionState.GetString(ReloadKey, string.Empty));
+        }
+
+        // The stored text stays when nothing was measured, for example when the next reload comes before the first picture.
+        // Values that a complete load did not use are left out, so the text does not grow with old meshes.
+        private static void KeepForReload()
+        {
+            if (MeasuredMeshes.Count > 0 || KeptMeshes.Count == 0) UnityEditor.SessionState.SetString(ReloadKey, WriteKept());
+        }
+#endif
+        #endregion
 
         // Sums the triangle areas and the UV areas of the triangles that have UV area.
         [BurstCompile]

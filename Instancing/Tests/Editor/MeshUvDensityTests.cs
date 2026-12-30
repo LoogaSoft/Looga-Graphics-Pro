@@ -190,6 +190,34 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        // The new UVs show where the value comes from: the kept value counts until the fingerprint of the mesh changes.
+        [Test]
+        public void ValuesStayOverAScriptReloadUntilTheMeshChanges()
+        {
+            Mesh mesh = Quads(new[] { (2f, 1f), (4f, 0.5f) });
+            try
+            {
+                Assert.That(MeshUvDensity.Resolve(mesh, 1, 0, null, true, out _), Is.EqualTo(8f).Within(1e-4f));
+                string kept = MeshUvDensity.WriteKept();
+
+                mesh.uv = System.Array.ConvertAll(mesh.uv, uv => uv * 2f);
+                MeshUvDensity.ClearCache();
+                MeshUvDensity.ReadKept(kept);
+                Assert.That(MeshUvDensity.Resolve(mesh, 1, 0, null, true, out UvDensitySource source), Is.EqualTo(8f).Within(1e-4f));
+                Assert.That(source, Is.EqualTo(UvDensitySource.Measured));
+                Assert.That(MeshUvDensity.WriteKept(), Is.EqualTo(kept));
+
+                mesh.bounds = new Bounds(Vector3.one, Vector3.one * 50f);
+                MeshUvDensity.ClearCache();
+                MeshUvDensity.ReadKept(kept);
+                Assert.That(MeshUvDensity.Resolve(mesh, 1, 0, null, true, out _), Is.EqualTo(4f).Within(1e-4f));
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
         [Test]
         public void FingerprintChangesWithTheMesh()
         {

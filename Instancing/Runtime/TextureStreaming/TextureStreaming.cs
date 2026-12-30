@@ -314,7 +314,6 @@ namespace LoogaSoft.Instancing
         {
             MaterialTextures.Clear();
             RecordedMeshes.Clear();
-            MeshUvDensity.ClearCache();
         }
         #endregion
 
