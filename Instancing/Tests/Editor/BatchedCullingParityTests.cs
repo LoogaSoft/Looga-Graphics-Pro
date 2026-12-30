@@ -81,6 +81,36 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        // A view without culls releases its lists, and the next cull writes the same lists again.
+        [Test]
+        public void UnusedListsAreReleasedAndComeBack()
+        {
+            using InstanceRenderer renderer = CreateParityRenderer();
+            Camera camera = CreateParityScene(out RenderTexture target);
+
+            try
+            {
+                Render(renderer, camera, target, true);
+                System.Threading.Thread.Sleep((int)((LODGroup.crossFadeAnimationDuration + 0.25f) * 1000));
+                Render(renderer, camera, target, true);
+                List<uint[]>[] before = Render(renderer, camera, target, true);
+                Assert.Greater(CountEntries(renderer, before), 0, "Some instances must be visible.");
+                long bytes = renderer.GpuBytes;
+
+                renderer.ReleaseUnusedBatchLists(Time.renderedFrameCount);
+                Assert.AreEqual(bytes, renderer.GpuBytes, "A view in use keeps its lists.");
+                renderer.ReleaseUnusedBatchLists(Time.renderedFrameCount + InstanceRenderer.UnusedListFrames + 1);
+                Assert.Less(renderer.GpuBytes, bytes);
+                Assert.AreEqual(0, renderer.ReadVisibleListsForDiagnostics(0).Count);
+
+                AssertSameLists(renderer, before, Render(renderer, camera, target, true));
+            }
+            finally
+            {
+                camera.targetTexture = null;
+            }
+        }
+
         // Four populations: multi-part, cross fade, animated cross fade and mesh LOD.
         private InstanceRenderer CreateParityRenderer()
         {

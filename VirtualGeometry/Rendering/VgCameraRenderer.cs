@@ -1306,6 +1306,7 @@ namespace LoogaSoft.VirtualGeometry
             Scene.Flush();
             // Before the cameras plan their shadows, so a retried fill draws in this frame.
             _fillRetries.Update();
+            _shadowCaster.ReleaseUnused(Time.renderedFrameCount);
         }
 
         // The cached shadow levels and pages keep the casters of earlier frames: a change of the casters (on, off, another

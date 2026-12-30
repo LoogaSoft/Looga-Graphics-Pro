@@ -185,6 +185,9 @@ namespace LoogaSoft.VirtualGeometry
         private readonly int[] _viewSlots = new int[MaximumViews];
         // The slots that a view of this frame uses.
         private int _usedSlots;
+        // The last frame that prepared shadow views, and true while a slot or a shared buffer can hold memory.
+        private int _preparedFrame;
+        private bool _holdsBuffers;
         private readonly bool[] _viewSoftware = new bool[MaximumViews];
         // The view's clusters go into the static pages (DrawShadowPages), not into the view's target.
         private readonly bool[] _viewPages = new bool[MaximumViews];
@@ -409,6 +412,8 @@ namespace LoogaSoft.VirtualGeometry
             ReadOnlySpan<Plane> planes = views.Planes;
             planes.Slice(0, Math.Min(planes.Length, _planes.Length)).CopyTo(_planes);
             int frame = Time.renderedFrameCount;
+            _preparedFrame = frame;
+            _holdsBuffers = true;
             int atlas = views.AtlasResolution;
             _replayLight = views.LightDirection;
             _replayDepthBias = views.DepthBias;
@@ -1346,6 +1351,37 @@ namespace LoogaSoft.VirtualGeometry
             _slotBuffers[slot] = new VgFrameBuffers(VgView.PassLists);
             _slots[slot] = new VgView(_slotBuffers[slot], capacity, _cullShader, null, null);
             return _slots[slot];
+        }
+
+        /// <summary>
+        /// Releases all buffers when no camera drew shadow maps for UnusedSlotFrames frames, for example when ray-traced sun
+        /// shadows give all shadows. The capacities stay, so the next shadow maps start with the list sizes that they needed
+        /// before. The renderer calls this each frame before its cameras draw.
+        /// </summary>
+        public void ReleaseUnused(int frame)
+        {
+            if (!_holdsBuffers || frame - _preparedFrame < UnusedSlotFrames) return;
+
+            bool pending = _counterPending;
+            for (int slot = 0; slot < MaximumViews; slot++)
+            {
+                if (_slots[slot] == null) continue;
+
+                // A readback that did not complete keeps its slot.
+                if (_slots[slot].StatisticsPending)
+                {
+                    pending = true;
+                    continue;
+                }
+                ReleaseSlot(slot);
+            }
+            if (pending) return;
+
+            _replayCount = 0;
+            Array.Fill(_viewSlots, -1);
+            ReleaseRasterBuffers();
+            _joint.Dispose();
+            _holdsBuffers = false;
         }
 
         // While the shadows of a fast camera can stand still (HoldShadowsWhenFast), the moving views draw nothing for a long time and

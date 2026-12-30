@@ -1628,6 +1628,7 @@ namespace LoogaSoft.Instancing
             // Each callback owns an output slot until all cameras in the context have submitted.
             _viewCursor = 0;
             ReleaseRetiredSelections();
+            ReleaseUnusedBatchLists(Time.renderedFrameCount);
         }
 
         // Selection buffers that a cull replaced. Queued culling commands of the context can still use them.

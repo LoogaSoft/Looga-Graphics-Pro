@@ -277,6 +277,21 @@ namespace LoogaSoft.Instancing
             }
         }
 
+        // The frames without a draw after which a batch view releases its lists (as the camera views of virtual geometry).
+        internal const int UnusedListFrames = 300;
+
+        // Releases the lists of the views that culled nothing for UnusedListFrames frames. A load draws the plants and their
+        // shadow maps with the engine until virtual geometry and the sun rays are ready. After that, no cull reaches these
+        // views (Kubera World 2026-12-29: 80 MB). The next cull of a view makes its lists again.
+        internal void ReleaseUnusedBatchLists(int frame)
+        {
+            int oldest = frame - UnusedListFrames;
+            foreach (BatchView view in _batchViews)
+            {
+                if (view.HasLists && view.LastFrame < oldest) view.ReleaseLists();
+            }
+        }
+
         // Releases the views, histories and arena. The next renderer-wide cull creates them again.
         private void ReleaseBatchBuffers()
         {
@@ -344,6 +359,7 @@ namespace LoogaSoft.Instancing
             view.Layout(_populations);
             int buckets = view.WriteSegments(_populations);
             if (buckets == 0) return view;
+            view.LastFrame = Time.renderedFrameCount;
             if (measure) cmd.BeginSample(SectionSample(CullSection.Append, shadow));
             cmd.SetBufferData(view.Segments, view.SegmentData, 0, 0, view.SegmentCount * 4);
             cmd.SetComputeIntParam(_shader, CullIds.BucketCount, buckets);
@@ -564,7 +580,7 @@ namespace LoogaSoft.Instancing
             BatchView batch = _lastCullBatched && viewIndex >= 0 && viewIndex < _batchViews.Count ?
                 _batchViews[viewIndex] : null;
             uint[] batchArguments = null;
-            if (batch != null)
+            if (batch?.Arguments != null)
             {
                 batchArguments = new uint[batch.Arguments.count];
                 batch.Arguments.GetData(batchArguments);
@@ -715,6 +731,10 @@ namespace LoogaSoft.Instancing
             private uint[] _regionData = Array.Empty<uint>();
             private int[] _listSizes = Array.Empty<int>();
             private int _argumentCount = -1;
+            // The last frame in which the view culled a population.
+            internal int LastFrame;
+
+            internal bool HasLists => Visible != null;
 
             internal long Bytes => Size(Arguments) + Size(Regions) + Size(Visible) +
                 Size(Populations) + Size(Rules) + Size(SelectGroups) + Size(CullGroups) + Size(Segments) +
@@ -999,18 +1019,36 @@ namespace LoogaSoft.Instancing
                     stride);
             }
 
+            // Releases all buffers that the next layout and cull create again.
+            internal void ReleaseLists()
+            {
+                Release(ref Arguments);
+                Release(ref Regions);
+                Release(ref Visible);
+                Release(ref Populations);
+                Release(ref Rules);
+                Release(ref SelectGroups);
+                Release(ref CullGroups);
+                Release(ref Segments);
+                Release(ref ClusterArguments);
+                Release(ref ClusterList);
+                // The diagnostics read no lists, and the next layout starts without splits.
+                Array.Clear(PopulationSplits, 0, PopulationSplits.Length);
+                _allocatedSplits = Array.Empty<int>();
+                _peakSplits = Array.Empty<int>();
+                _argumentCount = -1;
+                BucketCount = 0;
+            }
+
+            private static void Release(ref GraphicsBuffer buffer)
+            {
+                buffer?.Dispose();
+                buffer = null;
+            }
+
             public void Dispose()
             {
-                Arguments?.Dispose();
-                Regions?.Dispose();
-                Visible?.Dispose();
-                Populations?.Dispose();
-                Rules?.Dispose();
-                SelectGroups?.Dispose();
-                CullGroups?.Dispose();
-                Segments?.Dispose();
-                ClusterArguments?.Dispose();
-                ClusterList?.Dispose();
+                ReleaseLists();
                 OcclusionStatistics.Dispose();
             }
         }

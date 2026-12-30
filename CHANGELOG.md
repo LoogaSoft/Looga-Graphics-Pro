@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Changed: the lists of the shadow maps are freed when no shadow map was drawn for 300 frames, for example while the ray-traced sun shadows
+  give all shadows (`VgShadowCaster.ReleaseUnused`). A view of an instance renderer without a cull for 300 frames frees its lists too. Before,
+  they stayed after each load until the end of the session. They come back with the next shadow map or cull. Kubera World at 4K:
+  420 MB less graphics memory, with the same picture.
 - Changed: a load does more of its plant and rock work in parallel, with the same results: the records of the instance chunks (`VgScene`) and
   the placement boxes of the first texture streaming update. The collider copies of an `InstanceSet` start at their final place; before, they
   all started on one point. Kubera World, with the change of the stamp textures in Looga Terrain: 1.1 s less for each script reload.
