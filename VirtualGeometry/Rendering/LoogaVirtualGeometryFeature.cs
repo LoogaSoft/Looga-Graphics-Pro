@@ -76,6 +76,11 @@ namespace LoogaSoft.VirtualGeometry
             "material bin, as Unreal 5.4 shades Nanite materials. Off: every material draws its resolve pixel pass.")]
         [SerializeField] private bool _computeShading = true;
 
+        [Tooltip("Placed objects of the scenes draw as virtual geometry when their meshes and materials can, with no " +
+            "component. Objects that cannot, and objects that move in Play mode, draw normally. The project rule (Project " +
+            "Settings > LoogaSoft > Virtual Geometry) decides which meshes qualify. Off: only Looga Instancing sources.")]
+        [SerializeField] private bool _drawPlacedObjects = true;
+
         [Tooltip("Shows clusters, levels, instances, triangles, the raster path or the occlusion pass over the " +
             "camera color.")]
         [SerializeField] private VgDebugView _debugView;
@@ -90,6 +95,11 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>True when the feature shades its materials in compute (VgCameraRenderer.ComputeShading).</summary>
         public bool ComputeShading => _computeShading;
+
+        /// <summary>
+        /// True when the placed objects of the scenes draw as virtual geometry by themselves (<see cref="VgPlacedObjects"/>).
+        /// </summary>
+        public bool DrawsPlacedObjects => _drawPlacedObjects && Support is { Draws: true };
 
         /// <summary>The camera renderer of the feature. Null before Create.</summary>
         public VgCameraRenderer Renderer => _renderer;

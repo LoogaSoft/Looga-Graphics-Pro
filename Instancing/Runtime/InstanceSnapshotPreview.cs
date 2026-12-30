@@ -147,6 +147,7 @@ namespace LoogaSoft.Instancing
                     {
                         throw new InvalidOperationException("Every original root must be loaded and active for migration review.");
                     }
+                    InstanceVirtualGeometryHost.ClaimSources(root);
                     foreach (var renderer in root.GetComponentsInChildren<MeshRenderer>(true))
                     {
                         if (renderer.forceRenderingOff)

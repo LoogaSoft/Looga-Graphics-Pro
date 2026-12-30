@@ -25,6 +25,7 @@ namespace LoogaSoft.VirtualGeometry
                 s_Features.Add(feature);
             }
             InstanceVirtualGeometryHost.Attach(s_Sink);
+            VgPlacedObjects.Hook();
         }
 
         internal static void Detach(LoogaVirtualGeometryFeature feature)
@@ -33,6 +34,19 @@ namespace LoogaSoft.VirtualGeometry
             if (s_Features.Count == 0)
             {
                 InstanceVirtualGeometryHost.Detach(s_Sink);
+            }
+        }
+
+        /// <summary>True when a feature that can draw wants the placed objects of the scenes.</summary>
+        internal static bool DrawsPlacedObjects
+        {
+            get
+            {
+                foreach (LoogaVirtualGeometryFeature feature in s_Features)
+                {
+                    if (feature && feature.isActive && feature.DrawsPlacedObjects) return true;
+                }
+                return false;
             }
         }
 

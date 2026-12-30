@@ -2344,6 +2344,7 @@ namespace LoogaSoft.VirtualGeometry
             private readonly TextureHandle[][] _handles = new TextureHandle[MaximumTargets + 1][];
             private readonly RenderTargetIdentifier[][] _targets = new RenderTargetIdentifier[MaximumTargets + 1][];
             private bool _reportedNoGBuffer;
+            private readonly int _urpLitPass = -1;
 
             private sealed class PassData
             {
@@ -2358,11 +2359,13 @@ namespace LoogaSoft.VirtualGeometry
                 public int Height;
                 public Sharing Sharing;
                 public bool DirectWrites;
+                public bool UrpLights;
             }
 
             public ResolvePass(VgCameraRenderer owner)
             {
                 _owner = owner;
+                if (owner._material != null) _urpLitPass = owner._material.FindPass("VgUrpLit");
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -2405,6 +2408,7 @@ namespace LoogaSoft.VirtualGeometry
                 data.Height = frame.Height;
                 data.Sharing = _owner.GetSharing(frameData.Get<UniversalCameraData>(), frame.Height);
                 data.DirectWrites = frame.DirectWrites;
+                data.UrpLights = _urpLitPass >= 0 && Shader.GetGlobalInteger(LoogaLightingActiveId) != 1;
                 if (data.Sharing.Pixels > 1) Shader.SetGlobalTexture(SharedShadingId, frame.View.GetShadeBins(frame.Width, frame.Height));
                 if (frame.Visibility.IsValid())
                 {
@@ -2440,6 +2444,11 @@ namespace LoogaSoft.VirtualGeometry
                     new RenderTargetIdentifier(pass.Owner._placeholderTexture);
                 RecordResolve(cmd, pass.Owner, pass.View, visibility, pass.Targets, pass.Depth, pass.Width,
                     pass.Height, pass.Properties, pass.Sharing, pass.DirectWrites);
+                if (!pass.UrpLights) return;
+
+                cmd.SetRenderTarget(pass.Targets, pass.Depth);
+                cmd.DrawProcedural(Matrix4x4.identity, pass.Owner._material, pass.Owner._resolvePass._urpLitPass,
+                    MeshTopology.Triangles, 3);
             }
         }
 

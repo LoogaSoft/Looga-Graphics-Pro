@@ -96,10 +96,29 @@ namespace LoogaSoft.VirtualGeometry
 #endif
         }
 
+        /// <summary>
+        /// As <see cref="TryGet(Mesh, Material[], out VgMeshData, out string)"/>, but the editor builds all missing data in
+        /// the background queue, so the call does not block. After the build, <see cref="DataBuilt"/> occurs.
+        /// </summary>
+        /// <param name="waits">True when the data is in the queue.</param>
+        public static bool TryGetOrQueue(Mesh mesh, Material[] materials, out string reason, out bool waits)
+        {
+            waits = false;
+#if UNITY_EDITOR
+            if (mesh != null && !Registered.ContainsKey(mesh))
+            {
+                if (VgMeshCache.TryGet(mesh, materials, VgMeshCache.MissingLeaves.Queue, out _, out reason, true)) return true;
+
+                waits = VgMeshCache.IsQueued(mesh);
+                return false;
+            }
+#endif
+            return TryGet(mesh, materials, out _, out reason);
+        }
+
 #if UNITY_EDITOR
         /// <summary>
-        /// Occurs in the editor on the main thread when the background queue has stored the virtual geometry of a mesh
-        /// (opaque leaf geometry): users that drew its meshes can ask <see cref="TryGet(Mesh, Material[], out VgMeshData,
+        /// Occurs in the editor on the main thread when the background queue has stored the virtual geometry of a mesh: users that drew its meshes can ask <see cref="TryGet(Mesh, Material[], out VgMeshData,
         /// out string)"/> again.
         /// </summary>
         public static event System.Action<Mesh> DataBuilt;

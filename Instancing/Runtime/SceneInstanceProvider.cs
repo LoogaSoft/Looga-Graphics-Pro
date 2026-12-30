@@ -407,6 +407,7 @@ namespace LoogaSoft.Instancing
             {
                 throw new NotSupportedException("Nested source roots overlap.");
             }
+            InstanceVirtualGeometryHost.ClaimSources(root);
             root.GetComponentsInChildren(true, _scan);
             foreach (var source in _scan)
             {

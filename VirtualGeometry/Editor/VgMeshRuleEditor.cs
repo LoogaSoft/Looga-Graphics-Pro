@@ -62,6 +62,7 @@ namespace LoogaSoft.VirtualGeometry.Editor
                 rule.MinimumTriangles = minimum;
                 rule.CoarsePlantShapes = coarse;
                 rule.SaveSettings();
+                VgPlacedObjects.CheckAll();
             }
 
             EditorGUILayout.Space(8f);

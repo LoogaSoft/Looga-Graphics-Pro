@@ -413,6 +413,40 @@ Shader "Hidden/Looga/Virtual Geometry"
             ENDHLSL
         }
 
+        // Lights of URP only (a camera without the Looga lighting pass). The Looga materials write both material bits of the
+        // stencil (96), which the Looga lighting pass reads as a Looga surface. URP lights only Lit (32) or Simple Lit (64)
+        // pixels. For mesh draws the G-buffer pass of URP sets Lit itself; this pass does it for the virtual geometry.
+        Pass
+        {
+            Name "VgUrpLit"
+            ZWrite Off
+            ZTest Always
+            Cull Off
+            ColorMask 0
+            Stencil
+            {
+                Ref 96
+                ReadMask 96
+                WriteMask 64
+                Comp Equal
+                Pass Zero
+            }
+
+            HLSLPROGRAM
+            #pragma vertex VgFullScreenVertex
+            #pragma fragment VgUrpLitFragment
+
+            float4 VgFullScreenVertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                return GetFullScreenTriangleVertexPosition(vertexId);
+            }
+
+            void VgUrpLitFragment()
+            {
+            }
+            ENDHLSL
+        }
+
         // Debug views over the camera color: 1 cluster, 2 level, 3 instance, 4 triangle, 5 raster path (blue
         // software, orange hardware), 6 occlusion pass (green main pass, red post pass), 7 material bin. ZTest Equal with the
         // visibility depth shows only pixels where no later geometry covers the clusters.

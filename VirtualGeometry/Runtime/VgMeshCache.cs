@@ -86,6 +86,9 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshSettings Settings;
             public Vector2 Grid;
             public Hash128 Leaves;
+            // A mesh without opaque leaf geometry: no cutout, only the build. Slots is 0 and Materials is empty.
+            public bool Plain;
+            public bool Masked;
             public bool Requested;
             // The running build: the main thread writes these before the thread starts and reads them after it ends.
             public double Started;
@@ -105,8 +108,11 @@ namespace LoogaSoft.VirtualGeometry
         private static PendingBuild _running;
         private static CancellationTokenSource _cancel;
 
-        // The builds with opaque leaf geometry that wait for the editor update, in the order of the requests.
+        // The builds that wait for the editor update: opaque leaf geometry, and the meshes of placed objects (Plain).
         private static readonly List<PendingBuild> Pending = new();
+
+        // The meshes whose queued build failed, with the reason.
+        private static readonly Dictionary<Hash128, string> Failed = new();
 
         /// <summary>What to do with opaque leaf geometry that is not in the Library folder.</summary>
         internal enum MissingLeaves
@@ -140,7 +146,7 @@ namespace LoogaSoft.VirtualGeometry
         private const float ToleranceStep = 1.2f;
         private const float MaximumToleranceScale = 4f;
 
-        /// <summary>The number of builds with opaque leaf geometry that wait in the queue or run.</summary>
+        /// <summary>The number of builds that wait in the queue or run.</summary>
         internal static int PendingCount => Pending.Count + (_running != null ? 1 : 0);
 
         /// <summary>The number of builds in this script domain (for tests and reports).</summary>
@@ -176,8 +182,10 @@ namespace LoogaSoft.VirtualGeometry
 
         // As TryGet(mesh, masked, windSkeletonGrid), with the solid slots of the materials (VgMeshSettings.SolidSlots,
         // masked builds only).
+        // queue: a mesh without stored data goes to the background queue, and the method returns false.
+        // uv1Step: the largest step of UV channel 1 (VgMaterials.Uv1StepTag), or 0 for half precision.
         private static bool TryGet(Mesh mesh, bool masked, Vector2 windSkeletonGrid, uint solidSlots,
-            out VgMeshData data, out string reason)
+            out VgMeshData data, out string reason, bool queue = false, float uv1Step = 0f)
         {
             data = null;
             // A wind skeleton makes the mesh foliage (VgMeshRule.Check).
@@ -186,8 +194,21 @@ namespace LoogaSoft.VirtualGeometry
 
             VgMeshSettings settings = windSkeletonGrid == Vector2.zero ? VgMeshRule.GetBuildSettings(masked) :
                 VgMeshRule.GetBuildSettings(masked, windSkeletonGrid);
+            // The skeleton grid has its own encoding of the channel.
+            if (uv1Step > 0f && windSkeletonGrid == Vector2.zero)
+            {
+                settings.Uv1Encoding = VgAttributeEncoding.Fixed;
+                settings.Uv1Step = uv1Step;
+            }
             if (!masked) solidSlots = 0u;
             settings.SolidSlots = solidSlots;
+            uint allSlots = mesh.subMeshCount < 32 ? (1u << mesh.subMeshCount) - 1u : uint.MaxValue;
+            if ((solidSlots & allSlots) == allSlots)
+            {
+                // Solid surfaces only, for example a road with a broken edge: no triangle can become a voxel.
+                settings.VoxelBricks = false;
+                settings.SolidSlots = 0u;
+            }
             settings.RootBricks = VgMeshRule.GetRootBricks(mesh, settings);
             VgMeshSource source = null;
             Hash128 key = Key(mesh, settings, ref source);
@@ -204,6 +225,23 @@ namespace LoogaSoft.VirtualGeometry
                 if (!ClusterDagBuilder.IsSupported)
                 {
                     reason = ClusterDagBuilder.UnsupportedMessage;
+                    return false;
+                }
+                if (queue)
+                {
+                    if (Failed.TryGetValue(key, out reason)) return false;
+
+                    Enqueue(new PendingBuild
+                    {
+                        Key = key,
+                        Mesh = mesh,
+                        Materials = Array.Empty<Material>(),
+                        Settings = settings,
+                        Grid = windSkeletonGrid,
+                        Plain = true,
+                        Masked = masked
+                    });
+                    reason = $"The virtual geometry of '{mesh.name}' builds in the background.";
                     return false;
                 }
                 double start = EditorApplication.timeSinceStartup;
@@ -244,17 +282,21 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>As the overload with <c>wait</c>, with the rule for missing opaque leaf geometry.</summary>
+        /// <param name="queueAll">Also data without opaque leaf geometry goes to the background queue.</param>
         internal static bool TryGet(Mesh mesh, Material[] materials, MissingLeaves missing, out VgMeshData data,
-            out string reason)
+            out string reason, bool queueAll = false)
         {
             data = null;
-            if (materials == null) return TryGet(mesh, false, Vector2.zero, out data, out reason);
+            if (materials == null) return TryGet(mesh, false, Vector2.zero, 0u, out data, out reason, queueAll);
 
             bool masked = VgMaterials.AnyMasked(materials);
             VgMaterials.TryGetWindSkeletonGrid(materials, out Vector2 grid);
             uint slots = masked && LeafCutout != null ? LeafCutout.LeafSlots(materials) : 0u;
             uint solidSlots = VgMaterials.SolidSlots(materials);
-            if (slots == 0u) return TryGet(mesh, masked, grid, solidSlots, out data, out reason);
+            if (slots == 0u)
+            {
+                return TryGet(mesh, masked, grid, solidSlots, out data, out reason, queueAll, VgMaterials.Uv1Step(materials));
+            }
 
             reason = VgMeshRule.Check(mesh, true);
             if (reason != null) return false;
@@ -360,15 +402,19 @@ namespace LoogaSoft.VirtualGeometry
             for (int index = 0; index < Pending.Count; index++)
             {
                 PendingBuild build = Pending[index];
-                if (build.Mesh == null || LeafCutout == null || Array.Exists(build.Materials, material => material == null))
+                if (build.Mesh == null || !build.Plain &&
+                    (LeafCutout == null || Array.Exists(build.Materials, material => material == null)))
                 {
                     Release(build);
                     Pending.RemoveAt(index--);
                     continue;
                 }
-                // A repeated request adds nothing; Release ends it once.
-                build.Requested = true;
-                if (!LeafCutout.RequestInputs(build.Materials, build.Slots)) continue;
+                if (!build.Plain)
+                {
+                    // A repeated request adds nothing; Release ends it once.
+                    build.Requested = true;
+                    if (!LeafCutout.RequestInputs(build.Materials, build.Slots)) continue;
+                }
 
                 Pending.RemoveAt(index);
                 Start(build);
@@ -383,7 +429,8 @@ namespace LoogaSoft.VirtualGeometry
             build.Started = EditorApplication.timeSinceStartup;
             try
             {
-                build.Prepared = LeafCutout.Prepare(build.Mesh, build.Materials, build.Slots);
+                build.Prepared = build.Plain ? VgMeshSource.FromMesh(build.Mesh) :
+                    LeafCutout.Prepare(build.Mesh, build.Materials, build.Slots);
                 build.CutoutSeconds = EditorApplication.timeSinceStartup - build.Started;
             }
             catch (Exception exception) when (exception is ArgumentException || exception is InvalidOperationException)
@@ -397,10 +444,10 @@ namespace LoogaSoft.VirtualGeometry
             }
             Release(build);
             build.ProgressId = Progress.Start("Looga Virtual Geometry",
-                $"{build.Name}: cutout ({Pending.Count} more in the queue)", Progress.Options.Indefinite);
+                $"{build.Name} ({Pending.Count} more in the queue)", Progress.Options.Indefinite);
             _cancel = new CancellationTokenSource();
             CancellationToken token = _cancel.Token;
-            build.Phase = "cutout";
+            build.Phase = build.Plain ? "build" : "cutout";
             build.Worker = new Thread(() => BuildOnThread(build, token))
             {
                 Name = "Looga Virtual Geometry build",
@@ -417,6 +464,16 @@ namespace LoogaSoft.VirtualGeometry
             ClusterDagBuilder.Cancellation = token;
             try
             {
+                if (build.Plain)
+                {
+                    var plain = (VgMeshSource)build.Prepared;
+                    build.Prepared = null;
+                    VgMeshData built = VgMeshBuilder.Build(plain, build.Settings);
+                    build.Phase = "write";
+                    WriteFile(build.Key, built);
+                    build.Result = built;
+                    return;
+                }
                 VgAssemblySource cutout = FittedCutout(LeafCutout, build.Prepared, MaximumOpaqueLeafTriangles,
                     out build.ToleranceScale);
                 build.Prepared = null;
@@ -463,6 +520,11 @@ namespace LoogaSoft.VirtualGeometry
             if (build.ProgressId != 0) Progress.Remove(build.ProgressId);
             _cancel?.Dispose();
             _cancel = null;
+            if (build.Plain)
+            {
+                FinishPlain(build);
+                return;
+            }
             if (build.Result != null && build.PlacedSlots == 0u && build.Mesh != null)
             {
                 Debug.LogWarning($"Looga Virtual Geometry: the opaque leaf geometry of '{build.Name}' would have " +
@@ -492,6 +554,29 @@ namespace LoogaSoft.VirtualGeometry
                     $"{build.CutoutSeconds:F1} s).");
                 VgMeshes.NotifyDataBuilt(build.Mesh);
             }
+        }
+
+        // A failed mesh does not go to the queue again in this script domain, and DataBuilt also reports it, so its users
+        // can read the reason.
+        private static void FinishPlain(PendingBuild build)
+        {
+            if (build.Error is OperationCanceledException) return;
+
+            if (build.Result == null)
+            {
+                Failed[build.Key] = $"The virtual geometry build of '{build.Name}' failed: {build.Error?.Message}";
+            }
+            else
+            {
+                BuildCount++;
+                BuildSeconds += EditorApplication.timeSinceStartup - build.Started;
+                if (build.Mesh != null)
+                {
+                    Loaded[(build.Mesh, build.Masked, build.Grid, 0u, build.Settings.SolidSlots, default)] =
+                        new Entry { Key = build.Key, Data = build.Result };
+                }
+            }
+            if (build.Mesh != null) VgMeshes.NotifyDataBuilt(build.Mesh);
         }
 
         /// <summary>

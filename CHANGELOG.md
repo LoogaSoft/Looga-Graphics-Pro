@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- New: placed objects draw as virtual geometry by themselves (`VgPlacedObjects`), with no component and no list. An object qualifies with the
+  project rule (Project Settings > LoogaSoft > Virtual Geometry) and materials that virtual geometry can draw; all others draw as before. LOD
+  groups join as one object. An object that moves in Play mode draws normally until it rests. Draw Placed Objects of the renderer feature turns
+  it off for the project, an Instance Virtual Geometry component with the mode Off for one object.
+- New: `VgMeshes.TryGetOrQueue` builds the missing data of a mesh in the background in the editor.
+- New: a tool that fills a saved mesh again and calls `EditorUtility.SetDirty` gives placed objects the new shape, without an import.
+- New: two shader tags for virtual geometry materials. `VgSolid` keeps a masked surface as triangles at every distance (no voxels).
+  `VgUv1Step` sets the largest rounding step of the second UV set.
+- Fixed: a paged mesh with voxel clusters of large voxels stopped all rendering with an error ("Word ... is outside the ... words").
+- Fixed: without the Looga Lighting feature, the lights of URP did not light the virtual geometry (only ambient light).
 - Fixed: Upscaling Mode wrote the values of DLSS and FSR 3 into the URP asset, so the editor could save a choice of the Graphics Options window
   into the project. The asset now has these values only while URP draws, and the values of the project at all other times.
 - New: Start Quality in the quality table (`LoogaQualityTable.StartQuality`): the quality of the project before a player chooses one. The table

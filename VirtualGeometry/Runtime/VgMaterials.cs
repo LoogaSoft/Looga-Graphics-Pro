@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -130,6 +131,34 @@ namespace LoogaSoft.VirtualGeometry
                 material.GetShaderPassEnabled(MaskedVisibilityPassName);
         }
 
+        /// <summary>
+        /// The SubShader tag ("True") of a masked shader whose surface is solid: its far levels stay triangles and never
+        /// become voxels (<see cref="IsSolid"/>).
+        /// </summary>
+        public const string SolidTag = "VgSolid";
+
+        /// <summary>
+        /// The SubShader tag with the largest step of UV channel 1, for a shader that keeps large values there, for example
+        /// meters along a road. Without the tag, the channel has half precision.
+        /// </summary>
+        public const string Uv1StepTag = "VgUv1Step";
+
+        /// <summary>The smallest <see cref="Uv1StepTag"/> of a set of materials, or 0 without one.</summary>
+        internal static float Uv1Step(Material[] materials)
+        {
+            float smallest = 0f;
+            if (materials == null) return smallest;
+
+            foreach (Material material in materials)
+            {
+                if (material == null || !float.TryParse(GetShaderTag(material, Uv1StepTag), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out float step) || !(step > 0f)) continue;
+
+                smallest = smallest > 0f ? Mathf.Min(smallest, step) : step;
+            }
+            return smallest;
+        }
+
         /// <summary>The shader keyword of the Looga wind skeleton (VegetationDeformation.hlsl).</summary>
         public const string WindSkeletonKeyword = "_LOOGA_WIND_SKELETON";
 
@@ -167,10 +196,13 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// True for the material of a closed solid surface, for example bark: not masked (<see cref="IsMasked"/>) and
-        /// one-sided (its "_Cull" is not <see cref="CullMode.Off"/>). Leaf cards are masked or two-sided.
+        /// one-sided (its "_Cull" is not <see cref="CullMode.Off"/>). Leaf cards are masked or two-sided. A shader that
+        /// clips a solid surface, for example the broken edge of a road, has the SubShader tag <see cref="SolidTag"/>.
         /// </summary>
         public static bool IsSolid(Material material)
         {
+            if (material != null && GetShaderTag(material, SolidTag) == "True") return true;
+
             return material != null && !IsMasked(material) &&
                 !(material.HasFloat("_Cull") && Mathf.RoundToInt(material.GetFloat("_Cull")) == (int)CullMode.Off);
         }

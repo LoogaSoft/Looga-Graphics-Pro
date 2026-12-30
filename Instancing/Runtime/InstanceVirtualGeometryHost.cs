@@ -144,6 +144,17 @@ namespace LoogaSoft.Instancing
         /// </summary>
         public static event Action Changed;
 
+        /// <summary>
+        /// Occurs before a system takes the renderers below an object, for example a <see cref="SceneInstanceProvider"/>. A
+        /// system that draws placed objects by itself gives them back.
+        /// </summary>
+        public static event Action<GameObject> SourcesClaimed;
+
+        internal static void ClaimSources(GameObject root)
+        {
+            SourcesClaimed?.Invoke(root);
+        }
+
         /// <summary>The attached sink, or null.</summary>
         public static IInstanceVirtualGeometrySink Sink => s_Sink;
 

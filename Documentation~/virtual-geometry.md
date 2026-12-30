@@ -46,8 +46,29 @@ Feature settings:
 | Force Hardware Raster | off | Test setting: the path of GPUs without 64-bit atomics. |
 | Occlusion | on | Two-pass Hi-Z occlusion. |
 | Render Scene View | on | Also draws in Scene view cameras. |
+| Draw Placed Objects | on | Placed objects of the scenes draw as virtual geometry by themselves. See Placed objects. |
 
 ## Content
+
+### Placed objects
+
+Placed objects need no component and no list. An object with a MeshRenderer, or an LOD group, draws as virtual geometry
+when both conditions are true:
+
+- Its meshes have virtual geometry data. The project rule gives data to each static mesh with at least the minimum
+  triangle count (Project Settings > LoogaSoft > Virtual Geometry). The import settings of a model or mesh can override it.
+- All its materials can draw through virtual geometry (see Materials).
+
+All other objects draw normally. `VgPlacedObjects.GetIssue(renderer)` gives the reason. These also stay normal: transparent
+materials, baked lightmaps, property blocks, additional vertex streams, shadows-only renderers and meshes that a script made.
+
+- To keep one object normal, add **Instance Virtual Geometry** to it or a parent and set the mode to Off.
+- An object that moves in Play mode draws normally until it rests for 2 seconds, because virtual geometry has no motion vectors.
+- New scene roots join by themselves in Play mode. After a script puts an object below another object, call
+  `VgPlacedObjects.Add(gameObject)`. Until then the object draws normally.
+- The source renderer has `forceRenderingOff` while the object draws as virtual geometry. Unity does not save this value.
+  `Renderer.isVisible` and `OnBecameVisible` then do not work for the object.
+- Batching Static is cleared on these objects in the built scenes and in Play mode, because a merged mesh has no data.
 
 ### `.vgmesh` assets
 
@@ -121,6 +142,14 @@ vertex channel of the corner. All materials of one instance are masked, or none.
 
 Masked clusters always take the hardware raster. The renderer draws the masked list once for each masked material.
 
+### Subshader tags
+
+| Tag | Use |
+| --- | --- |
+| `VgSolid` = `True` | A masked surface that is no foliage, for example a road with a broken edge. It keeps triangles at every distance and never becomes voxels. |
+| `VgUv1Step` = a number | The largest rounding step of the second UV set (UV1). Without the tag, UV1 has half precision, which is too coarse for values of many meters. |
+| `VgShadeCompute` = a Resources path | The compute form of the material. It is much faster than the `VgResolve` pixel pass. See `LoogaFoliageVgShadeKernel.hlsl`. |
+
 ## Memory and speed
 
 - Positions are bit-packed with a grid step (about 3 % raster cost for a smaller mesh pool).
@@ -140,7 +169,8 @@ Masked clusters always take the hardware raster. The renderer draws the masked l
 - No lightmaps, no light probes per instance.
 - Masked clusters always take the hardware raster.
 - Shadows: the main light of Looga Shadows only.
-- Systems that find renderer components do not see virtual geometry instances.
+- Systems that find renderer components do not see virtual geometry instances of Looga Instancing. Placed objects keep
+  their renderer component.
 
 ## Build
 

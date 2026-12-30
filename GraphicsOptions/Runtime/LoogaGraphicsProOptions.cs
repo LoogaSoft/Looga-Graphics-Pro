@@ -464,8 +464,8 @@ namespace LoogaSoft.GraphicsOptions
             LoogaGraphicsOptions.MarkDeveloperSettings(
                 "VgCameraRenderer.AllowCoarseCasterCulling", "VgCameraRenderer.FastCameraSpeed", "VgCameraRenderer.GiantWindDistance", "VgCameraRenderer.MergeShadeCopies",
                 "VgCameraRenderer.PlantGrowMinimumScale", "VgCameraRenderer.PlantWindDistance", "VgCameraRenderer.SharedShadingSlope",
-                "VgCameraRenderer.WindInstanceList", "VgCameraRenderer.WindMotionVectors", "VgScene.PagedMeshData",
-                "VgScene.StreamGeometry");
+                "VgCameraRenderer.WindInstanceList", "VgCameraRenderer.WindMotionVectors", "VgPlacedObjects.Enabled",
+                "VgScene.PagedMeshData", "VgScene.StreamGeometry");
         }
 
         private static void SetAmbientOcclusion(int level)

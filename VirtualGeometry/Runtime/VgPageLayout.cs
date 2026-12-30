@@ -217,13 +217,16 @@ namespace LoogaSoft.VirtualGeometry
             foreach (int index in source.Clusters)
             {
                 VgCluster cluster = data.Clusters[index];
-                data.Positions.AsSpan(cluster.PositionStart, PositionWords(cluster))
-                    .CopyTo(target.AsSpan(PositionOffsets[index]));
-                data.Attributes.AsSpan(cluster.AttributeStart, AttributeWords(cluster))
-                    .CopyTo(target.AsSpan(AttributeOffsets[index]));
-                data.Triangles.AsSpan(cluster.TriangleStart, TriangleWords(cluster))
-                    .CopyTo(target.AsSpan(TriangleOffsets[index]));
+                Copy(data.Positions, cluster.PositionStart, PositionWords(cluster), target, PositionOffsets[index]);
+                Copy(data.Attributes, cluster.AttributeStart, AttributeWords(cluster), target, AttributeOffsets[index]);
+                Copy(data.Triangles, cluster.TriangleStart, TriangleWords(cluster), target, TriangleOffsets[index]);
             }
+        }
+
+        // The start of an empty range can be no word index: a voxel cluster keeps its voxel edge in its position start.
+        private static void Copy(VgWords source, long start, int count, uint[] target, int offset)
+        {
+            if (count > 0) source.AsSpan(start, count).CopyTo(target.AsSpan(offset));
         }
 
         #region Build
