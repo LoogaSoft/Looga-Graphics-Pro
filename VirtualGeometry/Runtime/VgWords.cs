@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using LoogaSoft.NativeMemory;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 
@@ -17,8 +18,6 @@ namespace LoogaSoft.VirtualGeometry
     /// </remarks>
     public sealed unsafe class VgWords : IReadOnlyList<uint>, IDisposable
     {
-        private const int Alignment = 16;
-
         /// <summary>A block without words. Shared, so do not dispose it.</summary>
         public static readonly VgWords Empty = new(0);
 
@@ -42,7 +41,7 @@ namespace LoogaSoft.VirtualGeometry
             if (length == 0) return;
 
             long bytes = length * (long)sizeof(uint);
-            _words = (uint*)UnsafeUtility.Malloc(bytes, Alignment, Allocator.Persistent);
+            _words = (uint*)LoogaMemory.Allocate(bytes, "VG words");
             if (options == NativeArrayOptions.ClearMemory) UnsafeUtility.MemClear(_words, bytes);
         }
 
@@ -152,9 +151,10 @@ namespace LoogaSoft.VirtualGeometry
 
         private void Free()
         {
-            if (_words != null) UnsafeUtility.Free(_words, Allocator.Persistent);
+            uint* words = _words;
             _words = null;
             _length = 0;
+            LoogaMemory.Free(words);
         }
 
         private void ThrowOutOfRange(long index)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using LoogaSoft.NativeMemory;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
@@ -46,7 +47,7 @@ namespace LoogaSoft.VirtualGeometry
         private int[] _chunkSlots = Array.Empty<int>();
         private float[] _chunkRecords = Array.Empty<float>();
         // For each instance: its place in _chunkSlots, or -1.
-        private int[] _chunkPlaces = Array.Empty<int>();
+        private readonly LoogaArray<int> _chunkPlaces = new("VG chunk places");
         private GraphicsBuffer _chunkRecordBuffer;
         private GraphicsBuffer _chunkSlotBuffer;
 
@@ -156,8 +157,8 @@ namespace LoogaSoft.VirtualGeometry
         private void GrowChunkPlaces(int capacity)
         {
             int start = _chunkPlaces.Length;
-            Array.Resize(ref _chunkPlaces, capacity);
-            Array.Fill(_chunkPlaces, -1, start, capacity - start);
+            _chunkPlaces.Resize(capacity);
+            _chunkPlaces.AsSpan().Slice(start).Fill(-1);
         }
 
         // Writes the records of the changed chunks from their instances, then uploads them. In the flush that uploads the
@@ -234,7 +235,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 int handle = _chunkSlots[place];
                 int record = handle * InstanceWords;
-                Vector4 sphere = _instanceMeshes[handle].Sphere;
+                Vector4 sphere = InstanceMesh(handle).Sphere;
                 var center = new Vector3(RecordRow(record, sphere), RecordRow(record + 4, sphere), RecordRow(record + 8, sphere));
                 float scale = Mathf.Sqrt(Mathf.Max(RecordColumn(record), Mathf.Max(RecordColumn(record + 1),
                     RecordColumn(record + 2))));

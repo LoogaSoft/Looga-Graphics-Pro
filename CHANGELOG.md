@@ -17,6 +17,9 @@
 - New: a tool that fills a saved mesh again and calls `EditorUtility.SetDirty` gives placed objects the new shape, without an import.
 - New: two shader tags for virtual geometry materials. `VgSolid` keeps a masked surface as triangles at every distance (no voxels).
   `VgUv1Step` sets the largest rounding step of the second UV set.
+- New: `LoogaMemory` and `LoogaArray` keep large data of the Looga tools outside the script memory. After a script reload they free what the
+  old scripts left, and name its owner in the console.
+- Fixed: in a world with many instances, the script memory of the editor grew by about 33 MB at every second or third script reload.
 - Fixed: one mesh with wrong data stopped all virtual geometry. Now only this mesh does not draw (or keeps its coarser levels), and one error
   names its materials and one place where it is used.
 - Fixed: a paged mesh with voxel clusters of large voxels stopped all rendering with an error ("Word ... is outside the ... words").

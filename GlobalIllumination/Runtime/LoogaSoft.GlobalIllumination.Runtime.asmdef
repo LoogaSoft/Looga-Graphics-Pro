@@ -5,6 +5,7 @@
     "LoogaSoft.Atmosphere.Runtime",
     "LoogaSoft.Instancing.Runtime",
     "LoogaSoft.Lighting.Runtime",
+    "LoogaSoft.Memory.Runtime",
     "LoogaSoft.VirtualGeometry.Runtime",
     "LoogaSoft.VirtualGeometry.Rendering",
     "Unity.Burst",

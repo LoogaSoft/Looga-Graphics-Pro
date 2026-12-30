@@ -44,7 +44,7 @@ namespace LoogaSoft.VirtualGeometry
                 ReleaseInstanceProperties(handle);
                 return;
             }
-            int slots = _instanceMeshes[handle].MaterialCount;
+            int slots = InstanceMesh(handle).MaterialCount;
             if (valuesPerSlot <= 0 || values.Length != slots * valuesPerSlot)
             {
                 throw new ArgumentException("The values need valuesPerSlot float4s for each material slot of the mesh.");

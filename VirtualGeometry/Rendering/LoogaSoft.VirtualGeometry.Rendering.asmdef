@@ -2,6 +2,7 @@
   "name": "LoogaSoft.VirtualGeometry.Rendering",
   "rootNamespace": "LoogaSoft.VirtualGeometry",
   "references": [
+    "LoogaSoft.Memory.Runtime",
     "LoogaSoft.VirtualGeometry.Runtime",
     "LoogaSoft.Shadows.Runtime",
     "LoogaSoft.Instancing.Runtime",

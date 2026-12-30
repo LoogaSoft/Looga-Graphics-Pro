@@ -1,0 +1,17 @@
+{
+  "name": "LoogaSoft.Memory.Tests.Editor",
+  "references": [
+    "LoogaSoft.Memory.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "allowUnsafeCode": true,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ],
+  "autoReferenced": false
+}

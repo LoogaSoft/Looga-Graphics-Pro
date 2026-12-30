@@ -1,0 +1,9 @@
+{
+  "name": "LoogaSoft.Memory.Runtime",
+  "rootNamespace": "LoogaSoft.NativeMemory",
+  "references": [
+    "Unity.Collections"
+  ],
+  "allowUnsafeCode": true,
+  "autoReferenced": true
+}

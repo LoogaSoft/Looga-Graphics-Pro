@@ -2,6 +2,7 @@
   "name": "LoogaSoft.VirtualGeometry.Runtime",
   "rootNamespace": "LoogaSoft.VirtualGeometry",
   "references": [
+    "LoogaSoft.Memory.Runtime",
     "Unity.Burst",
     "Unity.Collections",
     "Unity.Mathematics"

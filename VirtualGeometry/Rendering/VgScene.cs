@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using LoogaSoft.NativeMemory;
 using LoogaSoft.Instancing;
 using LoogaSoft.Shadows;
 using Unity.Collections;
@@ -302,15 +303,16 @@ namespace LoogaSoft.VirtualGeometry
 
         // CPU state of each instance slot.
         private VgWords _records = VgWords.Empty;
-        private MeshEntry[] _instanceMeshes = Array.Empty<MeshEntry>();
-        private int[] _instanceMaterialSets = Array.Empty<int>();
-        private Bounds[] _worldBounds = Array.Empty<Bounds>();
-        private bool[] _uploadQueued = Array.Empty<bool>();
+        // The mesh slot + 1 of each instance, 0 without a mesh (InstanceMesh).
+        private readonly LoogaArray<int> _instanceMeshSlots = new("VG instance meshes");
+        private readonly LoogaArray<int> _instanceMaterialSets = new("VG instance materials");
+        private readonly LoogaArray<Bounds> _worldBounds = new("VG instance bounds");
+        private readonly LoogaArray<bool> _uploadQueued = new("VG instance uploads");
         // The bounds and the shadow flag of each slot as the GPU has them. The change reports follow the GPU data.
-        private Bounds[] _gpuBounds = Array.Empty<Bounds>();
-        private bool[] _gpuCasts = Array.Empty<bool>();
+        private readonly LoogaArray<Bounds> _gpuBounds = new("VG GPU bounds");
+        private readonly LoogaArray<bool> _gpuCasts = new("VG GPU casters");
         // True when the GPU record of the slot is live (it has a mesh).
-        private bool[] _gpuLive = Array.Empty<bool>();
+        private readonly LoogaArray<bool> _gpuLive = new("VG GPU live");
         private readonly List<int> _pendingUploads = new();
         private readonly Stack<int> _freeInstances = new();
         // The first reports of a flush, at most MaximumReportsPerFlush, and the union and count of all of them. A script
@@ -632,7 +634,7 @@ namespace LoogaSoft.VirtualGeometry
                 GrowInstances(NextCapacity(_instanceCapacity));
             }
             MeshEntry mesh = AcquireMesh(instance.Mesh, hierarchy);
-            _instanceMeshes[handle] = mesh;
+            _instanceMeshSlots[handle] = mesh.Slot + 1;
             _instanceMaterialSets[handle] = AcquireMaterialSet(instance.Materials, instance.Mesh.OpaqueLeafSlots);
             uint flags = (instance.CastShadows ? CastShadowsFlag : 0u) |
                 (instance.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) |
@@ -689,15 +691,15 @@ namespace LoogaSoft.VirtualGeometry
                     _records.AsSpan(like * InstanceWords + 24, 4).CopyTo(_records.AsSpan(record + 24, 4));
                     _records[record + 26] &= ~MirroredFlag;
                     WriteCustomData(record, customData[index / row]);
-                    WriteTransformRecord(handles[index], transforms[index], _instanceMeshes[like].Bounds);
+                    WriteTransformRecord(handles[index], transforms[index], InstanceMesh(like).Bounds);
                 }
             });
             for (int index = row; index < count; index++)
             {
                 int handle = handles[index];
                 int like = handles[index % row];
-                _instanceMeshes[handle] = _instanceMeshes[like];
-                _instanceMeshes[handle].References++;
+                _instanceMeshSlots[handle] = _instanceMeshSlots[like];
+                InstanceMesh(handle).References++;
                 _instanceMaterialSets[handle] = _instanceMaterialSets[like];
                 _materialSets[_instanceMaterialSets[handle]].References++;
                 _wind.TrackAs(handle, like);
@@ -750,7 +752,7 @@ namespace LoogaSoft.VirtualGeometry
         public void SetMaterials(int handle, Material[] materials, VgMeshData mesh = null)
         {
             CheckLive(handle);
-            MeshEntry entry = _instanceMeshes[handle];
+            MeshEntry entry = InstanceMesh(handle);
             int slots = entry.MaterialCount;
             if (materials == null || materials.Length < slots)
             {
@@ -940,7 +942,7 @@ namespace LoogaSoft.VirtualGeometry
         public bool IsMeshResident(int handle)
         {
             CheckLive(handle);
-            return _instanceMeshes[handle].Offset >= 0;
+            return InstanceMesh(handle).Offset >= 0;
         }
 
         /// <summary>Removes an instance. Its mesh leaves the pool when no other instance uses it.</summary>
@@ -953,9 +955,9 @@ namespace LoogaSoft.VirtualGeometry
             if (_windCandidates.Remove(handle)) _windCandidatesDirty = true;
             RemoveFromChunk(handle);
             ReleaseInstanceProperties(handle);
-            ReleaseMesh(_instanceMeshes[handle]);
+            ReleaseMesh(InstanceMesh(handle));
             ReleaseMaterialSet(_instanceMaterialSets[handle]);
-            _instanceMeshes[handle] = null;
+            _instanceMeshSlots[handle] = 0;
             int record = handle * InstanceWords;
             _records.AsSpan(record, InstanceWords).Clear();
             _records[record + 24] = DeadMesh;
@@ -968,7 +970,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>True when the handle is a live instance.</summary>
         public bool IsLive(int handle)
         {
-            return handle >= 0 && handle < InstanceHighWater && _instanceMeshes[handle] != null;
+            return handle >= 0 && handle < InstanceHighWater && _instanceMeshSlots[handle] != 0;
         }
 
         /// <summary>The world bounds of a live instance.</summary>
@@ -1008,6 +1010,13 @@ namespace LoogaSoft.VirtualGeometry
             return data != null && _meshesByHash.TryGetValue(data.SourceHash, out MeshEntry entry) ? entry.Offset : -1;
         }
 
+        // The mesh of an instance slot, or null for a free slot.
+        private MeshEntry InstanceMesh(int handle)
+        {
+            int slot = _instanceMeshSlots[handle];
+            return slot > 0 ? _meshSlots[slot - 1] : null;
+        }
+
         private void CheckLive(int handle)
         {
             if (!IsLive(handle)) throw new ArgumentException("The instance handle is not live.", nameof(handle));
@@ -1023,7 +1032,7 @@ namespace LoogaSoft.VirtualGeometry
 
         private void WriteTransform(int handle, Matrix4x4 localToWorld)
         {
-            WriteTransformRecord(handle, localToWorld, _instanceMeshes[handle].Bounds);
+            WriteTransformRecord(handle, localToWorld, InstanceMesh(handle).Bounds);
             PlaceTransform(handle);
         }
 
@@ -1077,13 +1086,13 @@ namespace LoogaSoft.VirtualGeometry
             _records = new VgWords(capacity * InstanceWords);
             records.AsSpan().CopyTo(_records.AsSpan());
             records.Dispose();
-            Array.Resize(ref _instanceMeshes, capacity);
-            Array.Resize(ref _instanceMaterialSets, capacity);
-            Array.Resize(ref _worldBounds, capacity);
-            Array.Resize(ref _uploadQueued, capacity);
-            Array.Resize(ref _gpuBounds, capacity);
-            Array.Resize(ref _gpuCasts, capacity);
-            Array.Resize(ref _gpuLive, capacity);
+            _instanceMeshSlots.Resize(capacity);
+            _instanceMaterialSets.Resize(capacity);
+            _worldBounds.Resize(capacity);
+            _uploadQueued.Resize(capacity);
+            _gpuBounds.Resize(capacity);
+            _gpuCasts.Resize(capacity);
+            _gpuLive.Resize(capacity);
             GrowChunkPlaces(capacity);
             for (int slot = _instanceCapacity; slot < capacity; slot++)
             {
@@ -1362,7 +1371,7 @@ namespace LoogaSoft.VirtualGeometry
             Vector3 position = default;
             for (int handle = 0; handle < InstanceHighWater && set < 0; handle++)
             {
-                if (_instanceMeshes[handle] != entry) continue;
+                if (InstanceMesh(handle) != entry) continue;
 
                 set = _instanceMaterialSets[handle];
                 position = _worldBounds[handle].center;
@@ -2080,7 +2089,7 @@ namespace LoogaSoft.VirtualGeometry
             for (int index = 0; index < _pendingUploads.Count; index++)
             {
                 int slot = _pendingUploads[index];
-                MeshEntry mesh = _instanceMeshes[slot];
+                MeshEntry mesh = InstanceMesh(slot);
                 if (mesh != null && mesh.Offset < 0 && !mesh.Failed)
                 {
                     if (_gpuLive[slot]) dead++;
@@ -2139,8 +2148,8 @@ namespace LoogaSoft.VirtualGeometry
                     records.Slice(slot * InstanceWords + row * RowWords, RowWords)
                         .CopyTo(uploadWords.Slice(write + RowWords, RowWords));
                 }
-                bool failed = _instanceMeshes[slot] is { Failed: true };
-                bool live = !waiting && !failed && _instanceMeshes[slot] != null;
+                bool failed = InstanceMesh(slot) is { Failed: true };
+                bool live = !waiting && !failed && _instanceMeshSlots[slot] != 0;
                 if (waiting || failed)
                 {
                     // Word 24 (the mesh) is the first word of row 6.
@@ -2479,7 +2488,25 @@ namespace LoogaSoft.VirtualGeometry
 
         private static void OnDomainUnload(object sender, EventArgs arguments)
         {
+            VgScene scene = s_Default;
             DisposeDefault();
+            scene?.FreeInstanceLists();
+        }
+
+        // Frees the native lists of the instances now. Dispose does not do this, because objects that close after the scene
+        // still remove their instances. At a domain unload no such object is left.
+        private void FreeInstanceLists()
+        {
+            _instanceMeshSlots.Dispose();
+            _instanceMaterialSets.Dispose();
+            _worldBounds.Dispose();
+            _uploadQueued.Dispose();
+            _gpuBounds.Dispose();
+            _gpuCasts.Dispose();
+            _gpuLive.Dispose();
+            _chunkPlaces.Dispose();
+            if (_records != VgWords.Empty) _records.Dispose();
+            _records = VgWords.Empty;
         }
         #endregion
     }

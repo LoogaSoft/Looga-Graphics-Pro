@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using LoogaSoft.NativeMemory;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
@@ -48,7 +49,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>The world bounds of the instance slots, for a job that reads them in place.</summary>
-        internal Bounds[] WorldBounds => _worldBounds;
+        internal LoogaArray<Bounds> WorldBounds => _worldBounds;
 
         /// <summary>
         /// Gets the ray scene data of a live instance slot. False for a free slot, a mesh that is not resident and an
@@ -61,7 +62,7 @@ namespace LoogaSoft.VirtualGeometry
             layer = 0;
             if (_disposed || (uint)handle >= (uint)InstanceHighWater) return false;
 
-            MeshEntry entry = _instanceMeshes[handle];
+            MeshEntry entry = InstanceMesh(handle);
             if (entry == null || entry.Offset < 0 || VgInstancingSink.Owns(handle)) return false;
 
             mesh = entry.Hash;
