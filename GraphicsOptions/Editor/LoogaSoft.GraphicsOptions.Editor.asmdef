@@ -2,7 +2,12 @@
   "name": "LoogaSoft.GraphicsOptions.Editor",
   "rootNamespace": "LoogaSoft.GraphicsOptions.Editor",
   "references": [
-    "LoogaSoft.GraphicsOptions.Runtime"
+    "LoogaSoft.GraphicsOptions.Runtime",
+    "LoogaSoft.Instancing.Runtime",
+    "LoogaSoft.Lighting.Runtime",
+    "LoogaSoft.Shadows.Runtime",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
   ],
   "includePlatforms": [
     "Editor"

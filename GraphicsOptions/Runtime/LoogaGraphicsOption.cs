@@ -120,10 +120,16 @@ namespace LoogaSoft.GraphicsOptions
         public int Level { get; private set; } = ProjectLevel;
         /// <summary>The level that applies now, or <see cref="ProjectLevel"/>: the project setting.</summary>
         public int ActiveLevel { get; private set; } = ProjectLevel;
-        /// <summary>The level that is the same as the project setting (<see cref="WithProjectLevel(int)"/>).</summary>
-        public int ProjectSettingLevel => _findProjectLevel?.Invoke() ?? _projectLevel ?? (Group != null ? _qualityLevels[_qualityLevels.Length - 1] : Levels.Count - 1);
-        /// <summary>True when <see cref="ProjectSettingLevel"/> comes from the project, not from the code.</summary>
+        /// <summary>
+        /// The level that is the same as the project setting: the level of <see cref="LoogaQualityTable.StartQuality"/>, or without a start
+        /// quality the one of <see cref="WithProjectLevel(int)"/>.
+        /// </summary>
+        public int ProjectSettingLevel => TryGetStartLevel(LoogaGraphicsOptions.Table, out int level) ? level :
+            _findProjectLevel?.Invoke() ?? DefaultLevel;
+        /// <summary>True when the level without a start quality comes from the project, not from the code.</summary>
         internal bool ReadsProjectLevel => _findProjectLevel != null;
+        /// <summary>The level that the code has without a choice.</summary>
+        internal int DefaultLevel => _projectLevel ?? (Group != null ? _qualityLevels[_qualityLevels.Length - 1] : Levels.Count - 1);
         /// <summary>The level for a menu: the one that applies now, also when it comes from the project setting.</summary>
         public int ShownLevel => ActiveLevel != ProjectLevel ? ActiveLevel : ProjectSettingLevel;
         /// <summary>True when the level that applies now is not the project setting.</summary>
@@ -179,13 +185,28 @@ namespace LoogaSoft.GraphicsOptions
             _apply(level);
         }
 
-        // The override wins, then the level of the group, then the project setting.
+        // True when the start quality of the table gives the project setting of this option.
+        internal bool TryGetStartLevel(LoogaQualityTable table, out int level)
+        {
+            level = ProjectLevel;
+            if (Group == null || table == null || table.StartQuality is not { } start) return false;
+
+            level = GetLevel(table, Group.GetNearest(start));
+            return true;
+        }
+
+        // The override wins, then the level of the group, then the start quality, then the project setting.
         internal void Refresh(LoogaQualityTable table)
         {
             int level = Level;
             if (level == ProjectLevel && Group?.Level is { } quality)
             {
                 level = GetLevel(table, quality);
+            }
+            // The code already has its default level. An option that reads the project must not read it with a start quality.
+            if (level == ProjectLevel && TryGetStartLevel(table, out int start) && (ReadsProjectLevel || start != DefaultLevel))
+            {
+                level = start;
             }
             if (level == ActiveLevel) return;
 

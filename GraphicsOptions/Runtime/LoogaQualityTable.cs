@@ -5,8 +5,8 @@ using UnityEngine;
 namespace LoogaSoft.GraphicsOptions
 {
     /// <summary>
-    /// The project's own level of an option for each quality level. An option without an entry keeps the levels of its package. The asset
-    /// is in a Resources folder with the name <see cref="ResourceName"/>; the Graphics Options window makes and edits it.
+    /// The project's own level of an option for each quality level, and the quality at the start of the game. An option without an entry
+    /// keeps the levels of its package. The asset is in a Resources folder with the name <see cref="ResourceName"/>; the Graphics Options window makes and edits it.
     /// </summary>
     public sealed class LoogaQualityTable : ScriptableObject
     {
@@ -22,7 +22,19 @@ namespace LoogaSoft.GraphicsOptions
             public string[] Levels = new string[s_levelCount];
         }
 
+        // A name, so a new quality level does not move the choice. Empty: no start quality.
+        [SerializeField] private string _startQuality = string.Empty;
         [SerializeField] private List<Entry> _entries = new();
+
+        /// <summary>
+        /// The quality of the project before a player chooses one. It is then the only place for these settings: the same settings in the
+        /// renderer asset and in the scenes do nothing, and the editor locks them. Null: the renderer asset and the scenes give the settings.
+        /// </summary>
+        public LoogaQualityLevel? StartQuality
+        {
+            get => Enum.TryParse(_startQuality, out LoogaQualityLevel level) && Enum.IsDefined(typeof(LoogaQualityLevel), level) ? level : null;
+            set => _startQuality = value?.ToString() ?? string.Empty;
+        }
 
         /// <summary>The level of an option for a quality level.</summary>
         public int GetLevel(LoogaGraphicsOption option, LoogaQualityLevel quality)

@@ -17,6 +17,10 @@ namespace LoogaSoft.GraphicsOptions.Editor
         private const float Gap = 3f;
 
         private static readonly LoogaQualityLevel[] s_levels = (LoogaQualityLevel[])Enum.GetValues(typeof(LoogaQualityLevel));
+        private static readonly GUIContent s_startLabel = new("Start Quality", "The quality of the project before a player chooses one. It is " +
+            "the \"project setting\" in the Settings tab.");
+        private static readonly GUIContent[] s_startChoices = s_levels.Select(level => level.ToString()).Prepend("None (use the assets)")
+            .Select(name => new GUIContent(name)).ToArray();
         private static GUIStyle s_replaced;
 
         /// <summary>Makes the quality table of the project in a folder that the user picks.</summary>
@@ -47,6 +51,8 @@ namespace LoogaSoft.GraphicsOptions.Editor
 
         public override void OnInspectorGUI()
         {
+            DrawStartQuality();
+            EditorGUILayout.Space();
             EditorGUILayout.LabelField("What each quality level sets, also in a build. This changes the project. Bold: not the default of the package.",
                 EditorStyles.wordWrappedMiniLabel);
             foreach (LoogaQualityGroup group in LoogaGraphicsOptions.Groups)
@@ -59,6 +65,23 @@ namespace LoogaSoft.GraphicsOptions.Editor
             }
         }
         #endregion
+
+        private void DrawStartQuality()
+        {
+            var table = (LoogaQualityTable)target;
+            int index = table.StartQuality is { } start ? (int)start + 1 : 0;
+            int choice = EditorGUILayout.Popup(s_startLabel, index, s_startChoices);
+            EditorGUILayout.LabelField(index == 0
+                ? "The renderer asset and the scenes give the settings until a player chooses a quality."
+                : "The game starts with this quality. The same settings in the renderer asset and in the scenes are locked.",
+                EditorStyles.wordWrappedMiniLabel);
+            if (choice == index) return;
+
+            Undo.RecordObject(table, "Change Start Quality");
+            table.StartQuality = choice == 0 ? null : s_levels[choice - 1];
+            EditorUtility.SetDirty(table);
+            LoogaGraphicsOptions.Refresh();
+        }
 
         private static void DrawHeading(LoogaQualityGroup group)
         {

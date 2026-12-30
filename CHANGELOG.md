@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: Upscaling Mode wrote the values of DLSS and FSR 3 into the URP asset, so the editor could save a choice of the Graphics Options window
+  into the project. The asset now has these values only while URP draws, and the values of the project at all other times.
+- New: Start Quality in the quality table (`LoogaQualityTable.StartQuality`): the quality of the project before a player chooses one. The table
+  is then the only place for these settings. The same fields of the Looga renderer features and scene components are read-only, with a button to
+  the table. None (default): the renderer asset and the scenes give the settings, as before.
+- New: `GraphicsOptionFieldAttribute` marks a serialized setting that a graphics option also sets, so the editor can lock it.
+- New: a note in the inspector of the URP asset shows which of its settings Looga replaces, and when URP still uses them.
 - New: Texture Detail also sets the size of the textures that repeat over large surfaces, such as ground, rock and moss (`SurfaceTextures`).
   They do not stream, so they had the full size at every quality. A texture joins with the mipmap limit group "Looga Surfaces" in its import
   settings. Full is the same picture as before; Half and Quarter give them half the width and height. Kubera World: 566 MB less graphics

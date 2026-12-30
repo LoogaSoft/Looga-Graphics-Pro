@@ -170,6 +170,7 @@ namespace LoogaSoft.Shadows
         [SerializeField]
         [Tooltip("The texels on each axis of a virtual shadow page level. More texels give sharper shadows farther from the " +
                  "camera. Each step doubles the page pool: 160, 320 and 640 MB for each camera at medium quality.")]
+        [LoogaSoft.Instancing.GraphicsOptionField("looga.shadow-resolution")]
         private LoogaShadowLevelResolution _levelResolution = LoogaShadowLevelResolution.Texels8192;
 
         private readonly Matrix4x4[] _worldToShadow = new Matrix4x4[MaximumClipmapCount];

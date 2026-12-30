@@ -22,6 +22,9 @@ namespace LoogaSoft.GraphicsOptions.Editor
         private const string DeveloperKey = "LoogaSoft.GraphicsOptions.Developer";
 
         private readonly GameViewGpuTimer _timer = new();
+        private TabView _tabs;
+        private Tab _tableTab;
+        private bool _openTable;
         private VisualElement _overall;
         private VisualElement _playerOptions;
         private VisualElement _developerOptions;
@@ -37,6 +40,24 @@ namespace LoogaSoft.GraphicsOptions.Editor
         {
             var window = GetWindow<LoogaGraphicsOptionsWindow>();
             window.Show();
+        }
+
+        /// <summary>Opens the window at the quality table, the place of the settings that the editor locks in other inspectors.</summary>
+        internal static void OpenQualityTable()
+        {
+            var window = GetWindow<LoogaGraphicsOptionsWindow>();
+            window.Show();
+            window._openTable = true;
+            window.ShowTable();
+        }
+
+        // A new window goes to the tab of the last time before its first layout, so the table opens after it.
+        private void ShowTable()
+        {
+            if (!_openTable || _tabs == null || float.IsNaN(_tabs.layout.width)) return;
+
+            _openTable = false;
+            _tabs.activeTab = _tableTab;
         }
 
         #region Built-in
@@ -61,13 +82,15 @@ namespace LoogaSoft.GraphicsOptions.Editor
 
         private void CreateGUI()
         {
-            var tabs = new TabView { viewDataKey = "LoogaSoft.GraphicsOptions.Tabs" };
-            Fill(tabs);
-            Fill(tabs.contentContainer);
-            tabs.Add(CreateTab("Settings", CreateSettings()));
+            _tabs = new TabView { viewDataKey = "LoogaSoft.GraphicsOptions.Tabs" };
+            Fill(_tabs);
+            Fill(_tabs.contentContainer);
+            _tabs.Add(CreateTab("Settings", CreateSettings()));
             _table = new ScrollView();
-            tabs.Add(CreateTab("Quality Table", _table));
-            rootVisualElement.Add(tabs);
+            _tableTab = CreateTab("Quality Table", _table);
+            _tabs.Add(_tableTab);
+            _tabs.RegisterCallback<GeometryChangedEvent>(_ => ShowTable());
+            rootVisualElement.Add(_tabs);
             RebuildTable();
             Rebuild();
             UpdateGpuTime();

@@ -27,6 +27,8 @@ namespace LoogaSoft.GraphicsOptions.Editor
             }
             LoogaGraphicsOptions.Changed += OnChanged;
             OnChanged();
+            // The start quality, if the quality table could not load yet when the options registered.
+            EditorApplication.delayCall += LoogaGraphicsOptions.ApplyLevels;
         }
 
         private static void OnChanged()

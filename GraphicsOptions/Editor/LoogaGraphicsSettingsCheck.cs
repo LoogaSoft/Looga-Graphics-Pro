@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using LoogaSoft.Instancing;
 using UnityEditor;
 using UnityEngine;
 
@@ -64,7 +65,14 @@ namespace LoogaSoft.GraphicsOptions.Editor
             }
             foreach (LoogaGraphicsOption option in LoogaGraphicsOptions.Options.Where(option => !ShowsProjectSetting(option, settings)))
             {
-                text.AppendLine($"{option.Name}: the project setting is not {option.Levels[option.ProjectSettingLevel]}. Correct WithProjectLevel.");
+                text.AppendLine($"{option.Name}: the project setting is not {option.Levels[option.DefaultLevel]}. Correct WithProjectLevel.");
+            }
+            foreach (FieldInfo field in TypeCache.GetFieldsWithAttribute<GraphicsOptionFieldAttribute>())
+            {
+                string id = field.GetCustomAttribute<GraphicsOptionFieldAttribute>().OptionId;
+                if (LoogaGraphicsOptions.Find(id) is { ReadsProjectLevel: true }) continue;
+
+                text.AppendLine($"{field.DeclaringType!.Name}.{field.Name}: no option {id} reads this field. Correct GraphicsOptionField.");
             }
             if (gone.Count > 0)
             {
@@ -82,7 +90,7 @@ namespace LoogaSoft.GraphicsOptions.Editor
             {
                 option.Probe(LoogaGraphicsOption.ProjectLevel);
                 List<object> project = settings.ConvertAll(setting => setting.GetValue(null));
-                option.Probe(option.ProjectSettingLevel);
+                option.Probe(option.DefaultLevel);
                 return settings.TrueForAll(setting =>
                 {
                     object value = project[settings.IndexOf(setting)];

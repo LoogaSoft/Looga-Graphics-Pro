@@ -110,11 +110,11 @@ namespace LoogaSoft.Lighting.Editor
                 EditorGUI.DrawRect(full, new Color(1f, 1f, 1f, 0.05f));
 
             EditorGUI.BeginChangeCheck();
-            bool enabledValue = EditorGUI.Toggle(toggle, enabled.boolValue);
+            // A property field, so a drawer of the field also applies here.
+            EditorGUI.PropertyField(toggle, enabled, GUIContent.none);
             if (EditorGUI.EndChangeCheck())
             {
-                enabled.boolValue = enabledValue;
-                if (enabledValue)
+                if (enabled.boolValue)
                 {
                     show = true;
                     EditorPrefs.SetBool(prefKey, true);

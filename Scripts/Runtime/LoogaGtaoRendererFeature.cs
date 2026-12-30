@@ -1,3 +1,4 @@
+using LoogaSoft.Instancing;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -28,6 +29,7 @@ namespace LoogaSoft.Lighting
         }
 
         [InspectorName("Enable")]
+        [GraphicsOptionField("looga.ambient-occlusion")]
         public bool enable = true;
 
         [InspectorName("Generate Bent Normals")]
@@ -60,6 +62,7 @@ namespace LoogaSoft.Lighting
         [InspectorName("Half Resolution")]
         [Tooltip("Computes and blurs GTAO at half width and height. A depth and normal aware upsample writes the " +
                  "full resolution result.")]
+        [GraphicsOptionField("looga.ambient-occlusion")]
         public bool halfResolution;
 
         /// <summary>Temporary ambient occlusion quality of a graphics option.</summary>

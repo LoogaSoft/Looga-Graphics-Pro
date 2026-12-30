@@ -4,6 +4,7 @@
 #if UNITY_6000_7_OR_NEWER && ENABLE_NVIDIA && ENABLE_NVIDIA_MODULE
 #define LOOGA_DLSS
 #endif
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
@@ -57,8 +58,16 @@ namespace LoogaSoft.PostProcessing
 #if LOOGA_FSR || LOOGA_DLSS
 #if LOOGA_FSR
         private static bool? s_fsrSupported;
+        // The options that have the values of the mode now, and their values of the project.
+        private static FSR3Options s_fsrOptions;
+        private static (UpscalerResolutionMode ResolutionMode, FSR3Quality Quality) s_fsrProjectValues;
+#endif
+#if LOOGA_DLSS
+        private static DLSSOptions s_dlssOptions;
+        private static DlssValues s_dlssProjectValues;
 #endif
         private static LoogaUpscalingMethod s_preferred;
+        private static LoogaUpscalingMethod s_appliedMethod;
         private static string s_projectUpscaler;
 
         /// <summary>The mode now. A mode does nothing while <see cref="IsAvailable"/> is false.</summary>
@@ -127,11 +136,16 @@ namespace LoogaSoft.PostProcessing
             {
                 s_projectUpscaler = LoogaUrpUpscaler.Current;
                 RenderPipelineManager.activeRenderPipelineCreated += Apply;
+                RenderPipelineManager.beginContextRendering += SetOptions;
+                RenderPipelineManager.endContextRendering += RestoreOptions;
             }
             Mode = mode;
             if (mode == LoogaUpscalingMode.Off)
             {
                 RenderPipelineManager.activeRenderPipelineCreated -= Apply;
+                RenderPipelineManager.beginContextRendering -= SetOptions;
+                RenderPipelineManager.endContextRendering -= RestoreOptions;
+                RestoreOptions();
                 LoogaUrpUpscaler.Set(string.IsNullOrEmpty(s_projectUpscaler) ? LoogaUrpUpscaler.Auto : s_projectUpscaler);
                 return;
             }
@@ -141,60 +155,129 @@ namespace LoogaSoft.PostProcessing
         // A new pipeline starts with the first upscaler of the asset, so this also runs for each new pipeline.
         private static void Apply()
         {
-            switch (Method)
+            s_appliedMethod = Method;
+            switch (s_appliedMethod)
             {
 #if LOOGA_DLSS
                 case LoogaUpscalingMethod.Dlss:
-                    ApplyDlss();
+                    LoogaUrpUpscaler.Set(DLSSIUpscaler.registeredId);
                     break;
 #endif
 #if LOOGA_FSR
                 case LoogaUpscalingMethod.Fsr:
-                    ApplyFsr();
+                    LoogaUrpUpscaler.Set(FSR3IUpscaler.registeredId);
                     break;
 #endif
             }
         }
 
-#if LOOGA_DLSS
-        private static void ApplyDlss()
+        #region Upscaler Options
+        // URP reads the options from the URP asset. They have the values of the mode only while URP draws. At all other times they have the
+        // values of the project, so the editor never shows or saves a choice of the player.
+        private static void SetOptions(ScriptableRenderContext context, List<Camera> cameras)
         {
-            DLSSOptions options = GetOptions<DLSSOptions>(DLSSIUpscaler.registeredId);
-            options.resolutionMode = UpscalerResolutionMode.QualityMode;
-            options.dlssQualityMode = SizeMode switch
+            // An exception can end a render without its end event.
+            RestoreOptions();
+#if LOOGA_DLSS
+            if (s_appliedMethod == LoogaUpscalingMethod.Dlss && GetOptions<DLSSOptions>(DLSSIUpscaler.registeredId) is { } dlss)
             {
-                LoogaUpscalingMode.Native => DLSSQuality.DLAA,
-                LoogaUpscalingMode.Balanced => DLSSQuality.Balanced,
-                LoogaUpscalingMode.Performance => DLSSQuality.MaximumPerformance,
-                LoogaUpscalingMode.UltraPerformance => DLSSQuality.UltraPerformance,
-                _ => DLSSQuality.MaximumQuality
-            };
-            // Model K in all modes. The default model of Performance (M) costs about twice as much on RTX 20 and 30 cards.
-            options.dlssRenderPresetDLAA = DLSSPreset.Preset_K;
-            options.dlssRenderPresetQuality = DLSSPreset.Preset_K;
-            options.dlssRenderPresetBalanced = DLSSPreset.Preset_K;
-            options.dlssRenderPresetPerformance = DLSSPreset.Preset_K;
-            options.dlssRenderPresetUltraPerformance = DLSSPreset.Preset_K;
-            LoogaUrpUpscaler.Set(DLSSIUpscaler.registeredId);
+                s_dlssOptions = dlss;
+                s_dlssProjectValues = new DlssValues(dlss);
+                // Model K in all modes. The default model of Performance (M) costs about twice as much on RTX 20 and 30 cards.
+                new DlssValues(DlssQuality, DLSSPreset.Preset_K).Write(dlss);
+            }
+#endif
+#if LOOGA_FSR
+            if (s_appliedMethod == LoogaUpscalingMethod.Fsr && GetOptions<FSR3Options>(FSR3IUpscaler.registeredId) is { } fsr)
+            {
+                s_fsrOptions = fsr;
+                s_fsrProjectValues = (fsr.resolutionMode, fsr.fsr3QualityMode);
+                fsr.resolutionMode = UpscalerResolutionMode.QualityMode;
+                fsr.fsr3QualityMode = FsrQuality;
+            }
+#endif
+        }
+
+        private static void RestoreOptions(ScriptableRenderContext context, List<Camera> cameras)
+        {
+            RestoreOptions();
+        }
+
+        private static void RestoreOptions()
+        {
+#if LOOGA_DLSS
+            if (s_dlssOptions != null) s_dlssProjectValues.Write(s_dlssOptions);
+            s_dlssOptions = null;
+#endif
+#if LOOGA_FSR
+            if (s_fsrOptions != null) (s_fsrOptions.resolutionMode, s_fsrOptions.fsr3QualityMode) = s_fsrProjectValues;
+            s_fsrOptions = null;
+#endif
+        }
+
+#if LOOGA_DLSS
+        private static DLSSQuality DlssQuality => SizeMode switch
+        {
+            LoogaUpscalingMode.Native => DLSSQuality.DLAA,
+            LoogaUpscalingMode.Balanced => DLSSQuality.Balanced,
+            LoogaUpscalingMode.Performance => DLSSQuality.MaximumPerformance,
+            LoogaUpscalingMode.UltraPerformance => DLSSQuality.UltraPerformance,
+            _ => DLSSQuality.MaximumQuality
+        };
+
+        // The options of DLSS that a mode sets.
+        private readonly struct DlssValues
+        {
+            private readonly UpscalerResolutionMode _resolutionMode;
+            private readonly DLSSQuality _quality;
+            private readonly DLSSPreset _presetNative;
+            private readonly DLSSPreset _presetQuality;
+            private readonly DLSSPreset _presetBalanced;
+            private readonly DLSSPreset _presetPerformance;
+            private readonly DLSSPreset _presetUltraPerformance;
+
+            public DlssValues(DLSSQuality quality, DLSSPreset preset)
+            {
+                _resolutionMode = UpscalerResolutionMode.QualityMode;
+                _quality = quality;
+                _presetNative = _presetQuality = _presetBalanced = _presetPerformance = _presetUltraPerformance = preset;
+            }
+
+            public DlssValues(DLSSOptions options)
+            {
+                _resolutionMode = options.resolutionMode;
+                _quality = options.dlssQualityMode;
+                _presetNative = options.dlssRenderPresetDLAA;
+                _presetQuality = options.dlssRenderPresetQuality;
+                _presetBalanced = options.dlssRenderPresetBalanced;
+                _presetPerformance = options.dlssRenderPresetPerformance;
+                _presetUltraPerformance = options.dlssRenderPresetUltraPerformance;
+            }
+
+            public void Write(DLSSOptions options)
+            {
+                options.resolutionMode = _resolutionMode;
+                options.dlssQualityMode = _quality;
+                options.dlssRenderPresetDLAA = _presetNative;
+                options.dlssRenderPresetQuality = _presetQuality;
+                options.dlssRenderPresetBalanced = _presetBalanced;
+                options.dlssRenderPresetPerformance = _presetPerformance;
+                options.dlssRenderPresetUltraPerformance = _presetUltraPerformance;
+            }
         }
 #endif
 
 #if LOOGA_FSR
-        private static void ApplyFsr()
+        private static FSR3Quality FsrQuality => SizeMode switch
         {
-            FSR3Options options = GetOptions<FSR3Options>(FSR3IUpscaler.registeredId);
-            options.resolutionMode = UpscalerResolutionMode.QualityMode;
-            options.fsr3QualityMode = SizeMode switch
-            {
-                LoogaUpscalingMode.Native => FSR3Quality.NativeAA,
-                LoogaUpscalingMode.Balanced => FSR3Quality.Balanced,
-                LoogaUpscalingMode.Performance => FSR3Quality.Performance,
-                LoogaUpscalingMode.UltraPerformance => FSR3Quality.UltraPerformance,
-                _ => FSR3Quality.Quality
-            };
-            LoogaUrpUpscaler.Set(FSR3IUpscaler.registeredId);
-        }
+            LoogaUpscalingMode.Native => FSR3Quality.NativeAA,
+            LoogaUpscalingMode.Balanced => FSR3Quality.Balanced,
+            LoogaUpscalingMode.Performance => FSR3Quality.Performance,
+            LoogaUpscalingMode.UltraPerformance => FSR3Quality.UltraPerformance,
+            _ => FSR3Quality.Quality
+        };
 #endif
+        #endregion
 
         private static T GetOptions<T>(string upscaler) where T : UpscalerOptions
         {

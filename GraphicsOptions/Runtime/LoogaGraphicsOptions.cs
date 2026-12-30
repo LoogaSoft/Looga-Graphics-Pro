@@ -82,8 +82,8 @@ namespace LoogaSoft.GraphicsOptions
             if (Find(option.Id) != null) return;
 
             s_options.Add(option);
-            // The player can have a level for the group before a later package registers its options.
-            if (option.Group?.Level != null) option.Refresh(Table);
+            // The player can have a level for the group before a later package registers its options. Else the start quality applies.
+            if (option.Group != null) option.Refresh(Table);
             Changed?.Invoke();
         }
 
@@ -167,12 +167,18 @@ namespace LoogaSoft.GraphicsOptions
         /// <summary>Applies the levels again, for example after a change of the quality table.</summary>
         public static void Refresh()
         {
+            ApplyLevels();
+            Changed?.Invoke();
+        }
+
+        // Applies the levels that do not apply yet.
+        internal static void ApplyLevels()
+        {
             LoogaQualityTable table = Table;
             foreach (LoogaGraphicsOption option in s_options)
             {
                 option.Refresh(table);
             }
-            Changed?.Invoke();
         }
         #endregion
 
@@ -283,6 +289,8 @@ namespace LoogaSoft.GraphicsOptions
         private static void LoadAtStart()
         {
             if (PlayerPrefs.HasKey(SavedChoicesKey)) LoadChoices();
+            // The start quality, if the quality table could not load yet when the options registered.
+            else ApplyLevels();
         }
 #endif
         #endregion
