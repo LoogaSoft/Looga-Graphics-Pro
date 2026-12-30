@@ -1,5 +1,7 @@
 # Setup
 
+**Window > LoogaSoft > Setup** does these steps by itself. To do them by hand:
+
 1. Add **Looga Graphics Pro** to the project through Package Manager.
 2. Open the active Universal Renderer Data asset.
 3. Add **Looga Shadows** as a renderer feature and configure its settings.

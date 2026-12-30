@@ -11,6 +11,16 @@
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaLightingTiles.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Includes/LoogaScatteringPacking.hlsl"
 
+// URP of Unity 6.3 gives only the number of all light tiles, and has no function for a word of a tile.
+#ifndef URP_FP_TILE_COUNT_Y
+#define URP_FP_TILE_COUNT_Y (URP_FP_TILE_COUNT / max(URP_FP_TILE_COUNT_X, 1u))
+
+uint LoadTileWord(uint index)
+{
+    return asuint(urp_Tiles[index / 4u])[index % 4u];
+}
+#endif
+
 // LOOGA_MATERIAL_FLAG_MARKER.
 #define LOOGA_MATERIAL 128u
 #define NEEDS_LIGHTING 1u

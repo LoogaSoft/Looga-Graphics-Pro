@@ -170,6 +170,9 @@ namespace LoogaSoft.GlobalIllumination
 #if UNITY_EDITOR
             LoogaExactLightShadows.BeginCamera();
 #endif
+            // The light has no Direct3D 11 version: its compute rays can stop the graphics driver there.
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D11) return;
+
             // Only the Looga lighting pass uses the light.
             if (Time.renderedFrameCount - LoogaLightingFeature.LastActiveFrame > IdleFrames || !TakesLight(camera)) return;
 

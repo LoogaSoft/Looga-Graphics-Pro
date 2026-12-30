@@ -1,0 +1,25 @@
+{
+  "name": "LoogaSoft.Setup.Editor",
+  "rootNamespace": "LoogaSoft.Setup.Editor",
+  "references": [
+    "LoogaSoft.Atmosphere.Runtime",
+    "LoogaSoft.Instancing.Runtime",
+    "LoogaSoft.Instancing.Universal",
+    "LoogaSoft.Lighting.Runtime",
+    "LoogaSoft.Shadows.Runtime",
+    "LoogaSoft.VirtualGeometry.Rendering",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

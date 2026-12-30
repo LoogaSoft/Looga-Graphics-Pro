@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Text;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 
@@ -132,7 +133,7 @@ namespace LoogaSoft.VirtualGeometry
                 AsyncReadback = SystemInfo.supportsAsyncGPUReadback,
                 RawStructuredBuffers = api != GraphicsDeviceType.Direct3D11,
                 Builds = ClusterDagBuilder.IsSupported,
-                Xr = UnityEngine.XR.XRSettings.enabled,
+                Xr = XRSystem.displayActive,
                 SafeMode = VgSafeMode.Active
             };
             if (rendererData is UniversalRendererData universal)

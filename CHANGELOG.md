@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New: the setup window (Window > LoogaSoft > Setup). It checks the project, the renderer and the open scene, and sets up what is missing with
+  one button. It keeps the choices of the project. It opens by itself one time in a project that is not set up. `LoogaSetup.ApplyAll` does the
+  same from a script, and `LoogaSetupProvider` lets another package add lines.
+- Fixed: global illumination does not run with Direct3D 11, where it could stop the graphics driver.
+- Fixed: the package did not compile in a project without Unity's VR module.
+- Fixed: with Unity 6.3, the lighting pass drew nothing on solid surfaces, because one compute shader did not compile.
+- New: the material `Looga Sky` for the skybox of a scene.
 - New: placed objects draw as virtual geometry by themselves (`VgPlacedObjects`), with no component and no list. An object qualifies with the
   project rule (Project Settings > LoogaSoft > Virtual Geometry) and materials that virtual geometry can draw; all others draw as before. LOD
   groups join as one object. An object that moves in Play mode draws normally until it rests. Draw Placed Objects of the renderer feature turns

@@ -2,12 +2,13 @@
 
 Looga Graphics Pro unifies Looga Lighting, runtime virtual texturing, custom light attenuation, GTAO, bent normals, virtual shadows, and BRG instanced mesh rendering (Instancing, see `Documentation~/instancing.md`) for Unity 6 URP Deferred+.
 
-## Renderer Setup
+## Setup
 
-- Use Unity 6.3 with URP 17.3.
-- Set the Universal Renderer to **Deferred+**.
-- Add **Looga GTAO**, then **Looga Lighting**, to the renderer feature list.
-- Add **Looga Shadows** when the renderer should use Looga virtual shadows.
+Open **Window > LoogaSoft > Setup** and select **Set Up All**. The window checks the project, the renderer and the open scene, and adds what
+is missing. It opens by itself in a new project. See [Setup](Documentation~/setup.md).
+
+- Unity 6.3 with URP 17.3 or later, Direct3D 12, Deferred+ and the Linear color space. Global illumination, ray-traced reflections and
+  Light Swarm need Unity 6.7.
 - Add **Looga Impasto** after Looga GTAO for a hand-painted look on every opaque material.
 - Add **Looga Runtime Virtual Texture** when shaders need a camera-centered world-space surface cache.
 - URP shadow masks, mixed lighting, light cookies, light layers, screen-space AO, reflection probes, and deferred decals are consumed by Looga's lighting pass.
