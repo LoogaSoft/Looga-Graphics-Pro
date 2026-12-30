@@ -31,16 +31,16 @@
 #define CellPatchIndexBufferType StructuredBuffer<uint>
 #endif
 
-#if defined(PATCH_UTIL_USE_RW_CELL_ALLOCATION_MARK_BUFFER)
-#define CellAllocationMarkBufferType RWStructuredBuffer<uint>
-#else
-#define CellAllocationMarkBufferType StructuredBuffer<uint>
-#endif
-
 namespace PatchUtil
 {
     static const uint invalidPatchIndex = UINT_MAX; // Must match C# side.
     static const uint invalidCellIndex = UINT_MAX; // Must match C# side.
+    // A cell holds the index of its patch in 16 bits, and two cells share one uint. The two highest values are no patches.
+    static const uint cellEmpty = 0xFFFF; // Must match C# side.
+    // One thread makes a patch for the cell. No cell keeps this value after the dispatch.
+    static const uint cellClaimed = 0xFFFE;
+    // A claim fails when the other cell of the uint changes at the same time. That is at most a few times in a dispatch.
+    static const uint cellClaimAttempts = 8;
     static const uint volumeAngularResolution = 4; // Must match C# side.
     static const float3 invalidIrradiance = float3(-1, -1, -1);
     static const uint updateMax = 32;
@@ -331,6 +331,47 @@ namespace PatchUtil
         return result;
     }
 
+    uint GetCellShift(uint cellIdx)
+    {
+        return (cellIdx & 1) * 16;
+    }
+
+    uint GetCellPatch(uint cellPair, uint cellIdx)
+    {
+        const uint value = (cellPair >> GetCellShift(cellIdx)) & 0xFFFF;
+        return value < cellClaimed ? value : invalidPatchIndex;
+    }
+
+    // Other threads can change the other cell of the uint, so each write is atomic.
+    void EmptyCell(RWStructuredBuffer<uint> cellPatchIndices, uint cellIdx)
+    {
+        InterlockedOr(cellPatchIndices[cellIdx >> 1], cellEmpty << GetCellShift(cellIdx));
+    }
+
+    // True for one thread only. This thread then calls SetClaimedCell or EmptyCell.
+    bool ClaimCell(RWStructuredBuffer<uint> cellPatchIndices, uint cellIdx, uint cellPair)
+    {
+        const uint shift = GetCellShift(cellIdx);
+        for (uint attempt = 0; attempt < cellClaimAttempts; ++attempt)
+        {
+            if (((cellPair >> shift) & 0xFFFF) != cellEmpty)
+                return false;
+
+            uint previous;
+            InterlockedCompareExchange(cellPatchIndices[cellIdx >> 1], cellPair, cellPair ^ ((cellEmpty ^ cellClaimed) << shift), previous);
+            if (previous == cellPair)
+                return true;
+
+            cellPair = previous;
+        }
+        return false;
+    }
+
+    void SetClaimedCell(RWStructuredBuffer<uint> cellPatchIndices, uint cellIdx, uint patchIdx)
+    {
+        InterlockedXor(cellPatchIndices[cellIdx >> 1], (cellClaimed ^ patchIdx) << GetCellShift(cellIdx));
+    }
+
     static const uint patchIndexResolutionCodeLookup = 0;
     static const uint patchIndexResolutionCodeAllocationSuccess = 1;
     static const uint patchIndexResolutionCodeAllocationFailure = 2;
@@ -347,13 +388,13 @@ namespace PatchUtil
         uint reserve,
         RWStructuredBuffer<uint> cellPatchIndices,
         RWStructuredBuffer<uint> patchCellIndices,
-        RWStructuredBuffer<uint> cellAllocationMarks,
         uint cellIdx)
     {
         PatchIndexResolutionResult result;
         result.patchIdx = invalidPatchIndex;
 
-        uint existingPatchIndex = cellPatchIndices[cellIdx];
+        const uint cellPair = cellPatchIndices[cellIdx >> 1];
+        const uint existingPatchIndex = GetCellPatch(cellPair, cellIdx);
         if (existingPatchIndex != invalidPatchIndex)
         {
             result.patchIdx = existingPatchIndex;
@@ -363,9 +404,7 @@ namespace PatchUtil
         {
             result.code = patchIndexResolutionCodeAllocationFailure;
 
-            uint existingAllocationMark;
-            InterlockedExchange(cellAllocationMarks[cellIdx], 1, existingAllocationMark);
-            if (existingAllocationMark == 0)
+            if (ClaimCell(cellPatchIndices, cellIdx, cellPair))
             {
                 uint place;
                 InterlockedAdd(freeListCounts[freeListTaken], 1, place);
@@ -374,13 +413,13 @@ namespace PatchUtil
                     const uint newPatchIdx = freeList[place];
                     result.code = patchIndexResolutionCodeAllocationSuccess;
                     result.patchIdx = newPatchIdx;
-                    cellPatchIndices[cellIdx] = newPatchIdx;
+                    SetClaimedCell(cellPatchIndices, cellIdx, newPatchIdx);
                     patchCellIndices[newPatchIdx] = cellIdx;
                 }
                 else
                 {
                     // No free patch. The next frame makes a new list and tries again.
-                    cellAllocationMarks[cellIdx] = 0;
+                    EmptyCell(cellPatchIndices, cellIdx);
                 }
             }
         }
@@ -421,8 +460,7 @@ namespace PatchUtil
     {
         const uint3 positionStorageSpace = ConvertVolumeSpaceToStorageSpace(posVolSpace, volumeParams.spatialResolution, volumeParams.cascadeOffsets[cascadeIdx]);
         const uint cellIdx = GetCellIndex(cascadeIdx, positionStorageSpace, directionIdx, volumeParams.spatialResolution, volumeAngularResolution);
-        const uint patchIdx = cellPatchIndices[cellIdx];
-        return patchIdx;
+        return GetCellPatch(cellPatchIndices[cellIdx >> 1], cellIdx);
     }
 
     PatchIndexLookupResult LookupPatchIndex(VolumeParamSet volumeParams, CellPatchIndexBufferType cellPatchIndices, float3 worldPosition, float3 worldNormal)

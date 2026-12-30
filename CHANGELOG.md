@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changed: the cells of the global illumination cache use a quarter of the graphics memory, with the same light: 20 MB, before 81 MB. A cell keeps
+  its patch in 16 bits, and the same value marks a cell while a thread makes its patch. The cache has room for 65,534 patches, before 65,536.
 - Changed: an instance renderer frees the storage of its meshes while virtual geometry draws the instances in all views (after 300 frames).
   Virtual geometry has its own copy of the instances. The storage comes back for a camera without virtual geometry in the same frame, and
   for the shadows of a light without virtual geometry shadows in the next frame. Kubera World: 134 MB less graphics memory.

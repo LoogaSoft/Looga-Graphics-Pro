@@ -5,7 +5,6 @@
 
 #define PATCH_UTIL_USE_RW_PATCH_IRRADIANCE_BUFFER
 #define PATCH_UTIL_USE_RW_CELL_PATCH_INDEX_BUFFER
-#define PATCH_UTIL_USE_RW_CELL_ALLOCATION_MARK_BUFFER
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.unity.render-pipelines.core/Runtime/Sampling/Hashes.hlsl"
@@ -19,7 +18,6 @@ RWStructuredBuffer<PatchUtil::PatchGeometry> _PatchGeometries;
 RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
 RWStructuredBuffer<SphericalHarmonics::RGBL1> _PatchIrradiances0;
 RWStructuredBuffer<SphericalHarmonics::RGBL1> _PatchIrradiances1;
-RWStructuredBuffer<uint> _CellAllocationMarks;
 RWStructuredBuffer<uint> _CellPatchIndices;
 RWStructuredBuffer<uint> _PatchCellIndices;
 StructuredBuffer<int3> _VolumeCascadeOffsets;
@@ -140,7 +138,6 @@ void Allocate(uint2 lowResPixelPos)
             0u,
             _CellPatchIndices,
             _PatchCellIndices,
-            _CellAllocationMarks,
             cellIdx);
 
         // A patch that a leaf used once stays a leaf patch until it is free again. Other surfaces can share its light, but they do not move

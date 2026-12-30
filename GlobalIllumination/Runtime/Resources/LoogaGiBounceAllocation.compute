@@ -13,7 +13,6 @@ RWStructuredBuffer<PatchUtil::PatchGeometry> _PatchGeometries;
 RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
 RWStructuredBuffer<uint> _PatchCellIndices;
 RWStructuredBuffer<uint> _CellPatchIndices;
-RWStructuredBuffer<uint> _CellAllocationMarks;
 RWStructuredBuffer<uint> _FreeListCounts;
 StructuredBuffer<uint> _FreeList;
 
@@ -59,7 +58,6 @@ void Allocate(uint threadIdx : SV_DispatchThreadID)
             PatchUtil::freeReserve,
             _CellPatchIndices,
             _PatchCellIndices,
-            _CellAllocationMarks,
             cellIdx);
 
         if (resolutionResult.code == PatchUtil::patchIndexResolutionCodeAllocationSuccess)

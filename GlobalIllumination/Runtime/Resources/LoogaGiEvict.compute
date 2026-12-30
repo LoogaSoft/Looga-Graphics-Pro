@@ -11,7 +11,6 @@
 RWStructuredBuffer<uint> _FreeListCounts;
 RWStructuredBuffer<uint> _FreeListOutput;
 RWStructuredBuffer<PatchUtil::PatchStatisticsSet> _PatchStatistics;
-RWStructuredBuffer<uint> _CellAllocationMarks;
 RWStructuredBuffer<uint> _CellPatchIndices;
 RWStructuredBuffer<uint> _PatchCellIndices;
 
@@ -50,8 +49,7 @@ void Evict(uint patchIdx : SV_DispatchThreadID)
         else
         {
             _PatchCellIndices[patchIdx] = PatchUtil::invalidCellIndex;
-            _CellAllocationMarks[cellIdx] = 0;
-            _CellPatchIndices[cellIdx] = PatchUtil::invalidPatchIndex;
+            PatchUtil::EmptyCell(_CellPatchIndices, cellIdx);
         }
     }
 }
@@ -64,10 +62,11 @@ void ClearFreeList()
 }
 
 // All patches without a cell are free for this frame. Unreal has a free list for the probes of its radiance cache too.
+// A cell cannot hold the last two indices.
 [numthreads(256, 1, 1)]
 void CollectFreePatches(uint patchIdx : SV_DispatchThreadID)
 {
-    if (patchIdx >= patchCapacity || _PatchCellIndices[patchIdx] != PatchUtil::invalidCellIndex)
+    if (patchIdx >= PatchUtil::cellClaimed || _PatchCellIndices[patchIdx] != PatchUtil::invalidCellIndex)
         return;
 
     uint place;

@@ -14,6 +14,8 @@ namespace LoogaSoft.GlobalIllumination
     {
         // Keep in sync with LoogaGiCommon.hlsl and LoogaGiRequests.hlsl.
         internal const int PatchCapacity = 65536;
+        // A cell has 16 bits for its patch, and the two highest values are no patches (LoogaGiPatches.hlsl).
+        private const int UsablePatches = PatchCapacity - 2;
         internal const int RequestCapacity = 1024;
         internal const int ScreenScale = 4;
         internal const int MaximumCascades = 8;
@@ -110,10 +112,8 @@ namespace LoogaSoft.GlobalIllumination
             Statistics = NewBuffer(PatchCapacity, 32, "Statistics");
             PatchCells = NewBuffer(PatchCapacity, 4, "Patch Cells");
             Fill(PatchCells, uint.MaxValue);
-            CellPatches = NewBuffer(cells, 4, "Cell Patches");
+            CellPatches = NewBuffer(cells / 2, 4, "Cell Patches");
             Fill(CellPatches, uint.MaxValue);
-            CellMarks = NewBuffer(cells, 4, "Cell Marks");
-            Fill(CellMarks, 0u);
             CascadeOffsets = NewBuffer(Cascades, 12, "Cascade Offsets");
             CascadeOffsets.SetData(_offsets);
             Requests = NewBuffer(RequestCapacity, 24, "Requests");
@@ -139,8 +139,8 @@ namespace LoogaSoft.GlobalIllumination
         public GraphicsBuffer Geometries { get; }
         public GraphicsBuffer Statistics { get; }
         public GraphicsBuffer PatchCells { get; }
+        // The patch of each cell, or none. Two cells share one uint.
         public GraphicsBuffer CellPatches { get; }
-        public GraphicsBuffer CellMarks { get; }
         public GraphicsBuffer CascadeOffsets { get; }
         public GraphicsBuffer Requests { get; }
         public GraphicsBuffer RequestCount { get; }
@@ -226,7 +226,7 @@ namespace LoogaSoft.GlobalIllumination
                 $"instances {Scene.InstanceCount}, instanced triangles {Scene.InstancedTriangles}, stored triangles " +
                 $"{Scene.StoredTriangles}, gather {Builder.GatherMilliseconds:F1} ms, builds {Builder.TotalBuildMilliseconds:F0} ms " +
                 $"(largest {Builder.LargestBuildMilliseconds:F1}), ray scene {Scene.MemoryBytes / 1048576f:F0} MB, cache " +
-                $"{cache / 1048576f:F0} MB, patches {PatchCapacity - Mathf.Max((int)free[0] - (int)free[1], 0)}, lights {LightCount}, frame {Frame}";
+                $"{cache / 1048576f:F0} MB, patches {UsablePatches - Mathf.Max((int)free[0] - (int)free[1], 0)}, lights {LightCount}, frame {Frame}";
         }
 
         public void Dispose()
@@ -249,7 +249,7 @@ namespace LoogaSoft.GlobalIllumination
             return new[]
             {
                 FreeCounts, FreePatches, Irradiances[0], Irradiances[1], Irradiances[2], Geometries, Statistics, PatchCells, CellPatches,
-                CellMarks, CascadeOffsets, Requests, RequestCount, LightBuffer
+                CascadeOffsets, Requests, RequestCount, LightBuffer
             };
         }
 

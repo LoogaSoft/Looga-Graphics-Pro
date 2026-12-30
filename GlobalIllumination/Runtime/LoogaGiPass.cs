@@ -312,7 +312,6 @@ namespace LoogaSoft.GlobalIllumination
                 _previousOffsetValues[cascade * 4 + 2] = _previousOffsets[cascade].z;
             }
             GiShaders.Kernel kernel = system.Shaders.Scroll;
-            Set(commands, kernel, Ids.CellMarks, system.CellMarks);
             Set(commands, kernel, Ids.CellPatches, system.CellPatches);
             Set(commands, kernel, Ids.PatchCells, system.PatchCells);
             Set(commands, kernel, Ids.NewCascadeOffsets, system.CascadeOffsets);
@@ -329,7 +328,6 @@ namespace LoogaSoft.GlobalIllumination
             GiShaders.Kernel kernel = system.Shaders.Evict;
             Set(commands, kernel, Ids.FreeCounts, system.FreeCounts);
             Set(commands, kernel, Ids.Statistics, system.Statistics);
-            Set(commands, kernel, Ids.CellMarks, system.CellMarks);
             Set(commands, kernel, Ids.CellPatches, system.CellPatches);
             Set(commands, kernel, Ids.PatchCells, system.PatchCells);
             commands.SetComputeIntParam(kernel.Shader, Ids.Frame, system.Frame);
@@ -607,7 +605,6 @@ namespace LoogaSoft.GlobalIllumination
             Set(commands, kernel, Ids.Statistics, system.Statistics);
             Set(commands, kernel, Ids.Irradiances0, system.Irradiances[0]);
             Set(commands, kernel, Ids.Irradiances1, system.Irradiances[2]);
-            Set(commands, kernel, Ids.CellMarks, system.CellMarks);
             Set(commands, kernel, Ids.CellPatches, system.CellPatches);
             Set(commands, kernel, Ids.PatchCells, system.PatchCells);
             Set(commands, kernel, Ids.CascadeOffsets, system.CascadeOffsets);
@@ -661,7 +658,6 @@ namespace LoogaSoft.GlobalIllumination
             public static readonly int Statistics = Shader.PropertyToID("_PatchStatistics");
             public static readonly int PatchCells = Shader.PropertyToID("_PatchCellIndices");
             public static readonly int CellPatches = Shader.PropertyToID("_CellPatchIndices");
-            public static readonly int CellMarks = Shader.PropertyToID("_CellAllocationMarks");
             public static readonly int CascadeOffsets = Shader.PropertyToID("_VolumeCascadeOffsets");
             public static readonly int NewCascadeOffsets = Shader.PropertyToID("_NewVolumeCascadeOffsets");
             public static readonly int OldCascadeOffsets = Shader.PropertyToID("_OldVolumeCascadeOffsets");

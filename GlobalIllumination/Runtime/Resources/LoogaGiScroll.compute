@@ -8,7 +8,6 @@
 #include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiCommon.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/GlobalIllumination/ShaderLibrary/LoogaGiPatches.hlsl"
 
-RWStructuredBuffer<uint> _CellAllocationMarks;
 RWStructuredBuffer<uint> _CellPatchIndices;
 RWStructuredBuffer<uint> _PatchCellIndices;
 
@@ -44,14 +43,13 @@ void Scroll(uint3 threadId : SV_DispatchThreadID)
         for (uint directionIdx = 0; directionIdx < PatchUtil::volumeAngularResolution * PatchUtil::volumeAngularResolution; ++directionIdx)
         {
             const uint cellIdx = PatchUtil::GetCellIndex(cascadeIdx, positionStorageSpace, directionIdx, _VolumeSpatialResolution, PatchUtil::volumeAngularResolution);
-            const uint patchIdx = _CellPatchIndices[cellIdx];
+            const uint patchIdx = PatchUtil::GetCellPatch(_CellPatchIndices[cellIdx >> 1], cellIdx);
 
             UNITY_OUT_OF_BOUNDS_BRANCH
-            if (patchIdx != PatchUtil::invalidCellIndex)
+            if (patchIdx != PatchUtil::invalidPatchIndex)
             {
-                _CellAllocationMarks[cellIdx] = 0;
                 _PatchCellIndices[patchIdx] = PatchUtil::invalidCellIndex;
-                _CellPatchIndices[cellIdx] = PatchUtil::invalidPatchIndex;
+                PatchUtil::EmptyCell(_CellPatchIndices, cellIdx);
             }
         }
     }
