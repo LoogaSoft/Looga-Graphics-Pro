@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using NUnit.Framework;
 
@@ -35,6 +36,30 @@ namespace LoogaSoft.NativeMemory.Tests
 
             Assert.That(array.Length, Is.Zero);
             Assert.Throws<IndexOutOfRangeException>(() => _ = array[0]);
+        }
+
+        [Test]
+        public void ListWorksAsAScriptList()
+        {
+            using var list = new LoogaList<int>(Owner);
+            for (int value = 0; value < 40; value++)
+            {
+                list.Add(value);
+            }
+
+            list.RemoveFirst(35);
+            list.RemoveLast();
+            list[1] = 7;
+
+            Assert.That(list.AsSpan().ToArray(), Is.EqualTo(new[] { 35, 7, 37, 38 }));
+            var target = new List<int> { 1 };
+            list.AddTo(target);
+            Assert.That(target, Is.EqualTo(new[] { 1, 35, 7, 37, 38 }));
+            Assert.Throws<ArgumentOutOfRangeException>(() => _ = list[4]);
+            Assert.Throws<ArgumentOutOfRangeException>(() => list.RemoveFirst(5));
+            list.Clear();
+            Assert.That(list.Count, Is.Zero);
+            Assert.Throws<ArgumentOutOfRangeException>(() => list.RemoveLast());
         }
 
         [Test]

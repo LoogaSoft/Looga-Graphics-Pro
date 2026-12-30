@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using LoogaSoft.Instancing;
+using LoogaSoft.NativeMemory;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -92,7 +93,7 @@ namespace LoogaSoft.GlobalIllumination
         private unsafe float Select(InstanceRenderer renderer, int index, Vector3 restCenter, float size,
             GiRaySceneBuilder builder, List<Matrix4x4> kept)
         {
-            int count = renderer.GetPlacementStorage(index, out Matrix4x4[] transforms, out bool[] active);
+            int count = renderer.GetPlacementStorage(index, out LoogaArray<Matrix4x4> transforms, out bool[] active);
             if (count == 0) return builder.ObjectRange;
 
             using var slots = new GiSlotList(count);

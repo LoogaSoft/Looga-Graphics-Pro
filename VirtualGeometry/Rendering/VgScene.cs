@@ -313,7 +313,7 @@ namespace LoogaSoft.VirtualGeometry
         private readonly LoogaArray<bool> _gpuCasts = new("VG GPU casters");
         // True when the GPU record of the slot is live (it has a mesh).
         private readonly LoogaArray<bool> _gpuLive = new("VG GPU live");
-        private readonly List<int> _pendingUploads = new();
+        private readonly LoogaList<int> _pendingUploads = new("VG pending uploads");
         private readonly Stack<int> _freeInstances = new();
         // The first reports of a flush, at most MaximumReportsPerFlush, and the union and count of all of them. A script
         // reload reports each instance: a list of all would grow the script heap by tens of megabytes for good.
@@ -2198,7 +2198,7 @@ namespace LoogaSoft.VirtualGeometry
                 _commands.Clear();
             }
             LastFlushUploads = count;
-            _pendingUploads.RemoveRange(0, ready);
+            _pendingUploads.RemoveFirst(ready);
         }
 
         private void ReportChanges()
@@ -2505,6 +2505,10 @@ namespace LoogaSoft.VirtualGeometry
             _gpuCasts.Dispose();
             _gpuLive.Dispose();
             _chunkPlaces.Dispose();
+            _chunkSlots.Dispose();
+            _rangeOfSlot.Dispose();
+            _pendingUploads.Dispose();
+            _wind.FreeInstanceLists();
             if (_records != VgWords.Empty) _records.Dispose();
             _records = VgWords.Empty;
         }

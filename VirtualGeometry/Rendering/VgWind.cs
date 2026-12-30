@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using LoogaSoft.NativeMemory;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -236,6 +237,8 @@ namespace LoogaSoft.VirtualGeometry
             public VgMeshData Data;
             public Material Material;
             public int Index;
+            // The place in _meshSlots. It does not change while the mesh lives.
+            public int Slot;
             public int References;
             public int GridWidth;
             public int GridHeight;
@@ -328,24 +331,27 @@ namespace LoogaSoft.VirtualGeometry
         private readonly Dictionary<(VgMeshData, Material), WindMesh> _meshes = new();
         private readonly List<WindMesh> _meshList = new();
         private readonly HashSet<(VgMeshData, Material)> _refused = new();
-        private WindMesh[] _instanceMeshes = Array.Empty<WindMesh>();
-        private int[] _listIndex = Array.Empty<int>();
+        private readonly List<WindMesh> _meshSlots = new();
+        private readonly Stack<int> _freeMeshSlots = new();
+        // The slot + 1 of the wind mesh of each instance, 0 without one (InstanceMesh).
+        private readonly LoogaArray<int> _instanceMeshSlots = new("VG wind meshes");
+        private readonly LoogaArray<int> _listIndex = new("VG wind list places");
         // The shadow dynamic set (VgScene.WindDynamicFlag): per instance, the last frame that a camera wanted it to move,
         // and whether it is in the set.
-        private int[] _wantedFrames = Array.Empty<int>();
-        private bool[] _dynamic = Array.Empty<bool>();
-        private readonly List<int> _list = new();
+        private readonly LoogaArray<int> _wantedFrames = new("VG wind frames");
+        private readonly LoogaArray<bool> _dynamic = new("VG wind moving");
+        private readonly LoogaList<int> _list = new("VG wind list");
         // The instances in the dynamic set, and the slot of each instance in it (-1: not in the set).
         private readonly List<int> _dynamicList = new();
-        private int[] _dynamicSlot = Array.Empty<int>();
+        private readonly LoogaArray<int> _dynamicSlot = new("VG wind moving places");
         // The wind instances in cells of the ground plane (x, z) by the center of their world bounds, so that the dynamic
         // set tests only the instances near a camera and the instances in the set (UpdateDynamic), not every wind
         // instance each frame. An instance takes its cell at the next update after it is tracked or moved.
         private const float CellSize = 32f;
         private readonly Dictionary<(int, int), Cell> _cells = new();
-        private (int, int)[] _cellKey = Array.Empty<(int, int)>();
-        private int[] _cellSlot = Array.Empty<int>();
-        private readonly List<int> _unplaced = new();
+        private readonly LoogaArray<(int, int)> _cellKey = new("VG wind cells");
+        private readonly LoogaArray<int> _cellSlot = new("VG wind cell places");
+        private readonly LoogaList<int> _unplaced = new("VG wind new instances");
         // The largest reach (bounds extents length) of a placed instance: the cell search margin.
         private float _largestReach;
         private readonly List<int> _candidates = new();
@@ -495,7 +501,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Tracks the wind of a new instance with the mesh and the materials of a live instance.</summary>
         public void TrackAs(int handle, int live)
         {
-            WindMesh mesh = live < _instanceMeshes.Length ? _instanceMeshes[live] : null;
+            WindMesh mesh = live < _instanceMeshSlots.Length ? InstanceMesh(live) : null;
             if (mesh == null) return;
 
             mesh.References++;
@@ -504,25 +510,22 @@ namespace LoogaSoft.VirtualGeometry
 
         private void Track(int handle, WindMesh mesh)
         {
-            if (handle >= _instanceMeshes.Length)
+            if (handle >= _instanceMeshSlots.Length)
             {
-                int capacity = Math.Max(256, Math.Max(handle + 1, _instanceMeshes.Length * 2));
-                Array.Resize(ref _instanceMeshes, capacity);
+                int capacity = Math.Max(256, Math.Max(handle + 1, _instanceMeshSlots.Length * 2));
                 int old = _listIndex.Length;
-                Array.Resize(ref _listIndex, capacity);
-                for (int index = old; index < capacity; index++) _listIndex[index] = -1;
-                Array.Resize(ref _wantedFrames, capacity);
-                Array.Resize(ref _dynamic, capacity);
-                Array.Resize(ref _dynamicSlot, capacity);
-                Array.Resize(ref _cellKey, capacity);
-                Array.Resize(ref _cellSlot, capacity);
-                for (int index = old; index < capacity; index++)
-                {
-                    _dynamicSlot[index] = -1;
-                    _cellSlot[index] = -1;
-                }
+                _instanceMeshSlots.Resize(capacity);
+                _listIndex.Resize(capacity);
+                _wantedFrames.Resize(capacity);
+                _dynamic.Resize(capacity);
+                _dynamicSlot.Resize(capacity);
+                _cellKey.Resize(capacity);
+                _cellSlot.Resize(capacity);
+                _listIndex.AsSpan().Slice(old).Fill(-1);
+                _dynamicSlot.AsSpan().Slice(old).Fill(-1);
+                _cellSlot.AsSpan().Slice(old).Fill(-1);
             }
-            _instanceMeshes[handle] = mesh;
+            _instanceMeshSlots[handle] = mesh.Slot + 1;
             _entryBound += HeaderEntries + mesh.BoneCount;
             _listIndex[handle] = _list.Count;
             _list.Add(handle);
@@ -532,7 +535,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>The bounds of a wind instance changed (VgScene.SetTransform): it takes its cell again.</summary>
         public void Moved(int handle)
         {
-            if (handle < 0 || handle >= _instanceMeshes.Length || _instanceMeshes[handle] == null) return;
+            if (handle < 0 || handle >= _instanceMeshSlots.Length || _instanceMeshSlots[handle] == 0) return;
 
             RemoveFromCell(handle);
             _unplaced.Add(handle);
@@ -541,22 +544,30 @@ namespace LoogaSoft.VirtualGeometry
         /// <summary>Stops the wind of an instance (VgScene.Remove).</summary>
         public void Untrack(int handle)
         {
-            if (handle < 0 || handle >= _instanceMeshes.Length || _instanceMeshes[handle] == null) return;
+            if (handle < 0 || handle >= _instanceMeshSlots.Length || _instanceMeshSlots[handle] == 0) return;
 
-            _entryBound -= HeaderEntries + _instanceMeshes[handle].BoneCount;
-            Release(_instanceMeshes[handle]);
-            _instanceMeshes[handle] = null;
+            WindMesh mesh = InstanceMesh(handle);
+            _entryBound -= HeaderEntries + mesh.BoneCount;
+            Release(mesh);
+            _instanceMeshSlots[handle] = 0;
             int index = _listIndex[handle];
-            int last = _list[^1];
+            int last = _list[_list.Count - 1];
             _list[index] = last;
             _listIndex[last] = index;
-            _list.RemoveAt(_list.Count - 1);
+            _list.RemoveLast();
             _listIndex[handle] = -1;
             if (_dynamic[handle]) DynamicCount--;
             _dynamic[handle] = false;
             SetInDynamicList(handle, false);
             RemoveFromCell(handle);
             _wantedFrames[handle] = 0;
+        }
+
+        // The wind mesh of an instance, or null for an instance without wind.
+        private WindMesh InstanceMesh(int handle)
+        {
+            int slot = _instanceMeshSlots[handle];
+            return slot > 0 ? _meshSlots[slot - 1] : null;
         }
 
         /// <summary>The first material with a Looga wind skeleton, or null.</summary>
@@ -648,6 +659,15 @@ namespace LoogaSoft.VirtualGeometry
             }
             mesh.References = 1;
             mesh.Index = _meshList.Count;
+            if (_freeMeshSlots.TryPop(out mesh.Slot))
+            {
+                _meshSlots[mesh.Slot] = mesh;
+            }
+            else
+            {
+                mesh.Slot = _meshSlots.Count;
+                _meshSlots.Add(mesh);
+            }
             _meshes.Add(key, mesh);
             _meshList.Add(mesh);
             _staticDirty = true;
@@ -664,6 +684,8 @@ namespace LoogaSoft.VirtualGeometry
             _meshList[index] = last;
             last.Index = index;
             _meshList.RemoveAt(_meshList.Count - 1);
+            _meshSlots[mesh.Slot] = null;
+            _freeMeshSlots.Push(mesh.Slot);
             _staticDirty = true;
         }
         #endregion
@@ -1370,7 +1392,7 @@ namespace LoogaSoft.VirtualGeometry
             AddCellInstances(camera, MatchShadowDistance ? UsesRestShadows ? ShadowPoseDistance : LargestDistance : ShadowDistance, _candidates);
             foreach (int handle in _candidates)
             {
-                WindMesh mesh = _instanceMeshes[handle];
+                WindMesh mesh = InstanceMesh(handle);
                 ReadOnlySpan<uint> record = scene.GetRecord(handle);
                 // The largest stretch of the instance matrix (rows 0 to 2 of the record, columns 0 to 2).
                 float scale = Mathf.Sqrt(Mathf.Max(Column(record, 0), Mathf.Max(Column(record, 1), Column(record, 2))));
@@ -1617,7 +1639,7 @@ namespace LoogaSoft.VirtualGeometry
             float margin = distance + _largestReach;
             if (float.IsInfinity(margin) || margin > CellSize * 64f)
             {
-                handles.AddRange(_list);
+                _list.AddTo(handles);
                 return;
             }
             int x0 = Mathf.FloorToInt((camera.x - margin) / CellSize);
@@ -1640,9 +1662,9 @@ namespace LoogaSoft.VirtualGeometry
 
         private void PlaceUnplaced(VgScene scene)
         {
-            foreach (int handle in _unplaced)
+            foreach (int handle in _unplaced.AsSpan())
             {
-                if (_instanceMeshes[handle] == null || _cellSlot[handle] >= 0) continue;
+                if (_instanceMeshSlots[handle] == 0 || _cellSlot[handle] >= 0) continue;
 
                 Bounds bounds = scene.GetWorldBounds(handle);
                 var key = (Mathf.FloorToInt(bounds.center.x / CellSize), Mathf.FloorToInt(bounds.center.z / CellSize));
@@ -2021,7 +2043,7 @@ namespace LoogaSoft.VirtualGeometry
             (_near, _lastNear) = (_lastNear, _near);
             _near.Clear();
             AddCellInstances(camera, MatchShadowDistance ? LargestDistance : float.PositiveInfinity, _near);
-            int words = (_instanceMeshes.Length + 63) / 64;
+            int words = (_instanceMeshSlots.Length + 63) / 64;
             if (_nearBits.Length < words) Array.Resize(ref _nearBits, words);
             words = (_near.Count + _lastNear.Count) * 2;
             if (_listWords.Length < words) _listWords = new uint[Mathf.NextPowerOfTwo(words)];
@@ -2029,7 +2051,7 @@ namespace LoogaSoft.VirtualGeometry
             _listCount = 0;
             foreach (int handle in _near)
             {
-                WindMesh mesh = _instanceMeshes[handle];
+                WindMesh mesh = InstanceMesh(handle);
                 _nearBits[handle >> 6] |= 1ul << (handle & 63);
                 _nearEntryBound += HeaderEntries + mesh.BoneCount;
                 AddToList(handle, (uint)mesh.Index);
@@ -2083,6 +2105,20 @@ namespace LoogaSoft.VirtualGeometry
             _placeholderTurns?.Dispose();
             _instances = _palette = _meshRows = _maps = _rest = _counters = _listBuffer = _active = _args = null;
             _placeholderRows = _placeholderMaps = _placeholderTurns = null;
+        }
+
+        /// <summary>Frees the native lists of the instances (VgScene.FreeInstanceLists).</summary>
+        internal void FreeInstanceLists()
+        {
+            _instanceMeshSlots.Dispose();
+            _listIndex.Dispose();
+            _wantedFrames.Dispose();
+            _dynamic.Dispose();
+            _dynamicSlot.Dispose();
+            _cellKey.Dispose();
+            _cellSlot.Dispose();
+            _list.Dispose();
+            _unplaced.Dispose();
         }
     }
 }

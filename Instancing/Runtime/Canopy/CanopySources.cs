@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using LoogaSoft.NativeMemory;
 using Unity.Collections;
 using Unity.Jobs;
 using Unity.Mathematics;
@@ -476,13 +477,17 @@ namespace LoogaSoft.Instancing
                 revisions[p] = renderer.GetPlacementRevision(p);
                 InstancePrototype prototype = renderer.GetPrototype(p);
                 if (prototype == null || !_profileIndex.TryGetValue(prototype, out int profile) || profile < 0) continue;
-                int slots = renderer.GetPlacementStorage(p, out Matrix4x4[] transforms, out bool[] active);
+                int slots = renderer.GetPlacementStorage(p, out LoogaArray<Matrix4x4> transforms, out bool[] active);
                 if (slots == 0) continue;
 
-                sources.Add(new CanopySourceJobs.Source
+                // Native memory does not move, so this address stays valid after the block.
+                fixed (Matrix4x4* start = transforms)
                 {
-                    Transforms = (float4x4*)Pin(transforms), Active = (bool*)Pin(active), Slots = slots, Profile = profile
-                });
+                    sources.Add(new CanopySourceJobs.Source
+                    {
+                        Transforms = (float4x4*)start, Active = (bool*)Pin(active), Slots = slots, Profile = profile
+                    });
+                }
             }
             _revisions[renderer] = revisions;
         }

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using LoogaSoft.NativeMemory;
 using UnityEngine;
 
 namespace LoogaSoft.Instancing
@@ -59,7 +60,7 @@ namespace LoogaSoft.Instancing
         /// Gives the placement storage of one prototype without a copy, for jobs that end in the same call. Returns the
         /// number of slots. Only the active slots hold a placement.
         /// </summary>
-        internal int GetPlacementStorage(int prototype, out Matrix4x4[] transforms, out bool[] active)
+        internal int GetPlacementStorage(int prototype, out LoogaArray<Matrix4x4> transforms, out bool[] active)
         {
             CheckDisposed();
             CheckCpuStorage();

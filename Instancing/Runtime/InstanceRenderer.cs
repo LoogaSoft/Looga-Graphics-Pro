@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using LoogaSoft.NativeMemory;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -3312,7 +3313,7 @@ namespace LoogaSoft.Instancing
             internal readonly BatchMeshID[] Meshes;
             internal readonly BatchMaterialID[] Materials;
             internal readonly BatchID[] Batches;
-            internal Matrix4x4[] Transforms = Array.Empty<Matrix4x4>();
+            internal readonly LoogaArray<Matrix4x4> Transforms = new("Instance transforms");
             internal uint[] Generations = Array.Empty<uint>();
             internal bool[] Active = Array.Empty<bool>();
             internal int HighWater;
@@ -3501,7 +3502,7 @@ namespace LoogaSoft.Instancing
             // primitives that move.
             private Matrix4x4[] _previous;
             private readonly bool _motionHistory;
-            private InstanceAppearance[] _appearance;
+            private LoogaArray<InstanceAppearance> _appearance;
             private readonly HashSet<int> _moving = new();
             private readonly List<int> _uploadSlots = new();
             // The color space of the open upload. Only the main thread can read the quality settings.
@@ -3834,7 +3835,7 @@ namespace LoogaSoft.Instancing
                 // GPU-resident storage keeps no per-slot CPU arrays. The next commit copies slots on the GPU.
                 if (_gpuResident) return;
                 int cpuCapacity = Math.Max(Capacity, Transforms.Length);
-                Array.Resize(ref Transforms, cpuCapacity);
+                Transforms.Resize(cpuCapacity);
                 Array.Resize(ref Generations, cpuCapacity);
                 Array.Resize(ref VisibilityKeys, cpuCapacity);
                 Array.Resize(ref Visible, cpuCapacity);
@@ -3853,11 +3854,8 @@ namespace LoogaSoft.Instancing
                 if (_appearance != null)
                 {
                     int oldSize = _appearance.Length;
-                    Array.Resize(ref _appearance, cpuCapacity);
-                    for (int i = oldSize; i < cpuCapacity; i++)
-                    {
-                        _appearance[i] = InstanceAppearance.Default;
-                    }
+                    _appearance.Resize(cpuCapacity);
+                    _appearance.AsSpan().Slice(oldSize).Fill(InstanceAppearance.Default);
                 }
                 ResizeEffectors(cpuCapacity);
             }
@@ -3952,7 +3950,7 @@ namespace LoogaSoft.Instancing
             // old transforms as previous ones.
             private void EnableMotionHistory()
             {
-                _previous = (Matrix4x4[])Transforms.Clone();
+                _previous = Transforms.AsSpan().ToArray();
                 _resize = true;
             }
 
@@ -4012,8 +4010,9 @@ namespace LoogaSoft.Instancing
                 if (_appearance == null)
                 {
                     if (value.Equals(InstanceAppearance.Default)) return;
-                    _appearance = new InstanceAppearance[Capacity];
-                    Array.Fill(_appearance, InstanceAppearance.Default);
+                    _appearance = new LoogaArray<InstanceAppearance>("Instance colors");
+                    _appearance.Resize(Capacity);
+                    _appearance.AsSpan().Fill(InstanceAppearance.Default);
                     _resize = true;
                 }
                 _appearance[slot] = value;
@@ -4851,6 +4850,8 @@ namespace LoogaSoft.Instancing
                 _materialBindings.Clear();
                 PartParameters?.Dispose();
                 _partTransforms?.Dispose();
+                Transforms.Dispose();
+                _appearance?.Dispose();
             }
 
             private struct SpatialEntry

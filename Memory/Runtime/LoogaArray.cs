@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 
 namespace LoogaSoft.NativeMemory
@@ -74,6 +75,16 @@ namespace LoogaSoft.NativeMemory
         public Span<T> AsSpan()
         {
             return new Span<T>(_values, _length);
+        }
+
+        /// <summary>All values as a native array, for graphics buffers. Do not dispose the array.</summary>
+        public NativeArray<T> AsNativeArray()
+        {
+            NativeArray<T> array = NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>(_values, _length, Allocator.None);
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+            NativeArrayUnsafeUtility.SetAtomicSafetyHandle(ref array, AtomicSafetyHandle.GetTempUnsafePtrSliceHandle());
+#endif
+            return array;
         }
 
         /// <summary>The first value, for a fixed statement.</summary>

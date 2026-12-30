@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using LoogaSoft.Instancing;
+using LoogaSoft.NativeMemory;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -89,7 +90,7 @@ namespace LoogaSoft.VirtualGeometry
         private uint[] _rangeWords = Array.Empty<uint>();
         private readonly VgRangeAllocator _rangeSlots = new(0);
         // The range of each range slot (CPU copy of _VgRangeOfSlot) and the spans that the next flush uploads.
-        private uint[] _rangeOfSlot = Array.Empty<uint>();
+        private readonly LoogaArray<uint> _rangeOfSlot = new("VG range slots");
         private readonly List<(int First, int Count)> _pendingSlotSpans = new();
         private GraphicsBuffer _rangeBuffer;
         private GraphicsBuffer _rangeOfSlotBuffer;
@@ -178,7 +179,7 @@ namespace LoogaSoft.VirtualGeometry
                 (uint)Mathf.Clamp(range.Layer, 0, 31) << LayerShift;
             _ranges[handle] = entry;
             _wind.TrackRange(handle, range.Mesh, range.Materials, range.WorldBounds, range.Count, range.MaximumScale);
-            Array.Fill(_rangeOfSlot, (uint)handle, firstSlot, range.Count);
+            _rangeOfSlot.AsSpan().Slice(firstSlot, range.Count).Fill((uint)handle);
             _pendingSlotSpans.Add((firstSlot, range.Count));
             QueueRange(handle);
             GeometryVersion++;
@@ -1198,7 +1199,7 @@ namespace LoogaSoft.VirtualGeometry
                 throw new InvalidOperationException("Virtual geometry has no free range slots (16 M).");
             }
             _rangeSlots.Grow((int)capacity);
-            Array.Resize(ref _rangeOfSlot, (int)capacity);
+            _rangeOfSlot.Resize((int)capacity);
             _rangeSlots.TryAllocate(count, out first);
             return first;
         }
@@ -1304,12 +1305,12 @@ namespace LoogaSoft.VirtualGeometry
                 _rangeOfSlotBuffer?.Release();
                 _rangeOfSlotBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
                     Math.Max(MinimumRangeSlots, _rangeOfSlot.Length), 4) { name = "Looga VG Range Of Slot" };
-                _rangeOfSlotBuffer.SetData(_rangeOfSlot);
+                _rangeOfSlotBuffer.SetData(_rangeOfSlot.AsNativeArray());
                 _pendingSlotSpans.Clear();
             }
             foreach ((int first, int count) in _pendingSlotSpans)
             {
-                _rangeOfSlotBuffer.SetData(_rangeOfSlot, first, first, count);
+                _rangeOfSlotBuffer.SetData(_rangeOfSlot.AsNativeArray(), first, first, count);
             }
             _pendingSlotSpans.Clear();
 

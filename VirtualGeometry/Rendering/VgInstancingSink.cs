@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using LoogaSoft.Instancing;
+using LoogaSoft.NativeMemory;
 using LoogaSoft.Shadows;
 using UnityEngine;
 
@@ -16,7 +17,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly VgInstancingSink s_Sink = new();
         private static readonly List<LoogaVirtualGeometryFeature> s_Features = new();
         // One flag for each instance handle of the default scene: this sink added it.
-        private static readonly List<bool> s_Owned = new();
+        private static readonly LoogaList<bool> s_Owned = new("VG instancing handles");
 
         internal static void Attach(LoogaVirtualGeometryFeature feature)
         {

@@ -44,7 +44,7 @@ namespace LoogaSoft.VirtualGeometry
         private ChunkCell[] _chunkOwners = Array.Empty<ChunkCell>();
         private int[] _chunkCounts = Array.Empty<int>();
         private bool[] _chunkDirty = Array.Empty<bool>();
-        private int[] _chunkSlots = Array.Empty<int>();
+        private readonly LoogaArray<int> _chunkSlots = new("VG chunk slots");
         private float[] _chunkRecords = Array.Empty<float>();
         // For each instance: its place in _chunkSlots, or -1.
         private readonly LoogaArray<int> _chunkPlaces = new("VG chunk places");
@@ -136,9 +136,9 @@ namespace LoogaSoft.VirtualGeometry
                 Array.Resize(ref _chunkOwners, capacity);
                 Array.Resize(ref _chunkCounts, capacity);
                 Array.Resize(ref _chunkDirty, capacity);
-                Array.Resize(ref _chunkSlots, capacity * ChunkSlots);
+                _chunkSlots.Resize(capacity * ChunkSlots);
                 Array.Resize(ref _chunkRecords, capacity * ChunkWords);
-                Array.Fill(_chunkSlots, EmptyChunkSlot, start, _chunkSlots.Length - start);
+                _chunkSlots.AsSpan().Slice(start).Fill(EmptyChunkSlot);
             }
             _chunkOwners[chunk] = cell;
             _chunkCounts[chunk] = 0;
@@ -218,7 +218,7 @@ namespace LoogaSoft.VirtualGeometry
         private void UploadChunkSpan(int first, int count)
         {
             _chunkRecordBuffer.SetData(_chunkRecords, first * ChunkWords, first * ChunkWords, count * ChunkWords);
-            _chunkSlotBuffer.SetData(_chunkSlots, first * ChunkSlots, first * ChunkSlots, count * ChunkSlots);
+            _chunkSlotBuffer.SetData(_chunkSlots.AsNativeArray(), first * ChunkSlots, first * ChunkSlots, count * ChunkSlots);
         }
 
         // The bounds hold the culling sphere of each instance (CullInstance), so a chunk that a view cannot see has no

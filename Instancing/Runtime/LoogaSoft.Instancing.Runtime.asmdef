@@ -6,6 +6,7 @@
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.Burst",
     "Unity.Mathematics",
+    "LoogaSoft.Memory.Runtime",
     "LoogaSoft.VirtualGeometry.Runtime"
   ],
   "allowUnsafeCode": true,
