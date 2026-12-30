@@ -345,6 +345,44 @@ namespace LoogaSoft.VirtualGeometry.Tests
             CheckGpu(scene, first, second);
         }
 
+        // A start of a cluster stream outside the stream: the data of the cluster cannot be read.
+        internal const uint WrongStart = 1u << 28;
+
+        // One mesh that cannot upload stopped all virtual geometry before: each flush tried it again and threw.
+        [Test]
+        public void AMeshThatCannotUploadDoesNotStopTheOthers()
+        {
+            VgMeshData first = MakeMesh(2, 1f);
+            VgMeshData broken = MakeMesh(3, 1.5f);
+            VgMeshData last = MakeMesh(2, 2f);
+            broken.Clusters[^1].TriangleStart = WrongStart;
+            using var scene = new VgScene { ChangeSink = null };
+            scene.Add(Instance(first, Matrix4x4.identity, true));
+            scene.Flush();
+            long words = scene.MeshWords;
+            int bad = scene.Add(Instance(broken, Matrix4x4.identity, true));
+            using (var log = new VgExpectedLog(LogType.Error, "a mesh cannot upload.*" + _material.name))
+            {
+                scene.Flush();
+                log.AssertLogged();
+            }
+            Assert.That(scene.MeshWords, Is.EqualTo(words), "the pool ranges of the broken mesh are free");
+            // No later flush reports it again: an unexpected error fails the test.
+            scene.Flush();
+            int good = scene.Add(Instance(last, Matrix4x4.identity, true));
+            scene.Flush();
+            Assert.That(scene.IsMeshResident(good), Is.True);
+            Assert.That(scene.IsMeshResident(bad), Is.False);
+            Assert.That(scene.PendingMeshCount, Is.Zero);
+            Assert.That(scene.PendingUploadCount, Is.Zero, "nothing waits for the broken mesh");
+            scene.SetTransform(bad, Matrix4x4.Translate(Vector3.up));
+            scene.Flush();
+            Assert.That(scene.PendingUploadCount, Is.Zero);
+            scene.Remove(bad);
+            scene.Flush();
+            CheckGpu(scene, first, last);
+        }
+
         [Test]
         public void MeshPoolBudgetRefusesANewMeshClearly()
         {

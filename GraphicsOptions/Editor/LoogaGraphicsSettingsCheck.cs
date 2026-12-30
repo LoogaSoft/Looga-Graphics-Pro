@@ -156,7 +156,7 @@ namespace LoogaSoft.GraphicsOptions.Editor
 
         private static List<PropertyInfo> FindSettings()
         {
-            return AppDomain.CurrentDomain.GetAssemblies().Where(IsGraphicsAssembly).SelectMany(assembly => assembly.GetTypes())
+            return UnityAssemblies.Loaded().Where(IsGraphicsAssembly).SelectMany(assembly => assembly.GetTypes())
                 .Where(type => type.IsVisible && !type.ContainsGenericParameters)
                 .SelectMany(type => type.GetProperties(BindingFlags.Static | BindingFlags.Public | BindingFlags.DeclaredOnly))
                 .Where(property => property.CanRead && property.GetSetMethod() != null && IsValue(property.PropertyType))

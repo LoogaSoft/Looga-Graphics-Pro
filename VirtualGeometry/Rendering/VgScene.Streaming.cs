@@ -304,14 +304,24 @@ namespace LoogaSoft.VirtualGeometry
             _layoutEntries.Clear();
             foreach (MeshEntry entry in _pendingMeshes)
             {
-                if (entry.Stream == null && entry.Layout == null && MayStream(entry) && entry.Data.Paged == null)
+                if (!entry.Failed && entry.Stream == null && entry.Layout == null && MayStream(entry) && entry.Data.Paged == null)
                 {
                     _layoutEntries.Add(entry);
                 }
             }
             if (_layoutEntries.Count > 1)
             {
-                Parallel.ForEach(_layoutEntries, entry => entry.Layout = VgPageLayout.Build(entry.Data));
+                Parallel.ForEach(_layoutEntries, entry =>
+                {
+                    try
+                    {
+                        entry.Layout = VgPageLayout.Build(entry.Data);
+                    }
+                    catch (Exception)
+                    {
+                        // The decision of this mesh builds the layout again and reports the error (PendingUploadWordsOrFail).
+                    }
+                });
             }
             _layoutEntries.Clear();
         }
@@ -362,23 +372,24 @@ namespace LoogaSoft.VirtualGeometry
             int hierarchyWords = entry.Hierarchy != null ? RowAligned(HierarchyWordCount(entry.Hierarchy)) : 0;
             entry.ResidentWords = ClusterAligned(clusterWords + rangeWords + hierarchyWords +
                 RowAligned(data.Clusters.Length));
-            entry.Offset = AllocateMeshWords(entry.ResidentWords);
-            // PageOffsets and PageWords list the resident pages only (ReleaseMesh frees them); pageOffsets maps a page.
+            // PageOffsets and PageWords list the resident pages only (FreeMeshWords frees them); pageOffsets maps a page.
             bool[] resident = entry.ResidentPages;
+            int residentPages = Array.FindAll(resident, page => page).Length;
+            entry.PageOffsets = new int[residentPages];
+            entry.PageWords = new int[residentPages];
+            entry.Offset = AllocateMeshWords(entry.ResidentWords);
             var pageOffsets = new int[layout.Pages.Length];
-            var offsets = new List<int>();
-            var sizes = new List<int>();
+            int placed = 0;
             for (int page = 0; page < layout.Pages.Length; page++)
             {
                 if (!resident[page]) continue;
 
                 int words = ClusterAligned(layout.Pages[page].Words);
                 pageOffsets[page] = AllocateMeshWords(words);
-                offsets.Add(pageOffsets[page]);
-                sizes.Add(words);
+                entry.PageOffsets[placed] = pageOffsets[page];
+                entry.PageWords[placed] = words;
+                placed++;
             }
-            entry.PageOffsets = offsets.ToArray();
-            entry.PageWords = sizes.ToArray();
 
             int cursor = entry.Offset + clusterWords;
             int rangeBase = WriteStream(data.AttributeRanges, ref cursor);
@@ -386,13 +397,14 @@ namespace LoogaSoft.VirtualGeometry
             int stateStart = cursor + hierarchyWords;
             VgPageStreamer.Mesh mesh = _streamer.Add(data, layout, resident, entry.Hierarchy, entry.Offset, stateStart,
                 hierarchyBase);
+            entry.StampOffset = AllocateStamps(data.Clusters.Length);
+            entry.Streamed = mesh;
             // Paged player data reads its streaming pages from its page file.
             if (data.Paged != null)
             {
                 mesh.FilePath = data.Paged.FilePath;
                 mesh.FileOffsets = data.Paged.PageFileOffsets(layout);
             }
-            entry.StampOffset = AllocateStamps(data.Clusters.Length);
             if (entry.Hierarchy != null)
             {
                 uint[] hierarchy = HierarchyWords(entry.Hierarchy);
@@ -424,7 +436,6 @@ namespace LoogaSoft.VirtualGeometry
                 records[record + TriangleStartWord] = root ? (uint)(pageWord + layout.TriangleOffsets[index]) : 0u;
             }
             _meshData.SetData(records, 0, entry.Offset, clusterWords);
-            entry.Streamed = mesh;
             entry.ResidentPages = null;
             WriteMeshTable(entry, data, entry.Offset, 0, 0, rangeBase, 0, hierarchyBase, (uint)mesh.Key,
                 (uint)entry.StampOffset + 1u);
@@ -656,6 +667,13 @@ namespace LoogaSoft.VirtualGeometry
             _meshData.SetData(_pageWords, 0, _streamer.SlotWord(slot), rows);
             _streamUploadBytes += rows * 4L;
             return true;
+        }
+
+        void VgPageStreamer.ISink.PageBroken(VgPageStreamer.Mesh mesh, Exception exception)
+        {
+            MeshEntry entry = _meshSlots.Find(item => item != null && item.Streamed == mesh);
+            Debug.LogError("Looga virtual geometry: a page of a mesh cannot install, so the mesh keeps its coarser levels. " +
+                $"All other meshes draw. {(entry != null ? DescribeUse(entry) : string.Empty)}\n{exception}");
         }
 
         // Installs the pages whose reads finished (their words go into their slots; a slot that no longer waits for the

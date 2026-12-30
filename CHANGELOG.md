@@ -17,6 +17,8 @@
 - New: a tool that fills a saved mesh again and calls `EditorUtility.SetDirty` gives placed objects the new shape, without an import.
 - New: two shader tags for virtual geometry materials. `VgSolid` keeps a masked surface as triangles at every distance (no voxels).
   `VgUv1Step` sets the largest rounding step of the second UV set.
+- Fixed: one mesh with wrong data stopped all virtual geometry. Now only this mesh does not draw (or keeps its coarser levels), and one error
+  names its materials and one place where it is used.
 - Fixed: a paged mesh with voxel clusters of large voxels stopped all rendering with an error ("Word ... is outside the ... words").
 - Fixed: without the Looga Lighting feature, the lights of URP did not light the virtual geometry (only ambient light).
 - Fixed: Upscaling Mode wrote the values of DLSS and FSR 3 into the URP asset, so the editor could save a choice of the Graphics Options window

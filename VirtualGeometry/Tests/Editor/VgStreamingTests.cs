@@ -77,6 +77,30 @@ namespace LoogaSoft.VirtualGeometry.Tests
             });
         }
 
+        // A page with wrong data must not stop the streaming: the mesh keeps its coarser levels.
+        [Test]
+        public void APageThatCannotInstallKeepsTheCoarserLevels()
+        {
+            VgMeshData rock = VgMeshBuilder.Build(VgMeshTests.MakeRockSource(5, 4f), VgMeshSettings.Default);
+            VgPageLayout layout = VgPageLayout.Build(rock);
+            int streaming = Array.IndexOf(VgPageStreamer.ResidentPages(layout), false);
+            rock.Clusters[layout.Pages[streaming].Clusters[0]].TriangleStart = VgSceneTests.WrongStart;
+            RunStreamed(scene =>
+            {
+                VgPageStreamer.Mesh mesh = scene.GetStreamedMesh(rock);
+                Assert.That(mesh, Is.Not.Null, "the coarse levels uploaded");
+                using (var log = new VgExpectedLog(LogType.Error, "a page of a mesh cannot install"))
+                {
+                    Assert.That(scene.InstallAllPages(), Is.False);
+                    log.AssertLogged();
+                }
+                Assert.That(mesh.Broken, Is.True);
+                Assert.That(scene.Streamer.FindDamage(mesh), Is.Null);
+                scene.Flush();
+                Assert.That(scene.InstallAllPages(), Is.False, "no second try and no second error");
+            }, rock);
+        }
+
         // With every page installed, the cut of a streamed mesh equals the cut without streaming, and it asks for no
         // page.
         [Test]
@@ -291,19 +315,24 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 return false;
             }
 
+            public void PageBroken(VgPageStreamer.Mesh mesh, Exception exception)
+            {
+                throw exception;
+            }
+
             public void WriteRow(int row, uint x, uint y, uint z, uint w)
             {
                 if (!Rows.Add(row)) Duplicate = true;
             }
         }
 
-        private static VgInstance Instance(Material material)
+        private static VgInstance Instance(Material material, VgMeshData mesh = null)
         {
-            return new VgInstance { Mesh = Rock, LocalToWorld = Matrix4x4.identity, Materials = new[] { material } };
+            return new VgInstance { Mesh = mesh ?? Rock, LocalToWorld = Matrix4x4.identity, Materials = new[] { material } };
         }
 
         // A scene with the rock as a streamed mesh in TestSlots slots, flushed once.
-        private static VgScene MakeStreamedScene(Material material, Func<int> frame = null)
+        private static VgScene MakeStreamedScene(Material material, Func<int> frame = null, VgMeshData mesh = null)
         {
             var scene = new VgScene
             {
@@ -314,17 +343,17 @@ namespace LoogaSoft.VirtualGeometry.Tests
             if (frame != null) scene.UploadFrame = frame;
             if (!scene.IsSupported) return scene;
 
-            scene.Add(Instance(material));
+            scene.Add(Instance(material, mesh));
             scene.Flush();
             return scene;
         }
 
-        private static void RunStreamed(Action<VgScene> check)
+        private static void RunStreamed(Action<VgScene> check, VgMeshData mesh = null)
         {
             var material = new Material(Shader.Find(VgSceneTests.TestShaderName));
             try
             {
-                using VgScene scene = MakeStreamedScene(material);
+                using VgScene scene = MakeStreamedScene(material, null, mesh);
                 if (!scene.IsSupported) Assert.Ignore("virtual geometry is not supported on this device");
                 check(scene);
             }

@@ -1318,12 +1318,14 @@ namespace LoogaSoft.VirtualGeometry
             {
                 int range = _pendingRanges[index];
                 RangeEntry entry = _ranges[range];
-                bool waiting = entry != null && entry.Mesh.Offset < 0;
+                bool hidden = entry != null && entry.Mesh.Offset < 0;
+                // A range of a failed mesh does not wait: the mesh never uploads.
+                bool waiting = hidden && !entry.Mesh.Failed;
                 WriteRangeWords(range);
                 _rangeBuffer.SetData(_rangeWords, range * RangeWords, range * RangeWords, RangeWords);
                 LastFlushRanges++;
 
-                bool casts = entry != null && !waiting && Casts(entry) && entry.Count > 0;
+                bool casts = entry != null && !hidden && Casts(entry) && entry.Count > 0;
                 Bounds bounds = casts ? entry.Bounds : default;
                 if (_gpuRangeCasts[range] && (!casts || _gpuRangeBounds[range] != bounds))
                 {

@@ -211,6 +211,8 @@ namespace LoogaSoft.VirtualGeometry
             public int ClusterCount;
             public int Slot;
             public int Offset = -1;
+            // The upload stopped with an error: the mesh never draws, and its instances do not wait for it.
+            public bool Failed;
             public int Words;
             public int References;
             // The data has voxel bricks. Kept apart from Data, which the upload releases.
@@ -1226,16 +1228,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             _meshWordsTotal -= entry.Words;
             if (entry.StreamRefused) _streamResidentMeshes--;
-            if (entry.Offset >= 0)
-            {
-                int resident = entry.PageOffsets != null ? entry.ResidentWords : Math.Max(1, entry.Words);
-                _meshAllocator.Free(entry.Offset, resident);
-                for (int page = 0; entry.PageOffsets != null && page < entry.PageOffsets.Length; page++)
-                {
-                    _meshAllocator.Free(entry.PageOffsets[page], entry.PageWords[page]);
-                }
-                if (entry.Streamed != null) ReleaseStreamed(entry);
-            }
+            FreeMeshWords(entry);
             _nearestLayoutDirty = true;
             _meshSlots[entry.Slot] = null;
             _freeMeshSlots.Push(entry.Slot);
@@ -1246,6 +1239,24 @@ namespace LoogaSoft.VirtualGeometry
             {
                 if (part != null) ReleaseMesh(part);
             }
+        }
+
+        // Gives the pool ranges of a mesh back, also those of an upload that stopped halfway.
+        private void FreeMeshWords(MeshEntry entry)
+        {
+            if (entry.Offset < 0) return;
+
+            int resident = entry.PageOffsets != null ? entry.ResidentWords : Math.Max(1, entry.Words);
+            _meshAllocator.Free(entry.Offset, resident);
+            for (int page = 0; entry.PageOffsets != null && page < entry.PageOffsets.Length; page++)
+            {
+                // No words: the upload stopped before this page.
+                if (entry.PageWords[page] > 0) _meshAllocator.Free(entry.PageOffsets[page], entry.PageWords[page]);
+            }
+            if (entry.Streamed != null) ReleaseStreamed(entry);
+            entry.Offset = -1;
+            entry.PageOffsets = null;
+            entry.PageWords = null;
         }
 
         // The part meshes of an assembly, each acquired once, or null without an assembly.
@@ -1276,7 +1287,7 @@ namespace LoogaSoft.VirtualGeometry
             bool newStreamer = false;
             foreach (MeshEntry entry in _pendingMeshes)
             {
-                need += Math.Max(1, PendingUploadWords(entry));
+                need += PendingUploadWordsOrFail(entry);
                 newStreamer |= _streamer == null && entry.Stream == true;
             }
             // The page slots of geometry streaming are allocated with the first streamed mesh.
@@ -1297,6 +1308,77 @@ namespace LoogaSoft.VirtualGeometry
                 entry.UploadWords = entry.Stream == true ? StreamedUploadWords(entry) : entry.Words;
             }
             return entry.UploadWords;
+        }
+
+        // As PendingUploadWords, at least 1. A mesh whose data is not valid fails here.
+        private int PendingUploadWordsOrFail(MeshEntry entry)
+        {
+            if (entry.Failed) return 1;
+
+            try
+            {
+                return Math.Max(1, PendingUploadWords(entry));
+            }
+            catch (Exception exception)
+            {
+                FailMesh(entry, exception);
+                return 1;
+            }
+        }
+
+        // One mesh that cannot upload must not stop the others: without this, each flush tries the same mesh again and
+        // no virtual geometry draws.
+        private void UploadMeshOrFail(MeshEntry entry)
+        {
+            try
+            {
+                UploadMesh(entry);
+            }
+            catch (Exception exception)
+            {
+                FailMesh(entry, exception);
+            }
+        }
+
+        // Takes a mesh out of the upload for good, frees what it has in the pool and reports it once. A new try starts when
+        // all its instances are gone and one comes back (a new mesh entry).
+        private void FailMesh(MeshEntry entry, Exception exception)
+        {
+            FreeMeshWords(entry);
+            entry.Failed = true;
+            entry.Source = null;
+            entry.Data = null;
+            entry.Hierarchy = null;
+            entry.Layout = null;
+            entry.ResidentPages = null;
+            Debug.LogError($"Looga virtual geometry: a mesh cannot upload, so virtual geometry does not draw it. All other " +
+                $"meshes draw. {DescribeUse(entry)}\n{exception}");
+        }
+
+        // Where a mesh is used, for an error message: mesh data has no name of its own.
+        private string DescribeUse(MeshEntry entry)
+        {
+            int set = -1;
+            Vector3 position = default;
+            for (int handle = 0; handle < InstanceHighWater && set < 0; handle++)
+            {
+                if (_instanceMeshes[handle] != entry) continue;
+
+                set = _instanceMaterialSets[handle];
+                position = _worldBounds[handle].center;
+            }
+            for (int range = 0; range < RangeHighWater && set < 0; range++)
+            {
+                if (_ranges[range]?.Mesh != entry) continue;
+
+                set = _ranges[range].MaterialSet;
+                position = _ranges[range].Bounds.center;
+            }
+            if (set < 0) return $"The mesh {entry.Hash} has no instance of its own (a part of an assembly).";
+
+            Material[] materials = _materialSets[set]?.Materials ?? Array.Empty<Material>();
+            return $"Its materials: {string.Join(", ", Array.ConvertAll(materials, item => item != null ? item.name : "none"))}. " +
+                $"One place: {position}. Mesh: {entry.Hash}.";
         }
 
         // Places a mesh in the pool and writes its words and its table entry.
@@ -1355,13 +1437,14 @@ namespace LoogaSoft.VirtualGeometry
             int hierarchyWords = entry.Hierarchy != null ? RowAligned(HierarchyWordCount(entry.Hierarchy)) : 0;
             entry.ResidentWords = ClusterAligned(clusterWords + RowAligned(data.AttributeRanges.Length) + cardWords +
                 hierarchyWords);
-            entry.Offset = AllocateMeshWords(entry.ResidentWords);
             entry.PageOffsets = new int[layout.Pages.Length];
             entry.PageWords = new int[layout.Pages.Length];
+            entry.Offset = AllocateMeshWords(entry.ResidentWords);
             for (int page = 0; page < layout.Pages.Length; page++)
             {
-                entry.PageWords[page] = ClusterAligned(layout.Pages[page].Words);
-                entry.PageOffsets[page] = AllocateMeshWords(entry.PageWords[page]);
+                int words = ClusterAligned(layout.Pages[page].Words);
+                entry.PageOffsets[page] = AllocateMeshWords(words);
+                entry.PageWords[page] = words;
             }
 
             int cursor = entry.Offset + clusterWords;
@@ -1963,10 +2046,10 @@ namespace LoogaSoft.VirtualGeometry
             while (uploaded < _pendingMeshes.Count)
             {
                 MeshEntry entry = _pendingMeshes[uploaded];
-                int words = Math.Max(1, PendingUploadWords(entry));
+                int words = PendingUploadWordsOrFail(entry);
                 if (_uploadFrameWords > 0 && _uploadFrameWords + words > budget) break;
 
-                UploadMesh(entry);
+                if (!entry.Failed) UploadMeshOrFail(entry);
                 _uploadFrameWords += words;
                 uploaded++;
             }
@@ -1998,7 +2081,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 int slot = _pendingUploads[index];
                 MeshEntry mesh = _instanceMeshes[slot];
-                if (mesh != null && mesh.Offset < 0)
+                if (mesh != null && mesh.Offset < 0 && !mesh.Failed)
                 {
                     if (_gpuLive[slot]) dead++;
                     continue;
@@ -2056,16 +2139,14 @@ namespace LoogaSoft.VirtualGeometry
                     records.Slice(slot * InstanceWords + row * RowWords, RowWords)
                         .CopyTo(uploadWords.Slice(write + RowWords, RowWords));
                 }
-                bool live = !waiting && _instanceMeshes[slot] != null;
-                if (waiting)
+                bool failed = _instanceMeshes[slot] is { Failed: true };
+                bool live = !waiting && !failed && _instanceMeshes[slot] != null;
+                if (waiting || failed)
                 {
                     // Word 24 (the mesh) is the first word of row 6.
                     uploadWords[target + 24 / RowWords * 2 * RowWords + RowWords + 24 % RowWords] = DeadMesh;
                 }
-                else
-                {
-                    _uploadQueued[slot] = false;
-                }
+                if (!waiting) _uploadQueued[slot] = false;
                 _gpuLive[slot] = live;
 
                 bool casts = live && (records[slot * InstanceWords + 26] & CastShadowsFlag) != 0;

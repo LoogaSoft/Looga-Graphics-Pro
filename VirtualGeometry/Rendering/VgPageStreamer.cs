@@ -60,6 +60,9 @@ namespace LoogaSoft.VirtualGeometry
             /// </summary>
             bool BeginPage(int slot, int loadId, Mesh mesh, int page);
 
+            /// <summary><see cref="BeginPage"/> stopped with an error. Called once for a mesh.</summary>
+            void PageBroken(Mesh mesh, Exception exception);
+
             /// <summary>Writes one 16-byte row of the mesh pool.</summary>
             void WriteRow(int row, uint x, uint y, uint z, uint w);
         }
@@ -104,6 +107,8 @@ namespace LoogaSoft.VirtualGeometry
             public readonly List<int> DirtyLeafList = new();
             public bool Dirty;
             public bool Removed;
+            // A page could not install: the mesh keeps the pages it has and asks for no others.
+            public bool Broken;
         }
 
         private readonly int[] _slotPages;
@@ -565,7 +570,7 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public void Request(Mesh mesh, int cluster, float priority, int category = 1)
         {
-            if (mesh.Removed || cluster < 0 || cluster >= mesh.States.Length) return;
+            if (mesh.Removed || mesh.Broken || cluster < 0 || cluster >= mesh.States.Length) return;
 
             bool own = (category & OwnGroupRequest) != 0;
             category &= 1;
@@ -604,7 +609,7 @@ namespace LoogaSoft.VirtualGeometry
             int installs = 0;
             foreach ((Mesh mesh, int group) in _requested)
             {
-                if (mesh.Removed || mesh.GroupResident[group]) continue;
+                if (mesh.Removed || mesh.Broken || mesh.GroupResident[group]) continue;
 
                 _closure.Clear();
                 _updateStamp++;
@@ -628,7 +633,7 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>
         /// Installs every page of every streamed mesh when the slots hold them (all resident, as before streaming).
-        /// Returns false and installs nothing more when the slots are too few.
+        /// Returns false and installs nothing more when the slots are too few. Also false when a page of a mesh is broken.
         /// </summary>
         public bool InstallAll(int step, ISink sink)
         {
@@ -637,6 +642,11 @@ namespace LoogaSoft.VirtualGeometry
             bool complete = true;
             foreach (Mesh mesh in _meshes.Values)
             {
+                if (mesh.Broken)
+                {
+                    complete = false;
+                    continue;
+                }
                 _closure.Clear();
                 _updateStamp++;
                 for (int page = 0; page < mesh.PageSlots.Length; page++)
@@ -651,6 +661,7 @@ namespace LoogaSoft.VirtualGeometry
                     complete = false;
                     break;
                 }
+                if (mesh.Broken) complete = false;
             }
             FlushRows(sink);
             return complete;
@@ -711,6 +722,8 @@ namespace LoogaSoft.VirtualGeometry
                 }
                 Install(mesh, page, slot, step, sink);
                 installs++;
+                // The later pages of the closure need this one.
+                if (mesh.Broken) return true;
             }
             return true;
         }
@@ -771,7 +784,19 @@ namespace LoogaSoft.VirtualGeometry
             _slotPages[slot] = page;
             _slotLastUsed[slot] = step;
             int loadId = ++_slotLoadIds[slot];
-            if (sink.BeginPage(slot, loadId, mesh, page))
+            bool written;
+            try
+            {
+                written = sink.BeginPage(slot, loadId, mesh, page);
+            }
+            catch (Exception exception)
+            {
+                FreeMissingPage(slot);
+                mesh.Broken = true;
+                sink.PageBroken(mesh, exception);
+                return;
+            }
+            if (written)
             {
                 FinishInstall(mesh, page, slot, step, sink);
                 return;
@@ -810,12 +835,17 @@ namespace LoogaSoft.VirtualGeometry
             if (!IsLoading(slot, loadId)) return;
 
             EndLoading(slot);
-            Mesh mesh = _slotMeshes[slot];
-            mesh.PageSlots[_slotPages[slot]] = NoSlot;
+            FreeMissingPage(slot);
+            TotalFailedLoads++;
+        }
+
+        // Frees the slot of a page that did not install: the page is missing again.
+        private void FreeMissingPage(int slot)
+        {
+            _slotMeshes[slot].PageSlots[_slotPages[slot]] = NoSlot;
             _slotMeshes[slot] = null;
             _freeSlots.Push(slot);
             _evictionReady = false;
-            TotalFailedLoads++;
         }
 
         /// <summary>Sends the rows that <see cref="PageLoaded"/> changed (also done by each update).</summary>

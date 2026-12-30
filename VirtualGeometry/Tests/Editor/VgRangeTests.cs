@@ -106,6 +106,31 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void ARangeOfAMeshThatCannotUploadDoesNotWait()
+        {
+            VgMeshData good = VgSceneTests.MakeMesh(2, 1f);
+            VgMeshData broken = VgSceneTests.MakeMesh(3, 1.5f);
+            broken.Clusters[^1].TriangleStart = VgSceneTests.WrongStart;
+            var transforms = new[] { Matrix4x4.identity, Matrix4x4.Translate(Vector3.right) };
+            StoreOwner owner = AllocateStore(transforms);
+            _owners.Add(owner);
+            using var scene = new VgScene { ChangeSink = null };
+            int bad = scene.AddRange(Range(broken, owner, transforms, transforms.Length));
+            int other = scene.AddRange(Range(good, owner, transforms, transforms.Length));
+            using (var log = new VgExpectedLog(LogType.Error, "a mesh cannot upload.*" + _material.name))
+            {
+                scene.Flush();
+                log.AssertLogged();
+            }
+            Assert.That(scene.IsRangeMeshResident(bad), Is.False);
+            Assert.That(scene.IsRangeMeshResident(other), Is.True);
+            scene.Flush();
+            Assert.That(scene.LastFlushRanges, Is.Zero, "the range does not wait for its mesh");
+            scene.RemoveRange(bad);
+            Assert.DoesNotThrow(scene.Flush);
+        }
+
+        [Test]
         public void ARangeDrawsLikeTheSameInstances()
         {
             VgMeshData mesh = VgSceneTests.MakeMesh(3, 1f);
