@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New: Texture Detail also sets the size of the textures that repeat over large surfaces, such as ground, rock and moss (`SurfaceTextures`).
+  They do not stream, so they had the full size at every quality. A texture joins with the mipmap limit group "Looga Surfaces" in its import
+  settings. Full is the same picture as before; Half and Quarter give them half the width and height. Kubera World: 566 MB less graphics
+  memory at Low and Medium.
 - Changed: the Graphics Options window shows the settings for players below plain headings, without foldouts, and always shows the level that
   applies. A `*` marks a level that is not the project setting. The developer options have topics and a search, and are split into those that
   change the picture and those that change only the speed. The quality table is a second tab.

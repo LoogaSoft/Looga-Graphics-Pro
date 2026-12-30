@@ -122,10 +122,10 @@ namespace LoogaSoft.GraphicsOptions
                 "Rays of light around trees and rocks in front of the sun.", new[] { "Off", "On" }, new[] { 0, 1 },
                 level => LoogaAtmosphereRendererFeature.LightShafts = level != 0).ForPlayers());
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.texture-detail", LoogaQualityGroup.Textures, "Texture Detail",
-                "The size of the streamed textures of plants, rocks and other placed objects.\nQuarter: a quarter of the width and height " +
-                "(a sixteenth of the memory).\nHalf: half the width and height (a quarter of the memory).\nFull: what the screen can show.",
-                new[] { "Quarter", "Half", "Full" }, new[] { 0, 1, 2 },
-                level => TextureStreaming.QualityMipBias = level < 0 ? 0 : 2 - level).ForPlayers());
+                "The size of the textures of the ground, the plants, the rocks and other placed objects.\nQuarter: a quarter of the width and height " +
+                "(a sixteenth of the memory). The ground, the rock and the moss keep a half.\n" +
+                "Half: half the width and height (a quarter of the memory).\nFull: what the screen can show.",
+                new[] { "Quarter", "Half", "Full" }, new[] { 0, 1, 2 }, SetTextureDetail).ForPlayers());
             LoogaGraphicsOptions.Register(new LoogaGraphicsOption("looga.temporal-antialiasing", LoogaDeveloperTopics.Screen, "Temporal Antialiasing",
                 "How the Game view calms the edges of leaves and grass over several frames. It needs a camera with TAA. The Scene " +
                 "view does not change.\nUnity: the TAA of the render pipeline.\nLooga: a longer memory, calmer and sharper.",
@@ -526,6 +526,14 @@ namespace LoogaSoft.GraphicsOptions
                 1 => false,
                 _ => null
             };
+        }
+
+        private static void SetTextureDetail(int level)
+        {
+            int missingMips = level < 0 ? 0 : 2 - level;
+            TextureStreaming.QualityMipBias = missingMips;
+            // A quarter loses the small stones of the ground at the feet of the player, and saves little more than a half.
+            SurfaceTextures.MipLimit = Mathf.Min(missingMips, 1);
         }
 
         private static LoogaUpscalingMethod GetUpscaler(int level)

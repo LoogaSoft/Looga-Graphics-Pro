@@ -191,16 +191,21 @@ namespace LoogaSoft.Instancing
 
         #region Content Reads
         /// <summary>
-        /// The size and mip count of the GPU texture that shaders see. Unity rebuilds a streamed texture with only its
-        /// resident mips, so explicit mip levels must use this size, not the full one.
+        /// The size and mip count of the GPU texture that shaders see. Unity rebuilds a streamed texture, and a texture with a
+        /// mipmap limit, with only its resident mips, so explicit mip levels must use this size, not the full one.
         /// </summary>
         public static Vector3Int ResidentSize(Texture texture)
         {
             if (!texture) return Vector3Int.zero;
 
-            int top = texture is Texture2D streamed && streamed.streamingMipmaps
-                ? Mathf.Clamp(streamed.loadedMipmapLevel, 0, Mathf.Max(0, texture.mipmapCount - 1))
-                : 0;
+            int top = texture switch
+            {
+                Texture2D { streamingMipmaps: true } streamed => streamed.loadedMipmapLevel,
+                Texture2D limited => limited.activeMipmapLimit,
+                Texture2DArray array => array.activeMipmapLimit,
+                _ => 0
+            };
+            top = Mathf.Clamp(top, 0, Mathf.Max(0, texture.mipmapCount - 1));
             return new Vector3Int(Mathf.Max(1, texture.width >> top), Mathf.Max(1, texture.height >> top),
                 Mathf.Max(1, texture.mipmapCount - top));
         }
