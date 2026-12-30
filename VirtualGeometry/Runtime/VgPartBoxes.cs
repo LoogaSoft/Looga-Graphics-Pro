@@ -40,7 +40,7 @@ namespace LoogaSoft.VirtualGeometry
             var maximum = new Vector3[slots];
             Array.Fill(minimum, Vector3.positiveInfinity);
             Array.Fill(maximum, Vector3.negativeInfinity);
-            VgCluster[] clusters = data.Clusters;
+            VgClusters clusters = data.Clusters;
             for (int index = 0; index < clusters.Length; index++)
             {
                 ref readonly VgCluster cluster = ref clusters[index];

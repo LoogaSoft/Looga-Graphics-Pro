@@ -1425,8 +1425,8 @@ namespace LoogaSoft.VirtualGeometry
             int hierarchyBase = entry.Hierarchy != null ? WriteStream(HierarchyWords(entry.Hierarchy), ref cursor) : 0;
             if (clusterWords > 0)
             {
-                _meshData.SetData(GpuClusterWords(data, positionBase, attributeBase, triangleBase, cardBase), 0, offset,
-                    clusterWords);
+                using VgWords records = GpuClusterWords(data, positionBase, attributeBase, triangleBase, cardBase);
+                _meshData.SetData(records.AsNativeArray(), 0, offset, clusterWords);
             }
 
             WriteMeshTable(entry, data, offset, positionBase, attributeBase, rangeBase, triangleBase, hierarchyBase);
@@ -1467,7 +1467,7 @@ namespace LoogaSoft.VirtualGeometry
                 int pageCursor = entry.PageOffsets[page];
                 WriteStream(layout.WritePage(data, page), ref pageCursor);
             }
-            uint[] records = GpuClusterWords(data, 0, 0, 0, cardBase);
+            using VgWords records = GpuClusterWords(data, 0, 0, 0, cardBase);
             for (int index = 0; index < data.Clusters.Length; index++)
             {
                 VgCluster cluster = data.Clusters[index];
@@ -1482,7 +1482,7 @@ namespace LoogaSoft.VirtualGeometry
                 records[record + AttributeStartWord] = (uint)(page + layout.AttributeOffsets[index]);
                 records[record + TriangleStartWord] = (uint)(page + layout.TriangleOffsets[index]);
             }
-            _meshData.SetData(records, 0, entry.Offset, clusterWords);
+            _meshData.SetData(records.AsNativeArray(), 0, entry.Offset, clusterWords);
             // The stream bases of a paged mesh are not used: each cluster record holds its own starts.
             WriteMeshTable(entry, data, entry.Offset, 0, 0, rangeBase, 0, hierarchyBase);
         }
@@ -1607,10 +1607,10 @@ namespace LoogaSoft.VirtualGeometry
         // A card reference (VgCluster.IsCardReference) keeps the first word of its card record in its position start, and
         // a level-of-detail error of 0: it is in the cut while its parent error projects above the limit, and the part
         // pass selects the levels of its part (LoogaVgCull.compute).
-        private static uint[] GpuClusterWords(VgMeshData data, int positionBase, int attributeBase, int triangleBase,
+        private static VgWords GpuClusterWords(VgMeshData data, int positionBase, int attributeBase, int triangleBase,
             int cardBase)
         {
-            uint[] words = MemoryMarshal.Cast<VgCluster, uint>(data.Clusters).ToArray();
+            var words = new VgWords(MemoryMarshal.Cast<VgCluster, uint>(data.Clusters.AsSpan()));
             uint step = FloatBits(data.PositionStep);
             for (int record = 0; record < words.Length; record += ClusterWords)
             {

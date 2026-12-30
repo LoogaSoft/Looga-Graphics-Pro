@@ -2328,7 +2328,7 @@ namespace LoogaSoft.VirtualGeometry
                     rangeStream.Dispose();
                 }
 
-                data.Clusters = new VgCluster[clusterCount];
+                data.Clusters = new VgClusters(clusterCount);
                 int3 meshMin = int.MaxValue;
                 int3 meshMax = int.MinValue;
                 float step = data.PositionStep;
@@ -2397,7 +2397,7 @@ namespace LoogaSoft.VirtualGeometry
                 data.Sphere = EnclosingSphere(data.Clusters);
                 // The attribute ranges of a cluster are found by its index, so they follow the new order.
                 int[] order = ClusterOrder(dag);
-                var sorted = new VgCluster[clusterCount];
+                var sorted = new VgClusters(clusterCount);
                 var sortedRanges = new uint[ranges.Length];
                 for (int index = 0; index < clusterCount; index++)
                 {
@@ -2405,6 +2405,7 @@ namespace LoogaSoft.VirtualGeometry
                     Array.Copy(ranges, order[index] * data.RangeStride, sortedRanges,
                         index * data.RangeStride, data.RangeStride);
                 }
+                data.Clusters.Dispose();
                 data.Clusters = sorted;
                 data.AttributeRanges = sortedRanges;
             }
@@ -2493,7 +2494,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         // A sphere around all cluster, error and parent spheres.
-        private static Vector4 EnclosingSphere(VgCluster[] clusters)
+        private static Vector4 EnclosingSphere(VgClusters clusters)
         {
             if (clusters.Length == 0) return Vector4.zero;
 

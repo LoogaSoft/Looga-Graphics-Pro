@@ -134,6 +134,8 @@ namespace LoogaSoft.SunRays
                         }
                     }
                 }
+                // The native memory of the data must stay until here.
+                GC.KeepAlive(data);
                 s_Finish.Invoke(&result);
                 return result;
             }

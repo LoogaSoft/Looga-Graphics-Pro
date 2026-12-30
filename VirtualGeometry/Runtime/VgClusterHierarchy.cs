@@ -102,7 +102,7 @@ namespace LoogaSoft.VirtualGeometry
         /// <param name="selected">The list that receives the cluster indices.</param>
         /// <param name="visitedChildren">The number of children that the traversal tested.</param>
         /// <param name="testedClusters">The number of clusters that the traversal tested.</param>
-        public void Select(VgCluster[] clusters, Vector3 viewPosition, float pixelsPerUnit, float pixelLimit,
+        public void Select(VgClusters clusters, Vector3 viewPosition, float pixelsPerUnit, float pixelLimit,
             List<int> selected, out int visitedChildren, out int testedClusters)
         {
             visitedChildren = 0;
@@ -179,7 +179,7 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>Builds the hierarchy of the clusters of a mesh.</summary>
-        public static VgClusterHierarchy Build(VgCluster[] clusters)
+        public static VgClusterHierarchy Build(VgClusters clusters)
         {
             if (clusters == null || clusters.Length == 0) throw new ArgumentException("The mesh has no clusters.");
 
@@ -215,7 +215,7 @@ namespace LoogaSoft.VirtualGeometry
 
         // Makes the leaves: the clusters of each group, at most MaximumLeafClusters each, by level of detail. The root
         // clusters (no group) of a level share leaves.
-        private static void AddLeaves(VgCluster[] clusters, List<Item> items, List<int> clusterList,
+        private static void AddLeaves(VgClusters clusters, List<Item> items, List<int> clusterList,
             SortedDictionary<int, List<int>> leavesByLevel)
         {
             var groups = new Dictionary<long, List<int>>();
@@ -249,7 +249,7 @@ namespace LoogaSoft.VirtualGeometry
             }
         }
 
-        private static Item MakeLeaf(VgCluster[] clusters, List<int> members, int start, int count, List<int> clusterList)
+        private static Item MakeLeaf(VgClusters clusters, List<int> members, int start, int count, List<int> clusterList)
         {
             var leaf = new Item
             {

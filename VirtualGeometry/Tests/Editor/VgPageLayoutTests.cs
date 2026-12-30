@@ -210,7 +210,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 words.AddRange(layout.WritePage(data, page));
             }
             uint[] stream = words.ToArray();
-            var clusters = (VgCluster[])data.Clusters.Clone();
+            var clusters = data.Clusters.AsSpan().ToArray();
             for (int index = 0; index < clusters.Length; index++)
             {
                 int start = pageStart[layout.ClusterPages[index]];

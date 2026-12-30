@@ -249,7 +249,7 @@ namespace LoogaSoft.VirtualGeometry
             if (!payload.TryCheckLayout(data, out string reason)) throw new InvalidDataException("The mesh " + reason + ".");
 
             VgPageLayout layout = payload.Layout;
-            VgCluster[] clusters = (VgCluster[])data.Clusters.Clone();
+            var clusters = new VgClusters(data.Clusters.AsSpan());
             long positions = 0;
             long attributes = 0;
             long triangles = 0;

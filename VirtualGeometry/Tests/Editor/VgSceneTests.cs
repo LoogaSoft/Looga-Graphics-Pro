@@ -747,7 +747,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 return;
             }
             int clusterWords = VgCluster.Stride / 4;
-            var expected = new List<uint>(MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters).ToArray());
+            var expected = new List<uint>(MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters.AsSpan()).ToArray());
 
             int AddStream(IEnumerable<uint> stream)
             {
@@ -816,7 +816,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             int attributeWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.AttributeStart)) / 4;
             int triangleWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.TriangleStart)) / 4;
             int groupWord = (int)Marshal.OffsetOf<VgCluster>(nameof(VgCluster.Group)) / 4;
-            uint[] source = MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters).ToArray();
+            uint[] source = MemoryMarshal.Cast<VgCluster, uint>(mesh.Clusters.AsSpan()).ToArray();
             var records = new uint[source.Length];
             scene.MeshData.GetData(records, 0, offset, records.Length);
             for (int index = 0; index < mesh.Clusters.Length; index++)

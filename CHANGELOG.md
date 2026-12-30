@@ -22,6 +22,8 @@
 - Fixed: in a world with many instances, the script memory of the editor grew by about 33 MB at every second or third script reload.
 - Changed: the wind lists, the chunk, range and upload lists of `VgScene`, and the transforms and colors of Looga Instancing are also outside the
   script memory. New: `LoogaList`, a list for such data.
+- Changed: `VgMeshData.Clusters` is a `VgClusters`, which keeps the cluster records outside the script memory (Kubera World: 54 MB). It reads as
+  an array. The upload of a mesh makes no script copy of the records.
 - Fixed: one mesh with wrong data stopped all virtual geometry. Now only this mesh does not draw (or keeps its coarser levels), and one error
   names its materials and one place where it is used.
 - Fixed: a paged mesh with voxel clusters of large voxels stopped all rendering with an error ("Word ... is outside the ... words").

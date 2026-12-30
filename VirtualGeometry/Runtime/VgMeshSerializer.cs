@@ -58,7 +58,8 @@ namespace LoogaSoft.VirtualGeometry
                 writer.Write(field.Components);
                 writer.Write(field.Precision);
             }
-            WriteArray(writer, data.Clusters);
+            writer.Write(data.Clusters.Length);
+            writer.Write(MemoryMarshal.AsBytes(data.Clusters.AsSpan()));
             WriteWords(writer, data.Positions);
             WriteWords(writer, data.Attributes);
             WriteWords(writer, data.AttributeRanges);
@@ -132,7 +133,7 @@ namespace LoogaSoft.VirtualGeometry
                         Precision = reader.ReadSByte()
                     };
                 }
-                data.Clusters = ReadArray<VgCluster>(reader);
+                data.Clusters = ReadClusters(reader);
                 data.Positions = ReadWords(reader);
                 data.Attributes = ReadWords(reader);
                 data.AttributeRanges = ReadWords(reader);
@@ -233,6 +234,14 @@ namespace LoogaSoft.VirtualGeometry
             var array = new T[ReadCount(reader, remaining / size)];
             ReadBytes(reader, MemoryMarshal.AsBytes(array.AsSpan()));
             return array;
+        }
+
+        private static VgClusters ReadClusters(BinaryReader reader)
+        {
+            long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
+            var clusters = new VgClusters(ReadCount(reader, remaining / VgCluster.Stride));
+            ReadBytes(reader, MemoryMarshal.AsBytes(clusters.AsSpan()));
+            return clusters;
         }
 
         private static VgWords ReadWords(BinaryReader reader)

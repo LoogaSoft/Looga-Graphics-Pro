@@ -419,7 +419,7 @@ namespace LoogaSoft.VirtualGeometry
                 int pageCursor = pageOffsets[page];
                 WriteStream(layout.WritePage(data, page), ref pageCursor);
             }
-            uint[] records = GpuClusterWords(data, 0, 0, 0, 0);
+            using VgWords records = GpuClusterWords(data, 0, 0, 0, 0);
             for (int index = 0; index < data.Clusters.Length; index++)
             {
                 int record = index * ClusterWords;
@@ -435,7 +435,7 @@ namespace LoogaSoft.VirtualGeometry
                 records[record + AttributeStartWord] = root ? (uint)(pageWord + layout.AttributeOffsets[index]) : 0u;
                 records[record + TriangleStartWord] = root ? (uint)(pageWord + layout.TriangleOffsets[index]) : 0u;
             }
-            _meshData.SetData(records, 0, entry.Offset, clusterWords);
+            _meshData.SetData(records.AsNativeArray(), 0, entry.Offset, clusterWords);
             entry.ResidentPages = null;
             WriteMeshTable(entry, data, entry.Offset, 0, 0, rangeBase, 0, hierarchyBase, (uint)mesh.Key,
                 (uint)entry.StampOffset + 1u);

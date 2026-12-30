@@ -217,7 +217,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(box.Contains(first.center), Is.True, $"brick {index}: box holds its voxels");
             }
             Assert.That(bricks, Is.GreaterThan(0));
-            Assert.That(Array.FindAll(read.Clusters, cluster => cluster.ParentError >= VgCluster.RootParentError).Length,
+            Assert.That(Array.FindAll(read.Clusters.AsSpan().ToArray(), cluster => cluster.ParentError >= VgCluster.RootParentError).Length,
                 Is.EqualTo(1), "one root");
             // Random cards: voxels of one card agree fully and coarse voxels hold many directions; UVs spread inside a
             // card (0 to 1 over the card).
@@ -315,7 +315,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             settings.VoxelBricks = true;
             VgMeshData data = VgMeshBuilder.Build(source, settings);
             Assert.That(data.FindDamage(), Is.Null);
-            int index = Array.FindIndex(data.Clusters, cluster => cluster.IsBrick);
+            int index = Array.FindIndex(data.Clusters.AsSpan().ToArray(), cluster => cluster.IsBrick);
             Assert.That(index, Is.GreaterThanOrEqualTo(0), "a brick");
             VgCluster brick = data.Clusters[index];
             for (int rank = 0; rank < brick.VertexCount; rank++)

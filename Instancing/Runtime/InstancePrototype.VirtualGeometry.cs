@@ -408,7 +408,7 @@ namespace LoogaSoft.Instancing
         {
             var bounds = new Bounds();
             bool any = false;
-            VgCluster[] clusters = data.Clusters;
+            VgClusters clusters = data.Clusters;
             for (int index = 0; index < clusters.Length; index++)
             {
                 // By reference: a copy of each cluster took most of the time. The low byte of Level is the LevelIndex.

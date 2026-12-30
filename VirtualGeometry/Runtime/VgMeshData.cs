@@ -189,7 +189,7 @@ namespace LoogaSoft.VirtualGeometry
         /// parent error projects to at most its pixel limit: no later cluster can be in the cut.
         /// <see cref="VgMeshBuilder.ClusterOrder"/> gives the hierarchy cluster of each entry.
         /// </summary>
-        public VgCluster[] Clusters;
+        [NonSerialized] public VgClusters Clusters;
 
         /// <summary>Bit-packed grid offsets of the cluster vertices.</summary>
         [NonSerialized] public VgWords Positions;
@@ -236,7 +236,19 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>True when a cluster is a voxel brick (<see cref="VgCluster.IsBrick"/>).</summary>
-        public bool HasBricks => Clusters != null && Array.Exists(Clusters, cluster => cluster.IsBrick);
+        public bool HasBricks
+        {
+            get
+            {
+                if (Clusters == null) return false;
+
+                for (int index = 0; index < Clusters.Length; index++)
+                {
+                    if (Clusters[index].IsBrick) return true;
+                }
+                return false;
+            }
+        }
 
         /// <summary>The number of cluster vertices (a vertex on a cluster border is in each of its clusters).</summary>
         public long ClusterVertexCount

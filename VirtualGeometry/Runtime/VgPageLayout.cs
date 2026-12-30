@@ -152,7 +152,7 @@ namespace LoogaSoft.VirtualGeometry
         public static VgPageLayout Build(VgMeshData data)
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
-            VgCluster[] clusters = data.Clusters;
+            VgClusters clusters = data.Clusters;
             var layout = new VgPageLayout
             {
                 ClusterGroups = new int[clusters.Length],
@@ -348,7 +348,7 @@ namespace LoogaSoft.VirtualGeometry
         // Puts the clusters of a group into the last page and goes on in a new page at the first cluster that does not
         // fit, as Nanite fills its pages with group parts: a group spans pages at cluster boundaries. (A layout that
         // started each group that did not fit in a new page filled the streaming pages of Kubera World to 74 %.)
-        private static void Place(Group group, List<PageBuilder> pages, int capacity, VgCluster[] clusters,
+        private static void Place(Group group, List<PageBuilder> pages, int capacity, VgClusters clusters,
             bool newPage = false)
         {
             if (newPage || pages.Count == 0 || pages[^1].Capacity != capacity)
@@ -374,7 +374,7 @@ namespace LoogaSoft.VirtualGeometry
         // The offsets of the clusters in their pages and the page dependencies.
         private void Finish(VgMeshData data, List<PageBuilder> builders, List<Group> groups)
         {
-            VgCluster[] clusters = data.Clusters;
+            VgClusters clusters = data.Clusters;
             Pages = new VgPage[builders.Count];
             for (int page = 0; page < builders.Count; page++)
             {
