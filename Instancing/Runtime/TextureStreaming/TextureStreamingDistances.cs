@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace LoogaSoft.Instancing
@@ -65,6 +66,9 @@ namespace LoogaSoft.Instancing
             internal bool IsEmpty => Minimums == null || Minimums.Length == 0;
         }
 
+        // Fewer prototypes are faster on one thread.
+        private const int MinimumParallelBuilds = 8;
+
         private sealed class CpuEntry
         {
             internal uint Revision;
@@ -81,7 +85,6 @@ namespace LoogaSoft.Instancing
         private static readonly Dictionary<string, CellEntry> CellCache = new();
         // The boxes of each prototype while WorldCells rebuilds a source (main thread).
         private static readonly Dictionary<InstancePrototypeId, List<Bounds>> ScratchLists = new();
-        private static readonly List<Matrix4x4> Transforms = new();
         private static readonly Unity.Profiling.ProfilerMarker PlacementRebuildMarker = new("Looga.Texture Streaming Placement Rebuild");
         private static readonly List<InstanceWorldSourceCellRecord> Records = new();
         private static readonly Bounds Everywhere = new(Vector3.zero, Vector3.one * 1e9f);
@@ -122,6 +125,37 @@ namespace LoogaSoft.Instancing
             // Resident instances at an unknown place: the whole world, so the textures keep their finest mip.
             return new Placements(new[] { renderer.TryGetPopulationBounds(prototype, out Bounds bounds) ? bounds : Everywhere },
                 0f, assumedMaxScale, false);
+        }
+
+        /// <summary>
+        /// Builds the CPU placements of all prototypes in parallel for the first update after a load. <see cref="Get"/> then
+        /// finds them. Later changes build one by one in <see cref="Get"/>, in the time of the update.
+        /// </summary>
+        internal static void Prepare(List<InstanceRenderer> renderers)
+        {
+            if (CpuCache.Count > 0) return;
+
+            var builds = new List<(InstanceRenderer Renderer, int Prototype, InstancePrototype Source, CpuEntry Entry)>();
+            foreach (InstanceRenderer renderer in renderers)
+            {
+                if (renderer == null || !renderer.HasCpuPlacements || !renderer.RenderingEnabled) continue;
+
+                for (int prototype = 0; prototype < renderer.PrototypeCount; prototype++)
+                {
+                    InstancePrototype source = renderer.GetPrototype(prototype);
+                    uint revision = renderer.GetPlacementRevision(prototype);
+                    if (source == null) continue;
+
+                    builds.Add((renderer, prototype, source, new CpuEntry { Revision = revision }));
+                }
+            }
+            if (builds.Count < MinimumParallelBuilds) return;
+
+            using var rebuild = PlacementRebuildMarker.Auto();
+            Parallel.ForEach(builds, item =>
+                item.Entry.Placements = BuildCpu(item.Renderer, item.Prototype, item.Source));
+            foreach (var item in builds) CpuCache[(item.Renderer, item.Prototype)] = item.Entry;
+            PlacementRebuilds += builds.Count;
         }
 
         /// <summary>Nearest distance from a point to the boxes. Zero inside a box.</summary>
@@ -249,14 +283,14 @@ namespace LoogaSoft.Instancing
 
         private static Placements BuildCpu(InstanceRenderer renderer, int prototype, InstancePrototype source)
         {
-            renderer.CopyPlacements(prototype, Transforms);
-            if (Transforms.Count == 0) return default;
-
             var cells = new Dictionary<(int, int, int), Bounds>();
             float minScale = float.MaxValue, maxScale = 0f;
             Bounds local = source.LocalBounds;
-            foreach (Matrix4x4 transform in Transforms)
+            int slots = renderer.GetPlacementSlotCount(prototype);
+            for (int slot = 0; slot < slots; slot++)
             {
+                if (!renderer.TryGetPlacement(prototype, slot, out Matrix4x4 transform)) continue;
+
                 Bounds world = TransformBounds(transform, local);
                 Vector3 c = world.center;
                 var key = (Mathf.FloorToInt(c.x / CellSize), Mathf.FloorToInt(c.y / CellSize), Mathf.FloorToInt(c.z / CellSize));
@@ -275,6 +309,8 @@ namespace LoogaSoft.Instancing
                 if (largest > maxScale) maxScale = largest;
                 if (smallest < minScale) minScale = smallest;
             }
+            if (cells.Count == 0) return default;
+
             return new Placements(new List<Bounds>(cells.Values), minScale, maxScale, true);
         }
 

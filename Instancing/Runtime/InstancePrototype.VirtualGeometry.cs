@@ -408,9 +408,12 @@ namespace LoogaSoft.Instancing
         {
             var bounds = new Bounds();
             bool any = false;
-            foreach (VgCluster cluster in data.Clusters)
+            VgCluster[] clusters = data.Clusters;
+            for (int index = 0; index < clusters.Length; index++)
             {
-                if (cluster.LevelIndex != 0 || cluster.TriangleCount == 0) continue;
+                // By reference: a copy of each cluster took most of the time. The low byte of Level is the LevelIndex.
+                ref readonly VgCluster cluster = ref clusters[index];
+                if ((cluster.Level & 255u) != 0u || cluster.TriangleCount == 0) continue;
 
                 var box = new Bounds(cluster.BoxCenter, cluster.BoxExtent * 2f);
                 if (any) bounds.Encapsulate(box);

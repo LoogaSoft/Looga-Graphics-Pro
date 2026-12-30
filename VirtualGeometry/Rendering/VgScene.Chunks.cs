@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
@@ -25,6 +26,8 @@ namespace LoogaSoft.VirtualGeometry
         private const int EmptyChunkSlot = -1;
         // More changed chunks than this upload in one piece with the chunks between them.
         private const int MaximumChunkUploads = 32;
+        // Fewer changed chunks are faster on one thread.
+        private const int MinimumParallelChunks = 256;
 
         // All chunks of a cell are full except the last one.
         private sealed class ChunkCell
@@ -165,10 +168,21 @@ namespace LoogaSoft.VirtualGeometry
 
             int first = int.MaxValue;
             int last = 0;
+            // Each chunk writes only its own record, so a load writes its many chunks in parallel.
+            if (_dirtyChunks.Count >= MinimumParallelChunks)
+            {
+                Parallel.ForEach(_dirtyChunks, WriteChunk);
+            }
+            else
+            {
+                foreach (int chunk in _dirtyChunks)
+                {
+                    WriteChunk(chunk);
+                }
+            }
             foreach (int chunk in _dirtyChunks)
             {
                 _chunkDirty[chunk] = false;
-                WriteChunk(chunk);
                 first = Math.Min(first, chunk);
                 last = Math.Max(last, chunk);
             }

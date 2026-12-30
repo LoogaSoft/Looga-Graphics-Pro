@@ -102,6 +102,7 @@ namespace LoogaSoft.Instancing
         private bool Gather(double milliseconds)
         {
             double end = Time.realtimeSinceStartupAsDouble + milliseconds * 0.001;
+            if (_nextRenderer == 0 && _nextPrototype == 0) TextureStreamingDistances.Prepare(_renderers);
             while (_nextRenderer < _renderers.Count)
             {
                 InstanceRenderer renderer = _renderers[_nextRenderer];

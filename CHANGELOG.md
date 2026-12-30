@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed: a load does more of its plant and rock work in parallel, with the same results: the records of the instance chunks (`VgScene`) and
+  the placement boxes of the first texture streaming update. The collider copies of an `InstanceSet` start at their final place; before, they
+  all started on one point. Kubera World, with the change of the stamp textures in Looga Terrain: 1.1 s less for each script reload.
 - Changed: a load builds the streaming page layouts of its virtual geometry meshes in parallel (`VgPageLayout`), with the same pages.
 - Changed: the editor keeps the decoded skeleton data of the plant wind over a script reload (`VgWind`). It decoded all vertices of each
   tree again after each reload. A changed mesh or skeleton is decoded again. Kubera World: 0.5 s less for each script reload.

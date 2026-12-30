@@ -57,6 +57,8 @@ namespace LoogaSoft.Instancing
                 Remove(key);
                 var root = new GameObject(space.name + " colliders - " + prototype.name) { hideFlags = HideFlags.HideAndDontSave };
                 SceneManager.MoveGameObjectToScene(root, space.gameObject.scene);
+                // Active copies would enter the physics scene at the root, all on one point, and then move.
+                root.SetActive(false);
                 container = new Container { Root = root, Template = template };
                 _containers.Add(key, container);
             }
@@ -91,6 +93,7 @@ namespace LoogaSoft.Instancing
                 copy.localRotation = Quaternion.Euler(placement.EulerAngles);
                 copy.localScale = placement.Scale;
             }
+            container.Root.SetActive(true);
             // The copies moved. Physics queries see the new poses only after a sync, also in Edit mode.
             Physics.SyncTransforms();
             container.Roots = placements.Count;

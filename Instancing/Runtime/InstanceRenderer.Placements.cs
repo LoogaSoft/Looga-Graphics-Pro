@@ -21,6 +21,22 @@ namespace LoogaSoft.Instancing
             return _populations[prototype].SourceRevision;
         }
 
+        /// <summary>Number of placement slots of one prototype, also the slots without a placement.</summary>
+        internal int GetPlacementSlotCount(int prototype) => _populations[prototype].HighWater;
+
+        /// <summary>
+        /// Reads the world transform of one placement slot without a copy of the others. Worker threads can call it while the
+        /// main thread waits for them.
+        /// </summary>
+        /// <returns>False when the slot has no placement.</returns>
+        internal bool TryGetPlacement(int prototype, int slot, out Matrix4x4 transform)
+        {
+            Population population = _populations[prototype];
+            bool active = population.Active[slot];
+            transform = active ? population.Transforms[slot] : default;
+            return active;
+        }
+
         /// <summary>Copy the world transforms of the active placements of one prototype.</summary>
         /// <param name="transforms">Receives the transforms. The method clears the list first.</param>
         public void CopyPlacements(int prototype, List<Matrix4x4> transforms)
