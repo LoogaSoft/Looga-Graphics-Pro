@@ -74,6 +74,36 @@ namespace LoogaSoft.Instancing.EditorTests
             }
         }
 
+        // A scope reads each shader once. Each material keeps its own answer.
+        [Test]
+        public void SharedShadersGiveTheSameAnswers()
+        {
+            Shader lit = Shader.Find("Universal Render Pipeline/Lit");
+            var materials = new[] { new Material(lit), new Material(lit), new Material(Shader.Find("Sprites/Default")) };
+            try
+            {
+                materials[1].SetShaderPassEnabled("ShadowCaster", false);
+                const InstanceShaderCapabilities required = InstanceShaderCapabilities.Surface | InstanceShaderCapabilities.Shadow;
+                var expected = System.Array.ConvertAll(materials, Answer);
+                using (InstanceShaderInspection.ShareShaders())
+                {
+                    Assert.That(System.Array.ConvertAll(materials, Answer), Is.EqualTo(expected));
+                    Assert.That(System.Array.ConvertAll(materials, Answer), Is.EqualTo(expected), "from the shared facts");
+                }
+                Assert.That(expected[1], Is.Not.EqualTo(expected[0]), "a disabled pass belongs to the material");
+
+                string Answer(Material material)
+                {
+                    bool valid = InstanceShaderInspection.TryValidate(material, required, out string reason);
+                    return valid + " " + reason + " " + InstanceShaderInspection.Inspect(material);
+                }
+            }
+            finally
+            {
+                foreach (Material material in materials) Object.DestroyImmediate(material);
+            }
+        }
+
         [Test]
         public void StillShadersAndMissingMaterialsDoNotDeform()
         {

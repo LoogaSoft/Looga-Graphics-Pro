@@ -47,6 +47,11 @@ namespace LoogaSoft.Instancing
 
             population.Reserve(transforms.Length);
             handles.Capacity = Math.Max(handles.Capacity, handles.Count + transforms.Length);
+            // An empty renderer takes the cell size now. Else RefreshWorldCells counts each instance again.
+            if (InstanceCount == 0 && _worldCellCounts.Count == 0)
+            {
+                _worldCellSize = InstanceWorldCells.GetCellSize(_worldContentKind);
+            }
             bool counted = _worldCellSize == InstanceWorldCells.GetCellSize(_worldContentKind);
             int sameCell = 0;
             var slots = new List<int>(transforms.Length);

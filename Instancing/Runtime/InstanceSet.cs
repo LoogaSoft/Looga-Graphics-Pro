@@ -637,14 +637,17 @@ namespace LoogaSoft.Instancing
             // Many entries can share a prototype. The space for all of them first, so the storage grows only once.
             var added = new List<(Entry Entry, InstancePrototype Prototype, int Index)>(_entries.Count);
             var counts = new Dictionary<int, int>();
-            foreach (Entry entry in _entries)
+            using (InstanceShaderInspection.ShareShaders())
             {
-                if (entry.Prototype == null || entry.Placements.Length == 0) continue;
-                InstancePrototype prototype = InstancePrototype.FromPrefab(entry.Prototype, _materialProfile);
-                int index = _renderer.Register(prototype);
-                added.Add((entry, prototype, index));
-                counts.TryGetValue(index, out int count);
-                counts[index] = count + entry.Placements.Length;
+                foreach (Entry entry in _entries)
+                {
+                    if (entry.Prototype == null || entry.Placements.Length == 0) continue;
+                    InstancePrototype prototype = InstancePrototype.FromPrefab(entry.Prototype, _materialProfile);
+                    int index = _renderer.Register(prototype);
+                    added.Add((entry, prototype, index));
+                    counts.TryGetValue(index, out int count);
+                    counts[index] = count + entry.Placements.Length;
+                }
             }
             foreach (KeyValuePair<int, int> pair in counts)
             {

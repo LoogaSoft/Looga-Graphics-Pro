@@ -308,6 +308,43 @@ namespace LoogaSoft.Instancing.Tests
             }
         }
 
+        // The first batch of an empty renderer counts its instances in the world cells directly.
+        [Test]
+        public void FirstBatchCountsTheSameWorldCells()
+        {
+            GameObject source = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            using var single = new InstanceRenderer();
+            using var batch = new InstanceRenderer();
+            try
+            {
+                InstancePrototype prototype = InstancePrototype.FromPrefab(source);
+                single.Register(prototype);
+                batch.Register(prototype);
+                var transforms = new Matrix4x4[5000];
+                for (int index = 0; index < transforms.Length; index++) transforms[index] = Transform(index);
+                foreach (Matrix4x4 transform in transforms) single.Add(0, transform);
+                batch.Add(0, transforms, null, new List<InstanceHandle>());
+                InstanceHandle extra = batch.Add(0, Transform(3));
+                batch.Remove(extra);
+                single.Flush();
+                batch.Flush();
+
+                Assert.That(CellCounts(batch), Is.EquivalentTo(CellCounts(single)));
+                Assert.That(CellCounts(batch), Is.Not.Empty);
+            }
+            finally
+            {
+                Object.DestroyImmediate(source);
+            }
+
+            static List<string> CellCounts(InstanceRenderer renderer)
+            {
+                var records = new List<InstanceWorldSourceCellRecord>();
+                InstanceWorldCells.CopySource(renderer.WorldSourceId, records);
+                return records.ConvertAll(record => record.Cell.ToString() + " " + record.InstanceCount);
+            }
+        }
+
         // The fallback of a rejected ring patch tries a direct mapping first. Population buffers cannot map, so the
         // writer must decline them without a lock attempt, and the caller uses SetData.
         [Test]

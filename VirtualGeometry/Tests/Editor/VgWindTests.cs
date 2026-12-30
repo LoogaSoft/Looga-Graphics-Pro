@@ -944,6 +944,44 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // The editor keeps the decoded wind data over a script reload. The next domain builds the same wind without the decode.
+        [Test]
+        public void KeptDataBuildsTheSameWind()
+        {
+            if (!CreateWindMaterial(out Texture2D texture, out Material material)) Assert.Ignore("no LoogaSoft/Foliage shader");
+            try
+            {
+                VgMeshData data = BuildWindMesh();
+                Assert.That(VgWind.ComputeSource(data, material, out bool[] used, out Vector4 reach), Is.Null);
+                VgWind.ForgetDecodedSources();
+                Assert.That(VgWind.Build(data, material, out VgWind.WindMesh first), Is.Null);
+                VgWind.ForgetDecodedSources();
+                int decoded = VgWind.DecodedCount;
+
+                Assert.That(VgWind.Build(data, material, out VgWind.WindMesh kept), Is.Null);
+                Assert.That(VgWind.DecodedCount, Is.EqualTo(decoded), "the kept data needs no decode");
+                Assert.That(VgWind.ComputeSource(data, material, out bool[] keptUsed, out Vector4 keptReach), Is.Null);
+                Assert.That(keptUsed, Is.EqualTo(used), "used elements");
+                Assert.That(keptReach.Equals(reach), Is.True, "exact reach");
+                Assert.That(kept.Map, Is.EqualTo(first.Map), "element map");
+                Assert.That(kept.Rest, Is.EqualTo(first.Rest), "rest skeleton");
+
+                // Another skeleton is another source.
+                Color pixel = texture.GetPixel(4, 0);
+                pixel.g += 0.25f;
+                texture.SetPixel(4, 0, pixel);
+                texture.Apply(false, false);
+                VgWind.ForgetDecodedSources();
+                Assert.That(VgWind.Build(data, material, out _), Is.Null);
+                Assert.That(VgWind.DecodedCount, Is.EqualTo(decoded + 1), "a changed skeleton decodes again");
+            }
+            finally
+            {
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+            }
+        }
+
         private static bool CreateWindMaterial(out Texture2D texture, out Material material)
         {
             const int gridWidth = 8;

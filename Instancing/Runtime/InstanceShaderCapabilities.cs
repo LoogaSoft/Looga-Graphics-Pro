@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -18,16 +19,71 @@ namespace LoogaSoft.Instancing
     [UnityEngine.Scripting.APIUpdating.MovedFrom(true, "LoogaSoft.Terrain.Instances", "LoogaSoft.Terrain.Instances", "InstanceShaderInspection")]
     public static class InstanceShaderInspection
     {
+        // What the inspection reads from a shader. It is the same for all materials of the shader.
+        private sealed class ShaderFacts
+        {
+            public int Subshader;
+            public string[] Modes;
+            // Null until TryValidate reads it. HasDots has one value for each pass, null until the pass is read.
+            public bool? HasError;
+            public bool?[] HasDots;
+#if UNITY_EDITOR
+            public UnityEditor.ShaderData Data;
+#endif
+        }
+
+        // The facts of the shaders in the current ShareShaders scope, else null.
+        private static Dictionary<Shader, ShaderFacts> _shared;
+
+        /// <summary>
+        /// Reads each shader only once until the scope is disposed. Use it around the inspection of many materials in one
+        /// call. Do not keep it over a frame, because a shader import changes the facts.
+        /// </summary>
+        internal static SharedShaders ShareShaders()
+        {
+            return new SharedShaders(_shared == null);
+        }
+
+        internal readonly struct SharedShaders : IDisposable
+        {
+            private readonly bool _outer;
+
+            internal SharedShaders(bool outer)
+            {
+                _outer = outer;
+                if (outer) _shared = new Dictionary<Shader, ShaderFacts>();
+            }
+
+            public void Dispose()
+            {
+                if (_outer) _shared = null;
+            }
+        }
+
+        private static ShaderFacts FactsOf(Shader shader)
+        {
+            if (_shared != null && _shared.TryGetValue(shader, out ShaderFacts facts)) return facts;
+
+            facts = new ShaderFacts { Subshader = FindUrpSubshader(shader) };
+            int passes = facts.Subshader < 0 ? 0 : shader.GetPassCountInSubshader(facts.Subshader);
+            var lightMode = new ShaderTagId("LightMode");
+            facts.Modes = new string[passes];
+            facts.HasDots = new bool?[passes];
+            for (int pass = 0; pass < passes; pass++)
+            {
+                facts.Modes[pass] = shader.FindPassTagValue(facts.Subshader, pass, lightMode).name;
+            }
+            _shared?.Add(shader, facts);
+            return facts;
+        }
+
         /// <summary>Read LightMode tags from the shader's active subshader.</summary>
         public static InstanceShaderCapabilities Inspect(Material material)
         {
             if (!material) return InstanceShaderCapabilities.None;
             var result = InstanceShaderCapabilities.None;
-            int subshader = FindUrpSubshader(material.shader);
-            if (subshader < 0) return result;
-            for (int i = 0; i < material.shader.GetPassCountInSubshader(subshader); i++)
+            foreach (string mode in FactsOf(material.shader).Modes)
             {
-                string mode = material.shader.FindPassTagValue(subshader, i, new ShaderTagId("LightMode")).name;
                 if (!material.GetShaderPassEnabled(mode))
                 {
                     continue;
@@ -59,8 +115,11 @@ namespace LoogaSoft.Instancing
                 reason = "Transparent instance sorting is not supported.";
                 return false;
             }
+            Shader shader = material.shader;
+            ShaderFacts facts = FactsOf(shader);
 #if UNITY_EDITOR
-            if (UnityEditor.ShaderUtil.ShaderHasError(material.shader))
+            facts.HasError ??= UnityEditor.ShaderUtil.ShaderHasError(shader);
+            if (facts.HasError.Value)
             {
                 reason = "The shader has compiler errors. Keep the source renderer native and resolve the shader diagnostics before conversion.";
                 return false;
@@ -72,23 +131,20 @@ namespace LoogaSoft.Instancing
                 reason = "Missing enabled passes: " + missing;
                 return false;
             }
-            Shader shader = material.shader;
             if (!shader.keywordSpace.FindKeyword("DOTS_INSTANCING_ON").isValid)
             {
                 reason = "The shader has no DOTS_INSTANCING_ON variant.";
                 return false;
             }
 #if UNITY_EDITOR
-            var data = UnityEditor.ShaderUtil.GetShaderData(shader);
-            int subshader = FindUrpSubshader(shader);
-            if (subshader < 0)
+            if (facts.Subshader < 0)
             {
                 reason = "The shader has no URP subshader.";
                 return false;
             }
-            for (int i = 0; i < material.shader.GetPassCountInSubshader(subshader); i++)
+            for (int i = 0; i < facts.Modes.Length; i++)
             {
-                string mode = shader.FindPassTagValue(subshader, i, new ShaderTagId("LightMode")).name;
+                string mode = facts.Modes[i];
                 string lower = mode.ToLowerInvariant();
                 // Virtual geometry draws its passes (resolve, masked rasters) with its own data. The instance renderer
                 // never draws them.
@@ -99,7 +155,12 @@ namespace LoogaSoft.Instancing
                     continue;
                 }
                 // GetPassKeywords emits "Snippet not found" for UsePass. Inspect Unity's resolved compiler declarations.
-                if (!DeclaresDotsInstancing(data.GetSubshader(subshader).GetPass(i).SourceCode))
+                if (!facts.HasDots[i].HasValue)
+                {
+                    facts.Data ??= UnityEditor.ShaderUtil.GetShaderData(shader);
+                    facts.HasDots[i] = DeclaresDotsInstancing(facts.Data.GetSubshader(facts.Subshader).GetPass(i).SourceCode);
+                }
+                if (!facts.HasDots[i].Value)
                 {
                     reason = "Pass '" + mode + "' has no DOTS_INSTANCING_ON variant.";
                     return false;

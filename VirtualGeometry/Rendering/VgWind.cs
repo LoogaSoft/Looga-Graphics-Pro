@@ -927,8 +927,14 @@ namespace LoogaSoft.VirtualGeometry
                 reach = source.Reach;
                 return null;
             }
-            if (!DecodeElements(data, inputs, out used, out reach)) return "a vertex has no skeleton element in the grid.";
+            string key = KeptKey(data, inputs);
+            if (!TryReadKept(key, inputs.Width * inputs.Height, out used, out reach))
+            {
+                if (!DecodeElements(data, inputs, out used, out reach)) return "a vertex has no skeleton element in the grid.";
 
+                DecodedCount++;
+                WriteKept(key, used, reach);
+            }
             DecodedSources.Remove(data);
             DecodedSources.Add(data, new DecodedSource { Inputs = inputs, Used = used, Reach = reach });
             return null;
@@ -937,6 +943,15 @@ namespace LoogaSoft.VirtualGeometry
         // The last decoded source of each mesh data. The trunk and the leaves of a tree, and its colour variants, use one
         // data object with equal skeletons, so only the first of them decodes the vertices. The table does not keep the data.
         private static readonly ConditionalWeakTable<VgMeshData, DecodedSource> DecodedSources = new();
+
+        /// <summary>The number of sources decoded from the vertices in this domain.</summary>
+        internal static int DecodedCount { get; private set; }
+
+        /// <summary>Clears the decoded sources of this domain, as a script reload does. For tests.</summary>
+        internal static void ForgetDecodedSources()
+        {
+            DecodedSources.Clear();
+        }
 
         private sealed class DecodedSource
         {
@@ -951,6 +966,74 @@ namespace LoogaSoft.VirtualGeometry
                     Inputs.ElementCount == other.ElementCount && Inputs.TextureWidth == other.TextureWidth &&
                     Inputs.Pixels.AsSpan().SequenceEqual(other.Pixels);
             }
+        }
+
+        // The editor keeps the decoded sources over a script reload, because a tree has millions of vertices. Increase the version
+        // when DecodeElements gives other results.
+        private const int DecodeVersion = 1;
+
+        // Null for data without an identity, and in a player.
+        private static string KeptKey(VgMeshData data, in BuildInputs inputs)
+        {
+#if UNITY_EDITOR
+            if (data.SourceHash == default) return null;
+
+            Hash128 hash = data.SourceHash;
+            hash.Append(DecodeVersion);
+            hash.Append(data.Clusters.Length);
+            hash.Append(data.Attributes.Length);
+            hash.Append(inputs.Width);
+            hash.Append(inputs.Height);
+            hash.Append(inputs.ElementCount);
+            hash.Append(inputs.Component);
+            hash.Append(inputs.Uv1.Components);
+            hash.Append(inputs.Step);
+            hash.Append(inputs.TextureWidth);
+            hash.Append(inputs.Pixels);
+            return "LoogaSoft.VirtualGeometry.VgWind." + hash;
+#else
+            return null;
+#endif
+        }
+
+        // The text has the four reach values and then one bit for each element, as Base64. With at most 4 x MaximumElements
+        // elements it is less than 3 KB.
+        private static void WriteKept(string key, bool[] used, Vector4 reach)
+        {
+#if UNITY_EDITOR
+            if (key == null) return;
+
+            var bytes = new byte[16 + (used.Length + 7) / 8];
+            for (int level = 0; level < 4; level++) BitConverter.TryWriteBytes(bytes.AsSpan(level * 4), reach[level]);
+            for (int element = 0; element < used.Length; element++)
+            {
+                if (used[element]) bytes[16 + element / 8] |= (byte)(1 << (element % 8));
+            }
+            UnityEditor.SessionState.SetString(key, Convert.ToBase64String(bytes));
+#endif
+        }
+
+        private static bool TryReadKept(string key, int elementCount, out bool[] used, out Vector4 reach)
+        {
+            used = null;
+            reach = default;
+#if UNITY_EDITOR
+            string text = key != null ? UnityEditor.SessionState.GetString(key, string.Empty) : string.Empty;
+            if (text.Length == 0) return false;
+
+            byte[] bytes = Convert.FromBase64String(text);
+            if (bytes.Length != 16 + (elementCount + 7) / 8) return false;
+
+            for (int level = 0; level < 4; level++) reach[level] = BitConverter.ToSingle(bytes, level * 4);
+            used = new bool[elementCount];
+            for (int element = 0; element < elementCount; element++)
+            {
+                used[element] = (bytes[16 + element / 8] & (1 << (element % 8))) != 0;
+            }
+            return true;
+#else
+            return false;
+#endif
         }
 
         private static bool TryReadSkeleton(Texture2D texture, int elementCount, out Color[] pixels, out int width)

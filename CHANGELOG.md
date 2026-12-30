@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Changed: the editor keeps the decoded skeleton data of the plant wind over a script reload (`VgWind`). It decoded all vertices of each
+  tree again after each reload. A changed mesh or skeleton is decoded again. Kubera World: 0.5 s less for each script reload.
+- Changed: `InstanceSet` reads each shader only once when it builds its renderer, and the first batch of an empty renderer counts its world
+  cells directly. Kubera World: 0.3 s less for each script reload.
 - Changed: the editor keeps the measured UV densities of the texture streaming over a script reload (`MeshUvDensity`). It copied each mesh without
   Read/Write from the GPU again after each reload. A changed mesh is measured again. Kubera World: 2.2 s less for each script reload.
 - Changed: the canopy sky occlusion keeps its placement lists in native memory and reads the placements with Burst jobs
