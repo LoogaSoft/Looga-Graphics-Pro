@@ -279,6 +279,93 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(Route(renderer, index).Reason, Does.Contain("not on the GPU"));
         }
 
+        // The meshes need no storage while the sink draws the population. It comes back with the last transforms.
+        [Test]
+        public void MeshStorageIsReleasedWhileTheSinkDraws()
+        {
+            RequireInstanceRenderer();
+            InstancePrototype prototype = InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset));
+            var sink = new FakeSink { Resident = false };
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer();
+            int index = renderer.Register(prototype);
+            InstanceHandle first = renderer.Add(index, Matrix4x4.identity);
+            renderer.Flush();
+            long bytes = renderer.GpuBytes;
+            int later = Time.renderedFrameCount + 1000;
+            renderer.ReleaseUnusedMeshStorage(later);
+            Assert.That(renderer.GpuBytes, Is.EqualTo(bytes), "the meshes draw until the sink draws");
+
+            sink.Resident = true;
+            renderer.ReleaseUnusedMeshStorage(Time.renderedFrameCount);
+            Assert.That(renderer.GpuBytes, Is.EqualTo(bytes), "a view used the meshes a moment ago");
+            renderer.ReleaseUnusedMeshStorage(later);
+            Assert.That(renderer.GpuBytes, Is.Zero);
+
+            Matrix4x4 moved = Matrix4x4.Translate(new Vector3(3f, 0f, 0f));
+            renderer.Update(first, moved);
+            renderer.Add(index, Matrix4x4.Translate(new Vector3(9f, 0f, 0f)));
+            renderer.Flush();
+            Assert.That(renderer.HasPendingUploads, Is.False);
+            Assert.That(renderer.GpuBytes, Is.Zero, "changes go only to the sink");
+            Assert.That(sink.Live.Count, Is.EqualTo(2));
+
+            // Without the sink, the next camera draws the meshes.
+            InstanceVirtualGeometryHost.Enabled = false;
+            Render(null);
+            Assert.That(renderer.GpuBytes, Is.AtLeast(bytes), "the storage, and the lists of the view");
+            var words = new float[12];
+            object population = ((IList)GetField(renderer, "_populations"))[index];
+            ((GraphicsBuffer)GetField(population, "Buffer")).GetData(words, 0, 16, 12);
+            Assert.That(words[9], Is.EqualTo(3f), "the storage has the last transform");
+        }
+
+        // A spot light needs the meshes for its shadows, also when the camera draws the sink.
+        [Test]
+        public void ShadowsOfOtherLightsBringTheMeshStorageBack()
+        {
+            RequireInstanceRenderer();
+            InstancePrototype prototype = InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset));
+            var sink = new FakeSink { Shadows = false };
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer();
+            int index = renderer.Register(prototype);
+            renderer.Add(index, Matrix4x4.identity);
+            Light light = null;
+            Render(camera =>
+            {
+                camera.Render();
+                renderer.ReleaseUnusedMeshStorage(Time.renderedFrameCount + 1000);
+                Assert.That(renderer.GpuBytes, Is.Zero);
+                camera.Render();
+                Assert.That(renderer.GpuBytes, Is.Zero, "the sink draws the camera");
+
+                light = Track(new GameObject("Spot")).AddComponent<Light>();
+                light.type = LightType.Spot;
+                light.shadows = LightShadows.Hard;
+                light.range = 50f;
+                light.spotAngle = 60f;
+                light.intensity = 100f;
+                light.transform.position = new Vector3(0f, 0f, -10f);
+                camera.Render();
+                camera.Render();
+                Assert.That(renderer.GpuBytes, Is.Positive);
+            });
+        }
+
+        // Renders with a new camera that looks at the origin.
+        private void Render(Action<Camera> action)
+        {
+            var target = Track(new RenderTexture(128, 128, 24));
+            Camera camera = Track(new GameObject("Camera")).AddComponent<Camera>();
+            camera.transform.position = new Vector3(0f, 0f, -10f);
+            camera.targetTexture = target;
+            camera.enabled = false;
+            if (action == null) camera.Render();
+            else action(camera);
+            camera.targetTexture = null;
+        }
+
         // The sink reports the shadow changes of the instances that it draws. The renderer reports only while cached shadows
         // can hold its meshes.
         [Test]
@@ -797,7 +884,10 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
             public bool DrawsCamera(Camera camera) => true;
 
-            public bool DrawsShadows(EntityId lightInstanceId) => true;
+            // False: the lights take the meshes.
+            public bool Shadows = true;
+
+            public bool DrawsShadows(EntityId lightInstanceId) => Shadows;
 
             public int Add(in VgInstance instance)
             {

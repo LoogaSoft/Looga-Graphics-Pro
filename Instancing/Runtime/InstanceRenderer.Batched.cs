@@ -348,6 +348,7 @@ namespace LoogaSoft.Instancing
                 int admittedSplits = limitSplits ? Mathf.Min(splitCount, quality.ShadowSplits) : splitCount;
                 int visibleSplits = VisibleSplits(population, planeCount, splitCount, splitOutput);
                 if (visibleSplits == 0) continue;
+                population.MeshStorageFrame = Time.renderedFrameCount;
                 int outputSplits = splitOutput ? admittedSplits : 0;
                 view.LayoutSplits[index] = Mathf.Max(1, outputSplits);
                 // A population draws nothing when the shadow cache holds it in each split that sees it. It keeps its

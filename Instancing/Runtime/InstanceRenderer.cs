@@ -218,6 +218,8 @@ namespace LoogaSoft.Instancing
         private sealed class CameraEvaluation
         {
             internal long Sequence;
+            // True when virtual geometry drew the last view of the camera.
+            internal bool VirtualGeometry;
         }
 
         private readonly ConditionalWeakTable<Camera, CameraEvaluation> _cameraEvaluations = new();
@@ -1586,6 +1588,7 @@ namespace LoogaSoft.Instancing
             {
                 using var group = BeginCameraGroupMarker.Auto();
                 EnsureGroupWhenNeeded();
+                RequestMeshStorage(camera);
             }
             foreach (Population population in _populations)
             {
@@ -1629,6 +1632,7 @@ namespace LoogaSoft.Instancing
             _viewCursor = 0;
             ReleaseRetiredSelections();
             ReleaseUnusedBatchLists(Time.renderedFrameCount);
+            ReleaseUnusedMeshStorage(Time.renderedFrameCount);
         }
 
         // Selection buffers that a cull replaced. Queued culling commands of the context can still use them.
@@ -1924,15 +1928,17 @@ namespace LoogaSoft.Instancing
                 _cameraViews.Count > 0 ? _cameraViews.Peek() : null);
             int commandCount = 0;
             int rangeCount = 0;
+            bool needsStorage = false;
             foreach (Population population in _populations)
             {
+                needsStorage |= population.MeshStorageReleased && NeedsMeshStorage(population, shadow);
                 if (population.Buffer != null && population.HighWater > 0)
                 {
                     commandCount += population.Prototype.PartCount * population.BucketsPerPart;
                     rangeCount += population.Prototype.PartCount;
                 }
             }
-            if (commandCount == 0) return default;
+            if (commandCount == 0 && !needsStorage) return default;
             int planeCount = viewCull != null ? viewCull.PlaneCount : context.cullingPlanes.Length;
             int splitCount = viewCull != null ? viewCull.Count : context.cullingSplits.Length;
             // Fail visible when a view exceeds the fixed plane budget.
@@ -2010,6 +2016,8 @@ namespace LoogaSoft.Instancing
                     _splits[i] = new Vector4(context.cullingSplits[i].cullingPlaneOffset, context.cullingSplits[i].cullingPlaneCount, 0, 0);
                 }
             }
+            if (needsStorage) RequestVisibleMeshStorage(shadow, planeCount, splitCount, splitOutput);
+            if (commandCount == 0) return default;
             var lod = context.lodParameters;
             if (viewCull != null && InstanceShadowSplits.TryGetLightLod(viewCull.LightInstanceId, out LODParameters lightLod))
             {
@@ -2162,6 +2170,7 @@ namespace LoogaSoft.Instancing
                     int visibleSplits = batch != null ? batch.PlannedVisibleSplits[populationIndex] :
                         VisibleSplits(population, planeCount, splitCount, splitOutput);
                     CullRulesMarker.End();
+                    if (visibleSplits != 0) population.MeshStorageFrame = Time.renderedFrameCount;
                     if ((visibleSplits & ~cachedSplits) == 0) continue;
                     work.Populations++;
                     work.ResidentInstances += population.ResidentCount;
@@ -4274,6 +4283,12 @@ namespace LoogaSoft.Instancing
             internal long Upload(long budget)
             {
                 if (_gpuResident || HighWater == 0 || budget < 64) return 0;
+                if (MeshStorageReleased)
+                {
+                    // The transforms have the changes. A new storage takes all instances.
+                    Dirty.Clear();
+                    return 0;
+                }
                 long bytes = 0;
                 if (_resize)
                 {

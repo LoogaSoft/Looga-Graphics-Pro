@@ -101,6 +101,32 @@ namespace LoogaSoft.Instancing
             internal bool VirtualGeometryDrawn;
             // True after a cached shadow view drew the meshes: the cached shadows can hold them.
             internal bool CachedMeshShadows;
+            // True while the population has no mesh storage because the sink draws it (ReleaseUnusedMeshStorage).
+            internal bool MeshStorageReleased { get; private set; }
+            // The last frame in which a view needed the mesh storage.
+            internal int MeshStorageFrame;
+
+            // Releases the GPU storage and its CPU copy. The transforms and all other instance values stay.
+            internal void ReleaseMeshStorage()
+            {
+                ReleaseBuffers();
+                Dirty.Clear();
+                _packed = null;
+                _bounds = null;
+                _slotState = null;
+                MeshStorageReleased = true;
+            }
+
+            // The next upload makes the storage again with all instances, as after a change of the capacity.
+            internal void RequestMeshStorage()
+            {
+                MeshStorageFrame = Time.renderedFrameCount;
+                if (!MeshStorageReleased) return;
+
+                MeshStorageReleased = false;
+                _resize = Capacity > 0;
+            }
+
             // When the streaming first saw that the population waits for the sink, or -1.
             internal double VirtualGeometryWaitStart = -1.0;
             // GPU-resident populations: the sink ranges of each instance range (key RangeRecord.Id), one for each virtual
@@ -718,7 +744,13 @@ namespace LoogaSoft.Instancing
             _virtualGeometryView = shadow ?
                 _virtualGeometrySink.DrawsCamera(camera) && _virtualGeometrySink.DrawsShadows(lightInstanceId) :
                 _virtualGeometrySink.DrawsCamera(camera);
-            if (!shadow) TextureStreaming.SetVirtualGeometryCamera(camera, _virtualGeometryView);
+            if (shadow) return;
+
+            TextureStreaming.SetVirtualGeometryCamera(camera, _virtualGeometryView);
+            lock (_cameraEvaluations)
+            {
+                _cameraEvaluations.GetValue(camera, _ => new CameraEvaluation()).VirtualGeometry = _virtualGeometryView;
+            }
         }
 
         private bool SkippedForVirtualGeometry(Population population)
@@ -752,6 +784,72 @@ namespace LoogaSoft.Instancing
                 return true;
             }
             return false;
+        }
+
+        // The sink has its own copy of the instances (VgScene). While it draws them in all views, the mesh storage of a population
+        // is a second copy that nothing reads (Kubera World 2026-12-29: 110 MB on the GPU and the same in the script heap).
+        // The storage comes back for a camera that the sink did not draw before, and for a shadow view of another light
+        // (RequestVisibleMeshStorage). GPU-resident renderers keep it: the sink reads the shared store.
+        internal void ReleaseUnusedMeshStorage(int frame)
+        {
+            if (_gpuResident || _virtualGeometrySink == null) return;
+
+            bool released = false;
+            bool stored = false;
+            foreach (Population population in _populations)
+            {
+                if (population.Buffer == null) continue;
+
+                if (frame - population.MeshStorageFrame <= UnusedListFrames || !HoldsVirtualGeometry(population) ||
+                    !VirtualGeometryDrawn(population))
+                {
+                    stored = true;
+                    continue;
+                }
+                population.ReleaseMeshStorage();
+                released = true;
+            }
+            if (released && !stored) ReleaseBatchBuffers();
+        }
+
+        // Before the uploads of a camera. A camera that is new, or that the sink did not draw, needs the meshes in this frame.
+        private void RequestMeshStorage(Camera camera)
+        {
+            if (_gpuResident || camera.cameraType == CameraType.Preview) return;
+
+            bool drawn;
+            lock (_cameraEvaluations)
+            {
+                drawn = _cameraEvaluations.TryGetValue(camera, out CameraEvaluation evaluation) && evaluation.VirtualGeometry;
+            }
+            bool needsMeshes = !drawn && (camera.cullingMask & (1 << _layer)) != 0;
+            foreach (Population population in _populations)
+            {
+                if (needsMeshes || !HoldsVirtualGeometry(population) || !VirtualGeometryDrawn(population))
+                {
+                    population.RequestMeshStorage();
+                }
+            }
+        }
+
+        // A view of this cull that the sink does not draw, for example the shadows of a spot light, needs meshes without
+        // storage. A cull cannot make storage, so the meshes draw from the next frame.
+        private void RequestVisibleMeshStorage(bool shadow, int planeCount, int splitCount, bool splitOutput)
+        {
+            foreach (Population population in _populations)
+            {
+                if (population.MeshStorageReleased && NeedsMeshStorage(population, shadow) &&
+                    VisibleSplits(population, planeCount, splitCount, splitOutput) != 0)
+                {
+                    population.RequestMeshStorage();
+                }
+            }
+        }
+
+        private bool NeedsMeshStorage(Population population, bool shadow)
+        {
+            return population.ResidentCount > 0 && !FilteredOut(population, shadow) &&
+                (!shadow || population.Quality.ShadowMode != InstanceShadowMode.Off);
         }
 
         // The cached shadows drop the meshes that the population drew before. The sink reports only the shadow levels where

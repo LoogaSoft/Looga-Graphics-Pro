@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed: an instance renderer frees the storage of its meshes while virtual geometry draws the instances in all views (after 300 frames).
+  Virtual geometry has its own copy of the instances. The storage comes back for a camera without virtual geometry in the same frame, and
+  for the shadows of a light without virtual geometry shadows in the next frame. Kubera World: 134 MB less graphics memory.
 - Changed: the lists of the shadow maps are freed when no shadow map was drawn for 300 frames, for example while the ray-traced sun shadows
   give all shadows (`VgShadowCaster.ReleaseUnused`). A view of an instance renderer without a cull for 300 frames frees its lists too. Before,
   they stayed after each load until the end of the session. They come back with the next shadow map or cull. Kubera World at 4K:
