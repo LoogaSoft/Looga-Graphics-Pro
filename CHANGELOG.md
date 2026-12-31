@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New: `VegetationWind`, `VegetationGrades`, `VegetationCovering` and `CanopySkyVisibility` with their settings classes. Any component can own these
+  world features, for example the Looga Terrain component. `VegetationWindField`, `VegetationGradeField`, `VegetationCoveringField` and
+  `CanopySkyOcclusion` stay for scenes without one. Their settings do not change.
+- New: `WorldFeature`, the base of a feature that sends its values to all shaders. One feature of each type applies at a time.
+- Changed: the constants of the canopy field are in `CanopySkyVisibility`.
 - New: the setup window (Window > LoogaSoft > Setup). It checks the project, the renderer and the open scene, and sets up what is missing with
   one button. It keeps the choices of the project. It opens by itself one time in a project that is not set up. `LoogaSetup.ApplyAll` does the
   same from a script, and `LoogaSetupProvider` lets another package add lines.

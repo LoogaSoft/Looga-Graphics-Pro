@@ -56,9 +56,9 @@ namespace LoogaSoft.Lighting.Tests
             {
                 var field = root.AddComponent<VegetationWindField>();
                 field.ConfigureWaves(30, 0.4f);
-                Assert.AreEqual(new Vector4(30, 0.4f, 0, 0), Shader.GetGlobalVector("_LoogaFieldWave"));
+                Assert.AreEqual(new Vector4(30, 0.4f, 80, 0.35f), Shader.GetGlobalVector("_LoogaFieldWave"));
                 field.ConfigureWaves(0, 2);
-                Assert.AreEqual(new Vector4(1, 1, 0, 0), Shader.GetGlobalVector("_LoogaFieldWave"));
+                Assert.AreEqual(new Vector4(1, 1, 80, 0.35f), Shader.GetGlobalVector("_LoogaFieldWave"));
                 Assert.Throws<System.ArgumentException>(() => field.ConfigureWaves(float.NaN, 0.5f));
                 field.enabled = false;
                 Assert.AreEqual(Vector4.zero, Shader.GetGlobalVector("_LoogaFieldWave"));

@@ -35,19 +35,19 @@ namespace LoogaSoft.Lighting
         private void OnEnable()
         {
             if (!_active.Contains(this)) _active.Add(this);
-            VegetationGradeField.PublishGroups();
+            VegetationGrades.PublishGroups();
         }
 
         private void OnDisable()
         {
             _active.Remove(this);
-            VegetationGradeField.PublishGroups();
+            VegetationGrades.PublishGroups();
         }
 
         private void OnValidate()
         {
             _shades ??= Array.Empty<string>();
-            if (isActiveAndEnabled) VegetationGradeField.PublishGroups();
+            if (isActiveAndEnabled) VegetationGrades.PublishGroups();
         }
         #endregion
 
@@ -67,7 +67,7 @@ namespace LoogaSoft.Lighting
             }
             _group = group;
             _shades = shades == null ? Array.Empty<string>() : (string[])shades.Clone();
-            if (isActiveAndEnabled) VegetationGradeField.PublishGroups();
+            if (isActiveAndEnabled) VegetationGrades.PublishGroups();
         }
     }
 }

@@ -1,19 +1,12 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 
 namespace LoogaSoft.Lighting
 {
     /// <summary>
-    /// World color grades for Looga foliage. A plant takes the shades of its Vegetation Grade Group, else the shades of
-    /// its region in the region map. It takes one shade of the list by a stable random value. A shade moves each hue
-    /// class of the plant colors to a new hue, saturation and value. One prefab can then fit every region and stamp
-    /// without recolored copies. Materials opt in with Region Grade. This component does not change materials.
+    /// The color grades of a scene without a Looga Terrain. A Looga Terrain has the same settings. See
+    /// <see cref="VegetationGrades"/>.
     /// </summary>
-    /// <remarks>
-    /// Looga Instancing gives each InstanceSet placement its group, root position and random value, so all parts of a
-    /// plant take one shade. Other renderers have no group and use their object pivot.
-    /// </remarks>
     [ExecuteAlways]
     public sealed class VegetationGradeField : MonoBehaviour
     {
@@ -101,16 +94,7 @@ namespace LoogaSoft.Lighting
             "Below 1 keeps part of the material color, for example a warm backlight for all shades.")]
         private float _subsurfaceGrade = 1;
 
-        private static VegetationGradeField _owner;
-        private static readonly Vector4[] _shadeValues = new Vector4[ShadeCapacity * HueClassCount * 2];
-        private static readonly Vector4[] _regionValues = new Vector4[RegionCapacity * 2];
-        private static readonly Vector4[] _groupValues = new Vector4[GroupCapacity * 2];
-        private static readonly int _shadesId = Shader.PropertyToID("_LoogaGradeShades");
-        private static readonly int _groupShadesId = Shader.PropertyToID("_LoogaGradeGroupShades");
-        private static readonly int _regionShadesId = Shader.PropertyToID("_LoogaGradeRegionShades");
-        private static readonly int _regionRectId = Shader.PropertyToID("_LoogaGradeRegionRect");
-        private static readonly int _regionId = Shader.PropertyToID("_LoogaGradeRegion");
-        private static readonly int _subsurfaceId = Shader.PropertyToID("_LoogaGradeSubsurface");
+        private readonly VegetationGrades _grades = new();
 
         /// <summary>The shades, in shader order.</summary>
         public Shade[] Shades => _shades;
@@ -126,51 +110,45 @@ namespace LoogaSoft.Lighting
         #region Built-in
         private void OnEnable()
         {
-            if (_owner && _owner != this)
-            {
-                Debug.LogError("Only one Looga vegetation grade field can be active.", this);
-                return;
-            }
-            _owner = this;
-            Publish();
+            WriteSettings(_grades.Settings);
+            _grades.Start(this);
         }
 
         private void OnDisable()
         {
-            if (_owner != this) return;
-            _owner = null;
-            Clear();
+            _grades.Stop();
         }
 
         private void OnValidate()
         {
-            _shades ??= Array.Empty<Shade>();
-            _regions ??= Array.Empty<Region>();
-            foreach (Shade shade in _shades)
+            Publish();
+            string problem = _grades.Settings.FindProblem();
+            if (problem != null)
             {
-                if (shade != null && (shade.Grades == null || shade.Grades.Length != HueClassCount))
-                {
-                    Array.Resize(ref shade.Grades, HueClassCount);
-                }
+                Debug.LogWarning("Vegetation grades are off: " + problem, this);
             }
-            string error = Validate(_shades, _regions);
-            if (error != null)
-            {
-                Debug.LogWarning("Vegetation grades are off: " + error, this);
-            }
-            if (_owner == this) Publish();
         }
 
+        // In edit mode, LateUpdate does not run while the editor is in the background. Group changes do not wait for it.
         private void LateUpdate()
         {
-            // Another tool can reset the globals, so the owner sets them again each frame. Group changes do not wait for
-            // this: in edit mode, LateUpdate does not run while the editor is in the background (see PublishGroups).
-            if (!_owner) OnEnable();
-            if (_owner == this) Publish();
+            Publish();
         }
         #endregion
 
-        #region Configuration
+        /// <summary>Writes the values of this component to other settings.</summary>
+        public void WriteSettings(VegetationGradeSettings settings)
+        {
+            settings.SubsurfaceGrade = _subsurfaceGrade;
+            settings.Shades = _shades;
+            settings.RegionMap = _regionMap;
+            settings.RegionArea = _regionArea;
+            settings.Regions = _regions;
+            settings.Normalize();
+            _shades = settings.Shades;
+            _regions = settings.Regions;
+        }
+
         /// <summary>
         /// Replaces the shades, the regions and the region map. Invalid input throws and leaves the field unchanged.
         /// </summary>
@@ -184,7 +162,7 @@ namespace LoogaSoft.Lighting
             }
             Shade[] newShades = shades == null ? Array.Empty<Shade>() : (Shade[])shades.Clone();
             Region[] newRegions = regions == null ? Array.Empty<Region>() : (Region[])regions.Clone();
-            string error = Validate(newShades, newRegions);
+            string error = VegetationGradeSettings.FindProblem(newShades, newRegions);
             if (error != null)
             {
                 throw new ArgumentException(error);
@@ -193,7 +171,7 @@ namespace LoogaSoft.Lighting
             _regions = newRegions;
             _regionMap = regionMap;
             _regionArea = area;
-            if (_owner == this) Publish();
+            Publish();
         }
 
         /// <summary>Sets the share of the grade that the subsurface colors take, from 0 to 1.</summary>
@@ -201,155 +179,20 @@ namespace LoogaSoft.Lighting
         {
             if (!float.IsFinite(share)) throw new ArgumentOutOfRangeException(nameof(share));
             _subsurfaceGrade = Mathf.Clamp01(share);
-            if (_owner == this) Publish();
+            Publish();
         }
 
-        /// <summary>
-        /// Sends the shades, the active grade groups and the regions to the shaders. Invalid data turns the grades off.
-        /// Without a region map, only the groups apply.
-        /// </summary>
+        /// <summary>Sends the shades, the active grade groups and the regions to the shaders.</summary>
         public void Publish()
         {
-            if (Validate(_shades, _regions) != null)
-            {
-                Clear();
-                return;
-            }
-            Array.Clear(_shadeValues, 0, _shadeValues.Length);
-            for (int shade = 0; shade < _shades.Length; shade++)
-            {
-                for (int hueClass = 0; hueClass < HueClassCount; hueClass++)
-                {
-                    ClassGrade grade = _shades[shade].Grades[hueClass];
-                    if (!grade.Enabled) continue;
-                    int row = (shade * HueClassCount + hueClass) * 2;
-                    _shadeValues[row] = new Vector4(Mathf.Repeat(grade.Hue, 360f) / 360f, grade.Spread,
-                        grade.SaturationScale, grade.SaturationOffset);
-                    _shadeValues[row + 1] = new Vector4(grade.ValueScale, grade.ValueGamma, 1f, 0f);
-                }
-                // The shaders read the variant index + 1 from W of the first class value row.
-                int variant = string.IsNullOrEmpty(_shades[shade].Variant) ? -1 : FindShade(_shades[shade].Variant);
-                _shadeValues[shade * HueClassCount * 2 + 1].w = variant + 1;
-            }
-            Array.Clear(_regionValues, 0, _regionValues.Length);
-            for (int region = 0; region < _regions.Length; region++)
-            {
-                for (int slot = 0; slot < _regions[region].Shades.Length; slot++)
-                {
-                    WriteSlot(_regionValues, region, slot, _regions[region].Shades[slot]);
-                }
-            }
-            WriteGroups();
-            Shader.SetGlobalVectorArray(_shadesId, _shadeValues);
-            Shader.SetGlobalVectorArray(_regionShadesId, _regionValues);
-            Shader.SetGlobalVectorArray(_groupShadesId, _groupValues);
-            Shader.SetGlobalVector(_regionRectId, _regionMap
-                ? new Vector4(_regionArea.x, _regionArea.y, 1 / _regionArea.width, 1 / _regionArea.height)
-                : Vector4.zero);
-            Shader.SetGlobalTexture(_regionId, _regionMap ? _regionMap : Texture2D.blackTexture);
-            Shader.SetGlobalFloat(_subsurfaceId, Mathf.Clamp01(_subsurfaceGrade));
+            WriteSettings(_grades.Settings);
+            _grades.Update();
         }
 
         /// <summary>Returns the index of the shade with this name, or -1.</summary>
         public int FindShade(string shadeName)
         {
-            for (int index = 0; index < _shades.Length; index++)
-            {
-                if (_shades[index] != null && _shades[index].Name == shadeName) return index;
-            }
-            return -1;
+            return _grades.FindShade(shadeName);
         }
-
-        // A grade group calls this when it is enabled, disabled or changed. After a domain reload, the field and the
-        // groups are enabled in any order. The group that is enabled last then completes the group table at once.
-        internal static void PublishGroups()
-        {
-            if (_owner) _owner.Publish();
-        }
-
-        // The first active group with a number wins. Unknown shade names and extra shades are skipped.
-        private void WriteGroups()
-        {
-            Array.Clear(_groupValues, 0, _groupValues.Length);
-            // Index loops: a foreach over IReadOnlyList allocates its enumerator on each frame.
-            IReadOnlyList<VegetationGradeGroup> groups = VegetationGradeGroup.Active;
-            for (int groupIndex = 0; groupIndex < groups.Count; groupIndex++)
-            {
-                VegetationGradeGroup group = groups[groupIndex];
-                int number = group.InstanceGroup;
-                if (number <= 0 || number >= GroupCapacity || _groupValues[number * 2].x > 0) continue;
-                int slot = 0;
-                IReadOnlyList<string> shadeNames = group.Shades;
-                for (int nameIndex = 0; nameIndex < shadeNames.Count; nameIndex++)
-                {
-                    int shade = FindShade(shadeNames[nameIndex]);
-                    if (shade < 0 || slot >= ShadesPerRegion) continue;
-                    WriteSlot(_groupValues, number, slot++, shade);
-                }
-            }
-        }
-
-        // A slot holds the shade index plus 1, so 0 marks an unused slot in an unset array.
-        private static void WriteSlot(Vector4[] values, int list, int slot, int shade)
-        {
-            Vector4 slots = values[list * 2 + slot / 4];
-            slots[slot % 4] = shade + 1;
-            values[list * 2 + slot / 4] = slots;
-        }
-        #endregion
-
-        #region Validation
-        // Returns the first problem, or null. The shaders read fixed-size arrays.
-        private static string Validate(Shade[] shades, Region[] regions)
-        {
-            if (shades.Length > ShadeCapacity) return "more than " + ShadeCapacity + " shades.";
-            if (regions.Length > RegionCapacity) return "more than " + RegionCapacity + " regions.";
-            foreach (Shade shade in shades)
-            {
-                if (shade == null || shade.Grades == null || shade.Grades.Length != HueClassCount)
-                {
-                    return "each shade needs " + HueClassCount + " class grades.";
-                }
-                foreach (ClassGrade grade in shade.Grades)
-                {
-                    if (grade.Enabled && (!float.IsFinite(grade.Hue) || !float.IsFinite(grade.Spread) ||
-                        !float.IsFinite(grade.SaturationScale) || !float.IsFinite(grade.SaturationOffset) ||
-                        !float.IsFinite(grade.ValueScale) || !(grade.ValueGamma > 0) || !float.IsFinite(grade.ValueGamma)))
-                    {
-                        return shade.Name + " has a grade that is not finite.";
-                    }
-                }
-            }
-            foreach (Region region in regions)
-            {
-                if (region == null || region.Shades == null) return "a region has no shade list.";
-                if (region.Shades.Length > ShadesPerRegion)
-                {
-                    return region.Name + " lists more than " + ShadesPerRegion + " shades.";
-                }
-                foreach (int index in region.Shades)
-                {
-                    if (index < 0 || index >= shades.Length) return region.Name + " lists a shade that does not exist.";
-                }
-            }
-            return null;
-        }
-
-        // Empty groups and a zero rectangle turn the grades off, so materials with Region Grade show their own colors.
-        private static void Clear()
-        {
-            Array.Clear(_groupValues, 0, _groupValues.Length);
-            Shader.SetGlobalVectorArray(_groupShadesId, _groupValues);
-            Shader.SetGlobalVector(_regionRectId, Vector4.zero);
-            Shader.SetGlobalTexture(_regionId, Texture2D.blackTexture);
-        }
-
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetState()
-        {
-            _owner = null;
-            Clear();
-        }
-        #endregion
     }
 }

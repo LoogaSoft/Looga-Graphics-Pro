@@ -89,7 +89,7 @@ namespace LoogaSoft.Setup.Editor
                         : LoogaSetupStatus.Missing("The scene has no height fog."),
                     target => Undo.AddComponent<LoogaHeightFog>(GetSkyObject(target))),
                 new LoogaSetupItem(LoogaSetupSection.Scene, 40, "Wind", "Add a wind field for the plants",
-                    target => target.Find<VegetationWindField>()
+                    target => VegetationWind.Current != null || target.Find<VegetationWindField>()
                         ? LoogaSetupStatus.Done("The scene has a wind field.")
                         : LoogaSetupStatus.Missing("Plants stand still or move without a common wind."),
                     target => Undo.AddComponent<VegetationWindField>(target.CreateObject("Looga Wind"))),

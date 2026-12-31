@@ -198,7 +198,7 @@ namespace LoogaSoft.Instancing.Tests
                 float end = Mathf.Min(60f, (top - cellHeight) / cone.y);
                 expected += cone.w * Mathf.Exp(-extinction * (end - 0.75f));
             }
-            float visibility = TraceUniformSlab(extinction, 0, CanopySkyOcclusion.Layers);
+            float visibility = TraceUniformSlab(extinction, 0, CanopySkyVisibility.Layers);
             Assert.That(visibility, Is.EqualTo(expected).Within(0.015f));
         }
 
@@ -315,16 +315,16 @@ namespace LoogaSoft.Instancing.Tests
         // Runs the visibility kernel for one near tile over a horizontally uniform extinction between two layers.
         private float TraceUniformSlab(float extinction, int firstLayer, int endLayer)
         {
-            const int resolution = CanopySkyOcclusion.Resolution;
-            const int layers = CanopySkyOcclusion.Layers;
+            const int resolution = CanopySkyVisibility.Resolution;
+            const int layers = CanopySkyVisibility.Layers;
             ComputeShader shader = Resources.Load<ComputeShader>("LoogaCanopyOcclusion");
             Assert.That(shader, Is.Not.Null);
             int kernel = shader.FindKernel("Visibility");
 
             var near = new Texture3D(resolution, layers, resolution, GraphicsFormat.R16_SFloat,
-                TextureCreationFlags.MipChain, CanopySkyOcclusion.MaxMip + 1) { wrapMode = TextureWrapMode.Repeat };
+                TextureCreationFlags.MipChain, CanopySkyVisibility.MaxMip + 1) { wrapMode = TextureWrapMode.Repeat };
             var far = new Texture3D(resolution, layers, resolution, GraphicsFormat.R16_SFloat,
-                TextureCreationFlags.MipChain, CanopySkyOcclusion.MaxMip + 1) { wrapMode = TextureWrapMode.Repeat };
+                TextureCreationFlags.MipChain, CanopySkyVisibility.MaxMip + 1) { wrapMode = TextureWrapMode.Repeat };
             _objects.Add(near);
             _objects.Add(far);
             var column = new float[layers];
@@ -332,7 +332,7 @@ namespace LoogaSoft.Instancing.Tests
             {
                 column[y] = extinction;
             }
-            for (int mip = 0; mip <= CanopySkyOcclusion.MaxMip; mip++)
+            for (int mip = 0; mip <= CanopySkyVisibility.MaxMip; mip++)
             {
                 int size = resolution >> mip;
                 int height = layers >> mip;

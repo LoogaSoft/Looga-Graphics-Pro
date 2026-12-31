@@ -1,4 +1,4 @@
-// Canopy sky occlusion field (CanopySkyOcclusion.cs). Two terrain-following clipmap levels: x and z are world
+// Canopy sky occlusion field (CanopySkyVisibility.cs). Two terrain-following clipmap levels: x and z are world
 // columns, y is the height above the ground in layers. Each level stores the foliage extinction (with mips) and the
 // sky visibility. The visibility is the cosine-weighted mean transmittance of 9 cones over the upper hemisphere (the
 // Unreal distance field AO cone set). Foliage is a partly transparent medium, so a cone keeps exp(-optical depth).
