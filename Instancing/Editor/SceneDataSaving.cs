@@ -51,9 +51,20 @@ namespace LoogaSoft.Instancing.Editor
         private static void Save(ISceneDataOwner owner, string folder)
         {
             var component = (Component)owner;
+            // The scene file does not get this object, so its data needs no asset.
+            if (((component.hideFlags | component.gameObject.hideFlags) & HideFlags.DontSaveInEditor) != 0) return;
             GlobalObjectId id = GlobalObjectId.GetGlobalObjectIdSlow(component);
-            // A component that was never saved has no file id yet. Its data stays in the scene until the next save.
-            if (id.targetObjectId == 0) return;
+            // A component that was never saved has no file id yet. Its first save uses a new asset without an id. The
+            // next save writes the asset with the id, and the first asset goes to the trash when the scene opens.
+            if (id.targetObjectId == 0)
+            {
+                if (!owner.SceneDataChanged) return;
+                Directory.CreateDirectory(folder);
+                AssetDatabase.ImportAsset(folder);
+                Create(owner, owner.WriteSceneData(),
+                    AssetDatabase.GenerateUniqueAssetPath($"{folder}/{component.GetType().Name} new.asset"));
+                return;
+            }
             string prefab = id.targetPrefabId != 0 ? $"-{id.targetPrefabId}" : string.Empty;
             string assetPath = $"{folder}/{component.GetType().Name} {id.targetObjectId}{prefab}.asset";
             SceneDataAsset asset = owner.SceneData;
@@ -72,15 +83,21 @@ namespace LoogaSoft.Instancing.Editor
                 asset.SetData(data);
                 EditorUtility.SetDirty(asset);
                 AssetDatabase.SaveAssetIfDirty(asset);
+                owner.OnSceneDataSaved(asset);
             }
             else
             {
                 Directory.CreateDirectory(folder);
-                asset = ScriptableObject.CreateInstance<SceneDataAsset>();
-                asset.SetData(data);
-                AssetDatabase.CreateAsset(asset, assetPath);
+                Create(owner, data, assetPath);
             }
-            // The scene writes the new reference in this save.
+        }
+
+        // The scene writes the new reference in the save that is running.
+        private static void Create(ISceneDataOwner owner, byte[] data, string assetPath)
+        {
+            var asset = ScriptableObject.CreateInstance<SceneDataAsset>();
+            asset.SetData(data);
+            AssetDatabase.CreateAsset(asset, assetPath);
             owner.OnSceneDataSaved(asset);
         }
 

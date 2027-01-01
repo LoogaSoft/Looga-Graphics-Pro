@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: the first save of a new instance set or painted area wrote all its data into the scene file as text.
+- New: `InstanceSet.SetDistances` changes only the draw distance and the shadow distance of a set.
 - New: `VegetationWind`, `VegetationGrades`, `VegetationCovering` and `CanopySkyVisibility` with their settings classes. Any component can own these
   world features, for example the Looga Terrain component. `VegetationWindField`, `VegetationGradeField`, `VegetationCoveringField` and
   `CanopySkyOcclusion` stay for scenes without one. Their settings do not change.

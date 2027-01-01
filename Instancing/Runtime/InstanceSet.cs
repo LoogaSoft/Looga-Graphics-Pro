@@ -560,14 +560,7 @@ namespace LoogaSoft.Instancing
         public void ConfigureRendering(InstanceWorldContentKind kind, float maxDistance, float shadowDistance,
             int minimumShadowLod, InstanceQualitySettings quality, InstanceVisibilityMode visibility)
         {
-            if (!float.IsFinite(maxDistance) || maxDistance < 1)
-            {
-                throw new ArgumentOutOfRangeException(nameof(maxDistance));
-            }
-            if (!float.IsFinite(shadowDistance) || shadowDistance < 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(shadowDistance));
-            }
+            ValidateDistances(maxDistance, shadowDistance);
             if (minimumShadowLod < 0 || minimumShadowLod > 7)
             {
                 throw new ArgumentOutOfRangeException(nameof(minimumShadowLod));
@@ -582,6 +575,32 @@ namespace LoogaSoft.Instancing
             _visibilityMode = visibility;
             _rebuildRequested = true;
             Synchronize();
+        }
+
+        /// <summary>
+        /// Sets the maximum camera distance and the shadow distance of all entries, in meters. The same values do nothing.
+        /// </summary>
+        public void SetDistances(float maxDistance, float shadowDistance)
+        {
+            ValidateDistances(maxDistance, shadowDistance);
+            if (maxDistance == _maxDistance && shadowDistance == _shadowDistance) return;
+
+            _maxDistance = maxDistance;
+            _shadowDistance = shadowDistance;
+            _rebuildRequested = true;
+            Synchronize();
+        }
+
+        private static void ValidateDistances(float maxDistance, float shadowDistance)
+        {
+            if (!float.IsFinite(maxDistance) || maxDistance < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxDistance));
+            }
+            if (!float.IsFinite(shadowDistance) || shadowDistance < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(shadowDistance));
+            }
         }
 
         /// <summary>Rebuild after a transform, layer or settings change. A static, unchanged set does nothing.</summary>

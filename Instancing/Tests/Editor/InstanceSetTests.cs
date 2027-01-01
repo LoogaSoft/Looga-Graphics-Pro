@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -218,6 +219,26 @@ namespace LoogaSoft.Instancing.Tests
             Assert.AreEqual(2, _set.Renderer.MinimumShadowLod);
             Assert.AreEqual(InstanceVisibilityMode.Shared, _set.Renderer.VisibilityMode);
             Assert.AreEqual(3, _set.Renderer.InstanceCount);
+        }
+
+        [Test]
+        public void SetDistancesKeepsTheOtherSettings()
+        {
+            _set.SetEntry(_ownerA, _cube, Row(3, 0));
+            _set.ConfigureRendering(InstanceWorldContentKind.PaintedInstance, 220, 800, 2, InstanceQualitySettings.Default,
+                InstanceVisibilityMode.Shared);
+            InstanceRenderer renderer = _set.Renderer;
+
+            _set.SetDistances(220, 800);
+            Assert.AreSame(renderer, _set.Renderer, "The same distances must do nothing.");
+
+            _set.SetDistances(300, 400);
+            Assert.AreEqual(300, _set.Renderer.MaxDistance);
+            Assert.AreEqual(400, _set.Renderer.ShadowDistance);
+            Assert.AreEqual(2, _set.Renderer.MinimumShadowLod);
+            Assert.AreEqual(InstanceVisibilityMode.Shared, _set.Renderer.VisibilityMode);
+            Assert.AreEqual(3, _set.Renderer.InstanceCount);
+            Assert.Throws<ArgumentOutOfRangeException>(() => _set.SetDistances(0, 400));
         }
 
         [Test]
@@ -483,6 +504,39 @@ namespace LoogaSoft.Instancing.Tests
             Assert.That(copy.CopyPlacements(_ownerA, _cube), Is.EqualTo(Row(5, 0)));
             Assert.That(copy.SceneDataChanged, Is.True);
             Object.DestroyImmediate(asset);
+        }
+
+        // The first save of a new component has no file id for the name of its asset.
+        [Test]
+        public void EachSaveOfASceneKeepsPlacementsOutOfTheSceneFile()
+        {
+            const string ScenePath = "Assets/SceneDataSavingTest.unity";
+            const string Folder = "Assets/SceneDataSavingTest";
+            // Unity does not save a preview scene.
+            Scene scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                GameObject prototype = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var set = new GameObject("Set").AddComponent<InstanceSet>();
+                var temporary = new GameObject("Temporary") { hideFlags = HideFlags.DontSave }.AddComponent<InstanceSet>();
+                temporary.SetEntry(set, prototype, Row(1, 0));
+                for (int count = 3; count < 6; count++)
+                {
+                    set.SetEntry(set, prototype, Row(count, 0));
+                    Assert.That(EditorSceneManager.SaveScene(scene, ScenePath));
+                    Assert.That(File.ReadAllText(ScenePath), Does.Not.Contain("- Position:"));
+                    Assert.That(set.SceneDataChanged, Is.False);
+                    Assert.That(AssetDatabase.GetAssetPath(set.SceneData), Does.StartWith(Folder + "/"));
+                    Assert.That(!temporary.SceneData, "A temporary set must not make an asset.");
+                }
+                Object.DestroyImmediate(temporary.gameObject);
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                AssetDatabase.DeleteAsset(ScenePath);
+                AssetDatabase.DeleteAsset(Folder);
+            }
         }
 
         private static SceneDataAsset SaveSceneData(ISceneDataOwner owner)
