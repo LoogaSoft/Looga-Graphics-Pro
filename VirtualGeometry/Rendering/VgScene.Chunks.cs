@@ -254,7 +254,7 @@ namespace LoogaSoft.VirtualGeometry
                 if ((flags & CastShadowsFlag) == 0) continue;
 
                 casterRadius = Mathf.Max(casterRadius, Mathf.Max(radius, 1e-6f));
-                limited |= flags >> ViewDistanceShift != 0u;
+                limited |= flags >> ViewDistanceShift != 0u || (flags & ShadowDistanceFlag) != 0u;
             }
             _chunkShadowTests[chunk] = limited ? 0.0 : double.PositiveInfinity;
             if (count == 0)

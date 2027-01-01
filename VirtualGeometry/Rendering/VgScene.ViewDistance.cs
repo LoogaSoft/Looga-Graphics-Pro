@@ -1,26 +1,30 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using LoogaSoft.NativeMemory;
 using UnityEngine;
 
 namespace LoogaSoft.VirtualGeometry
 {
-    // The view distance of single instances (VgInstance.ViewDistance). The cull of a camera view and the sun rays compare it with
-    // the distance of each instance (LoogaVgCull.compute CullInstance). The shadow pages stay for many frames, so the CPU takes an
-    // instance out of them and puts it back, and only the pages under that instance draw again.
+    // The view distance and the shadow distance of single instances (VgInstance). The cull of a camera view and the sun rays compare
+    // the view distance with the distance of each instance (LoogaVgCull.compute CullInstance). The shadow pages stay for many
+    // frames, so the CPU takes an instance out of them and puts it back, and only the pages under that instance draw again. The
+    // shadow distance is only on the CPU: the sun rays read the result (ShadowFarFlag).
     public sealed partial class VgScene
     {
         private const int ViewDistanceShift = 21;
         private const uint ViewDistanceCodes = 2047u;
         // The codes for each doubling of the distance (LoogaVgViewDistance.hlsl).
         private const float ViewDistanceSteps = 128f;
-        // An instance casts again this far before it draws, so its shadow is there first.
+        // An instance casts again this far before its distance, so the shadow is there before the instance draws.
         private const float ShadowLead = 2f;
         // It leaves the shadow pages past this much of its distance, so it does not flicker at the border.
         private const float ShadowLeaveScale = 1.1f;
         // The cameras must move this far before the next test.
         private const float ShadowTestStep = 0.5f;
 
+        // VgInstance.ShadowDistance of each instance, valid with ShadowDistanceFlag.
+        private readonly LoogaArray<float> _shadowDistances = new("VG shadow distances");
         // The cameras of this frame and the last one, and the cameras of the last test.
         private readonly List<(Vector3 Position, int Frame)> _shadowCameras = new();
         private readonly List<Vector3> _testedShadowCameras = new();
@@ -47,9 +51,34 @@ namespace LoogaSoft.VirtualGeometry
             return code == 0u ? 0f : Mathf.Pow(2f, (code - 1u) / ViewDistanceSteps);
         }
 
+        private static uint ShadowDistanceBit(float distance, uint flags)
+        {
+            uint code = PackViewDistance(distance) >> ViewDistanceShift;
+            uint view = flags >> ViewDistanceShift;
+            return code != 0u && (view == 0u || code < view) ? ShadowDistanceFlag : 0u;
+        }
+
+        /// <summary>Gives an instance another shadow distance (<see cref="VgInstance.ShadowDistance"/>).</summary>
+        public void SetShadowDistance(int handle, float distance)
+        {
+            CheckLive(handle);
+            int word = handle * InstanceWords + 26;
+            uint flags = _records[word] & ~ShadowDistanceFlag;
+            flags |= ShadowDistanceBit(distance, flags);
+            // The test skips an instance without a distance, so its shadow comes back here.
+            if ((flags & ShadowDistanceFlag) == 0u && flags >> ViewDistanceShift == 0u) flags &= ~ShadowFarFlag;
+            if (flags == _records[word] && distance == _shadowDistances[handle]) return;
+
+            _shadowDistances[handle] = distance;
+            _records[word] = flags;
+            MarkChunk(_chunkPlaces[handle] / ChunkSlots);
+            QueueUpload(handle);
+        }
+
         /// <summary>
-        /// Takes the instances that no camera of this or the last frame draws out of the shadow pages, and puts the others back
-        /// (<see cref="ShadowFarFlag"/>). The next flush uploads each change and reports its bounds.
+        /// Takes the instances that are past their view or shadow distance for each camera of this and the last frame out of the
+        /// shadow pages, and puts the others back (<see cref="ShadowFarFlag"/>). Call it before the flush of each camera: the flush
+        /// uploads each change and reports its bounds.
         /// </summary>
         internal void UpdateInstanceShadows(Vector3 camera, int frame)
         {
@@ -73,7 +102,8 @@ namespace LoogaSoft.VirtualGeometry
             {
                 if (_chunkShadowTests[chunk] <= _shadowTravel && _chunkCounts[chunk] > 0) _shadowTestChunks.Add(chunk);
             }
-            TestChunkShadows();
+            // The sun rays search again when the camera moves, but a new distance changes the shadows of a camera at rest.
+            if (TestChunkShadows() && step <= ShadowTestStep) GeometryVersion++;
         }
 
         // The farthest that a camera moved since the last test. A camera that came or left counts with its distance to the others.
@@ -99,8 +129,10 @@ namespace LoogaSoft.VirtualGeometry
             return step;
         }
 
-        private void TestChunkShadows()
+        // True when an instance changed.
+        private bool TestChunkShadows()
         {
+            bool changed = false;
             int count = _shadowTestChunks.Count;
             if (_shadowTestChanges.Length < count) _shadowTestChanges = new ulong[Mathf.NextPowerOfTwo(count)];
             if (count >= MinimumParallelChunks)
@@ -122,8 +154,10 @@ namespace LoogaSoft.VirtualGeometry
                     int handle = _chunkSlots[place];
                     _records[handle * InstanceWords + 26] ^= ShadowFarFlag;
                     QueueUpload(handle);
+                    changed = true;
                 }
             }
+            return changed;
         }
 
         // Finds the changes of one chunk, and the camera travel until the next one. Writes only the places of this chunk.
@@ -137,7 +171,7 @@ namespace LoogaSoft.VirtualGeometry
             {
                 int handle = _chunkSlots[start + place];
                 uint flags = _records[handle * InstanceWords + 26];
-                float limit = UnpackViewDistance(flags);
+                float limit = (flags & ShadowDistanceFlag) != 0u ? _shadowDistances[handle] : UnpackViewDistance(flags);
                 if (limit <= 0f || (flags & CastShadowsFlag) == 0) continue;
 
                 float near = limit + ShadowLead;

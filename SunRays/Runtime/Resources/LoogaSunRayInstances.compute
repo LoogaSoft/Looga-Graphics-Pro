@@ -76,6 +76,10 @@ void FindInstances(uint id : SV_DispatchThreadID)
     VgInstanceRecord record = VgLoadInstance(slot);
     if ((record.flags & VG_CAST_SHADOWS) == 0u) return;
 
+    // Past its shadow distance.
+    const uint shadowEnd = VG_SHADOW_FAR | VG_SHADOW_DISTANCE;
+    if ((record.flags & shadowEnd) == shadowEnd) return;
+
     float4x4 place = record.objectToWorld;
     float3 origin = float3(place._m03, place._m13, place._m23);
     float originDistance = length(origin - _SunPlace.xyz);

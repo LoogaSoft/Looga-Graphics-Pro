@@ -55,6 +55,14 @@ namespace LoogaSoft.Instancing
         void SetTransform(int handle, Matrix4x4 localToWorld);
 
         /// <summary>
+        /// Gives an instance another shadow distance (<see cref="VgInstance.ShadowDistance"/>). A sink without shadow distances
+        /// ignores the call.
+        /// </summary>
+        void SetShadowDistance(int handle, float distance)
+        {
+        }
+
+        /// <summary>
         /// Gives an instance other custom data (<see cref="VgInstance.CustomData"/>): the per-instance material data of
         /// shaders with the tag LoogaInstanceAppearance = Data (_LoogaInstanceData).
         /// </summary>

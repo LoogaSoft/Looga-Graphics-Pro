@@ -161,10 +161,16 @@ namespace LoogaSoft.VirtualGeometry
         public const string MaskedShadowPassName = VgMaterials.MaskedShadowPassName;
 
         /// <summary>
-        /// Instance flag: every camera is past the view distance of the instance, so it is not in the shadow pages
-        /// (<see cref="UpdateInstanceShadows"/>). The sun rays use the distance itself.
+        /// Instance flag: every camera is past the view or shadow distance of the instance, so it is not in the shadow pages
+        /// (<see cref="UpdateInstanceShadows"/>). The sun rays use the view distance itself.
         /// </summary>
         internal const uint ShadowFarFlag = 1024u;
+
+        /// <summary>
+        /// Instance flag: the shadow distance is shorter than the view distance (<see cref="VgInstance.ShadowDistance"/>). With
+        /// <see cref="ShadowFarFlag"/>, the sun rays also leave the instance out.
+        /// </summary>
+        internal const uint ShadowDistanceFlag = 2048u;
 
         // Bits 16 to 20 of the flags hold the layer, and bits 21 to 31 the view distance of an instance (PackViewDistance). The
         // flags above use the bits below 16.
@@ -649,6 +655,8 @@ namespace LoogaSoft.VirtualGeometry
                 (_wind.Track(handle, instance.Mesh, instance.Materials) ? WindFlag : 0u) |
                 (uint)Mathf.Clamp(instance.Layer, 0, 31) << LayerShift |
                 PackViewDistance(instance.ViewDistance);
+            _shadowDistances[handle] = instance.ShadowDistance;
+            flags |= ShadowDistanceBit(instance.ShadowDistance, flags);
             int record = handle * InstanceWords;
             _records[record + 24] = (uint)mesh.Slot;
             _records[record + 25] = (uint)_instanceMaterialSets[handle];
@@ -698,6 +706,7 @@ namespace LoogaSoft.VirtualGeometry
                     int record = handles[index] * InstanceWords;
                     _records.AsSpan(like * InstanceWords + 24, 4).CopyTo(_records.AsSpan(record + 24, 4));
                     _records[record + 26] &= ~(MirroredFlag | ShadowFarFlag);
+                    _shadowDistances[handles[index]] = _shadowDistances[like];
                     WriteCustomData(record, customData[index / row]);
                     WriteTransformRecord(handles[index], transforms[index], InstanceMesh(like).Bounds);
                 }
@@ -1097,6 +1106,7 @@ namespace LoogaSoft.VirtualGeometry
             _instanceMeshSlots.Resize(capacity);
             _instanceMaterialSets.Resize(capacity);
             _worldBounds.Resize(capacity);
+            _shadowDistances.Resize(capacity);
             _uploadQueued.Resize(capacity);
             _gpuBounds.Resize(capacity);
             _gpuCasts.Resize(capacity);
@@ -2508,6 +2518,7 @@ namespace LoogaSoft.VirtualGeometry
             _instanceMeshSlots.Dispose();
             _instanceMaterialSets.Dispose();
             _worldBounds.Dispose();
+            _shadowDistances.Dispose();
             _uploadQueued.Dispose();
             _gpuBounds.Dispose();
             _gpuCasts.Dispose();

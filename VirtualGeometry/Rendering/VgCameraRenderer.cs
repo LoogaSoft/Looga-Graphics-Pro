@@ -1303,6 +1303,13 @@ namespace LoogaSoft.VirtualGeometry
             if (_disposed || !Scene.IsSupported) return;
 
             Scene.BeginStreamingFrame();
+            // Here and not with the shadow views: a frame with only ray-traced shadows has none.
+            foreach (Camera camera in cameras)
+            {
+                if (camera.cameraType == CameraType.Preview) continue;
+
+                Scene.UpdateInstanceShadows(camera.transform.position, Time.renderedFrameCount);
+            }
             Scene.Flush();
             // Before the cameras plan their shadows, so a retried fill draws in this frame.
             _fillRetries.Update();

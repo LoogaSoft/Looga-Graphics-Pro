@@ -439,8 +439,9 @@ namespace LoogaSoft.Instancing
             if (!UsesSink(population) || !population.Active[slot] || !population.Visible[slot] ||
                 population.VirtualGeometryHandles.ContainsKey(slot)) return;
 
-            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
             float viewDistance = InstanceViewDistance(population);
+            float shadowDistance = GetShadowDistance(population);
+            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off && shadowDistance > 0f;
             InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
             var handles = new int[parts.Length];
             int added = 0;
@@ -449,7 +450,7 @@ namespace LoogaSoft.Instancing
                 for (; added < parts.Length; added++)
                 {
                     handles[added] = _virtualGeometrySink.Add(parts[added].CreateInstance(population.Transforms[slot],
-                        _layer, castShadows, viewDistance, population.AppearanceCustom(slot)));
+                        _layer, castShadows, viewDistance, shadowDistance, population.AppearanceCustom(slot)));
                 }
                 if (!HoldsVirtualGeometry(population)) population.SinkParts = parts;
                 population.VirtualGeometryHandles.Add(slot, handles);
@@ -471,14 +472,15 @@ namespace LoogaSoft.Instancing
             slots.RemoveAll(slot => !population.Visible[slot] || population.VirtualGeometryHandles.ContainsKey(slot));
             if (slots.Count == 0) return;
 
-            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
             float viewDistance = InstanceViewDistance(population);
+            float shadowDistance = GetShadowDistance(population);
+            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off && shadowDistance > 0f;
             InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
             var instances = new VgInstance[parts.Length];
             for (int part = 0; part < parts.Length; part++)
             {
                 instances[part] = parts[part].CreateInstance(Matrix4x4.identity, _layer, castShadows, viewDistance,
-                    Vector4.zero);
+                    shadowDistance, Vector4.zero);
             }
             var transforms = new Matrix4x4[slots.Count * parts.Length];
             var customData = new Vector4[slots.Count];
@@ -530,6 +532,26 @@ namespace LoogaSoft.Instancing
                 if (population.Quality.ViewDistance > 0 || population.Prototype.NativeLodDistance) continue;
 
                 RefreshVirtualGeometry(population);
+            }
+        }
+
+        // The sink also holds the shadow distance. Only a change from or to 0 (no shadows) registers the instances again.
+        private void RefreshRendererShadowDistance(float previous)
+        {
+            foreach (Population population in _populations)
+            {
+                if (population.Quality.ShadowDistance > 0 || !HoldsVirtualGeometry(population)) continue;
+
+                if (previous > 0f != ShadowDistance > 0f)
+                {
+                    RefreshVirtualGeometry(population);
+                    continue;
+                }
+                float distance = GetShadowDistance(population);
+                foreach (int[] handles in population.VirtualGeometryHandles.Values)
+                {
+                    foreach (int handle in handles) _virtualGeometrySink.SetShadowDistance(handle, distance);
+                }
             }
         }
 

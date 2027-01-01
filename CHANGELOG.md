@@ -6,6 +6,8 @@
 - New: the quality group Terrain (`LoogaQualityGroup.Terrain`) for the look of the ground.
 - Fixed: the draw distance had no effect on single objects and trees that virtual geometry draws. They now stop at their distance, and so do
   their shadows. New: `VgInstance.ViewDistance`.
+- Fixed: the shadow distance had no effect on single objects and trees that virtual geometry draws. New: `VgInstance.ShadowDistance`. A scene with
+  a shadow distance shorter than its draw distance now loses the shadows between them: raise the shadow distance to keep them.
 - New: `LoogaShadowGround.SetLowering`. A terrain with displacement puts the ground of the sun rays and the global illumination below its bumps.
 - Changed: the shadow distance of a prototype (`InstanceQualitySettings.ShadowDistance`) replaces the shadow distance of its renderer, as its view
   distance already does. Before, the shorter one applied, so a longer shadow distance had no effect.

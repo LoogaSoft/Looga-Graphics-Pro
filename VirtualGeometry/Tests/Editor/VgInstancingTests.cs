@@ -234,6 +234,34 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(sink.Live.Count, Is.EqualTo(1), "the instance does not double");
         }
 
+        // A new distance of the renderer does not add the instances again, except from or to no shadows.
+        [Test]
+        public void TheSinkGetsTheShadowDistance()
+        {
+            RequireInstanceRenderer();
+            var sink = new FakeSink();
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer { MaxDistance = 300f, ShadowDistance = 100f };
+            int index = renderer.Register(InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset)));
+            renderer.Add(index, Matrix4x4.identity);
+            Assert.That(sink.ShadowDistance, Is.EqualTo(100f), "the distance of the renderer");
+            int added = sink.Added;
+            renderer.ShadowDistance = 50f;
+            Assert.That(sink.ShadowDistance, Is.EqualTo(50f), "a new distance of the renderer");
+            Assert.That(sink.Added, Is.EqualTo(added), "no new instance");
+            renderer.ShadowDistance = 0f;
+            Assert.That(sink.CastShadows, Is.False, "no shadows");
+            renderer.ShadowDistance = 50f;
+            Assert.That(sink.CastShadows, Is.True);
+            InstanceQualitySettings quality = InstanceQualitySettings.Default;
+            quality.ShadowDistance = 40f;
+            renderer.SetQuality(index, quality);
+            Assert.That(sink.ShadowDistance, Is.EqualTo(40f), "the distance of the prototype");
+            renderer.ShadowDistance = 60f;
+            Assert.That(sink.ShadowDistance, Is.EqualTo(40f), "the prototype keeps its distance");
+            Assert.That(sink.Live.Count, Is.EqualTo(1), "the instance does not double");
+        }
+
         [Test]
         public void GpuResidentRangesFollowTheSink()
         {
@@ -902,6 +930,10 @@ namespace LoogaSoft.VirtualGeometry.Tests
             public readonly Dictionary<int, Matrix4x4> Live = new();
             // The view distance of the last added instance.
             public float ViewDistance;
+            // The same for its shadow distance, or the last SetShadowDistance call.
+            public float ShadowDistance;
+            public bool CastShadows;
+            public int Added;
             public bool Refuse;
             // False while the data of the instances is not on the GPU (VgScene.IsMeshResident).
             public bool Resident = true;
@@ -921,7 +953,15 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(instance.Mesh, Is.Not.Null);
                 Live.Add(_next, instance.LocalToWorld);
                 ViewDistance = instance.ViewDistance;
+                ShadowDistance = instance.ShadowDistance;
+                CastShadows = instance.CastShadows;
+                Added++;
                 return _next++;
+            }
+
+            public void SetShadowDistance(int handle, float distance)
+            {
+                ShadowDistance = distance;
             }
 
             public void SetTransform(int handle, Matrix4x4 localToWorld)

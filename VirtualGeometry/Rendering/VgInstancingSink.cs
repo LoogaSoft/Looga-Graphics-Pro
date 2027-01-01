@@ -111,6 +111,11 @@ namespace LoogaSoft.VirtualGeometry
             VgScene.Default.SetTransform(handle, localToWorld);
         }
 
+        public void SetShadowDistance(int handle, float distance)
+        {
+            VgScene.Default.SetShadowDistance(handle, distance);
+        }
+
         public void SetCustomData(int handle, Vector4 customData)
         {
             VgScene.Default.SetCustomData(handle, customData);

@@ -32,6 +32,12 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public float ViewDistance;
 
+        /// <summary>
+        /// The camera distance in meters past which the instance casts no shadow. 0, or a distance past <see cref="ViewDistance"/>:
+        /// the shadow ends with the instance.
+        /// </summary>
+        public float ShadowDistance;
+
         /// <summary>The GameObject layer (0 to 31), for camera culling masks.</summary>
         public int Layer;
 

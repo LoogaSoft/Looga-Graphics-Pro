@@ -351,7 +351,19 @@ namespace LoogaSoft.Instancing
         }
 
         /// <summary>Shadow distance in meters. The camera distance remains an upper limit.</summary>
-        public float ShadowDistance { get; set; } = float.PositiveInfinity;
+        private float _shadowDistance = float.PositiveInfinity;
+        public float ShadowDistance
+        {
+            get => _shadowDistance;
+            set
+            {
+                if (value == _shadowDistance) return;
+
+                float previous = _shadowDistance;
+                _shadowDistance = value;
+                RefreshRendererShadowDistance(previous);
+            }
+        }
 
         /// <summary>Minimum LOD index for shadows. Zero keeps camera LOD selection.</summary>
         public int MinimumShadowLod { get; set; }

@@ -5,7 +5,7 @@ using Object = UnityEngine.Object;
 
 namespace LoogaSoft.VirtualGeometry.Tests
 {
-    // The view distance of single instances (VgScene.ViewDistance.cs).
+    // The view distance and the shadow distance of single instances (VgScene.ViewDistance.cs).
     public sealed class VgInstanceDistanceTests
     {
         private Material _material;
@@ -120,6 +120,105 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        [Test]
+        public void OnlyAShorterShadowDistanceCounts()
+        {
+            using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+            foreach ((float view, float shadow, bool counts) in new[]
+            {
+                (0f, 0f, false), (30f, 0f, false), (30f, 30f, false), (6000f, 6000f, false), (30f, 50f, false),
+                (30f, float.PositiveInfinity, false), (0f, float.PositiveInfinity, false), (30f, 20f, true), (0f, 20f, true)
+            })
+            {
+                int handle = scene.Add(Instance(Vector3.zero, view, shadow));
+                Assert.That((scene.GetRecord(handle)[26] & VgScene.ShadowDistanceFlag) != 0, Is.EqualTo(counts), $"{view}, {shadow}");
+            }
+        }
+
+        // The camera is at the origin. The instances draw past their shadow distance.
+        [TestCase(false)]
+        [TestCase(true)]
+        public void AnInstanceDrawsPastItsShadowDistance(bool batch)
+        {
+            using var scene = new VgScene { ChangeSink = null, MeshUploadBytesPerFrame = int.MaxValue };
+            var handles = new int[2];
+            if (batch)
+            {
+                scene.Add(new[] { Instance(Vector3.zero, 100f, 30f) },
+                    new[] { Matrix4x4.Translate(new Vector3(0f, 0f, 20f)), Matrix4x4.Translate(new Vector3(0f, 0f, 50f)) },
+                    new Vector4[2], handles);
+            }
+            else
+            {
+                handles[0] = scene.Add(Instance(new Vector3(0f, 0f, 20f), 100f, 30f));
+                handles[1] = scene.Add(Instance(new Vector3(0f, 0f, 50f), 100f, 30f));
+            }
+            int unlimited = scene.Add(Instance(new Vector3(0f, 0f, 51f), 0f));
+            scene.Flush();
+            scene.UpdateInstanceShadows(Vector3.zero, 1);
+            scene.Flush();
+            var cameraObject = new GameObject("VgInstanceDistanceTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                Camera camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                var capacity = new VgCapacity("instance distance test", 1024, 1024, 1024, VgView.PassLists + 1);
+                using var frame = new VgFrameBuffers(VgView.PassLists);
+                using var view = new VgView(frame, capacity, Resources.Load<ComputeShader>("LoogaVgCull"), null, null);
+                Assert.That(Visible(false), Is.EquivalentTo(new[] { (uint)handles[0], (uint)handles[1], (uint)unlimited }));
+                Assert.That(Visible(true), Is.EquivalentTo(new[] { (uint)handles[0], (uint)unlimited }));
+
+                uint[] Visible(bool shadow)
+                {
+                    return VgInstanceChunkTests.Visible(scene, view, frame, capacity, camera, Vector3.zero, Quaternion.identity,
+                        200f, shadow, VgWindCasters.All, 0f, true);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+            }
+        }
+
+        [Test]
+        public void ANewShadowDistanceWorksForACameraAtRest()
+        {
+            var reports = new List<Bounds>();
+            using var scene = new VgScene { ChangeSink = reports.Add, MeshUploadBytesPerFrame = int.MaxValue };
+            int handle = Add(scene, 50f, 0f);
+            int frame = 0;
+            Step();
+            Step();
+            Assert.That(IsFar(scene, handle), Is.False, "no distance");
+            reports.Clear();
+            int version = scene.GeometryVersion;
+
+            Set(20f);
+            Assert.That(IsFar(scene, handle), Is.True, "a shorter distance");
+            Assert.That(reports, Has.Count.EqualTo(1), "the pages under the instance draw again");
+            Assert.That(scene.GeometryVersion, Is.GreaterThan(version), "the sun rays search again");
+            Set(80f);
+            Assert.That(IsFar(scene, handle), Is.False, "a longer distance");
+            Set(20f);
+            Set(0f);
+            Assert.That(IsFar(scene, handle), Is.False, "no distance again");
+            Assert.That(reports, Has.Count.EqualTo(4));
+
+            void Set(float distance)
+            {
+                scene.SetShadowDistance(handle, distance);
+                scene.Flush();
+                Step();
+                Step();
+            }
+
+            void Step()
+            {
+                scene.UpdateInstanceShadows(Vector3.zero, ++frame);
+                scene.Flush();
+            }
+        }
+
         // At every step of a walk, each instance that draws also casts, and none casts far past its distance.
         [Test]
         public void AWalkKeepsTheShadowsOfDrawnInstances()
@@ -159,12 +258,12 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return scene.Add(Instance(new Vector3(0f, 0f, place), viewDistance));
         }
 
-        private VgInstance Instance(Vector3 position, float viewDistance)
+        private VgInstance Instance(Vector3 position, float viewDistance, float shadowDistance = 0f)
         {
             return new VgInstance
             {
                 Mesh = _mesh, LocalToWorld = Matrix4x4.Translate(position), Materials = new[] { _material }, CastShadows = true,
-                ViewDistance = viewDistance
+                ViewDistance = viewDistance, ShadowDistance = shadowDistance
             };
         }
     }
