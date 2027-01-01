@@ -33,6 +33,8 @@ namespace LoogaSoft.GraphicsOptions
             "How sharp the surfaces of objects and plants look. Higher levels need more graphics memory.", Low, Medium, High);
         public static readonly LoogaQualityGroup Foliage = new("foliage", "Foliage",
             "How dense the grass is, and how far away trees move in the wind.", Low, Medium, High, Ultra);
+        public static readonly LoogaQualityGroup Terrain = new("terrain", "Terrain",
+            "Whether the stones and holes of the ground near the player have a real shape.", Low, High);
         public static readonly LoogaQualityGroup Upscaling = new("upscaling", "Upscaling",
             "Whether the game draws fewer pixels and makes the full picture from several frames. This is much faster and a little softer. " +
             "Players choose the upscaler and its mode.",
@@ -50,8 +52,8 @@ namespace LoogaSoft.GraphicsOptions
 
         private static readonly LoogaQualityGroup[] s_all =
         {
-            ViewDistance, Shadows, Textures, Foliage, Upscaling, AntiAliasing, GlobalIllumination, Reflections, Effects,
-            PostProcessing
+            ViewDistance, Shadows, Textures, Foliage, Terrain, Upscaling, AntiAliasing, GlobalIllumination, Reflections,
+            Effects, PostProcessing
         };
 
         private LoogaQualityGroup(string id, string name, string description, params LoogaQualityLevel[] levels)

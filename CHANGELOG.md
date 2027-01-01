@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Fixed: the first save of a new instance set or painted area wrote all its data into the scene file as text.
+- New: the quality group Terrain (`LoogaQualityGroup.Terrain`) for the look of the ground.
+- New: `LoogaShadowGround.SetLowering`. A terrain with displacement puts the ground of the sun rays and the global illumination below its bumps.
 - New: `InstanceSet.SetDistances` changes only the draw distance and the shadow distance of a set.
 - New: `VegetationWind`, `VegetationGrades`, `VegetationCovering` and `CanopySkyVisibility` with their settings classes. Any component can own these
   world features, for example the Looga Terrain component. `VegetationWindField`, `VegetationGradeField`, `VegetationCoveringField` and

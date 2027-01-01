@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using LoogaSoft.Lighting;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -60,6 +61,8 @@ namespace LoogaSoft.SunRays
         private readonly List<Square> _unused = new();
         private int _search;
         private int _nextRead;
+        private float _lowering;
+        private bool _hasChanged;
 
         public SunRayGround(SunRayMeshQueue queue)
         {
@@ -68,15 +71,16 @@ namespace LoogaSoft.SunRays
             TerrainCallbacks.textureChanged += OnTextureChanged;
         }
 
-        /// <summary>True when heights or holes changed after the last search.</summary>
-        public bool HasChanged { get; private set; }
+        /// <summary>True when heights, holes or the lowering of the ground changed after the last search.</summary>
+        public bool HasChanged => _hasChanged || _lowering != LoogaShadowGround.Lowering;
 
         public long TriangleCount { get; private set; }
 
         /// <summary>Lists the squares around a place.</summary>
         public void Find(Vector3 place)
         {
-            HasChanged = false;
+            _hasChanged = false;
+            _lowering = LoogaShadowGround.Lowering;
             _search++;
             _wanted.Clear();
             _nextRead = 0;
@@ -171,7 +175,7 @@ namespace LoogaSoft.SunRays
 
         private void FindSquares(Terrain terrain, TerrainData data, Vector3 place)
         {
-            Vector3 position = terrain.GetPosition();
+            Vector3 position = terrain.GetPosition() + Vector3.down * _lowering;
             float spacing = data.size.x / (data.heightmapResolution - 1);
             for (float tileZ = 0f; tileZ < data.size.z; tileZ += SquareSize)
             for (float tileX = 0f; tileX < data.size.x; tileX += SquareSize)
@@ -323,7 +327,7 @@ namespace LoogaSoft.SunRays
                 if (region.yMax < key.Z - key.Step || region.yMin > key.Z + key.Cells + key.Step) continue;
 
                 square.NeedsMesh = true;
-                HasChanged = true;
+                _hasChanged = true;
             }
         }
         #endregion

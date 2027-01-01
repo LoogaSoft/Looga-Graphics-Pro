@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using LoogaSoft.Lighting;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Jobs;
@@ -26,6 +27,7 @@ namespace LoogaSoft.GlobalIllumination
         private readonly List<Terrain> _changed = new();
         private readonly Dictionary<Terrain, HashSet<Hash128>> _keys = new();
         private readonly Dictionary<Terrain, LoogaGiColors.Ground> _colors = new();
+        private float _lowering;
 
         public GiTerrainSource()
         {
@@ -41,7 +43,7 @@ namespace LoogaSoft.GlobalIllumination
 
         public bool HasChanged()
         {
-            return _changed.Count > 0;
+            return _changed.Count > 0 || _lowering != LoogaShadowGround.Lowering;
         }
 
         public void Gather(GiRaySceneBuilder builder)
@@ -49,15 +51,14 @@ namespace LoogaSoft.GlobalIllumination
             foreach (Terrain terrain in _changed)
             {
                 _colors.Remove(terrain);
-                if (!_keys.TryGetValue(terrain, out HashSet<Hash128> old)) continue;
-
-                foreach (Hash128 key in old)
-                {
-                    builder.Forget(key);
-                }
-                old.Clear();
+                if (_keys.TryGetValue(terrain, out HashSet<Hash128> keys)) Forget(builder, keys);
             }
             _changed.Clear();
+            if (_lowering != LoogaShadowGround.Lowering)
+            {
+                _lowering = LoogaShadowGround.Lowering;
+                foreach (HashSet<Hash128> keys in _keys.Values) Forget(builder, keys);
+            }
 
             foreach (Terrain terrain in Terrain.activeTerrains)
             {
@@ -90,6 +91,15 @@ namespace LoogaSoft.GlobalIllumination
             }
         }
 
+        private static void Forget(GiRaySceneBuilder builder, HashSet<Hash128> keys)
+        {
+            foreach (Hash128 key in keys)
+            {
+                builder.Forget(key);
+            }
+            keys.Clear();
+        }
+
         private static float Distance(Vector3 point, float x, float z, float size)
         {
             float dx = Mathf.Max(x - point.x, 0f, point.x - x - size);
@@ -111,7 +121,7 @@ namespace LoogaSoft.GlobalIllumination
                 _keys.Add(terrain, keys);
             }
             keys.Add(key);
-            var transforms = new List<Matrix4x4> { Matrix4x4.Translate(terrain.GetPosition() + new Vector3(x, 0f, z)) };
+            var transforms = new List<Matrix4x4> { Matrix4x4.Translate(terrain.GetPosition() + new Vector3(x, -_lowering, z)) };
             builder.Want(key, distance, transforms,
                 (out GiProxyData data) => BuildChunk(builder.Materials, terrain, x, z, size, out data));
         }
