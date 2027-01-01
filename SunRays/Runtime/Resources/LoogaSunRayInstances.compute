@@ -45,7 +45,8 @@ void ClearCounts(uint id : SV_DispatchThreadID)
     if (id < _SunCountWords) _SunCountsOut[id] = 0u;
 }
 
-// True when the camera draws the plant of a range: the rule of VgRangeSlotRule (LoogaVgData.hlsl) without the fade.
+// True when the camera draws the plant of a range (the rule of VgRangeSlotRule in LoogaVgPlantFade.hlsl without the fade)
+// and the plant is within the shadow distance of the range.
 bool IsDrawn(uint slot, float distance)
 {
     uint row = VgRangeRow(slot);
@@ -54,6 +55,9 @@ bool IsDrawn(uint slot, float distance)
 
     distance = max(distance - _SunSlack, 0.0);
     if (distance > rules.x) return false;
+
+    float shadowDistance = asfloat(_VgRanges[row + 6u].y);
+    if (shadowDistance > 0.0 && distance > shadowDistance) return false;
 
     uint4 store = _VgRanges[row + 1u];
     float fraction = (float)(_VgStoreSlots[store.z + slot - VG_RANGE_BASE - store.w].y & 0x00FFFFFFu) / 16777216.0;

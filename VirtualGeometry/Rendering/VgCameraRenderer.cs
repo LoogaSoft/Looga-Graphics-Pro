@@ -1308,7 +1308,9 @@ namespace LoogaSoft.VirtualGeometry
             {
                 if (camera.cameraType == CameraType.Preview) continue;
 
-                Scene.UpdateInstanceShadows(camera.transform.position, Time.renderedFrameCount);
+                Vector3 position = camera.transform.position;
+                Scene.UpdateInstanceShadows(position, Time.renderedFrameCount);
+                Scene.UpdateRangeShadows(position, Time.renderedFrameCount);
             }
             Scene.Flush();
             // Before the cameras plan their shadows, so a retried fill draws in this frame.

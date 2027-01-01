@@ -147,6 +147,11 @@ namespace LoogaSoft.VirtualGeometry
             VgScene.Default.SetRangeStore(handle, store);
         }
 
+        public void SetRangeShadowDistance(int handle, float distance)
+        {
+            VgScene.Default.SetRangeShadowDistance(handle, distance);
+        }
+
         public void MarkRangeChanged(int handle)
         {
             VgScene.Default.MarkRangeChanged(handle);

@@ -397,6 +397,37 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(reports, Has.Count.EqualTo(1), "stopping to cast reports the bounds");
         }
 
+        // A new shadow distance applies to a live range: a range near the camera keeps its shadows, a far one loses them with the
+        // next test, and a range without a limit casts again.
+        [Test]
+        public void ALiveRangeTakesANewShadowDistance()
+        {
+            VgMeshData mesh = VgSceneTests.MakeMesh(3, 1f);
+            Matrix4x4[] transforms = Transforms();
+            var reports = new List<Bounds>();
+            using var scene = new VgScene { ChangeSink = reports.Add, MeshUploadBytesPerFrame = int.MaxValue };
+            StoreOwner owner = WriteStore(transforms);
+            int handle = scene.AddRange(Range(mesh, owner, transforms, Count));
+            scene.Flush();
+            bool Casts() => (scene.GetRangeWords(handle)[2] & VgScene.CastShadowsFlag) != 0;
+            Assert.That(Casts(), Is.True, "no limit at the start");
+
+            reports.Clear();
+            int version = scene.GeometryVersion;
+            scene.SetRangeShadowDistance(handle, 30f);
+            scene.UpdateRangeShadows(new Vector3(0f, 0f, -20f), 10);
+            scene.Flush();
+            Assert.That(Casts(), Is.True, "a near camera: it still casts");
+            Assert.That(reports, Is.Not.Empty, "the shadow pages refill");
+            Assert.That(scene.GeometryVersion, Is.GreaterThan(version), "the sun rays search again");
+
+            scene.UpdateRangeShadows(new Vector3(0f, 0f, -500f), 12);
+            Assert.That(Casts(), Is.False, "a far camera: no shadows");
+            scene.SetRangeShadowDistance(handle, 0f);
+            scene.Flush();
+            Assert.That(Casts(), Is.True, "without a limit it casts at each distance");
+        }
+
         [Test]
         public void StoredShadowFadesAheadOfTheCameraMoveLess()
         {

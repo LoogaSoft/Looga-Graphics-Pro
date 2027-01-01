@@ -8,6 +8,8 @@
   their shadows. New: `VgInstance.ViewDistance`.
 - Fixed: the shadow distance had no effect on single objects and trees that virtual geometry draws. New: `VgInstance.ShadowDistance`. A scene with
   a shadow distance shorter than its draw distance now loses the shadows between them: raise the shadow distance to keep them.
+- Fixed: with ray-traced sun shadows, small plants with a shadow distance shorter than their view distance could lose all their shadows or keep
+  them at every distance. A new shadow distance now also reaches the loaded small plants, and 0 turns their shadows off.
 - New: `LoogaShadowGround.SetLowering`. A terrain with displacement puts the ground of the sun rays and the global illumination below its bumps.
 - Changed: the shadow distance of a prototype (`InstanceQualitySettings.ShadowDistance`) replaces the shadow distance of its renderer, as its view
   distance already does. Before, the shorter one applied, so a longer shadow distance had no effect.

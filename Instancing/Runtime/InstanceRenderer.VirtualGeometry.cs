@@ -552,6 +552,11 @@ namespace LoogaSoft.Instancing
                 {
                     foreach (int handle in handles) _virtualGeometrySink.SetShadowDistance(handle, distance);
                 }
+                float rangeDistance = RangeView(population).ShadowDistance;
+                foreach (int[] handles in population.VirtualGeometryRanges.Values)
+                {
+                    foreach (int handle in handles) _virtualGeometrySink.SetRangeShadowDistance(handle, rangeDistance);
+                }
             }
         }
 
@@ -674,7 +679,7 @@ namespace LoogaSoft.Instancing
             if (!UsesSink(population) || !population.UsesStore || population.RebuildPending ||
                 population.VirtualGeometryRanges.ContainsKey(record.Id)) return;
 
-            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
+            bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off && GetShadowDistance(population) > 0f;
             InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
             int[] blocks = RangeDataParts(population);
             Bounds bounds = RangeBounds(population, record);

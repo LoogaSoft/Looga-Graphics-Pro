@@ -95,6 +95,14 @@ namespace LoogaSoft.Instancing
         /// <summary>Gives a range its new place in the store after its block moved.</summary>
         void SetRangeStore(int handle, in VgRangeStore store);
 
+        /// <summary>
+        /// Gives a range another shadow distance (<see cref="VgRangeView.ShadowDistance"/>). A sink without shadow distances
+        /// ignores the call.
+        /// </summary>
+        void SetRangeShadowDistance(int handle, float distance)
+        {
+        }
+
         /// <summary>Tells the sink that a GPU pass wrote new transforms into a range (shadow pages refill).</summary>
         void MarkRangeChanged(int handle);
 

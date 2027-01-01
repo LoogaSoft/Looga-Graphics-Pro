@@ -239,6 +239,25 @@ namespace LoogaSoft.VirtualGeometry
         }
 
         /// <summary>
+        /// Gives a range another shadow distance (<see cref="VgRangeView.ShadowDistance"/>). The shadow pages under it refill.
+        /// </summary>
+        public void SetRangeShadowDistance(int handle, float distance)
+        {
+            CheckRangeLive(handle);
+            RangeEntry entry = _ranges[handle];
+            VgRangeView view = entry.View;
+            if (distance == view.ShadowDistance) return;
+
+            // A range without a limit casts until the next test finds that no camera is near.
+            if (!(view.ShadowDistance > 0f)) entry.ShadowNear = true;
+            view.ShadowDistance = distance;
+            CheckView(view);
+            entry.View = view;
+            ReportRange(entry);
+            QueueRange(handle);
+        }
+
+        /// <summary>
         /// Tells the scene that a GPU pass wrote new transforms into a range. A shadow-casting range marks the shadow
         /// pages under it in the next flush.
         /// </summary>
@@ -661,7 +680,8 @@ namespace LoogaSoft.VirtualGeometry
         /// The shadow casters of the ranges with a shadow distance (<see cref="VgRangeView.ShadowDistance"/>), for one
         /// camera: a range casts while its bounds are within the distance of a camera of this or the last frame, as the
         /// wind dynamic set. It leaves only past the distance over 0.8, so it does not flicker at the border. A change
-        /// writes the GPU entry at once and reports the range bounds, so the cached shadow pages under it refill.
+        /// writes the GPU entry at once and reports the range bounds, so the cached shadow pages under it refill. Call it
+        /// before the flush of each camera frame, also in a frame without shadow views.
         /// </summary>
         internal void UpdateRangeShadows(Vector3 camera, int frame)
         {

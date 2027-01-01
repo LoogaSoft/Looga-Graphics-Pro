@@ -262,6 +262,32 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(sink.Live.Count, Is.EqualTo(1), "the instance does not double");
         }
 
+        // The same for the ranges of a GPU-resident renderer. 0 in the view rules of a range is no limit, so a distance of 0
+        // must take the caster flag.
+        [Test]
+        public void TheRangesGetTheShadowDistance()
+        {
+            RequireInstanceRenderer();
+            var sink = new FakeSink();
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer(gpuResident: true) { MaxDistance = 300f, ShadowDistance = 100f };
+            int index = renderer.Register(InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset)));
+            WriteRange(renderer, index, RangeTransforms(5, 0f));
+            int handle = new List<int>(sink.Ranges.Keys)[0];
+            Assert.That(sink.Ranges[handle].View.ShadowDistance, Is.EqualTo(100f), "the distance of the renderer");
+            renderer.ShadowDistance = 50f;
+            Assert.That(sink.Ranges.ContainsKey(handle), Is.True, "no new range");
+            Assert.That(sink.Ranges[handle].View.ShadowDistance, Is.EqualTo(50f), "a new distance of the renderer");
+            renderer.ShadowDistance = 1000f;
+            Assert.That(sink.Ranges[handle].View.ShadowDistance, Is.Zero, "no limit past the view distance");
+            renderer.ShadowDistance = 0f;
+            Assert.That(sink.Ranges.Count, Is.EqualTo(1));
+            foreach (VgRange range in sink.Ranges.Values) Assert.That(range.CastShadows, Is.False, "no shadows");
+            renderer.ShadowDistance = 1000f;
+            Assert.That(sink.Ranges.Count, Is.EqualTo(1));
+            foreach (VgRange range in sink.Ranges.Values) Assert.That(range.CastShadows, Is.True, "shadows again");
+        }
+
         [Test]
         public void GpuResidentRangesFollowTheSink()
         {
@@ -999,6 +1025,13 @@ namespace LoogaSoft.VirtualGeometry.Tests
                 Assert.That(range.Mesh, Is.Not.Null);
                 Ranges.Add(_next, range);
                 return _next++;
+            }
+
+            public void SetRangeShadowDistance(int handle, float distance)
+            {
+                Assert.That(Ranges.TryGetValue(handle, out VgRange range), Is.True, "a live range gets a distance");
+                range.View.ShadowDistance = distance;
+                Ranges[handle] = range;
             }
 
             public void SetRangeStore(int handle, in VgRangeStore store)

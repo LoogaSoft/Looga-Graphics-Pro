@@ -359,8 +359,6 @@ namespace LoogaSoft.VirtualGeometry
             // The range wind of the shadow casters fades out toward that distance (LoogaVgWindShadowFade.hlsl).
             Vector3 camera = views.Camera.transform.position;
             cmd.SetGlobalVector(WindShadowFadeId, new Vector4(camera.x, camera.y, camera.z, fadesRanges ? windDistance : 0f));
-            // The ranges with a shadow distance cast only near the camera (VgRangeView.ShadowDistance).
-            scene.UpdateRangeShadows(camera, Time.renderedFrameCount);
             // The shadows of the range slots end, or also thin, with the plant fade (LoogaVgPlantFade.hlsl): a mode change
             // refills all their cached pages, a camera move the pages of the ranges whose fade changed.
             int plantShadowMode = VgCameraRenderer.PlantShadowMode;
