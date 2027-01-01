@@ -211,6 +211,29 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(sink.Live.Count, Is.Zero, "dispose");
         }
 
+        // The distance of the prototype replaces the distance of the renderer, as in the mesh path.
+        [Test]
+        public void TheSinkGetsTheViewDistance()
+        {
+            RequireInstanceRenderer();
+            var sink = new FakeSink();
+            InstanceVirtualGeometryHost.Attach(sink);
+            using var renderer = new InstanceRenderer { MaxDistance = 300f };
+            int index = renderer.Register(InstancePrototype.FromPrefab(MakePrefab(_mesh, _material, _asset)));
+            renderer.Add(index, Matrix4x4.identity);
+            Assert.That(sink.ViewDistance, Is.EqualTo(300f), "the distance of the renderer");
+            renderer.MaxDistance = 200f;
+            Assert.That(sink.ViewDistance, Is.EqualTo(200f), "a new distance of the renderer");
+            InstanceQualitySettings quality = InstanceQualitySettings.Default;
+            quality.ViewDistance = 40f;
+            renderer.SetQuality(index, quality);
+            Assert.That(sink.ViewDistance, Is.EqualTo(40f), "the distance of the prototype");
+            renderer.SetQuality(index, InstanceQualitySettings.Default);
+            renderer.MaxDistance = float.PositiveInfinity;
+            Assert.That(sink.ViewDistance, Is.Zero, "no limit");
+            Assert.That(sink.Live.Count, Is.EqualTo(1), "the instance does not double");
+        }
+
         [Test]
         public void GpuResidentRangesFollowTheSink()
         {
@@ -547,7 +570,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             Assert.That(scene.LastFlushUploads, Is.EqualTo(100));
             int handle = sink.Handles[0];
             ReadOnlySpan<uint> record = scene.GetRecord(handle);
-            Assert.That(record[26] >> 8 & 31u, Is.EqualTo(5u), "renderer layer");
+            Assert.That(record[26] >> 16 & 31u, Is.EqualTo(5u), "renderer layer");
             Assert.That(record[26] & VgScene.CastShadowsFlag, Is.EqualTo(VgScene.CastShadowsFlag));
             Assert.That(BitConverter.Int32BitsToSingle((int)record[3]), Is.EqualTo(matrices[0].m03));
             renderer.Dispose();
@@ -877,6 +900,8 @@ namespace LoogaSoft.VirtualGeometry.Tests
         private sealed class FakeSink : IInstanceVirtualGeometrySink
         {
             public readonly Dictionary<int, Matrix4x4> Live = new();
+            // The view distance of the last added instance.
+            public float ViewDistance;
             public bool Refuse;
             // False while the data of the instances is not on the GPU (VgScene.IsMeshResident).
             public bool Resident = true;
@@ -895,6 +920,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
                 Assert.That(instance.Mesh, Is.Not.Null);
                 Live.Add(_next, instance.LocalToWorld);
+                ViewDistance = instance.ViewDistance;
                 return _next++;
             }
 

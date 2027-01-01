@@ -160,7 +160,14 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public const string MaskedShadowPassName = VgMaterials.MaskedShadowPassName;
 
-        // Bits 16 to 20 of the flags hold the layer. The flags above use the bits below 16.
+        /// <summary>
+        /// Instance flag: every camera is past the view distance of the instance, so it is not in the shadow pages
+        /// (<see cref="UpdateInstanceShadows"/>). The sun rays use the distance itself.
+        /// </summary>
+        internal const uint ShadowFarFlag = 1024u;
+
+        // Bits 16 to 20 of the flags hold the layer, and bits 21 to 31 the view distance of an instance (PackViewDistance). The
+        // flags above use the bits below 16.
         private const int LayerShift = 16;
         private const int ClusterWords = VgCluster.Stride / 4;
         // The words of one 16-byte row of the structured buffer views.
@@ -640,7 +647,8 @@ namespace LoogaSoft.VirtualGeometry
                 (instance.ShadowBiasAlongLight ? ShadowAlongLightFlag : 0u) |
                 MaterialSetFlags(_instanceMaterialSets[handle]) |
                 (_wind.Track(handle, instance.Mesh, instance.Materials) ? WindFlag : 0u) |
-                (uint)Mathf.Clamp(instance.Layer, 0, 31) << LayerShift;
+                (uint)Mathf.Clamp(instance.Layer, 0, 31) << LayerShift |
+                PackViewDistance(instance.ViewDistance);
             int record = handle * InstanceWords;
             _records[record + 24] = (uint)mesh.Slot;
             _records[record + 25] = (uint)_instanceMaterialSets[handle];
@@ -689,7 +697,7 @@ namespace LoogaSoft.VirtualGeometry
                     int like = handles[index % row];
                     int record = handles[index] * InstanceWords;
                     _records.AsSpan(like * InstanceWords + 24, 4).CopyTo(_records.AsSpan(record + 24, 4));
-                    _records[record + 26] &= ~MirroredFlag;
+                    _records[record + 26] &= ~(MirroredFlag | ShadowFarFlag);
                     WriteCustomData(record, customData[index / row]);
                     WriteTransformRecord(handles[index], transforms[index], InstanceMesh(like).Bounds);
                 }
@@ -2158,7 +2166,7 @@ namespace LoogaSoft.VirtualGeometry
                 if (!waiting) _uploadQueued[slot] = false;
                 _gpuLive[slot] = live;
 
-                bool casts = live && (records[slot * InstanceWords + 26] & CastShadowsFlag) != 0;
+                bool casts = live && (records[slot * InstanceWords + 26] & (CastShadowsFlag | ShadowFarFlag)) == CastShadowsFlag;
                 Bounds bounds = live ? _worldBounds[slot] : default;
                 if (_gpuCasts[slot] && (!casts || _gpuBounds[slot] != bounds))
                 {

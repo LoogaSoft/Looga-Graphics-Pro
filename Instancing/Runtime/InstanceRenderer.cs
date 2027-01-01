@@ -340,11 +340,13 @@ namespace LoogaSoft.Instancing
             get => _maxDistance;
             set
             {
+                bool changed = value != _maxDistance;
                 _maxDistance = value;
                 foreach (Population population in _populations)
                 {
                     population.UpdateMaterialFade(GetViewDistance(population));
                 }
+                if (changed) RefreshRendererDistance();
             }
         }
 

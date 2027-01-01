@@ -99,7 +99,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         // The sorted visible slots of a box view.
-        private static uint[] Visible(VgScene scene, VgView view, VgFrameBuffers frame, VgCapacity capacity, Camera camera,
+        internal static uint[] Visible(VgScene scene, VgView view, VgFrameBuffers frame, VgCapacity capacity, Camera camera,
             Vector3 center, Quaternion rotation, float half, bool shadow, VgWindCasters casters, float coarsePixels, bool chunks)
         {
             VgCameraRenderer.InstanceChunks = chunks;

@@ -6,6 +6,7 @@
 #pragma kernel PlaceInstances
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgViewDistance.hlsl"
 
 // Keep in sync with SunRayPlants. The counts start after the number of instances.
 #define COUNTS_START 1u
@@ -88,6 +89,9 @@ void FindInstances(uint id : SV_DispatchThreadID)
     float radius = sphere.w * scale;
     float3 center = mul(place, float4(sphere.xyz, 1.0)).xyz;
     float distance = max(length(center - _SunPlace.xyz) - radius, 0.0);
+    // An instance that the camera does not draw (VgScene.PackViewDistance) casts no shadow.
+    float viewDistance = VgInstanceViewDistance(record.flags);
+    if (viewDistance > 0.0 && distance - _SunSlack > viewDistance) return;
     // Small things far away cast no shadow that a pixel shows.
     if (distance > _SunLimits.x && radius < _SunLimits.y) return;
 

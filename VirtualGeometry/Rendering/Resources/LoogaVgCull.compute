@@ -66,6 +66,7 @@
 
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgData.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgPlantFade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgViewDistance.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgShadowPose.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/Shadows/Runtime/Shaders/LoogaShadowPageRects.hlsl"
 
@@ -825,7 +826,7 @@ void CullInstance(uint slot)
     if (meshSlot == VG_DEAD_MESH) return;
 
     VgInstanceRecord instance = VgLoadInstance(slot);
-    if (_VgShadowView != 0u && (instance.flags & VG_CAST_SHADOWS) == 0u) return;
+    if (_VgShadowView != 0u && (instance.flags & (VG_CAST_SHADOWS | VG_SHADOW_FAR)) != VG_CAST_SHADOWS) return;
     // Shadow views of a cached level that must not cache moving casters: the cached fills skip the wind instances of
     // the dynamic set and the level's dynamic view takes only them (VgWindCasters). The CPU keeps the set and reports
     // each change to the shadow cache (VgWind.UpdateDynamic). An instance that leaves it stays in the dynamic views for a
@@ -841,6 +842,8 @@ void CullInstance(uint slot)
     float reach = VgCasterReach(instance.flags, slot);
     float3 center = mul(instance.objectToWorld, float4(mesh.sphere.xyz, 1.0)).xyz;
     float radius = (mesh.sphere.w + reach) * scale;
+    float viewDistance = VgInstanceViewDistance(instance.flags);
+    if (_VgShadowView == 0u && viewDistance > 0.0 && distance(center, _VgLodCamera.xyz) - radius > viewDistance) return;
     VgViewState view = VgGlobalView();
     if (!SphereVisible(view, center, radius) || !TouchesFillPage(view, center, radius)) return;
     if (slot >= VG_RANGE_BASE && RangeSlotViewCulled(slot, center, radius)) return;

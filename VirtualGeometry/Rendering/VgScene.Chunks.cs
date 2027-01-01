@@ -46,6 +46,8 @@ namespace LoogaSoft.VirtualGeometry
         private bool[] _chunkDirty = Array.Empty<bool>();
         private readonly LoogaArray<int> _chunkSlots = new("VG chunk slots");
         private float[] _chunkRecords = Array.Empty<float>();
+        // For each chunk: the camera travel at which its shadows need the next test (VgScene.ViewDistance.cs).
+        private double[] _chunkShadowTests = Array.Empty<double>();
         // For each instance: its place in _chunkSlots, or -1.
         private readonly LoogaArray<int> _chunkPlaces = new("VG chunk places");
         private GraphicsBuffer _chunkRecordBuffer;
@@ -138,6 +140,7 @@ namespace LoogaSoft.VirtualGeometry
                 Array.Resize(ref _chunkDirty, capacity);
                 _chunkSlots.Resize(capacity * ChunkSlots);
                 Array.Resize(ref _chunkRecords, capacity * ChunkWords);
+                Array.Resize(ref _chunkShadowTests, capacity);
                 _chunkSlots.AsSpan().Slice(start).Fill(EmptyChunkSlot);
             }
             _chunkOwners[chunk] = cell;
@@ -167,6 +170,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             if (_dirtyChunks.Count == 0) return;
 
+            _shadowTestsChanged = true;
             int first = int.MaxValue;
             int last = 0;
             // Each chunk writes only its own record, so a load writes its many chunks in parallel.
@@ -229,6 +233,7 @@ namespace LoogaSoft.VirtualGeometry
             Vector3 high = -low;
             float windScale = 0f;
             float casterRadius = 0f;
+            bool limited = false;
             int start = chunk * ChunkSlots;
             int count = _chunkCounts[chunk];
             for (int place = start; place < start + count; place++)
@@ -246,8 +251,12 @@ namespace LoogaSoft.VirtualGeometry
                 uint flags = _records[record + 26];
                 if ((flags & WindFlag) != 0) windScale = Mathf.Max(windScale, scale);
                 // At least a small value: 0 is a chunk without casters.
-                if ((flags & CastShadowsFlag) != 0) casterRadius = Mathf.Max(casterRadius, Mathf.Max(radius, 1e-6f));
+                if ((flags & CastShadowsFlag) == 0) continue;
+
+                casterRadius = Mathf.Max(casterRadius, Mathf.Max(radius, 1e-6f));
+                limited |= flags >> ViewDistanceShift != 0u;
             }
+            _chunkShadowTests[chunk] = limited ? 0.0 : double.PositiveInfinity;
             if (count == 0)
             {
                 low = Vector3.zero;

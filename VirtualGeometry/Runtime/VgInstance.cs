@@ -26,6 +26,12 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         public bool ShadowBiasAlongLight;
 
+        /// <summary>
+        /// The camera distance in meters past which the instance does not draw, and casts no shadow. 0: no limit. The scene keeps
+        /// it in steps of about 0.5 %, rounded up, up to 64 km.
+        /// </summary>
+        public float ViewDistance;
+
         /// <summary>The GameObject layer (0 to 31), for camera culling masks.</summary>
         public int Layer;
 

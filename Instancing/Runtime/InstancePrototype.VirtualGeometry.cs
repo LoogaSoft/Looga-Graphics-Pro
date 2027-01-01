@@ -57,7 +57,9 @@ namespace LoogaSoft.Instancing
             }
 
             // customData: the per-instance material data (InstanceAppearance.Custom, _LoogaInstanceData).
-            internal VgInstance CreateInstance(Matrix4x4 transform, int layer, bool castShadows, Vector4 customData)
+            // viewDistance: see VgInstance.ViewDistance.
+            internal VgInstance CreateInstance(Matrix4x4 transform, int layer, bool castShadows, float viewDistance,
+                Vector4 customData)
             {
                 return new VgInstance
                 {
@@ -66,6 +68,7 @@ namespace LoogaSoft.Instancing
                     Materials = Materials,
                     CastShadows = castShadows && CastShadows,
                     ShadowBiasAlongLight = ShadowBiasAlongLight,
+                    ViewDistance = viewDistance,
                     Layer = layer,
                     RenderingLayerMask = RenderingLayers,
                     CustomData = customData

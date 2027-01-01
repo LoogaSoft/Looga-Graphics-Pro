@@ -440,6 +440,7 @@ namespace LoogaSoft.Instancing
                 population.VirtualGeometryHandles.ContainsKey(slot)) return;
 
             bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
+            float viewDistance = InstanceViewDistance(population);
             InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
             var handles = new int[parts.Length];
             int added = 0;
@@ -448,7 +449,7 @@ namespace LoogaSoft.Instancing
                 for (; added < parts.Length; added++)
                 {
                     handles[added] = _virtualGeometrySink.Add(parts[added].CreateInstance(population.Transforms[slot],
-                        _layer, castShadows, population.AppearanceCustom(slot)));
+                        _layer, castShadows, viewDistance, population.AppearanceCustom(slot)));
                 }
                 if (!HoldsVirtualGeometry(population)) population.SinkParts = parts;
                 population.VirtualGeometryHandles.Add(slot, handles);
@@ -471,11 +472,13 @@ namespace LoogaSoft.Instancing
             if (slots.Count == 0) return;
 
             bool castShadows = population.Quality.ShadowMode != InstanceShadowMode.Off;
+            float viewDistance = InstanceViewDistance(population);
             InstancePrototype.VirtualGeometryPart[] parts = population.Prototype.VirtualGeometry;
             var instances = new VgInstance[parts.Length];
             for (int part = 0; part < parts.Length; part++)
             {
-                instances[part] = parts[part].CreateInstance(Matrix4x4.identity, _layer, castShadows, Vector4.zero);
+                instances[part] = parts[part].CreateInstance(Matrix4x4.identity, _layer, castShadows, viewDistance,
+                    Vector4.zero);
             }
             var transforms = new Matrix4x4[slots.Count * parts.Length];
             var customData = new Vector4[slots.Count];
@@ -510,6 +513,24 @@ namespace LoogaSoft.Instancing
                 if (population.HasEffectors) SetVirtualGeometryEffectors(population, slots[index]);
             }
             VirtualGeometryInstanceCount += slots.Count;
+        }
+
+        // The view distance of the sink instances of a population (VgInstance.ViewDistance), 0 without a limit.
+        private float InstanceViewDistance(Population population)
+        {
+            float distance = GetViewDistance(population);
+            return distance < float.MaxValue ? distance : 0f;
+        }
+
+        // The sink holds the view distance of each population, so a new distance of the renderer registers them again.
+        private void RefreshRendererDistance()
+        {
+            foreach (Population population in _populations)
+            {
+                if (population.Quality.ViewDistance > 0 || population.Prototype.NativeLodDistance) continue;
+
+                RefreshVirtualGeometry(population);
+            }
         }
 
         // The population draws its meshes until the sink changes.

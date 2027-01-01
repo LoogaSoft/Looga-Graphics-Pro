@@ -4,6 +4,8 @@
 
 - Fixed: the first save of a new instance set or painted area wrote all its data into the scene file as text.
 - New: the quality group Terrain (`LoogaQualityGroup.Terrain`) for the look of the ground.
+- Fixed: the draw distance had no effect on single objects and trees that virtual geometry draws. They now stop at their distance, and so do
+  their shadows. New: `VgInstance.ViewDistance`.
 - New: `LoogaShadowGround.SetLowering`. A terrain with displacement puts the ground of the sun rays and the global illumination below its bumps.
 - Changed: the shadow distance of a prototype (`InstanceQualitySettings.ShadowDistance`) replaces the shadow distance of its renderer, as its view
   distance already does. Before, the shorter one applied, so a longer shadow distance had no effect.
