@@ -5,6 +5,11 @@
 - Fixed: the first save of a new instance set or painted area wrote all its data into the scene file as text.
 - New: the quality group Terrain (`LoogaQualityGroup.Terrain`) for the look of the ground.
 - New: `LoogaShadowGround.SetLowering`. A terrain with displacement puts the ground of the sun rays and the global illumination below its bumps.
+- Changed: the shadow distance of a prototype (`InstanceQualitySettings.ShadowDistance`) replaces the shadow distance of its renderer, as its view
+  distance already does. Before, the shorter one applied, so a longer shadow distance had no effect.
+- Changed: the canopy sky occlusion follows the first game camera on the screen when the scene has no main camera.
+- Removed: `TilesPerFrame` and `Observer` of `CanopySkySettings`, and the same settings of `CanopySkyOcclusion`. Four tiles update in each frame,
+  and the occlusion finds the camera by itself.
 - New: `InstanceSet.SetDistances` changes only the draw distance and the shadow distance of a set.
 - New: `VegetationWind`, `VegetationGrades`, `VegetationCovering` and `CanopySkyVisibility` with their settings classes. Any component can own these
   world features, for example the Looga Terrain component. `VegetationWindField`, `VegetationGradeField`, `VegetationCoveringField` and

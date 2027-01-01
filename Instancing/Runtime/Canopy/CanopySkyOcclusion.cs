@@ -24,13 +24,6 @@ namespace LoogaSoft.Instancing
         [Range(2f, 300f)]
         [SerializeField] private float _occlusionMaxDistance = 250f;
 
-        [Header("Update")]
-        [Tooltip("Density and visibility tiles that each frame updates after the first build.")]
-        [Range(1, 32)]
-        [SerializeField] private int _tilesPerFrame = 4;
-        [Tooltip("Optional observer. Empty = the main camera, or the Scene view camera when no main camera renders.")]
-        [SerializeField] private Transform _observer;
-
         private readonly CanopySkyVisibility _field = new();
 
         /// <summary>The field that this component owns.</summary>
@@ -61,8 +54,6 @@ namespace LoogaSoft.Instancing
             settings.MinOcclusion = _minOcclusion;
             settings.OcclusionExponent = _occlusionExponent;
             settings.OcclusionMaxDistance = _occlusionMaxDistance;
-            settings.TilesPerFrame = _tilesPerFrame;
-            settings.Observer = _observer;
         }
     }
 }

@@ -3181,14 +3181,17 @@ namespace LoogaSoft.Instancing
             return splits;
         }
 
+        // As for the view distance, the distance of a prototype replaces the distance of the renderer. A prototype with a view
+        // limit has no shadow beyond it.
         private float GetShadowDistance(Population population)
         {
-            float limit = Mathf.Min(population.Prototype.NativeLodDistance ? float.MaxValue : MaxDistance, ShadowDistance);
+            bool native = population.Prototype.NativeLodDistance;
             if (population.Quality.ShadowDistance > 0)
             {
-                limit = Mathf.Min(limit, population.Quality.ShadowDistance);
+                return native ? population.Quality.ShadowDistance
+                    : Mathf.Min(population.Quality.ShadowDistance, GetViewDistance(population));
             }
-            return limit;
+            return native ? ShadowDistance : Mathf.Min(MaxDistance, ShadowDistance);
         }
 
         // Ordered slot set without per-slot allocation. Ascending iteration keeps uploads in contiguous ranges.

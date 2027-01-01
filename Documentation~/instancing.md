@@ -202,7 +202,7 @@ Use InstanceRenderer.SetQuality for each prototype or InstanceContainer.Configur
 
 Density and MinimumPixels require an explicitly Decorative source without colliders. Density uses stable source keys. It does not remove gameplay records or collision proxies. Use SetVisibilityKey with a persistent source ID when calling the low-level API directly. Containers derive keys from their placement IDs.
 
-ShadowDistance, MinimumShadowLod and ShadowSplits control shadow work independently of camera LOD. A zero distance or split limit inherits the existing renderer policy. ShadowSplits limits leading directional cascades; point and spot projections remain unchanged. ShadowFadeDistance uses stable stochastic whole-instance thinning, not per-pixel shader dithering.
+ShadowDistance, MinimumShadowLod and ShadowSplits control shadow work independently of camera LOD. A shadow distance replaces the shadow distance of the renderer. A zero distance or split limit inherits the existing renderer policy. ShadowSplits limits leading directional cascades; point and spot projections remain unchanged. ShadowFadeDistance uses stable stochastic whole-instance thinning, not per-pixel shader dithering.
 
 ## Optional URP depth occlusion
 

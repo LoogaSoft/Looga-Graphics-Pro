@@ -85,7 +85,7 @@ namespace LoogaSoft.Instancing
         [Min(0)] public float LodBias;
         /// <summary>Shadow casting mode. Inherit keeps source renderer modes.</summary>
         public InstanceShadowMode ShadowMode;
-        /// <summary>Maximum shadow range in metres. Zero inherits the renderer limit.</summary>
+        /// <summary>Maximum shadow range in metres. It replaces the renderer limit. Zero inherits the renderer limit.</summary>
         [Min(0)] public float ShadowDistance;
         /// <summary>Distance band for stable stochastic whole-instance shadow reduction.</summary>
         [Min(0)] public float ShadowFadeDistance;

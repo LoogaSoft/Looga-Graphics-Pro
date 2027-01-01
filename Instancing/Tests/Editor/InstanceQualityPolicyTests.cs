@@ -256,5 +256,38 @@ namespace LoogaSoft.Instancing.EditorTests
                 Object.DestroyImmediate(material);
             }
         }
+
+        [TestCase(0f, 0f, 400f)]
+        [TestCase(0f, 50f, 50f)]
+        [TestCase(0f, 700f, 700f)]
+        [TestCase(0f, 2000f, 1000f)]
+        [TestCase(3000f, 2000f, 2000f)]
+        public void PrototypeShadowDistanceReplacesTheRendererDistance(float view, float shadow, float expected)
+        {
+            var material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+            GameObject cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Object.DestroyImmediate(cube.GetComponent<Collider>());
+            try
+            {
+                cube.GetComponent<Renderer>().sharedMaterial = material;
+                using var renderer = new InstanceRenderer(null) { MaxDistance = 1000f, ShadowDistance = 400f };
+                int prototype = renderer.Register(InstancePrototype.FromPrefab(cube));
+                InstanceQualitySettings quality = InstanceQualitySettings.Default;
+                quality.ViewDistance = view;
+                quality.ShadowDistance = shadow;
+                renderer.SetQuality(prototype, quality);
+
+                BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                object population = ((IList)typeof(InstanceRenderer).GetField("_populations", flags).GetValue(renderer))[prototype];
+                object distance = typeof(InstanceRenderer).GetMethod("GetShadowDistance", flags)
+                    .Invoke(renderer, new[] { population });
+                Assert.That(distance, Is.EqualTo(expected));
+            }
+            finally
+            {
+                Object.DestroyImmediate(cube);
+                Object.DestroyImmediate(material);
+            }
+        }
     }
 }

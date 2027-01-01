@@ -15,10 +15,5 @@ namespace LoogaSoft.Instancing
         [Range(2f, 300f), Tooltip("Foliage farther away than this, in meters, does not occlude. The default reaches the " +
             "crowns of the tallest trees. (Unreal: Sky Light Occlusion Max Distance.)")]
         public float OcclusionMaxDistance = 250f;
-        [Range(1, 32), Tooltip("Tiles that each frame updates after the first build.")]
-        public int TilesPerFrame = 4;
-        [Tooltip("Optional. The field follows this object. Empty: the main camera, or the Scene view camera when no main " +
-            "camera renders.")]
-        public Transform Observer;
     }
 }

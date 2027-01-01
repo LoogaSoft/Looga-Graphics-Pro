@@ -34,6 +34,8 @@ namespace LoogaSoft.Instancing
         private const int MaxBlockInstances = 4096;
         // Realtime seconds after which a camera that did not render loses the observer role.
         private const float ObserverTimeout = 1f;
+        // Tiles of each level that one frame updates after the first build.
+        private const int TilesPerFrame = 4;
 
         private static readonly int EnabledId = Shader.PropertyToID("_LoogaCanopySettings");
         // GPU and CPU time of the field updates in the profiler and in Recorder readings.
@@ -184,7 +186,7 @@ namespace LoogaSoft.Instancing
             for (int i = 0; i < LevelCount; i++)
             {
                 bool jumped = _levels[i].MoveWindow(observer);
-                budgets[i] = jumped || !_levels[i].HasPublished ? int.MaxValue : Settings.TilesPerFrame;
+                budgets[i] = jumped || !_levels[i].HasPublished ? int.MaxValue : TilesPerFrame;
             }
             // All density first: the near level cones continue in the far level.
             for (int i = 0; i < LevelCount; i++)
@@ -216,19 +218,18 @@ namespace LoogaSoft.Instancing
 
         private bool SelectObserver(List<Camera> cameras, out Vector3 position)
         {
-            if (Settings.Observer)
-            {
-                position = Settings.Observer.position;
-                return true;
-            }
-
             float now = Time.realtimeSinceStartup;
             Camera main = Camera.main;
+            bool hasGameCamera = false;
             foreach (Camera camera in cameras)
             {
                 if (!camera) continue;
-                if (camera.cameraType == CameraType.Game && camera == main)
+                // Without a main camera, the first camera that renders to the screen counts. A camera with a target texture can be
+                // a capture or a map.
+                if (!hasGameCamera && camera.cameraType == CameraType.Game &&
+                    (main ? camera == main : !camera.targetTexture))
                 {
+                    hasGameCamera = true;
                     _gamePosition = camera.transform.position;
                     _gameTime = now;
                 }
