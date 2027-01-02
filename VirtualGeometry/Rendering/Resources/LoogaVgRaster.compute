@@ -701,6 +701,11 @@ bool LoadBrickCluster(uint entry, out uint2 visible, out VgInstanceRecord instan
     return VgIsBrick(cluster);
 }
 
+// The brick rectangle takes the pixels with their center in the box, as Unreal Nanite (UE 5.8 NaniteRasterizer.usf
+// ClusterTraceBricks). This margin (in pixels) keeps the edge pixels whose rays still hit, because the box and the rays
+// round differently.
+#define VG_BRICK_CENTER_MARGIN 0.125
+
 // The screen rectangle (first pixel and extent) of a brick of a voxel cluster and the device depth of its nearest box
 // corner (reversed Z: the largest). False when it draws nothing.
 bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick, out int2 first, out uint2 extent,
@@ -733,8 +738,8 @@ bool BrickRect(VgInstanceRecord instance, VgClusterRecord cluster, VgBrick brick
         high = max(high, screen);
     }
     int2 size = (int2)_VgRasterSize.xy;
-    first = max((int2)floor(low), 0);
-    int2 last = min((int2)floor(high), size - 1);
+    first = max((int2)ceil(low - 0.5 - VG_BRICK_CENTER_MARGIN), 0);
+    int2 last = min((int2)floor(high - 0.5 + VG_BRICK_CENTER_MARGIN), size - 1);
     if (any(first > last)) return false;
 
     extent = min((uint2)(last - first + 1), VG_BRICK_MAX_PIXELS);

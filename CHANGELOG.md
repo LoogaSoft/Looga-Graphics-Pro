@@ -6,6 +6,8 @@
 - Changed: dense plants draw faster as virtual geometry (Kubera World at 4K: 0.2 to 0.9 ms less for each frame). The camera sends a cluster to
   the compute raster by its longest triangle edge and not by the size of its box, and the compute raster for opaque triangles is faster. New:
   `VgCameraRenderer.SoftwareEdgePixels` (32; 0 gives the old rule). Stored mesh data gets the edge lengths at its first load, without a new build.
+- Changed: the voxel bricks of far plants draw faster in the camera, because the compute raster tests only the pixels with their center in the
+  box of a brick.
 - Changed: `VgCluster.TriangleCount` is a property of the new field `VgCluster.TriangleWord`, which also holds `VgCluster.LongestEdgeSteps`.
 - Fixed: the opaque leaves of a cut-out material took the alpha test in the compute raster, which cost time for the same picture.
 - Fixed: the first save of a new instance set or painted area wrote all its data into the scene file as text.
