@@ -7,6 +7,24 @@ Shader "LoogaSoft/Grass"
         // Shared foliage input (LoogaFoliageCore.hlsl). Grass keeps the neutral values.
         [HideInInspector] _BaseColor ("Color", Color) = (1, 1, 1, 1)
         [HideInInspector] _Saturation ("Saturation", Float) = 1.0
+        [HideInInspector] _HueShift ("Hue Shift: radians, original color added, axis component (0 unit), plant spread (radians)", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _BaseMapDesaturation ("Base Map Desaturation (before the tint)", Float) = 0
+        [HideInInspector] _WindSkeletonGrid ("Skeleton: grid width, grid height, elements, reach (m)", Vector) = (1, 1, 0, 0)
+        [HideInInspector] _WindSkeletonAngle ("Skeleton: maximum angle of levels 0-3 (rad)", Vector) = (0.02, 0.05, 0.15, 0.25)
+        [HideInInspector] _WindSkeletonFrequency ("Skeleton: frequency of levels 0-3", Vector) = (1, 1.5, 2.2, 3)
+        [HideInInspector] _WindSkeletonParams ("Skeleton: bend length, cross share, bend power, anchor height (m)", Vector) = (1, 0.3, 2, 0)
+        [HideInInspector] _CanopyDepth ("Canopy Depth: amount, unused, core transmission, source (0 crown, 1 vertex)", Vector) = (0, 0.85, 0.3, 0)
+        [HideInInspector] _CanopyShape ("Canopy Shape: core size, underside shade, unused, vertex channel", Vector) = (0.5, 0.5, 0, 0)
+        [HideInInspector] _CanopyCrown ("Canopy Crown: center xyz, radius (Looga Instancing fits it)", Vector) = (0, 4, 0, 3)
+        [HideInInspector] _CanopyCrownSize ("Canopy Crown: half height (Looga Instancing fits it)", Vector) = (3, 0, 0, 0)
+        [HideInInspector] _CrownNormals ("Crown Normals (0 leaf normals, 1 round crown)", Range(0, 1)) = 0
+        [HideInInspector] _CrownNormalsBaked ("Crown Normals Baked (mesh UV3, LoogaCrownNormalBaker)", Float) = 0
+        [HideInInspector] _RegionGrade ("Region Grade (Vegetation Grade Field shades)", Float) = 0
+        [HideInInspector] _LeafVariation ("Leaf Variation: hue (deg), saturation, value, clump size (m)", Vector) = (0, 0, 0, 3)
+        [HideInInspector] _GlowColor ("Glow Color", Color) = (1, 1, 1, 1)
+        [HideInInspector] _GlowParams ("Glow: intensity, world noise scale (1/m), pulse speed, minimum share", Vector) = (0, 0.05, 0.15, 0.2)
+        [HideInInspector] _GlowAlbedoTint ("Glow Tinted By Albedo", Range(0.0, 1.0)) = 0.0
+        [HideInInspector] _FuzzyShading ("Fuzzy Shading: weight at albedo alpha 0, weight at albedo alpha 1", Vector) = (0, 0, 0, 0)
         [Enum(Opaque, 0, Transparent, 1)] _Surface ("Surface Type", Float) = 0.0
         _Cull ("Render Face", Float) = 0.0
         [Enum(Mirror, 0, Flip, 1)] _BackfaceNormalMode ("Backface Normals", Float) = 1.0

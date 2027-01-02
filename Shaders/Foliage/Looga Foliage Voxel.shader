@@ -6,11 +6,15 @@ Shader "LoogaSoft/Foliage Voxel"
         [MainTexture] _BaseMap ("Albedo & Alpha", 2D) = "white" {}
         [MainColor] _BaseColor ("Color", Color) = (1, 1, 1, 1)
         _Saturation ("Saturation", Range(0.0, 1.5)) = 1.0
+        _HueShift ("Hue Shift: radians, original color added, axis component (0 unit), plant spread (radians)", Vector) = (0, 0, 0, 0)
+        _BaseMapDesaturation ("Base Map Desaturation (before the tint)", Float) = 0
         [ToggleUI] _RegionGrade ("Region Grade (Vegetation Grade Field shades)", Float) = 0
         _LeafVariation ("Leaf Variation: hue (deg), saturation, value, clump size (m)", Vector) = (0, 0, 0, 3)
         [NoScaleOffset] _GlowMap ("Glow Map (R)", 2D) = "black" {}
         [HDR] _GlowColor ("Glow Color", Color) = (1, 1, 1, 1)
         _GlowParams ("Glow: intensity, world noise scale (1/m), pulse speed, minimum share", Vector) = (0, 0.05, 0.15, 0.2)
+        _GlowAlbedoTint ("Glow Tinted By Albedo", Range(0.0, 1.0)) = 0.0
+        _FuzzyShading ("Fuzzy Shading: weight at albedo alpha 0, weight at albedo alpha 1", Vector) = (0, 0, 0, 0)
         [Enum(Opaque, 0, Transparent, 1)] _Surface ("Surface Type", Float) = 0.0
         _Cull ("Render Face", Float) = 0.0
         [Enum(Mirror, 0, Flip, 1)] _BackfaceNormalMode ("Backface Normals", Float) = 1.0

@@ -15,10 +15,16 @@ namespace LoogaSoft.Lighting.Tests
             const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
             try
             {
+                // The render pipeline starts with the first picture. The atlases need it.
+                Camera camera = first.AddComponent<Camera>();
+                camera.targetTexture = RenderTexture.GetTemporary(16, 16, 24);
+                camera.Render();
+                RenderTexture.ReleaseTemporary(camera.targetTexture);
+                camera.targetTexture = null;
                 feature.Create();
                 object pass = typeof(LoogaRuntimeVirtualTextureRendererFeature).GetField("_pass", flags).GetValue(feature);
                 var get = pass.GetType().GetMethod("GetCameraResources", flags);
-                object resources = get.Invoke(pass, new object[] { first.AddComponent<Camera>() });
+                object resources = get.Invoke(pass, new object[] { camera });
                 pass.GetType().GetMethod("EnsureResources", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
                     .Invoke(null, new object[] { resources, 512 });
                 var atlas = (UnityEngine.Rendering.RTHandle)resources.GetType().GetField("AlbedoAtlas").GetValue(resources);
@@ -49,8 +55,7 @@ namespace LoogaSoft.Lighting.Tests
             try
             {
                 var update = type.GetMethod("UpdateRenderer");
-                // A default scene handle of zero includes all loaded scenes.
-                type.GetField("_sceneHandle", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(capture, 0);
+                // A new capture has no scene handle, so it includes all loaded scenes.
                 for (int i = 0; i < 100; i++)
                 {
                     cube.transform.position = new Vector3(i * 300 + 10, 0, 10);

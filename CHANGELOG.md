@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Fixed: the first save of a new instance set or painted area wrote all its data into the scene file as text.
+- Fixed: Looga Instancing drew nothing with materials of `LoogaSoft/Grass`, because the shader had no properties for the newer shared foliage
+  values. `LoogaSoft/Foliage Voxel` also has them all now, so the voxels of a far tree take its hue shift and desaturation.
 - New: the quality group Terrain (`LoogaQualityGroup.Terrain`) for the look of the ground.
 - Fixed: the draw distance had no effect on single objects and trees that virtual geometry draws. They now stop at their distance, and so do
   their shadows. New: `VgInstance.ViewDistance`.
