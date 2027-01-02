@@ -20,15 +20,18 @@
 #define SIDE (GROUP + 2u * BORDER)
 #define MINIMUM_HISTORY 0.05
 #define CHANGED_FRAMES 4.0
+// How far a pixel without a history looks for its surface in the last frame, in pixels.
+#define HISTORY_SEARCH 2
 #define FILTER_RADIUS 8.0
-#define FILTER_SAMPLES 4.0
+// Unreal: 4. With 8, fewer specks stay in thin plants, mostly when an upscaler makes the picture.
+#define FILTER_SAMPLES 8.0
 #define FILTER_PLANE_SHARPNESS 10000.0
 #define FILTER_NEW_FRAMES 2.0
 #define FILTER_CERTAINTY_CHANGE 0.15
 // The deviation of the rays above which a pixel is in a soft edge. Unreal filters only from half of the light on and leaves the
 // rest to its anti-aliasing.
 #define FILTER_DEVIATION 0.03
-#define MAXIMUM_FILTER_SAMPLES 8u
+#define MAXIMUM_FILTER_SAMPLES 16u
 // Bits of a tile. LIT: the sun reaches a pixel of it. SHADED: something hides the sun. A tile without a surface has none of them.
 #define LIT 1u
 #define SHADED 2u
@@ -192,6 +195,34 @@ struct History
     float frames;
 };
 
+// Takes the nearest pixel of the last frame that has the same surface. The camera offset of each frame and each step of the camera
+// move a thin leaf to other pixels. Without the search, such a leaf starts again in most frames and its few rays show as specks.
+// Unreal does not have this step.
+bool FindHistory(float2 place, float lastDepth, float range, inout History history)
+{
+    int2 found = -1;
+    float nearest = 1000.0;
+    for (int y = -HISTORY_SEARCH; y <= HISTORY_SEARCH; y++)
+    for (int x = -HISTORY_SEARCH; x <= HISTORY_SEARCH; x++)
+    {
+        const int2 other = int2(floor(place)) + int2(x, y);
+        if (any(other < 0) || any(other >= int2(_SwarmScreenSize))) continue;
+
+        const float2 away = float2(other) + 0.5 - place;
+        const float squared = dot(away, away);
+        if (squared >= nearest || !Fits(_SwarmLastSurface[other].xxxx, lastDepth, range).x) continue;
+
+        nearest = squared;
+        found = other;
+    }
+    if (found.x < 0) return false;
+
+    history.light = _SunLast[found];
+    history.moments = _SunLastMoments[found];
+    history.frames = abs(_SwarmLastSurface[found].y);
+    return true;
+}
+
 bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History history)
 {
     history = (History)0;
@@ -206,7 +237,7 @@ bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History histor
     if (max(moved.x, moved.y) < 1.0 / 64.0)
     {
         const float2 surface = _SwarmLastSurface[pixel];
-        if (!Fits(surface.xxxx, lastDepth, range).x) return false;
+        if (!Fits(surface.xxxx, lastDepth, range).x) return FindHistory(place, lastDepth, range, history);
         history.light = _SunLast[pixel];
         history.moments = _SunLastMoments[pixel];
         history.frames = abs(surface.y);
@@ -221,7 +252,7 @@ bool LoadHistory(uint2 pixel, float3 position, float3 normal, out History histor
     float4 weights = float4((1.0 - blend.x) * (1.0 - blend.y), blend.x * (1.0 - blend.y), (1.0 - blend.x) * blend.y, blend.x * blend.y);
     weights *= float4(upperLeft.w, upperRight.z, lowerLeft.y, lowerRight.x);
     const float sum = dot(weights, 1.0);
-    if (sum < MINIMUM_HISTORY) return false;
+    if (sum < MINIMUM_HISTORY) return FindHistory(place, lastDepth, range, history);
 
     weights /= sum;
     const int2 corner = clamp(int2(first), 0, int2(_SwarmScreenSize) - 2);

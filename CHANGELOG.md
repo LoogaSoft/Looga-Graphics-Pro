@@ -27,6 +27,8 @@
 - New: the setup window (Window > LoogaSoft > Setup). It checks the project, the renderer and the open scene, and sets up what is missing with
   one button. It keeps the choices of the project. It opens by itself one time in a project that is not set up. `LoogaSetup.ApplyAll` does the
   same from a script, and `LoogaSetupProvider` lets another package add lines.
+- Fixed: ray-traced sun shadows had bright specks in thin plants, mostly while the camera moved and with an upscaler. A pixel that loses its
+  surface now finds the shadow of the last frame in the pixels around it. The filter takes 8 samples in place of 4.
 - Fixed: global illumination does not run with Direct3D 11, where it could stop the graphics driver.
 - Fixed: the package did not compile in a project without Unity's VR module.
 - Fixed: with Unity 6.3, the lighting pass drew nothing on solid surfaces, because one compute shader did not compile.
