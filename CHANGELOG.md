@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New: `LoogaGpuMemory.KeepOnCard` keeps a large texture on the graphics card when all programs together need more memory than it has.
 - Changed: dense plants draw faster as virtual geometry (Kubera World at 4K: 0.2 to 0.9 ms less for each frame). The camera sends a cluster to
   the compute raster by its longest triangle edge and not by the size of its box, and the compute raster for opaque triangles is faster. New:
   `VgCameraRenderer.SoftwareEdgePixels` (32; 0 gives the old rule). Stored mesh data gets the edge lengths at its first load, without a new build.
