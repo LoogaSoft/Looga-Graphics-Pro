@@ -42,6 +42,8 @@ namespace LoogaSoft.VirtualGeometry
         // Software raster: the largest cluster screen box and triangle area in pixels (0 = hardware raster only).
         public float SoftwarePixels;
         public float SoftwareTriangleArea;
+        // Camera views: the longest triangle edge in pixels of an opaque cluster in the software raster (0 = the box rule).
+        public float SoftwareEdgePixels;
         // The non-jittered GPU view projection (software list choice, occlusion) and the jittered one of the hardware
         // raster.
         public Matrix4x4 CameraViewProjection;
@@ -304,6 +306,7 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int MeshEntryWordsId = Shader.PropertyToID("_VgMeshEntryWords");
         private static readonly int SoftwarePixelsId = Shader.PropertyToID("_VgSoftwarePixels");
         private static readonly int SoftwareTriangleAreaId = Shader.PropertyToID("_VgSoftwareTriangleArea");
+        private static readonly int SoftwareEdgePixelsId = Shader.PropertyToID("_VgSoftwareEdgePixels");
         private static readonly int CameraViewProjId = Shader.PropertyToID("_VgCameraViewProj");
         private static readonly int ScreenSizeId = Shader.PropertyToID("_VgScreenSize");
         private static readonly int HzbId = Shader.PropertyToID("_VgHzb");
@@ -443,6 +446,9 @@ namespace LoogaSoft.VirtualGeometry
         private readonly ComputeShader _rasterShader;
         private readonly int _rasterClearKernel;
         private readonly int _rasterKernel;
+        private readonly int _rasterAlphaKernel;
+        private readonly int _windRasterKernel;
+        private readonly int _windRasterArgsKernel;
         private readonly int _brickKernel;
         private readonly int _largeArgsKernel;
         private readonly int _largeBrickKernel;
@@ -598,6 +604,9 @@ namespace LoogaSoft.VirtualGeometry
             {
                 _rasterClearKernel = rasterShader.FindKernel("VgRasterClear");
                 _rasterKernel = rasterShader.FindKernel("VgRasterClusters");
+                _rasterAlphaKernel = rasterShader.FindKernel("VgRasterAlphaClusters");
+                _windRasterKernel = rasterShader.FindKernel("VgRasterWindClusters");
+                _windRasterArgsKernel = rasterShader.FindKernel("VgRasterWindArgs");
                 _brickKernel = rasterShader.FindKernel("VgRasterBricks");
                 _largeArgsKernel = rasterShader.FindKernel("VgBrickLargeArgs");
                 _largeBrickKernel = rasterShader.FindKernel("VgRasterLargeBricks");
@@ -836,6 +845,7 @@ namespace LoogaSoft.VirtualGeometry
         private bool RecordMainStart(CommandBuffer cmd, VgScene scene, in VgViewParameters view, VgStandaloneSteps steps)
         {
             PrepareMain(cmd, scene, view);
+            _deformPass = -1;
             if ((steps & VgStandaloneSteps.SelectionClear) != 0)
             {
                 Dispatch(cmd, _clearKernel, scene, 1);
@@ -1009,6 +1019,7 @@ namespace LoogaSoft.VirtualGeometry
             _waveAppendEnabled = view.SoftwarePixels <= 0f;
             cmd.SetKeyword(_shader, _waveAppend, _waveAppendEnabled);
             cmd.SetComputeFloatParam(_shader, SoftwareTriangleAreaId, view.SoftwareTriangleArea);
+            cmd.SetComputeFloatParam(_shader, SoftwareEdgePixelsId, view.SoftwareEdgePixels);
             cmd.SetComputeMatrixParam(_shader, CameraViewProjId, view.CameraViewProjection);
             cmd.SetComputeVectorParam(_shader, ScreenSizeId, new Vector4(view.Width, view.Height, 0f, 0f));
             SetPhase(cmd, 0, view.Occlusion && _hzbValid);
@@ -1484,15 +1495,6 @@ namespace LoogaSoft.VirtualGeometry
                 _frame.EnsureRasterTarget(view.Width * view.Height);
             }
             SetSharedRaster(cmd, _rasterShader, view.SharedRaster);
-            scene.Wind.Bind(cmd, _rasterShader, _rasterKernel);
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshRowsId, scene.MeshData);
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, MeshTableRowsId, scene.MeshTable);
-            scene.BindInstances(cmd, _rasterShader, _rasterKernel);
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, VisibleId, _frame.Visible);
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, DrawArgumentsId, DrawArguments);
-            // The kernel reads the row width of its own dispatch (VgDispatchGrid) from the dispatch arguments.
-            cmd.SetComputeBufferParam(_rasterShader, _rasterKernel, SelectArgumentsId, SelectArguments);
-            BindRasterOutput(cmd, view, _rasterKernel, visibility);
             SetListLayout(cmd, _rasterShader);
             cmd.SetComputeIntParam(_rasterShader, RasterListId, pass * PassLists + PassLists - 1);
             cmd.SetComputeMatrixParam(_rasterShader, RasterViewProjId, view.RasterViewProjection);
@@ -1512,7 +1514,7 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     BinList(cmd, scene, 0, pass * PassLists + PassLists - 1);
                 }
-                DispatchAlphaPasses(cmd, scene, _rasterKernel, (int)dispatchOffset);
+                DispatchTriangleRaster(cmd, scene, view, pass, visibility, (int)dispatchOffset);
             }
             if (scene.BrickMeshCount > 0)
             {
@@ -1547,36 +1549,57 @@ namespace LoogaSoft.VirtualGeometry
             cmd.SetComputeBufferParam(_rasterShader, kernel, RasterTargetId, _frame.RasterTarget);
         }
 
-        // Dispatches a software raster kernel once for the bins without an alpha pass (_VgBrickBin = -1), then once for each
-        // bin with an alpha pass (BrickAlphaPasses), with its alpha texture. Call PrepareBrickBins first in the frame.
-        private void DispatchAlphaPasses(CommandBuffer cmd, VgScene scene, int kernel, int dispatchOffset)
+        // Dispatches the opaque triangle raster for the bins without an alpha pass, then the alpha raster once for each bin
+        // with an alpha pass (BrickAlphaPasses), with its alpha texture. Call PrepareBrickBins first in the frame.
+        private void DispatchTriangleRaster(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int pass,
+            RenderTargetIdentifier visibility, int dispatchOffset)
         {
             bool alpha = DiagnosisTriangleAlpha;
-            cmd.SetComputeBufferParam(_rasterShader, kernel, BrickBinFlagsId, alpha ? _brickBinFlags : NoBrickBinFlags());
-            cmd.SetComputeBufferParam(_rasterShader, kernel, MaterialBinsId, scene.MaterialBins ?? _noMaterialBins);
-            BindRasterBinsRead(cmd, kernel);
             bool binned = _rasterBinned && alpha;
             cmd.SetComputeIntParam(_rasterShader, RasterBinnedId, binned ? 1 : 0);
-            int passes = alpha ? _brickAlphaPasses.Count : 0;
-            for (int alphaPass = -1; alphaPass < passes; alphaPass++)
+            BindTriangleKernel(cmd, scene, view, _windRasterKernel, pass, visibility);
+            if (HasRasterDeform(pass))
             {
-                SetAlphaPass(cmd, kernel, alphaPass);
-                DispatchRaster(cmd, kernel, 0, alphaPass, dispatchOffset, binned);
+                BindTriangleKernel(cmd, scene, view, _rasterKernel, pass, visibility);
+                DispatchRaster(cmd, _rasterKernel, 0, -1, dispatchOffset, binned);
+                GraphicsBuffer arguments = binned ? WriteWindRasterArgs(cmd, _rasterBins, RasterBinWord(0, 0) * 4) :
+                    WriteWindRasterArgs(cmd, SelectArguments, dispatchOffset);
+                cmd.DispatchCompute(_rasterShader, _windRasterKernel, arguments, 0);
+            }
+            else
+            {
+                DispatchRaster(cmd, _windRasterKernel, 0, -1, dispatchOffset, binned);
+            }
+            if (!alpha || _brickAlphaPasses.Count == 0) return;
+
+            BindTriangleKernel(cmd, scene, view, _rasterAlphaKernel, pass, visibility);
+            for (int alphaPass = 0; alphaPass < _brickAlphaPasses.Count; alphaPass++)
+            {
+                (int bin, Texture texture, Vector4 scale, float cutoff) = _brickAlphaPasses[alphaPass];
+                cmd.SetComputeIntParam(_rasterShader, BrickBinId, bin);
+                SetBrickAlphaTexture(cmd, _rasterAlphaKernel, texture, scale, cutoff);
+                DispatchRaster(cmd, _rasterAlphaKernel, 0, alphaPass, dispatchOffset, binned);
             }
         }
 
-        // The bin and the alpha texture of an alpha pass (-1: the bins without an alpha pass) for a raster kernel.
-        private void SetAlphaPass(CommandBuffer cmd, int kernel, int alphaPass)
+        // The buffers of a triangle raster kernel for the software list of a pass.
+        private void BindTriangleKernel(CommandBuffer cmd, VgScene scene, in VgViewParameters view, int kernel, int pass,
+            RenderTargetIdentifier visibility)
         {
-            if (alphaPass < 0)
-            {
-                cmd.SetComputeIntParam(_rasterShader, BrickBinId, -1);
-                SetBrickAlphaTexture(cmd, kernel, Texture2D.whiteTexture, new Vector4(1f, 1f, 0f, 0f), -1f);
-                return;
-            }
-            (int bin, Texture texture, Vector4 scale, float cutoff) = _brickAlphaPasses[alphaPass];
-            cmd.SetComputeIntParam(_rasterShader, BrickBinId, bin);
-            SetBrickAlphaTexture(cmd, kernel, texture, scale, cutoff);
+            scene.Wind.Bind(cmd, _rasterShader, kernel);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, MeshRowsId, scene.MeshData);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, MeshTableRowsId, scene.MeshTable);
+            scene.BindInstances(cmd, _rasterShader, kernel);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, VisibleId, _frame.Visible);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, DrawArgumentsId, DrawArguments);
+            // The kernel reads the row width of its own dispatch (VgDispatchGrid) from the dispatch arguments.
+            cmd.SetComputeBufferParam(_rasterShader, kernel, SelectArgumentsId, SelectArguments);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, BrickBinFlagsId,
+                DiagnosisTriangleAlpha ? _brickBinFlags : NoBrickBinFlags());
+            cmd.SetComputeBufferParam(_rasterShader, kernel, MaterialBinsId, scene.MaterialBins ?? _noMaterialBins);
+            BindRasterBinsRead(cmd, kernel);
+            BindDeformForRaster(cmd, kernel, pass);
+            BindRasterOutput(cmd, view, kernel, visibility);
         }
 
         // One raster dispatch of an alpha pass: from the raster bin of the pass (set 0 the software list), or without
@@ -1617,6 +1640,7 @@ namespace LoogaSoft.VirtualGeometry
         {
             _rasterBinned = UseRasterBins && _brickAlphaPasses.Count > 0 && _brickAlphaPasses.Count < MaximumRasterBins;
             cmd.SetComputeIntParam(_rasterShader, RasterBinnedId, _rasterBinned ? 1 : 0);
+            cmd.SetComputeIntParam(_rasterShader, RasterBinCountId, 1 + _brickAlphaPasses.Count);
             if (!_rasterBinned) return;
 
             int softwareCapacity = 2 * Math.Max(_listCapacities[HardwareLists],
@@ -1632,7 +1656,6 @@ namespace LoogaSoft.VirtualGeometry
                 };
             }
             SetInts(cmd, _rasterShader, RasterBinRegionsId, 0, softwareCapacity, softwareCapacity, brickCapacity);
-            cmd.SetComputeIntParam(_rasterShader, RasterBinCountId, 1 + _brickAlphaPasses.Count);
         }
 
         // Sorts the entries of a list (set 0 the software list, 1 the brick list) by raster bin: start, count, prefix
@@ -2052,14 +2075,15 @@ namespace LoogaSoft.VirtualGeometry
             return _frame.BrickList(pass);
         }
 
-        // The masked bins whose material names an alpha texture (BrickAlphaTag) and is masked now.
+        // The bins whose triangles need an alpha test and whose material names an alpha texture (BrickAlphaTag) and is masked
+        // now. Opaque leaves of a masked material have a bin of their own without an alpha pass.
         private void FindBrickBins(VgScene scene)
         {
             Array.Clear(_brickBinBits, 0, _brickBinBits.Length);
             _brickAlphaPasses.Clear();
             for (int bin = 0; bin < scene.MaterialBinSlots && bin < VgScene.MaximumMaterialBins; bin++)
             {
-                if (!scene.IsMaskedBin(bin)) continue;
+                if (!scene.IsCutOutBin(bin)) continue;
 
                 Material material = scene.GetMaterialBin(bin);
                 if (material == null || !VgMaterials.IsMasked(material)) continue;

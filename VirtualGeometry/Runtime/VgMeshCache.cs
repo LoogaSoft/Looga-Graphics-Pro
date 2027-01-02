@@ -805,17 +805,39 @@ namespace LoogaSoft.VirtualGeometry
 
             try
             {
-                using var reader = new BinaryReader(File.OpenRead(path));
-                VgMeshData loaded = findLoaded?.Invoke(VgMeshSerializer.ReadSourceHash(reader));
-                if (loaded != null) return loaded;
+                VgMeshData data;
+                long oldClusters;
+                using (var reader = new BinaryReader(File.OpenRead(path)))
+                {
+                    VgMeshData loaded = findLoaded?.Invoke(VgMeshSerializer.ReadSourceHash(reader));
+                    if (loaded != null) return loaded;
 
-                reader.BaseStream.Position = 0;
-                return VgMeshSerializer.Read(reader);
+                    reader.BaseStream.Position = 0;
+                    data = VgMeshSerializer.Read(reader, out oldClusters);
+                }
+                if (oldClusters >= 0) StoreEdges(path, oldClusters, data);
+                return data;
             }
             catch (Exception exception) when (exception is IOException || exception is InvalidDataException)
             {
                 // A damaged or old file builds again.
                 return null;
+            }
+        }
+
+        // Adds the edge lengths that the load found to a file of an older package version, so the next load does not find them
+        // again. Only the cluster records change, and a record with and without the length is valid: a stopped editor leaves
+        // no damaged file.
+        private static void StoreEdges(string path, long start, VgMeshData data)
+        {
+            try
+            {
+                using FileStream stream = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                VgMeshSerializer.WriteClusters(stream, start, data.Clusters);
+            }
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+            {
+                // Another reader has the file open. The next load tries again.
             }
         }
 

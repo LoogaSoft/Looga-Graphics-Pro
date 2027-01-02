@@ -982,7 +982,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
-        private static bool CreateWindMaterial(out Texture2D texture, out Material material)
+        internal static bool CreateWindMaterial(out Texture2D texture, out Material material)
         {
             const int gridWidth = 8;
             texture = null;
@@ -1015,7 +1015,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
             return true;
         }
 
-        private static VgMeshData BuildWindMesh()
+        internal static VgMeshData BuildWindMesh()
         {
             const int gridWidth = 8;
             VgMeshSource source = VgMeshTests.MakeRockSource(4, 1f);
@@ -1121,7 +1121,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         // The wind field globals (VegetationWindField.hlsl): a test field and the restore of the values before it.
-        private sealed class FieldGlobals
+        internal sealed class FieldGlobals
         {
             private static readonly string[] Vectors =
             {

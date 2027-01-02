@@ -2408,6 +2408,7 @@ namespace LoogaSoft.VirtualGeometry
                 data.Clusters.Dispose();
                 data.Clusters = sorted;
                 data.AttributeRanges = sortedRanges;
+                VgClusterEdges.Fill(data);
             }
             finally
             {

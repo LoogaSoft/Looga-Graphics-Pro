@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using Unity.Collections;
@@ -15,6 +16,7 @@ namespace LoogaSoft.VirtualGeometry
         // "LVGM" in little-endian order.
         private const uint Magic = 0x4D47564C;
         private const int ReadBlock = 1 << 20;
+        private const int WriteBlock = 1 << 16;
 
         /// <summary>Writes the data to bytes.</summary>
         public static byte[] Write(VgMeshData data)
@@ -94,6 +96,14 @@ namespace LoogaSoft.VirtualGeometry
         /// </exception>
         public static VgMeshData Read(BinaryReader reader)
         {
+            return Read(reader, out long _);
+        }
+
+        // oldClusters: where the cluster records start in the stream when this call had to find their edge lengths
+        // (VgClusterEdges), else -1.
+        internal static VgMeshData Read(BinaryReader reader, out long oldClusters)
+        {
+            oldClusters = -1;
             try
             {
                 if (reader.ReadUInt32() != Magic) throw new InvalidDataException("The data is not virtual geometry.");
@@ -133,6 +143,8 @@ namespace LoogaSoft.VirtualGeometry
                         Precision = reader.ReadSByte()
                     };
                 }
+                // The record count comes before the records.
+                long clusterStart = reader.BaseStream.Position + sizeof(int);
                 data.Clusters = ReadClusters(reader);
                 data.Positions = ReadWords(reader);
                 data.Attributes = ReadWords(reader);
@@ -148,12 +160,39 @@ namespace LoogaSoft.VirtualGeometry
                 {
                     throw new InvalidDataException("The virtual geometry data is damaged: " + damage + ".");
                 }
+                if (VgClusterEdges.IsMissing(data))
+                {
+                    VgClusterEdges.Fill(data);
+                    oldClusters = clusterStart;
+                }
                 return data;
             }
             catch (EndOfStreamException exception)
             {
                 throw new InvalidDataException("The virtual geometry data is truncated.", exception);
             }
+            catch (IndexOutOfRangeException exception)
+            {
+                // A cluster whose vertices or triangles are outside the streams (VgClusterEdges).
+                throw new InvalidDataException("The virtual geometry data is damaged.", exception);
+            }
+        }
+
+        /// <summary>
+        /// Writes the cluster records at a position of a stream that <see cref="Write(BinaryWriter, VgMeshData)"/> wrote.
+        /// </summary>
+        internal static void WriteClusters(Stream stream, long start, VgClusters clusters)
+        {
+            stream.Position = start;
+            Span<byte> bytes = MemoryMarshal.AsBytes(clusters.AsSpan());
+            byte[] block = ArrayPool<byte>.Shared.Rent(WriteBlock);
+            for (int offset = 0; offset < bytes.Length; offset += WriteBlock)
+            {
+                int count = Math.Min(WriteBlock, bytes.Length - offset);
+                bytes.Slice(offset, count).CopyTo(block);
+                stream.Write(block, 0, count);
+            }
+            ArrayPool<byte>.Shared.Return(block);
         }
 
         #region Helpers

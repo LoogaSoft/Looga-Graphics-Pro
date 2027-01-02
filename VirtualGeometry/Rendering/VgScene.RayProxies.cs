@@ -201,7 +201,7 @@ namespace LoogaSoft.VirtualGeometry
                     int word = cluster * ClusterWords;
                     if (!(Float(records[word + LodErrorWord]) <= error && error < Float(records[word + 19]))) continue;
 
-                    int count = (int)records[word + 28];
+                    int count = (int)(records[word + 28] & VgCluster.TriangleCountMask);
                     if (count == 0 || count > VgMeshData.MaximumClusterTriangles) continue;
 
                     complete = proxy.States == null || cluster < proxy.States.Length &&
@@ -231,7 +231,7 @@ namespace LoogaSoft.VirtualGeometry
                 ranges.Add(((int)proxy.Records[word + PositionStartWord],
                     ((int)proxy.Records[word + 26] * positionBits + 31) / 32 + 1));
                 ranges.Add(((int)proxy.Records[word + TriangleStartWord],
-                    ((int)proxy.Records[word + 28] * triangleBits + 31) / 32 + 1));
+                    ((int)(proxy.Records[word + 28] & VgCluster.TriangleCountMask) * triangleBits + 31) / 32 + 1));
             }
             ranges.Sort((a, b) => a.Start.CompareTo(b.Start));
 
@@ -268,7 +268,7 @@ namespace LoogaSoft.VirtualGeometry
                 int indexBits = (int)((packing >> 15) & 15u);
                 int materialBits = (int)((packing >> 19) & 7u);
                 int vertices = (int)records[word + 26];
-                int triangles = (int)records[word + 28];
+                int triangles = (int)(records[word + 28] & VgCluster.TriangleCountMask);
                 uint materialMask = records[word + 30];
                 float step = Float(records[word + 31]);
                 if (!FindWords(proxy, (int)records[word + PositionStartWord], out uint[] positionWords, out int positionStart) ||

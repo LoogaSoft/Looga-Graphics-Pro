@@ -135,6 +135,8 @@ struct VgClusterRecord
     uint level;
     uint materialMask;
     float positionStep;
+    // The longest triangle edge in object units, 0 when it is not known (VgCluster.LongestEdgeSteps).
+    float longestEdge;
 };
 
 // The first row of the range entry of a range slot.
@@ -293,11 +295,13 @@ VgClusterRecord VgLoadCluster(uint clusterId)
     cluster.attributeStart = row6.y;
     cluster.vertexCount = row6.z;
     cluster.triangleStart = row6.w;
-    cluster.triangleCount = row7.x;
+    // Bits 0 to 7 the triangle count, bits 8 to 31 the longest edge in grid steps (VgCluster.TriangleWord).
+    cluster.triangleCount = row7.x & 0xFFu;
     // Bits 0 to 7 the level, bits 8 to 31 the card index + 1 of an assembly card cluster (VgCluster.Level).
     cluster.level = row7.y;
     cluster.materialMask = row7.z;
     cluster.positionStep = asfloat(row7.w);
+    cluster.longestEdge = (float)(row7.x >> 8) * cluster.positionStep;
     return cluster;
 }
 

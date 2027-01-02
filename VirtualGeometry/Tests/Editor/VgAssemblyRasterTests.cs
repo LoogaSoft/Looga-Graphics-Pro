@@ -86,6 +86,127 @@ namespace LoogaSoft.VirtualGeometry.Tests
             }
         }
 
+        // The camera sends clusters with short edges to the software raster, also when their boxes are large. Both rasters must
+        // cover the same pixels at the same depths.
+        [Test]
+        public void SoftwareRasterDrawsThePictureOfTheHardwareRaster()
+        {
+            if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
+
+            VgMeshData rock = VgMeshBuilder.Build(VgMeshTests.MakeRockSource(5, 1f), VgMeshSettings.Default);
+            var material = new Material(Shader.Find(VgSceneTests.TestShaderName));
+            var cameraObject = new GameObject("VgAssemblyRasterTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            var visibility = new RenderTexture(Size, Size, GraphicsFormat.R32G32_UInt, GraphicsFormat.None);
+            var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            try
+            {
+                var camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 1000f;
+                // The sphere of the rock at the center and at a corner of the picture, where the perspective stretches edges.
+                foreach (Vector3 offset in new[] { new Vector3(0f, 0f, -2.5f), new Vector3(0.9f, 0.9f, -2.5f) })
+                {
+                    Vector3 center = rock.Sphere;
+                    camera.transform.SetPositionAndRotation(center + offset * rock.Sphere.w, Quaternion.identity);
+                    ulong[] a = Render(rock, material, camera, visibility, depth, false, out int software);
+                    ulong[] b = Render(rock, material, camera, visibility, depth, true, out _);
+                    Compare(a, b, out int covered, out int mismatched, out float largest);
+                    if (software == 0) Assert.Ignore("The GPU has no software raster.");
+
+                    Debug.Log($"VgAssemblyRasterTests {offset}: {covered} pixels, {mismatched} differ, largest depth step " +
+                        $"{largest:E2}, {software} software clusters");
+                    Assert.That(covered, Is.GreaterThan(1000), "the rock covers pixels");
+                    Assert.That(mismatched, Is.LessThanOrEqualTo(2), "the same pixels");
+                    Assert.That(largest, Is.LessThan(1e-4f), "the same depths");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(material);
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+            }
+        }
+
+        // The software raster reads the vertices of the vertex pre-pass. The clusters that the pre-pass has no room for, or all
+        // clusters without a pre-pass, move in a kernel of their own. Each way must give the picture of the hardware raster.
+        [Test]
+        public void WindClustersRasterTheSameWithAndWithoutStoredVertices()
+        {
+            if (!ClusterDagBuilder.IsSupported) Assert.Ignore("The cluster build needs a Windows x64 editor.");
+            if (!VgWindTests.CreateWindMaterial(out Texture2D texture, out Material material))
+            {
+                Assert.Ignore("The LoogaSoft/Foliage shader is not in the project.");
+            }
+            var field = new VgWindTests.FieldGlobals();
+            int capacity = VgCameraRenderer.VertexPrepassCapacity;
+            bool softwareList = VgCameraRenderer.VertexPrepassSoftwareList;
+            float? time = VgWind.FixedTime;
+            var rest = new Material(Shader.Find(VgSceneTests.TestShaderName));
+            var cameraObject = new GameObject("VgAssemblyRasterTests camera") { hideFlags = HideFlags.HideAndDontSave };
+            var visibility = new RenderTexture(Size, Size, GraphicsFormat.R32G32_UInt, GraphicsFormat.None);
+            var depth = new RenderTexture(Size, Size, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            try
+            {
+                field.SetTestField();
+                // Every picture at the same moment of the motion.
+                VgWind.FixedTime = 2.7f;
+                // Opaque leaves: cut-out clusters take the box rule and the alpha raster.
+                material.SetFloat("_AlphaClip", 0f);
+                VgMeshData mesh = VgWindTests.BuildWindMesh();
+                var camera = cameraObject.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 1000f;
+                Vector3 center = mesh.Sphere;
+                camera.transform.SetPositionAndRotation(center + Vector3.back * (4f * mesh.Sphere.w), Quaternion.identity);
+
+                ulong[] hardware = Render(mesh, material, camera, visibility, depth, true, out _, true);
+                Compare(hardware, Render(mesh, rest, camera, visibility, depth, true, out _), out _, out int moved, out _);
+                Assert.That(moved, Is.GreaterThan(20), "the wind moves the mesh");
+                foreach ((string name, int room, bool stored) in new[]
+                {
+                    ("all vertices stored", capacity, true), ("a full store", 200, true), ("no stored vertices", capacity, false)
+                })
+                {
+                    VgCameraRenderer.VertexPrepassCapacity = room;
+                    VgCameraRenderer.VertexPrepassSoftwareList = stored;
+                    ulong[] picture = Render(mesh, material, camera, visibility, depth, false, out int software, true);
+                    if (software == 0) Assert.Ignore("The GPU has no software raster.");
+
+                    Compare(picture, hardware, out int covered, out int mismatched, out float largest);
+                    Debug.Log($"VgAssemblyRasterTests wind, {name}: {covered} pixels, {mismatched} differ, {moved} moved, " +
+                        $"largest depth step {largest:E2}, {software} software clusters");
+                    Assert.That(covered, Is.GreaterThan(1000), $"{name}: the mesh covers pixels");
+                    Assert.That(mismatched, Is.LessThanOrEqualTo(2), $"{name}: the same pixels");
+                    Assert.That(largest, Is.LessThan(1e-4f), $"{name}: the same depths");
+                }
+            }
+            finally
+            {
+                VgCameraRenderer.VertexPrepassCapacity = capacity;
+                VgCameraRenderer.VertexPrepassSoftwareList = softwareList;
+                VgWind.FixedTime = time;
+                field.Restore();
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(rest);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(texture);
+                visibility.Release();
+                depth.Release();
+                Object.DestroyImmediate(visibility);
+                Object.DestroyImmediate(depth);
+            }
+        }
+
         // Stage F L3: a rigid part cluster is placed by the 3 x 4 transform of its instance record. At full detail the
         // assembly must cover the pixels of the expanded mesh (the decoded plain triangles and every decoded part placed by
         // its transform) at the same depths.
@@ -248,7 +369,7 @@ namespace LoogaSoft.VirtualGeometry.Tests
 
         // The visibility values (low word id, high word depth bits) of one mesh at the finest level of detail.
         private static ulong[] Render(VgMeshData data, Material material, Camera camera, RenderTexture visibility,
-            RenderTexture depth, bool hardwareOnly, out int softwareClusters)
+            RenderTexture depth, bool hardwareOnly, out int softwareClusters, bool wind = false)
         {
             using var scene = new VgScene { ChangeSink = null };
             using var renderer = new VgCameraRenderer(scene);
@@ -263,6 +384,10 @@ namespace LoogaSoft.VirtualGeometry.Tests
             scene.Add(new VgInstance { Mesh = data, LocalToWorld = Matrix4x4.identity, Materials = new[] { material } });
             scene.Flush();
             using var cmd = new CommandBuffer { name = "VgAssemblyRasterTests" };
+            // 0 pixels per radian: every level moves.
+            if (wind) scene.Wind.Record(cmd, scene, camera.transform.position, 0f);
+            // URP sets the camera position in a real frame. The hardware raster turns two-sided triangles to it.
+            cmd.SetGlobalVector("_WorldSpaceCameraPos", camera.transform.position);
             renderer.RecordStandalone(cmd, camera, Size, Size, visibility, depth, VgStandaloneSteps.MainSelection |
                 VgStandaloneSteps.ClearTargets | VgStandaloneSteps.RasterClear | VgStandaloneSteps.HardwareBins |
                 VgStandaloneSteps.SoftwareRaster | VgStandaloneSteps.Merge);

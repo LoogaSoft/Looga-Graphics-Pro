@@ -1,9 +1,10 @@
 // Looga virtual geometry: the software raster of small clusters. VgSelectClusters puts clusters with small triangles in
 // the software list of the pass (3 or 7), also the small clusters of masked instances with software alpha
 // (VG_MASKED_SOFTWARE): VgView dispatches the list once for the bins without an alpha pass and once for each bin with one,
-// whose triangles pass the alpha test of their material per pixel. VgRasterClusters runs one group for each cluster of that list: the group transforms each
-// cluster vertex once into group-shared memory, then each thread rasterizes one triangle. The coverage rules are the
-// D3D rules of the hardware raster: vertices snap to 8 subpixel bits, integer edge functions at pixel centers, the
+// whose triangles pass the alpha test of their material per pixel (VgRasterAlphaClusters). VgRasterClusters draws the bins
+// without an alpha pass, which hold almost all triangles. Both run one group for each cluster: the group transforms each
+// cluster vertex once into group-shared memory, then each thread rasterizes triangles. The coverage rules are the
+// D3D rules of the hardware raster: vertices snap to 8 subpixel bits, edge functions at pixel centers, the
 // top-left rule. For each covered pixel center, the thread writes InterlockedMax64(depth << 32 | id) into a 64-bit
 // buffer (reversed Z: a larger depth is nearer). The id is the id of the hardware visibility raster. The VgMerge pass
 // copies the buffer into the visibility target and the depth, with the depth test against the hardware raster.
@@ -20,6 +21,9 @@
 #pragma kernel VgRasterBinPrefix
 #pragma kernel VgRasterBinScatter
 #pragma kernel VgRasterTextureProbe
+#pragma kernel VgRasterAlphaClusters
+#pragma kernel VgRasterWindArgs
+#pragma kernel VgRasterWindClusters
 #pragma use_dxc
 #pragma require int64
 #pragma require int64bufferatomics
@@ -34,9 +38,10 @@
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgRasterCommon.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgBrickMarch.hlsl"
 #include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgPlantFade.hlsl"
+#include "Packages/com.loogasoft.loogagraphicspro/VirtualGeometry/Rendering/ShaderLibrary/LoogaVgDeform.hlsl"
 
 // The alpha passes of masked triangles (VG_MASKED_SOFTWARE; VgView.BrickAlphaPasses): _VgBrickBin is the material bin
-// of an alpha pass, or a negative value for the pass of every bin without an alpha pass; _VgBrickBinFlags has one bit for
+// of an alpha pass; _VgBrickBinFlags has one bit for
 // each material bin (VgScene.MaximumMaterialBins = 256) with an alpha pass. The alpha texture of the pass, the _ST of
 // UV0 (xy scale, zw offset) and its size (xy texels, z mips, w the cutoff or -1 for none).
 int _VgBrickBin;
@@ -69,6 +74,15 @@ float _VgRasterCullSign;
 uint _VgRasterPairs;
 // The software list of the pass: 3 (main pass) or 7 (post pass).
 uint _VgRasterList;
+// 1 when the vertex pre-pass of this frame moved the vertices of the list (LoogaVgDeform.hlsl). VgRasterWindClusters draws the
+// clusters that had no room, and all clusters with 0.
+uint _VgRasterDeformed;
+// The dispatch of VgRasterWindClusters, written by VgRasterWindArgs: the dispatch of VgRasterClusters (at byte
+// _VgRasterWindSource of _VgRasterWindSourceArgs), or none when the pre-pass stored all vertices (_VgDeformCapacity).
+RWByteAddressBuffer _VgRasterWindArgs;
+ByteAddressBuffer _VgRasterWindSourceArgs;
+uint _VgRasterWindSource;
+uint _VgDeformCapacity;
 
 // Raster bins (as Nanite's raster bins): with alpha passes, VgView sorts the entries of the software list of a pass by
 // raster bin before its raster (the bins of set 1, the brick list, are not used: bricks have no alpha passes). Raster bin 0 holds the clusters with material slots without an
@@ -97,7 +111,7 @@ uint _VgRasterBinned;
 uint _VgRasterBin;
 // The set of this dispatch: 0 the software list, 1 the brick list.
 uint _VgRasterBinSet;
-// The raster bins of this frame: 1 + the alpha passes.
+// The raster bins of this frame: 1 + the alpha passes (also without sorted entries).
 uint _VgRasterBinCount;
 // xy = first entry and capacity of set 0, zw = of set 1.
 uint4 _VgRasterBinRegions;
@@ -194,10 +208,10 @@ bool VgAlphaPasses(float2 uv, float mip)
     return alpha >= (_VgBrickAlphaSize.w >= 0.0 ? _VgBrickAlphaSize.w : 0.5);
 }
 
-// Writes depth and id of each pixel center that the triangle covers (and, with alpha, passes the alpha test). The
-// vertices are on the 1/256 pixel grid. fade: the plant fade amount of the instance (Dissolve leaves out a part of the
-// pixels, LoogaVgPlantFade.hlsl).
-void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, VgTriangleAlpha alpha, float fade)
+// Writes depth and id of each pixel center that the triangle covers and that passes the alpha test. The vertices are on
+// the 1/256 pixel grid. fade: the plant fade amount of the instance (Dissolve leaves out a part of the pixels,
+// LoogaVgPlantFade.hlsl).
+void RasterAlphaTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, VgTriangleAlpha alpha, float fade)
 {
     int2 minimum = min(min(vertices[0], vertices[1]), vertices[2]);
     int2 maximum = max(max(vertices[0], vertices[1]), vertices[2]);
@@ -290,106 +304,314 @@ void RasterTriangle(int2 vertices[3], float depths[3], float cullSign, uint id, 
     }
 }
 
-// A vertex on the 1/256 pixel grid of the hardware raster and its device depth. False behind the camera plane (the
-// selection sends only clusters in front of the near plane).
-bool CameraVertex(float3 positionWS, out int2 vertex, out float depth)
+// The pixels on one side of its first pixel that the raster of an opaque triangle covers at most. The selection sends
+// triangles of up to VG_SOFTWARE_MAX_PIXELS; the wind can make them a little larger. It also limits the loops.
+#define VG_OPAQUE_MAX_PIXELS 127.0
+
+// The pixel columns of a triangle above which the raster finds the covered span of each row first.
+#define VG_SPAN_PIXELS 4.0
+
+// RasterAlphaTriangle for opaque triangles, with less work for each triangle: float edge functions as Unreal Nanite, one
+// depth step for each pixel, and for wide triangles only the covered span of each row. a, b and c are on the 1/256 pixel
+// grid.
+void RasterTriangle(float2 a, float2 b, float2 c, float3 depths, float cullSign, uint id, float fade)
 {
-    vertex = 0;
-    depth = 0.0;
+    float2 ab = b - a;
+    float2 ac = c - a;
+    float area = ab.x * ac.y - ab.y * ac.x;
+    if (area == 0.0 || area * cullSign < 0.0) return;
+
+    // A positive area gives positive edge values inside.
+    if (area < 0.0)
+    {
+        float2 swapVertex = b;
+        b = c;
+        c = swapVertex;
+        depths = depths.xzy;
+        area = -area;
+    }
+
+    // The pixel centers (x * 256 + 128) inside the triangle box and the target.
+    float2 first = max(ceil((min(a, min(b, c)) - 128.0) / 256.0), 0.0);
+    float2 last = min(floor((max(a, max(b, c)) - 128.0) / 256.0), _VgRasterSize.xy - 1.0);
+    last = min(last, first + VG_OPAQUE_MAX_PIXELS);
+    if (any(first > last)) return;
+
+    float2 origin = first * 256.0 + 128.0;
+    a -= origin;
+    b -= origin;
+    c -= origin;
+    // Edge i is opposite corner i. stepX and stepY: the change of its value for each pixel, row: its value at the first pixel.
+    float2 edge0 = c - b;
+    float2 edge1 = a - c;
+    float2 edge2 = b - a;
+    float3 stepX = -float3(edge0.y, edge1.y, edge2.y);
+    float3 stepY = float3(edge0.x, edge1.x, edge2.x);
+    float3 row = float3(edge0.y * b.x - edge0.x * b.y, edge1.y * c.x - edge1.x * c.y, edge2.y * a.x - edge2.x * a.y);
+    // Device depth is linear in screen space.
+    float2 depthSides = float2(depths.y - depths.x, depths.z - depths.x);
+    float depthRow = depths.x + dot(row.yz, depthSides) / area;
+    float depthStepX = dot(stepX.yz, depthSides) * 256.0 / area;
+    float depthStepY = dot(stepY.yz, depthSides) * 256.0 / area;
+    // The top-left rule (EdgeBias): the other edges do not take a pixel center exactly on them.
+    bool3 topLeft = stepX > 0.0 || (stepX == 0.0 && stepY > 0.0);
+    row = (row - (topLeft ? 0.0 : 1.0)) / 256.0;
+
+    float width = last.x - first.x;
+    // One loop form for the whole wave, as Nanite.
+    bool spans = WaveActiveAnyTrue(width > VG_SPAN_PIXELS);
+    float3 inverseStep = stepX == 0.0 ? 1.0e8 : 1.0 / stepX;
+    uint rows = (uint)(last.y - first.y) + 1u;
+    for (uint y = 0u; y < rows; y++)
+    {
+        float start = 0.0;
+        float end = width;
+        if (spans)
+        {
+            float3 crossing = -row * inverseStep;
+            float3 low = stepX > 0.0 ? crossing : 0.0;
+            float3 high = stepX < 0.0 ? crossing : width;
+            // The edge test below decides; the margin keeps a pixel center exactly on an edge in the span.
+            start = ceil(max(low.x, max(low.y, low.z)) - 0.001);
+            end = min(width, min(high.x, min(high.y, high.z)) + 0.001);
+        }
+        float3 value = row + stepX * start;
+        float depth = depthRow + depthStepX * start;
+        for (float x = start; x <= end; x += 1.0)
+        {
+            if (min(value.x, min(value.y, value.z)) >= 0.0)
+            {
+                uint2 pixel = uint2((uint)(first.x + x), (uint)first.y + y);
+                bool covered = depth > 0.0;
+                if (fade < 1.0)
+                {
+                    covered = covered && !VgPlantDissolveSkip(pixel, fade);
+                }
+                if (covered)
+                {
+                    VgWriteRaster(pixel, pixel.y * (uint)_VgRasterSize.x + pixel.x, depth, id);
+                }
+            }
+            value += stepX;
+            depth += depthStepX;
+        }
+        row += stepY;
+        depthRow += depthStepY;
+    }
+}
+
+// A vertex on the 1/256 pixel grid of the hardware raster (xy) and its device depth (z). -1 as depth behind the camera plane
+// (the selection sends only clusters in front of the near plane).
+float3 CameraVertex(float3 positionWS)
+{
     float4 clip = mul(_VgRasterViewProj, float4(positionWS, 1.0));
-    if (clip.w <= 1e-5) return false;
+    if (clip.w <= 1e-5) return float3(0.0, 0.0, -1.0);
 
     float3 ndc = clip.xyz / clip.w;
     // The D3D viewport: row 0 at the top.
     float2 screen = float2((ndc.x * 0.5 + 0.5) * _VgRasterSize.x, (0.5 - ndc.y * 0.5) * _VgRasterSize.y);
-    if (any(abs(screen) > 1.0e6)) return false;
+    if (any(abs(screen) > 1.0e6)) return float3(0.0, 0.0, -1.0);
 
-    vertex = (int2)round(screen * 256.0);
-    depth = ndc.z;
+    return float3(round(screen * 256.0), ndc.z);
+}
+
+// The cluster of a group of the raster: its list entry, and its instance with the plant grow and the card placement.
+struct VgRasterCluster
+{
+    uint entry;
+    uint3 visible;
+    VgInstanceRecord instance;
+    VgClusterRecord cluster;
+    // The plant fade amount of the full size instance.
+    float fade;
+    uint vertexCount;
+};
+
+// False past the last entry of the dispatch. The same for the whole group, so no thread misses a barrier after it.
+bool LoadRasterCluster(uint2 group, out VgRasterCluster item)
+{
+    item = (VgRasterCluster)0;
+    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
+    uint index;
+    if (!VgRasterEntry(VgDispatchEntry(group, VgRasterRowWidth()), count, index)) return false;
+
+    item.entry = VgListStart(_VgRasterList) + index;
+    item.visible = _VgVisible.Load3(VgEntryAddress(item.entry));
+    // The instance and the cluster record load in parallel: the record needs no mesh table entry.
+    item.instance = VgLoadInstance(item.visible.x);
+    // The dissolve amount of the full size instance, then the size of Grow.
+    item.fade = VgPlantFadeMode() == VG_PLANT_FADE_DISSOLVE ? VgPlantFadeAmount(item.instance, item.visible.x) : 1.0;
+    VgApplyPlantGrow(item.instance, item.visible.x);
+    item.cluster = VgLoadCluster(item.visible.y);
+    VgApplyCard(item.instance, item.visible.z);
+    // A count from cluster data: capped to the shared array.
+    item.vertexCount = min(item.cluster.vertexCount, VG_CLUSTER_VERTICES);
     return true;
 }
 
-groupshared int2 VgSharedVertices[VG_CLUSTER_VERTICES];
-groupshared float VgSharedDepths[VG_CLUSTER_VERTICES];
-groupshared uint VgSharedValid[VG_CLUSTER_VERTICES];
+// The cull sign of the triangles of an instance: a mirrored instance turns them over, a two-sided instance keeps both faces
+// (sign 0).
+float RasterCullSign(uint flags)
+{
+    float cullSign = (flags & VG_MIRRORED) != 0u ? -_VgRasterCullSign : _VgRasterCullSign;
+    return (flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
+}
 
-[numthreads(128, 1, 1)]
+groupshared float3 VgSharedVertices[VG_CLUSTER_VERTICES];
+
+// True when the pre-pass had no room for some clusters: a cluster without stored vertices can be one that the wind moves.
+bool VgDeformIsFull()
+{
+    return _VgDeformed.Load(0) > _VgDeformCapacity;
+}
+
+// The wind of a cluster that the pre-pass did not store is a large routine. It makes a kernel slower also when it does not run
+// (Kubera World, 4K: 0.2 to 0.4 ms), so the opaque raster has a kernel without it.
+#define VG_RASTER_STORED 0u
+#define VG_RASTER_WIND_ONLY 1u
+#define VG_RASTER_ALL 2u
+
+// Puts the vertices of a thread into the shared array, every size-th vertex. clusters is a constant: VG_RASTER_STORED takes the
+// clusters with stored vertices, and without them those at rest (all others while the store is not full). VG_RASTER_WIND_ONLY
+// takes the clusters without stored vertices, and runs only with a full store or without a pre-pass. VG_RASTER_ALL takes
+// both. False when this kernel does not draw the cluster (the same for the whole group).
+bool ShareVertices(VgRasterCluster item, uint thread, uint size, uint clusters)
+{
+    uint2 deform = uint2(VG_NO_DEFORM, 0u);
+    [branch]
+    if (_VgRasterDeformed != 0u)
+    {
+        deform = VgDeformEntry(item.entry);
+    }
+    bool stored = deform.x != VG_NO_DEFORM;
+    if (clusters == VG_RASTER_STORED && !stored && VgDeformIsFull()) return false;
+    if (clusters == VG_RASTER_WIND_ONLY && stored) return false;
+
+    [branch]
+    if (stored)
+    {
+        for (uint local = thread; local < item.vertexCount; local += size)
+        {
+            float3 positionOS = VgDeformedPosition(deform, item.cluster.boxCenter, local);
+            VgSharedVertices[local] = CameraVertex(mul(item.instance.objectToWorld, float4(positionOS, 1.0)).xyz);
+        }
+    }
+    else if (clusters == VG_RASTER_STORED)
+    {
+        for (uint local = thread; local < item.vertexCount; local += size)
+        {
+            float3 positionOS = VgClusterPosition(item.cluster, local);
+            VgSharedVertices[local] = CameraVertex(mul(item.instance.objectToWorld, float4(positionOS, 1.0)).xyz);
+        }
+    }
+    else
+    {
+        // The bone palette of a wind instance (inactive for the others and for assembly parts).
+        VgWindCluster wind = VgWindLoadCluster(item.instance, item.visible.x, item.visible.y, item.visible.z);
+        for (uint local = thread; local < item.vertexCount; local += size)
+        {
+            float3 positionOS = VgWindPosition(wind, item.cluster, local, VgClusterPosition(item.cluster, local));
+            VgSharedVertices[local] = CameraVertex(mul(item.instance.objectToWorld, float4(positionOS, 1.0)).xyz);
+        }
+    }
+    return true;
+}
+
+#define VG_RASTER_GROUP 32u
+
+// The triangles of a thread of a cluster, for the bins without an alpha pass.
+void RasterOpaqueCluster(uint2 group, uint thread, uint clusters)
+{
+    VgRasterCluster item;
+    if (!LoadRasterCluster(group, item)) return;
+    if (!ShareVertices(item, thread, VG_RASTER_GROUP, clusters)) return;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    float cullSign = RasterCullSign(item.instance.flags);
+    // The triangles of bins with an alpha pass belong to VgRasterAlphaClusters. With sorted entries, only a cluster of
+    // several materials can have some here.
+    bool testBins = _VgRasterBinCount > 1u && (_VgRasterBinned == 0u || countbits(item.cluster.materialMask) > 1u);
+    uint triangles = min(item.cluster.triangleCount, 128u);
+    for (uint clusterTriangle = thread; clusterTriangle < triangles; clusterTriangle += VG_RASTER_GROUP)
+    {
+        [branch]
+        if (testBins)
+        {
+            uint slot = VgTriangleMaterialSlot(item.visible.y, clusterTriangle);
+            if (VgRasterBinOf(VgMaterialBin(item.instance.materialSet, slot)) != 0u) continue;
+        }
+        uint3 locals = VgClusterTriangle(item.cluster, clusterTriangle);
+        // A corner past the shared vertices (data above the cap) draws nothing.
+        if (max(locals.x, max(locals.y, locals.z)) >= item.vertexCount) continue;
+
+        float3 a = VgSharedVertices[locals.x];
+        float3 b = VgSharedVertices[locals.y];
+        float3 c = VgSharedVertices[locals.z];
+        if (min(a.z, min(b.z, c.z)) < 0.0) continue;
+
+        RasterTriangle(a.xy, b.xy, c.xy, float3(a.z, b.z, c.z), cullSign, ((item.entry + 1u) << 7) | clusterTriangle,
+            item.fade);
+    }
+}
+
+// The clusters of the bins without an alpha pass. 32 threads draw up to four triangles each: most clusters are small on the
+// screen, and a small group leaves fewer threads without work.
+[numthreads(VG_RASTER_GROUP, 1, 1)]
 void VgRasterClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
-    uint count = min(_VgDrawArguments.Load(_VgRasterList * 16u + 4u), VgListCapacity(_VgRasterList));
-    uint clusterEntry;
-    // The same for the whole group, so no thread misses the barrier.
-    if (!VgRasterEntry(VgDispatchEntry(group.xy, VgRasterRowWidth()), count, clusterEntry)) return;
+    RasterOpaqueCluster(group.xy, thread, VG_RASTER_STORED);
+}
 
-    uint visibleEntry = VgListStart(_VgRasterList) + clusterEntry;
-    uint3 visible = _VgVisible.Load3(VgEntryAddress(visibleEntry));
-    // The instance and the cluster record load in parallel: the record needs no mesh table entry.
-    VgInstanceRecord instance = VgLoadInstance(visible.x);
-    // The dissolve amount of the full size instance, then the size of Grow.
-    float fade = VgPlantFadeMode() == VG_PLANT_FADE_DISSOLVE ? VgPlantFadeAmount(instance, visible.x) : 1.0;
-    VgApplyPlantGrow(instance, visible.x);
-    VgClusterRecord cluster = VgLoadCluster(visible.y);
-    VgApplyCard(instance, visible.z);
-    // The bone palette of a wind instance (inactive for the others and for assembly parts).
-    VgWindCluster wind = VgWindLoadCluster(instance, visible.x, visible.y, visible.z);
-    // A count from cluster data: capped to the shared arrays.
-    uint vertexCount = min(cluster.vertexCount, VG_CLUSTER_VERTICES);
-    for (uint local = thread; local < vertexCount; local += 128u)
-    {
-        int2 vertex;
-        float depth;
-        float3 positionOS = VgWindPosition(wind, cluster, local, VgClusterPosition(cluster, local));
-        float3 positionWS = mul(instance.objectToWorld, float4(positionOS, 1.0)).xyz;
-        VgSharedValid[local] = CameraVertex(positionWS, vertex, depth) ? 1u : 0u;
-        VgSharedVertices[local] = vertex;
-        VgSharedDepths[local] = depth;
-    }
+// The triangles of one bin with an alpha pass (_VgBrickBin), with the alpha test of its material.
+[numthreads(128, 1, 1)]
+void VgRasterAlphaClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    VgRasterCluster item;
+    if (!LoadRasterCluster(group.xy, item)) return;
+
+    ShareVertices(item, thread, 128u, VG_RASTER_ALL);
     GroupMemoryBarrierWithGroupSync();
-    if (thread >= cluster.triangleCount) return;
+    if (thread >= item.cluster.triangleCount) return;
 
-    uint3 locals = VgClusterTriangle(cluster, thread);
+    uint3 visible = item.visible;
+    uint3 locals = VgClusterTriangle(item.cluster, thread);
     // A corner past the shared vertices (data above the cap) draws nothing.
-    if (max(locals.x, max(locals.y, locals.z)) >= vertexCount) return;
-    if ((VgSharedValid[locals.x] & VgSharedValid[locals.y] & VgSharedValid[locals.z]) == 0u) return;
+    if (max(locals.x, max(locals.y, locals.z)) >= item.vertexCount) return;
+    if (VgMaterialBin(item.instance.materialSet, VgTriangleMaterialSlot(visible.y, thread)) != (uint)_VgBrickBin) return;
 
-    // The alpha passes (VgView.DispatchAlphaPasses): the dispatch of all bins skips the triangles of bins with an alpha
-    // pass; the dispatch of one bin takes only its triangles, with the alpha test of its material.
-    uint bin = VgMaterialBin(instance.materialSet, VgTriangleMaterialSlot(visible.y, thread));
-    bool alphaBin = bin < 256u && ((_VgBrickBinFlags[bin >> 5] >> (bin & 31u)) & 1u) != 0u;
-    if (_VgBrickBin >= 0 ? bin != (uint)_VgBrickBin : alphaBin) return;
+    float3 a = VgSharedVertices[locals.x];
+    float3 b = VgSharedVertices[locals.y];
+    float3 c = VgSharedVertices[locals.z];
+    if (min(a.z, min(b.z, c.z)) < 0.0) return;
 
-    int2 vertices[3] = { VgSharedVertices[locals.x], VgSharedVertices[locals.y], VgSharedVertices[locals.z] };
-    float depths[3] = { VgSharedDepths[locals.x], VgSharedDepths[locals.y], VgSharedDepths[locals.z] };
+    int2 vertices[3] = { (int2)a.xy, (int2)b.xy, (int2)c.xy };
+    float depths[3] = { a.z, b.z, c.z };
     VgTriangleAlpha alpha = (VgTriangleAlpha)0;
-    if (_VgBrickBin >= 0)
+    VgMeshEntry mesh = VgLoadMesh(item.instance.mesh);
+    VgAttributeLayout uvLayout = VgFindAttribute(item.instance.mesh, mesh,
+        visible.y - mesh.clusterStart / VG_CLUSTER_WORDS, VG_CHANNEL_UV0);
+    // A rigid assembly part (masked lists hold no card parts) reads the UV0 of its part (VgPartVertexInput).
+    bool part = visible.z != 0u;
+    alpha.enabled = part || uvLayout.found;
+    [unroll]
+    for (uint corner = 0; corner < 3u; corner++)
     {
-        VgMeshEntry mesh = VgLoadMesh(instance.mesh);
-        VgAttributeLayout uvLayout = VgFindAttribute(instance.mesh, mesh, visible.y - mesh.clusterStart / VG_CLUSTER_WORDS,
-            VG_CHANNEL_UV0);
-        // A rigid assembly part (masked lists hold no card parts) reads the UV0 of its part (VgPartVertexInput).
-        bool part = visible.z != 0u;
-        alpha.enabled = part || uvLayout.found;
-        [unroll]
-        for (uint corner = 0; corner < 3u; corner++)
-        {
-            uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
-            float2 uv = part ? VgPartVertexInput(visible.z, visible.y, cluster, VG_CHANNEL_UV0, local).xy :
-                uvLayout.found ? VgReadAttribute(cluster, uvLayout, local).xy : 0.0;
-            alpha.uvs[corner] = uv * _VgBrickAlphaST.xy + _VgBrickAlphaST.zw;
-        }
-        // The mip of the texel footprint of one pixel: texel area of the triangle over its pixel area.
-        float2 uvEdge1 = (alpha.uvs[1] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;
-        float2 uvEdge2 = (alpha.uvs[2] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;
-        float texelArea = abs(uvEdge1.x * uvEdge2.y - uvEdge1.y * uvEdge2.x);
-        float2 edge1 = (float2)(vertices[1] - vertices[0]) / 256.0;
-        float2 edge2 = (float2)(vertices[2] - vertices[0]) / 256.0;
-        float pixelArea = max(abs(edge1.x * edge2.y - edge1.y * edge2.x), 1e-6);
-        alpha.mip = clamp(0.5 * log2(max(texelArea / pixelArea, 1.0)), 0.0, max(_VgBrickAlphaSize.z - 1.0, 0.0));
+        uint local = corner == 0u ? locals.x : corner == 1u ? locals.y : locals.z;
+        float2 uv = part ? VgPartVertexInput(visible.z, visible.y, item.cluster, VG_CHANNEL_UV0, local).xy :
+            uvLayout.found ? VgReadAttribute(item.cluster, uvLayout, local).xy : 0.0;
+        alpha.uvs[corner] = uv * _VgBrickAlphaST.xy + _VgBrickAlphaST.zw;
     }
-    // A mirrored instance turns its triangles over. A two-sided instance keeps both faces (sign 0).
-    float cullSign = (instance.flags & VG_MIRRORED) != 0u ? -_VgRasterCullSign : _VgRasterCullSign;
-    cullSign = (instance.flags & VG_TWO_SIDED) != 0u ? 0.0 : cullSign;
-    RasterTriangle(vertices, depths, cullSign, ((visibleEntry + 1u) << 7) | thread, alpha, fade);
+    // The mip of the texel footprint of one pixel: texel area of the triangle over its pixel area.
+    float2 uvEdge1 = (alpha.uvs[1] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;
+    float2 uvEdge2 = (alpha.uvs[2] - alpha.uvs[0]) * _VgBrickAlphaSize.xy;
+    float texelArea = abs(uvEdge1.x * uvEdge2.y - uvEdge1.y * uvEdge2.x);
+    float2 edge1 = (float2)(vertices[1] - vertices[0]) / 256.0;
+    float2 edge2 = (float2)(vertices[2] - vertices[0]) / 256.0;
+    float pixelArea = max(abs(edge1.x * edge2.y - edge1.y * edge2.x), 1e-6);
+    alpha.mip = clamp(0.5 * log2(max(texelArea / pixelArea, 1.0)), 0.0, max(_VgBrickAlphaSize.z - 1.0, 0.0));
+    RasterAlphaTriangle(vertices, depths, RasterCullSign(item.instance.flags), ((item.entry + 1u) << 7) | thread, alpha,
+        item.fade);
 }
 
 // Voxel clusters (VgIsBrick, up to VG_MAX_CLUSTER_BRICKS bricks each, as Unreal Nanite): VgRasterBricks runs one group
@@ -964,4 +1186,22 @@ void VgRasterTextureProbe(uint3 id : SV_DispatchThreadID)
 #else
     _VgRasterBins.Store2(0u, uint2(0u, 0u));
 #endif
+}
+
+[numthreads(1, 1, 1)]
+void VgRasterWindArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint3 groups = uint3(0u, 1u, 1u);
+    if (VgDeformIsFull())
+    {
+        groups = _VgRasterWindSourceArgs.Load3(_VgRasterWindSource);
+    }
+    _VgRasterWindArgs.Store3(0, groups);
+}
+
+// The clusters that VgRasterClusters leaves out (VG_RASTER_WIND_ONLY), for the bins without an alpha pass.
+[numthreads(VG_RASTER_GROUP, 1, 1)]
+void VgRasterWindClusters(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    RasterOpaqueCluster(group.xy, thread, VG_RASTER_WIND_ONLY);
 }

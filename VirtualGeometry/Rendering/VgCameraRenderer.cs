@@ -267,7 +267,9 @@ namespace LoogaSoft.VirtualGeometry
             _classifyShader = Resources.Load<ComputeShader>("LoogaVgClassify");
             // Without 64-bit buffer atomics all clusters take the hardware raster (the same visibility buffer).
             _softwareRasterSupported = _rasterShader != null &&
-                _rasterShader.IsSupported(_rasterShader.FindKernel("VgRasterClusters"));
+                _rasterShader.IsSupported(_rasterShader.FindKernel("VgRasterClusters")) &&
+                _rasterShader.IsSupported(_rasterShader.FindKernel("VgRasterAlphaClusters")) &&
+                _rasterShader.IsSupported(_rasterShader.FindKernel("VgRasterWindClusters"));
             if (!_softwareRasterSupported && _rasterShader != null && !s_ReportedHardwareRaster)
             {
                 Debug.Log("Looga virtual geometry: the GPU has no 64-bit buffer atomics, so all clusters use the " +
@@ -674,6 +676,13 @@ namespace LoogaSoft.VirtualGeometry
         public float SoftwareTriangleArea { get; set; } = 4f;
 
         /// <summary>
+        /// Software raster of the camera: an opaque cluster whose longest triangle edge is at most this many pixels goes to the
+        /// software raster, whatever the size of its box (as Unreal Nanite, which also takes 32). 0 = the rule of
+        /// <see cref="SoftwarePixels"/> and <see cref="SoftwareTriangleArea"/>, which cut-out clusters always take.
+        /// </summary>
+        public float SoftwareEdgePixels { get; set; } = 32f;
+
+        /// <summary>
         /// Two-pass occlusion: the main pass tests against the previous frame's depth pyramid, the post pass tests the
         /// hidden work against this frame's.
         /// </summary>
@@ -984,6 +993,9 @@ namespace LoogaSoft.VirtualGeometry
 
         /// <summary>True (default): the vertex pre-pass also takes the clusters of the software lists (comparisons).</summary>
         internal static bool VertexPrepassSoftwareList { get; set; } = true;
+
+        /// <summary>The largest number of vertices that the vertex pre-pass can store (the tests lower it).</summary>
+        internal static int VertexPrepassCapacity { get; set; } = 1 << 25;
 
         /// <summary>
         /// True (default): the brick shadow casters draw one instance for each group of 8 bricks of a voxel cluster
@@ -1993,6 +2005,7 @@ namespace LoogaSoft.VirtualGeometry
                 CullingMatrix = camera.cullingMatrix,
                 SoftwarePixels = UsesSoftwareRaster ? Mathf.Min(SoftwarePixels, 64f) : 0f,
                 SoftwareTriangleArea = SoftwareTriangleArea,
+                SoftwareEdgePixels = SoftwareEdgePixels,
                 // The visibility target is a render texture: flipped projections, as in the hardware raster.
                 CameraViewProjection = GL.GetGPUProjectionMatrix(camera.nonJitteredProjectionMatrix, true) *
                     camera.worldToCameraMatrix,

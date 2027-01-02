@@ -185,6 +185,9 @@ float _VgCoarseCasterPixels;
 float _VgSoftwarePixels;
 // Also the largest estimated screen area of one triangle (box area / triangle count), in pixels. 0 = no area limit.
 float _VgSoftwareTriangleArea;
+// The longest triangle edge in pixels of a cluster in the software list of a camera view (as Unreal Nanite). 0 = the box
+// rule for every cluster.
+float _VgSoftwareEdgePixels;
 // The non-jittered GPU view projection of the camera and the target size in pixels (xy).
 float4x4 _VgCameraViewProj;
 float4 _VgScreenSize;
@@ -407,16 +410,22 @@ float ProjectedError(VgViewState view, float error, float4 sphere, float4x4 obje
     return distance <= 1e-4 ? 3.0e38 : error * scale * view.lodCamera.w / distance;
 }
 
-// True when the cluster box is small on the screen, its triangles are small and it is fully in front of the near plane
-// (the hardware raster clips). minimum and maximum give the screen rectangle of the box (centered pixels for a camera,
-// atlas texels for a shadow view).
-bool UseSoftwareRaster(float4x4 objectToWorld, float3 center, float3 extent, uint triangleCount, out float2 minimum,
-    out float2 maximum)
+// The largest triangle in pixels on each axis that the software rasters take (VG_SOFTWARE_MAX_PIXELS).
+#define VG_SOFTWARE_TRIANGLE_PIXELS 64.0
+
+// True when the triangles of the cluster are small on the screen and its box is fully in front of the near plane (the
+// hardware raster clips). longestEdge: the longest triangle edge in object units. 0 takes the box rule: the box is small and
+// its area for each triangle is small. The box rule keeps most leaf clusters on the hardware raster, because they hold small
+// triangles in a large box that is mostly empty. minimum and maximum give the screen rectangle of the box (centered pixels
+// for a camera, atlas texels for a shadow view).
+bool UseSoftwareRaster(float4x4 objectToWorld, float3 center, float3 extent, uint triangleCount, float longestEdge,
+    out float2 minimum, out float2 maximum)
 {
     minimum = 3.0e38;
     maximum = -3.0e38;
     if (_VgSoftwarePixels <= 0.0) return false;
 
+    float nearest = 3.0e38;
     float4x4 objectToClip = mul(_VgCameraViewProj, objectToWorld);
     [unroll]
     for (uint corner = 0; corner < 8; corner++)
@@ -426,13 +435,24 @@ bool UseSoftwareRaster(float4x4 objectToWorld, float3 center, float3 extent, uin
         // Reversed Z: z > w is nearer than the near plane.
         if (clip.w <= 1e-3 || clip.z > clip.w) return false;
 
+        nearest = min(nearest, clip.w);
         float2 pixel = clip.xy / clip.w * 0.5 * _VgScreenSize.xy;
         minimum = min(minimum, pixel);
         maximum = max(maximum, pixel);
     }
     float2 size = maximum - minimum;
-    // LoogaVgRaster.compute handles triangles of up to 64 pixels on each axis.
-    if (max(size.x, size.y) > min(_VgSoftwarePixels, 64.0)) return false;
+    [branch]
+    if (longestEdge > 0.0)
+    {
+        // The edge at the nearest depth of the box, parallel to the screen. An edge that also goes away from the camera can be
+        // longer on the screen near its borders: reach is the upper limit for every direction.
+        float2 perUnit = 0.5 * _VgScreenSize.xy * float2(length(objectToClip[0].xyz), length(objectToClip[1].xyz));
+        float2 border = max(abs(minimum), abs(maximum)) * length(objectToClip[3].xyz);
+        float2 edge = longestEdge * perUnit / nearest;
+        float2 reach = min(longestEdge * (perUnit + border) / nearest, size);
+        return max(edge.x, edge.y) <= _VgSoftwareEdgePixels && max(reach.x, reach.y) <= VG_SOFTWARE_TRIANGLE_PIXELS;
+    }
+    if (max(size.x, size.y) > min(_VgSoftwarePixels, VG_SOFTWARE_TRIANGLE_PIXELS)) return false;
 
     return _VgSoftwareTriangleArea <= 0.0 || size.x * size.y <= _VgSoftwareTriangleArea * triangleCount;
 }
@@ -498,9 +518,12 @@ uint ClusterList(VgClusterRecord cluster, float4x4 objectToWorld, uint flags, ui
     }
     if (masked && (_VgShadowView != 0u || (flags & VG_MASKED_SOFTWARE) == 0u)) return MaskedList();
 
+    // The edge rule is for the clusters of the opaque camera raster (VgRasterClusters). The alpha passes cost more for each
+    // triangle, and the shadow raster marks the texel bins of the whole box: both keep the box rule.
+    float longestEdge = masked || _VgShadowView != 0u || _VgSoftwareEdgePixels <= 0.0 ? 0.0 : cluster.longestEdge;
     float2 minimum, maximum;
     bool software = UseSoftwareRaster(objectToWorld, cluster.boxCenter, cluster.boxExtent, cluster.triangleCount,
-        minimum, maximum);
+        longestEdge, minimum, maximum);
     if (masked && !software) return MaskedList();
     if (software && _VgShadowMarkParameters.z != 0u)
     {

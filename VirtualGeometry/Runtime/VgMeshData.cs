@@ -449,9 +449,38 @@ namespace LoogaSoft.VirtualGeometry
         public uint TriangleStart;
 
         /// <summary>
+        /// Bits 0 to 7: the number of triangles (<see cref="TriangleCount"/>). Bits 8 to 31: the longest triangle edge in
+        /// grid steps (<see cref="LongestEdgeSteps"/>).
+        /// </summary>
+        public uint TriangleWord;
+
+        /// <summary>The first bit of the longest edge in <see cref="TriangleWord"/>.</summary>
+        public const int EdgeShift = 8;
+
+        /// <summary>The longest edge that <see cref="TriangleWord"/> can hold, in grid steps.</summary>
+        public const uint MaximumEdgeSteps = uint.MaxValue >> EdgeShift;
+
+        /// <summary>The bits of the triangle count in <see cref="TriangleWord"/>.</summary>
+        public const uint TriangleCountMask = (1u << EdgeShift) - 1u;
+
+        /// <summary>
         /// The number of triangles. At most <see cref="ClusterDagSettings.ClusterTriangles"/>. 0 for a voxel brick.
         /// </summary>
-        public uint TriangleCount;
+        public uint TriangleCount
+        {
+            readonly get => TriangleWord & TriangleCountMask;
+            set => TriangleWord = TriangleWord & ~TriangleCountMask | value & TriangleCountMask;
+        }
+
+        /// <summary>
+        /// The longest edge of the triangles in grid steps, rounded up. 0 when the length is not known, for a voxel brick and
+        /// for a card reference.
+        /// </summary>
+        public uint LongestEdgeSteps
+        {
+            readonly get => TriangleWord >> EdgeShift;
+            set => TriangleWord = TriangleWord & TriangleCountMask | value << EdgeShift;
+        }
 
         /// <summary>
         /// Bits 0 to 7: the level of the cluster (0 is the source). Bits 8 to 31: the card index + 1 of an assembly card

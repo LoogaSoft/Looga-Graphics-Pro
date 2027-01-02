@@ -224,6 +224,54 @@ namespace LoogaSoft.VirtualGeometry.Tests
         }
 
         [Test]
+        public void ClustersKnowTheirLongestEdge()
+        {
+            VgMeshData data = VgMeshBuilder.Build(MakeRockSource(4, 1f), VgMeshSettings.Default);
+            for (int index = 0; index < data.Clusters.Length; index++)
+            {
+                VgCluster cluster = data.Clusters[index];
+                float longest = 0f;
+                for (int triangle = 0; triangle < cluster.TriangleCount; triangle++)
+                {
+                    VgMeshDecoder.Triangle(data, cluster, triangle, out int a, out int b, out int c, out int _);
+                    Vector3 cornerA = VgMeshDecoder.Position(data, cluster, a);
+                    Vector3 cornerB = VgMeshDecoder.Position(data, cluster, b);
+                    Vector3 cornerC = VgMeshDecoder.Position(data, cluster, c);
+                    longest = Mathf.Max(longest, Vector3.Distance(cornerA, cornerB), Vector3.Distance(cornerB, cornerC),
+                        Vector3.Distance(cornerC, cornerA));
+                }
+                Assert.That(cluster.LongestEdgeSteps * data.PositionStep, Is.InRange(longest * 0.99999f,
+                    longest * 1.00001f + data.PositionStep), $"cluster {index}");
+            }
+        }
+
+        [Test]
+        public void OldDataGetsItsEdgesAtTheLoad()
+        {
+            VgMeshData data = VgMeshBuilder.Build(MakeRockSource(4, 1f), VgMeshSettings.Default);
+            byte[] bytes = VgMeshSerializer.Write(data);
+            for (int index = 0; index < data.Clusters.Length; index++)
+            {
+                data.Clusters[index].LongestEdgeSteps = 0;
+            }
+            byte[] old = VgMeshSerializer.Write(data);
+            Assert.That(old, Is.Not.EqualTo(bytes), "data without edges");
+
+            using var stream = new MemoryStream(old);
+            using var reader = new BinaryReader(stream);
+            VgMeshData read = VgMeshSerializer.Read(reader, out long oldClusters);
+            Assert.That(VgMeshSerializer.Write(read), Is.EqualTo(bytes), "the load finds the edges");
+            Assert.That(oldClusters, Is.GreaterThan(0), "the load reports old records");
+
+            // The update of a stored file (VgMeshCache) changes only the records.
+            VgMeshSerializer.WriteClusters(stream, oldClusters, read.Clusters);
+            Assert.That(stream.ToArray(), Is.EqualTo(bytes), "the updated file");
+            stream.Position = 0;
+            VgMeshSerializer.Read(reader, out oldClusters);
+            Assert.That(oldClusters, Is.EqualTo(-1), "the updated file is not old");
+        }
+
+        [Test]
         public void SerializerRejectsOtherData()
         {
             byte[] bytes = VgMeshSerializer.Write(VgMeshBuilder.Build(MakeRockSource(2, 1f), VgMeshSettings.Default));

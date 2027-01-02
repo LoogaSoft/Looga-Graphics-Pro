@@ -18,7 +18,6 @@ namespace LoogaSoft.VirtualGeometry
         private const int DeformHeaderBytes = 16;
         private const int DeformVertexBytes = 12;
         private const int InitialDeformVertices = 1 << 20;
-        private const int MaximumDeformVertices = 1 << 25;
         // The buffer shrinks to the need (with the growth margin) after this many readbacks in a row needed less than
         // DeformShrinkShare of it: the views of a session differ (Kubera World 2026-12-19: 6.4 M vertices north2, 12.7 M main).
         private const int DeformShrinkReadbacks = 120;
@@ -32,16 +31,24 @@ namespace LoogaSoft.VirtualGeometry
         private static readonly int DeformParametersId = Shader.PropertyToID("_VgDeformParameters");
         private static readonly int DeformEnabledId = Shader.PropertyToID("_VgDeformEnabled");
         private static readonly int DeformResolveId = Shader.PropertyToID("_VgDeformResolve");
+        private static readonly int RasterDeformedId = Shader.PropertyToID("_VgRasterDeformed");
+        private static readonly int DeformCapacityId = Shader.PropertyToID("_VgDeformCapacity");
+        private static readonly int WindRasterArgsId = Shader.PropertyToID("_VgRasterWindArgs");
+        private static readonly int WindRasterSourceArgsId = Shader.PropertyToID("_VgRasterWindSourceArgs");
+        private static readonly int WindRasterSourceId = Shader.PropertyToID("_VgRasterWindSource");
 
         private int _prepareDeformKernel = -2;
         private int _deformKernel = -2;
         private GraphicsBuffer _deformed;
         private GraphicsBuffer _deformBase;
         private GraphicsBuffer _deformArgs;
+        private GraphicsBuffer _windRasterArgs;
         private int _deformCapacity;
         private int _deformNeed;
         private bool _deformPending;
         private int _deformLowReadbacks;
+        // The last pass of this frame whose vertices the pre-pass stored, or -1.
+        private int _deformPass = -1;
         private static GraphicsBuffer s_NoDeform;
 
         /// <summary>The vertices that the vertex buffer of the pre-pass holds (0 before the first pre-pass).</summary>
@@ -65,6 +72,7 @@ namespace LoogaSoft.VirtualGeometry
             }
             if (_deformKernel < 0) return false;
 
+            _deformPass = pass;
             EnsureDeform(pass == 0);
             DeformSampler.Begin(cmd);
             Ints4[0] = _deformCapacity;
@@ -127,14 +135,52 @@ namespace LoogaSoft.VirtualGeometry
         /// </summary>
         internal static void UnbindDeform(CommandBuffer cmd)
         {
-            s_NoDeform ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, DeformHeaderBytes / 4, 4)
-            {
-                name = "Looga VG No Deform"
-            };
+            EnsureNoDeform();
             cmd.SetGlobalInteger(DeformEnabledId, 0);
             cmd.SetGlobalInteger(DeformResolveId, 0);
             cmd.SetGlobalBuffer(DeformedId, s_NoDeform);
             cmd.SetGlobalBuffer(DeformBaseId, s_NoDeform);
+        }
+
+        // True when the pre-pass of this frame moved the vertices of the software list of a pass.
+        private bool HasRasterDeform(int pass)
+        {
+            return pass <= _deformPass && _deformed != null && VgCameraRenderer.VertexPrepassSoftwareList;
+        }
+
+        // The stored vertices of a pass for a kernel of the software raster.
+        private void BindDeformForRaster(CommandBuffer cmd, int kernel, int pass)
+        {
+            bool stored = HasRasterDeform(pass);
+            if (!stored) EnsureNoDeform();
+            cmd.SetComputeIntParam(_rasterShader, RasterDeformedId, stored ? 1 : 0);
+            cmd.SetComputeIntParam(_rasterShader, DeformCapacityId, _deformCapacity);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, DeformedId, stored ? _deformed : s_NoDeform);
+            cmd.SetComputeBufferParam(_rasterShader, kernel, DeformBaseId, stored ? _deformBase : s_NoDeform);
+        }
+
+        // The dispatch of the wind clusters that the pre-pass left out (VgRasterWindClusters): none when the store had room for
+        // all vertices. source: the dispatch of all clusters.
+        private GraphicsBuffer WriteWindRasterArgs(CommandBuffer cmd, GraphicsBuffer source, int offset)
+        {
+            _windRasterArgs ??= new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, 4)
+            {
+                name = "Looga VG Wind Raster Dispatch"
+            };
+            cmd.SetComputeIntParam(_rasterShader, WindRasterSourceId, offset);
+            cmd.SetComputeBufferParam(_rasterShader, _windRasterArgsKernel, DeformedId, _deformed);
+            cmd.SetComputeBufferParam(_rasterShader, _windRasterArgsKernel, WindRasterSourceArgsId, source);
+            cmd.SetComputeBufferParam(_rasterShader, _windRasterArgsKernel, WindRasterArgsId, _windRasterArgs);
+            cmd.DispatchCompute(_rasterShader, _windRasterArgsKernel, 1, 1, 1);
+            return _windRasterArgs;
+        }
+
+        private static void EnsureNoDeform()
+        {
+            s_NoDeform ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, DeformHeaderBytes / 4, 4)
+            {
+                name = "Looga VG No Deform"
+            };
         }
 
         private void OnDeformReadback(AsyncGPUReadbackRequest request)
@@ -151,10 +197,12 @@ namespace LoogaSoft.VirtualGeometry
         // the first pass of a frame, so the resolve finds the vertices of both passes.
         private void EnsureDeform(bool resize)
         {
-            int capacity = Math.Max(_deformCapacity, InitialDeformVertices);
+            int maximum = VgCameraRenderer.VertexPrepassCapacity;
+            int minimum = Math.Min(InitialDeformVertices, maximum);
+            int capacity = Math.Max(_deformCapacity, minimum);
             if (resize && (_deformNeed > capacity || _deformLowReadbacks >= DeformShrinkReadbacks))
             {
-                capacity = Math.Clamp(_deformNeed + _deformNeed / 10, InitialDeformVertices, MaximumDeformVertices);
+                capacity = Math.Clamp(_deformNeed + _deformNeed / 10, minimum, maximum);
                 _deformLowReadbacks = 0;
             }
             if (_deformed == null || capacity != _deformCapacity)
@@ -195,6 +243,8 @@ namespace LoogaSoft.VirtualGeometry
             _deformBase = null;
             _deformArgs?.Release();
             _deformArgs = null;
+            _windRasterArgs?.Release();
+            _windRasterArgs = null;
             _deformCapacity = 0;
         }
     }

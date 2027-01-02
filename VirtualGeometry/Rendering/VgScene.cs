@@ -598,7 +598,19 @@ namespace LoogaSoft.VirtualGeometry
                 Mathf.RoundToInt(material.GetFloat(CullPropertyName)) == (int)CullMode.Off;
         }
 
-        /// <summary>True when the material of a bin is masked. False for a free bin.</summary>
+        /// <summary>
+        /// True when the triangles of a bin need the alpha test of its material. False for a bin of opaque leaves, for a bin
+        /// without masked material and for a free bin.
+        /// </summary>
+        internal bool IsCutOutBin(int bin)
+        {
+            return bin >= 0 && bin < _binMasked.Count && _bins[bin] != null && _binMasked[bin];
+        }
+
+        /// <summary>
+        /// True when the masked draws need a bin: its material is masked, or a masked instance uses it (the masked list holds
+        /// whole clusters, also their triangles of other materials). False for a free bin.
+        /// </summary>
         internal bool IsMaskedBin(int bin)
         {
             return bin >= 0 && bin < _binMasked.Count && _bins[bin] != null && (_binMasked[bin] || _binMaskedSets[bin] > 0);
